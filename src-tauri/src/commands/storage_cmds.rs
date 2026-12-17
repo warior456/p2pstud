@@ -184,6 +184,10 @@ pub async fn optimize_database(state: State<'_, AppState>) -> Result<u64, String
 /// Return all application configuration settings.
 #[tauri::command]
 pub async fn get_app_settings(state: State<'_, AppState>) -> Result<AppSettings, String> {
+    get_app_settings_impl(&state).await
+}
+
+pub(crate) async fn get_app_settings_impl(state: &AppState) -> Result<AppSettings, String> {
     let relay_url = state
         .db
         .get_setting("relay_url")
@@ -294,6 +298,13 @@ fn validate_relay_setting(raw: &str) -> Result<String, String> {
 pub async fn update_app_settings(
     settings: AppSettings,
     state: State<'_, AppState>,
+) -> Result<(), String> {
+    update_app_settings_impl(&state, settings).await
+}
+
+pub(crate) async fn update_app_settings_impl(
+    state: &AppState,
+    settings: AppSettings,
 ) -> Result<(), String> {
     let valid_relay = validate_relay_setting(&settings.relay_url)?;
 
@@ -892,5 +903,87 @@ mod tests {
         let debug_str = format!("{:?}", settings);
         assert!(!debug_str.contains("super-secret-passphrase-2026"));
         assert!(debug_str.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn cdc9eec_update_app_settings_switches_network_before_persisting() {
+        let (state, _dir) = AppState::new_for_test().await;
+
+        // Seed distinct initial settings in the default public network database.
+        let initial = AppSettings {
+            relay_url: "default".to_string(),
+            cache_limit_bytes: 1_000_000_000,
+            full_mirror: false,
+            node_id: None,
+            network_secret: String::new(),
+            onboarding_complete: Some("true".to_string()),
+            bandwidth_cap: Some("512kb".to_string()),
+            battery_mode: Some("pause".to_string()),
+            warn_metered: Some(true),
+            auto_host_public_files: Some(false),
+        };
+        update_app_settings_impl(&state, initial).await.unwrap();
+
+        // Switch to a private network while simultaneously updating settings.
+        // Regression from cdc9eec: switch_network must happen BEFORE persisting settings
+        // so values never split across the old and new databases.
+        let private_settings = AppSettings {
+            relay_url: "https://relay.example.org/".to_string(),
+            cache_limit_bytes: 2_500_000_000,
+            full_mirror: true,
+            node_id: None,
+            network_secret: "ku-leuven-private-cohort".to_string(),
+            onboarding_complete: Some("true".to_string()),
+            bandwidth_cap: Some("2mb".to_string()),
+            battery_mode: Some("eco".to_string()),
+            warn_metered: Some(false),
+            auto_host_public_files: Some(true),
+        };
+        update_app_settings_impl(&state, private_settings)
+            .await
+            .unwrap();
+
+        assert_eq!(state.db.active_network_secret(), "ku-leuven-private-cohort");
+        let loaded_private = get_app_settings_impl(&state).await.unwrap();
+        assert_eq!(loaded_private.relay_url, "https://relay.example.org/");
+        assert_eq!(loaded_private.cache_limit_bytes, 2_500_000_000);
+        assert!(loaded_private.full_mirror);
+        assert_eq!(loaded_private.onboarding_complete.as_deref(), Some("true"));
+        assert_eq!(loaded_private.bandwidth_cap.as_deref(), Some("2mb"));
+        assert_eq!(loaded_private.battery_mode.as_deref(), Some("eco"));
+        assert_eq!(loaded_private.warn_metered, Some(false));
+        assert_eq!(loaded_private.auto_host_public_files, Some(true));
+
+        // Switch back to the public network and verify its settings were untouched.
+        state.db.switch_network("").unwrap();
+        let loaded_public = get_app_settings_impl(&state).await.unwrap();
+        assert_eq!(loaded_public.relay_url, "default");
+        assert_eq!(loaded_public.cache_limit_bytes, 1_000_000_000);
+        assert!(!loaded_public.full_mirror);
+        assert_eq!(loaded_public.bandwidth_cap.as_deref(), Some("512kb"));
+        assert_eq!(loaded_public.battery_mode.as_deref(), Some("pause"));
+        assert_eq!(loaded_public.warn_metered, Some(true));
+        assert_eq!(loaded_public.auto_host_public_files, Some(false));
+    }
+
+    #[tokio::test]
+    async fn update_app_settings_rejects_invalid_relay_without_switching_network() {
+        let (state, _dir) = AppState::new_for_test().await;
+
+        let bad = AppSettings {
+            relay_url: "http://127.0.0.1:8080".to_string(),
+            cache_limit_bytes: 5_000_000_000,
+            full_mirror: true,
+            node_id: None,
+            network_secret: "should-not-switch".to_string(),
+            onboarding_complete: Some("true".to_string()),
+            bandwidth_cap: None,
+            battery_mode: None,
+            warn_metered: None,
+            auto_host_public_files: None,
+        };
+        let err = update_app_settings_impl(&state, bad).await.unwrap_err();
+        assert!(err.contains("Invalid relay URL"), "unexpected error: {err}");
+        assert_eq!(state.db.active_network_secret(), "");
     }
 }

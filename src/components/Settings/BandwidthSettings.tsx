@@ -58,7 +58,7 @@ export const BandwidthSettings: React.FC<BandwidthSettingsProps> = ({ stats }) =
               <p className="text-xs text-gray-500">Real-time peer-to-peer upload and download throughput.</p>
             </div>
           </div>
-          <span className="text-[11px] font-medium text-emerald-600 bg-emerald-50 border border-emerald-200 px-2.5 py-1 rounded-full flex items-center gap-1.5">
+          <span className="text-[11px] font-medium text-status-success bg-emerald-50 border border-emerald-200 px-2.5 py-1 rounded-full flex items-center gap-1.5">
             <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
             Live Monitoring
           </span>
@@ -75,7 +75,7 @@ export const BandwidthSettings: React.FC<BandwidthSettingsProps> = ({ stats }) =
             <div className="text-xl font-bold font-mono text-slate-900">
               {formatSpeed(stats?.upload_bytes_per_sec, 2)}
             </div>
-            <p className="text-[10px] text-slate-400">Serving course chunks to peers</p>
+            <p className="text-[10px] text-fg-subtle">Serving course chunks to peers</p>
           </div>
 
           <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-1">
@@ -88,7 +88,7 @@ export const BandwidthSettings: React.FC<BandwidthSettingsProps> = ({ stats }) =
             <div className="text-xl font-bold font-mono text-slate-900">
               {formatSpeed(stats?.download_bytes_per_sec, 2)}
             </div>
-            <p className="text-[10px] text-slate-400">Receiving course documents</p>
+            <p className="text-[10px] text-fg-subtle">Receiving course documents</p>
           </div>
         </div>
       </div>
@@ -183,7 +183,7 @@ export const BandwidthSettings: React.FC<BandwidthSettingsProps> = ({ stats }) =
                       />
                       <div className="space-y-0.5">
                         <span className="text-xs font-bold text-gray-900 flex items-center gap-1.5">
-                          <Icon className={`w-4 h-4 ${active ? 'text-indigo-600' : 'text-gray-400'}`} aria-hidden="true" />
+                          <Icon className={`w-4 h-4 ${active ? 'text-indigo-600' : 'text-fg-icon'}`} aria-hidden="true" />
                           {option.title}
                         </span>
                         <p className="text-[11px] text-gray-500 leading-relaxed">{option.desc}</p>

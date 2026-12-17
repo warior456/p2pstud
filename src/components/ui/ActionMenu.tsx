@@ -41,7 +41,7 @@ export const ActionMenu: React.FC<ActionMenuProps> = ({
   triggerLabel,
   triggerTitle,
   triggerIcon,
-  triggerClassName = 'p-1 rounded hover:bg-gray-200 text-gray-400 hover:text-gray-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-1',
+  triggerClassName = 'p-1 rounded hover:bg-gray-200 text-fg-icon hover:text-gray-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-1',
   menuLabel,
   menuClassName = 'absolute right-4 top-10 bg-white border border-gray-200 shadow-lg rounded-lg py-1 z-20 text-xs w-60 font-normal',
   open: controlledOpen,

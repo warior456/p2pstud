@@ -151,6 +151,16 @@ pub enum SyncMessage {
     },
     /// Compact catalog sync carrying only the 7 consumed fields per record (capped at 500).
     CompactCatalogDump(Vec<CompactCatalogEntry>),
+    /// Private-swarm mutual authentication challenge proving knowledge of `network_secret`,
+    /// bound to both endpoint IDs and a fresh 32-byte nonce.
+    SwarmAuthChallenge {
+        nonce_hex: String,
+        client_mac_hex: String,
+    },
+    /// Private-swarm mutual authentication response proving the responder knows `network_secret`.
+    SwarmAuthResponse {
+        server_mac_hex: String,
+    },
 }
 
 /// Compute a deterministic BLAKE3 digest over the canonical top-500 sync catalog entries.
@@ -297,6 +307,56 @@ async fn apply_remote_tombstones(
         }
     }
     applied
+}
+
+/// Derive a dedicated 32-byte keyed-BLAKE3 authentication key from `network_secret`.
+fn derive_swarm_auth_key(secret: &str) -> [u8; 32] {
+    blake3::derive_key("p2pstud-swarm-auth-v1", secret.trim().as_bytes())
+}
+
+/// Compute a keyed-BLAKE3 MAC bound to `role` ("client" | "server"), canonical client/server IDs,
+/// and the per-handshake nonce.
+pub(crate) fn compute_swarm_auth_mac(
+    secret: &str,
+    role: &str,
+    client_id: &str,
+    server_id: &str,
+    nonce: &[u8],
+) -> [u8; 32] {
+    let key = derive_swarm_auth_key(secret);
+    let mut hasher = blake3::Hasher::new_keyed(&key);
+    hasher.update(role.as_bytes());
+    hasher.update(&[0u8]);
+    hasher.update(crate::storage::db::to_canonical_node_id(client_id).as_bytes());
+    hasher.update(&[0u8]);
+    hasher.update(crate::storage::db::to_canonical_node_id(server_id).as_bytes());
+    hasher.update(&[0u8]);
+    hasher.update(nonce);
+    *hasher.finalize().as_bytes()
+}
+
+/// Constant-time verification of a private-swarm authentication MAC.
+pub(crate) fn verify_swarm_auth_mac(
+    secret: &str,
+    role: &str,
+    client_id: &str,
+    server_id: &str,
+    nonce: &[u8],
+    mac_hex: &str,
+) -> bool {
+    let Ok(decoded) = hex::decode(mac_hex) else {
+        return false;
+    };
+    if decoded.len() != 32 {
+        return false;
+    }
+    let mut expected_arr = [0u8; 32];
+    expected_arr.copy_from_slice(&decoded);
+    let expected = blake3::Hash::from_bytes(expected_arr);
+    let computed = blake3::Hash::from_bytes(compute_swarm_auth_mac(
+        secret, role, client_id, server_id, nonce,
+    ));
+    computed == expected
 }
 
 /// Helper function to generate conflict-resolved filename preserving extension.
@@ -860,6 +920,43 @@ impl CatalogSyncHandler {
                     app_version: my_version,
                 }))
             }
+            SyncMessage::SwarmAuthChallenge {
+                nonce_hex,
+                client_mac_hex,
+            } => {
+                let Some(peer_id) = sender_peer_id else {
+                    anyhow::bail!("Missing authenticated sender_peer_id for SwarmAuthChallenge");
+                };
+                let secret = self
+                    .db
+                    .get_setting("network_secret")
+                    .unwrap_or_default()
+                    .unwrap_or_default();
+                if secret.trim().is_empty() {
+                    anyhow::bail!("SwarmAuthChallenge rejected on open swarm");
+                }
+                let nonce = hex::decode(&nonce_hex)
+                    .map_err(|_| anyhow::anyhow!("Invalid SwarmAuthChallenge nonce hex"))?;
+                if nonce.len() != 32 {
+                    anyhow::bail!("Invalid SwarmAuthChallenge nonce length");
+                }
+                if !verify_swarm_auth_mac(
+                    &secret,
+                    "client",
+                    peer_id,
+                    &self.our_node_id,
+                    &nonce,
+                    &client_mac_hex,
+                ) {
+                    anyhow::bail!("Invalid SwarmAuthChallenge client MAC");
+                }
+                let server_mac =
+                    compute_swarm_auth_mac(&secret, "server", peer_id, &self.our_node_id, &nonce);
+                Ok(Some(SyncMessage::SwarmAuthResponse {
+                    server_mac_hex: hex::encode(server_mac),
+                }))
+            }
+            SyncMessage::SwarmAuthResponse { .. } => Ok(None),
         }
     }
 }
@@ -898,6 +995,7 @@ impl ProtocolHandler for CatalogSyncHandler {
                 };
                 let this = this.clone();
                 let sender_peer = sender_peer.clone();
+                let is_private_swarm = this.expected_alpn != DEFAULT_SYNC_ALPN;
                 tokio::spawn(async move {
                     let _permit = permit;
                     let io_timeout = std::time::Duration::from_secs(15);
@@ -906,18 +1004,62 @@ impl ProtocolHandler for CatalogSyncHandler {
                     {
                         crate::p2p::bandwidth::record_global_download(bytes.len() as u64);
                         if let Ok(msg) = serde_json::from_slice::<SyncMessage>(&bytes) {
-                            // SECURITY (AUDIT-43): Register peer only after a valid SyncMessage is parsed
-                            // on the active sync ALPN (prevents empty-connection Sybil eviction).
-                            register_active_peer(remote_id);
-                            record_authenticated_swarm_peer(remote_id);
-                            if let Ok(Some(reply)) = this.handle_message(msg, sender_peer.as_deref()).await {
-                                if let Ok(reply_bytes) = serde_json::to_vec(&reply) {
-                                    let len = reply_bytes.len() as u64;
-                                    if tokio::time::timeout(io_timeout, send.write_all(&reply_bytes))
-                                        .await
-                                        .is_ok()
-                                    {
-                                        crate::p2p::bandwidth::record_global_upload(len);
+                            if is_private_swarm {
+                                if matches!(msg, SyncMessage::SwarmAuthChallenge { .. }) {
+                                    match this.handle_message(msg, sender_peer.as_deref()).await {
+                                        Ok(Some(reply)) => {
+                                            // Peer proved knowledge of `network_secret` bound to both EndpointIds.
+                                            register_active_peer(remote_id);
+                                            record_authenticated_swarm_peer(remote_id);
+                                            if let Ok(reply_bytes) = serde_json::to_vec(&reply) {
+                                                let len = reply_bytes.len() as u64;
+                                                if tokio::time::timeout(io_timeout, send.write_all(&reply_bytes))
+                                                    .await
+                                                    .is_ok()
+                                                {
+                                                    crate::p2p::bandwidth::record_global_upload(len);
+                                                }
+                                            }
+                                        }
+                                        _ => {
+                                            tracing::warn!(
+                                                remote = %remote_id,
+                                                "Rejected unauthenticated private-swarm auth challenge"
+                                            );
+                                        }
+                                    }
+                                } else if is_authenticated_swarm_peer(remote_id) {
+                                    if let Ok(Some(reply)) = this.handle_message(msg, sender_peer.as_deref()).await {
+                                        if let Ok(reply_bytes) = serde_json::to_vec(&reply) {
+                                            let len = reply_bytes.len() as u64;
+                                            if tokio::time::timeout(io_timeout, send.write_all(&reply_bytes))
+                                                .await
+                                                .is_ok()
+                                            {
+                                                crate::p2p::bandwidth::record_global_upload(len);
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    tracing::warn!(
+                                        remote = %remote_id,
+                                        "Rejected unauthenticated sync message on private swarm"
+                                    );
+                                }
+                            } else {
+                                // SECURITY (AUDIT-43): Register peer only after a valid SyncMessage is parsed
+                                // on the active sync ALPN (prevents empty-connection Sybil eviction).
+                                register_active_peer(remote_id);
+                                record_authenticated_swarm_peer(remote_id);
+                                if let Ok(Some(reply)) = this.handle_message(msg, sender_peer.as_deref()).await {
+                                    if let Ok(reply_bytes) = serde_json::to_vec(&reply) {
+                                        let len = reply_bytes.len() as u64;
+                                        if tokio::time::timeout(io_timeout, send.write_all(&reply_bytes))
+                                            .await
+                                            .is_ok()
+                                        {
+                                            crate::p2p::bandwidth::record_global_upload(len);
+                                        }
                                     }
                                 }
                             }
@@ -1053,9 +1195,71 @@ pub fn is_authenticated_swarm_peer(peer_id: iroh::EndpointId) -> bool {
     }
 }
 
-/// On private swarms (`network_secret` set), perform a lightweight `NodeAnnounce` handshake
-/// over the active private `sync_alpn` before dialing `iroh_blobs::ALPN`, so the remote peer's
-/// `GuardedBlobsProtocol` recognizes us even for transitive seeders or after a peer restart.
+/// Perform mutual keyed-BLAKE3 challenge-response over an established sync connection
+/// on private swarms (`network_secret` non-empty).
+/// Returns `Ok(())` immediately on open swarms.
+pub async fn perform_private_swarm_auth(
+    connection: &iroh::endpoint::Connection,
+    db: &Database,
+    our_node_id: iroh::EndpointId,
+    peer_id: iroh::EndpointId,
+    io_timeout: std::time::Duration,
+) -> Result<()> {
+    let secret = db
+        .get_setting("network_secret")
+        .unwrap_or_default()
+        .unwrap_or_default();
+    if secret.trim().is_empty() {
+        return Ok(());
+    }
+
+    let my_id_str = our_node_id.to_string();
+    let peer_id_str = peer_id.to_string();
+    let nonce = SecretKey::generate().to_bytes();
+    let client_mac = compute_swarm_auth_mac(&secret, "client", &my_id_str, &peer_id_str, &nonce);
+
+    let (mut send, mut recv) = tokio::time::timeout(io_timeout, connection.open_bi())
+        .await
+        .map_err(|_| anyhow::anyhow!("Timed out opening private-swarm auth stream"))??;
+
+    let challenge = SyncMessage::SwarmAuthChallenge {
+        nonce_hex: hex::encode(nonce),
+        client_mac_hex: hex::encode(client_mac),
+    };
+    let bytes = serde_json::to_vec(&challenge)?;
+    tokio::time::timeout(io_timeout, send.write_all(&bytes))
+        .await
+        .map_err(|_| anyhow::anyhow!("Timed out writing private-swarm auth challenge"))??;
+    let _ = send.finish();
+
+    let reply_bytes = tokio::time::timeout(io_timeout, recv.read_to_end(16 * 1024))
+        .await
+        .map_err(|_| anyhow::anyhow!("Timed out reading private-swarm auth response"))??;
+
+    let SyncMessage::SwarmAuthResponse { server_mac_hex } =
+        serde_json::from_slice::<SyncMessage>(&reply_bytes)
+            .map_err(|_| anyhow::anyhow!("Invalid private-swarm auth response payload"))?
+    else {
+        anyhow::bail!("Unexpected message during private-swarm auth handshake");
+    };
+
+    if !verify_swarm_auth_mac(
+        &secret,
+        "server",
+        &my_id_str,
+        &peer_id_str,
+        &nonce,
+        &server_mac_hex,
+    ) {
+        anyhow::bail!("Remote peer failed private-swarm authentication");
+    }
+
+    Ok(())
+}
+
+/// On private swarms (`network_secret` set), perform a mutual `SwarmAuthChallenge` handshake
+/// over the active private `sync_alpn` before dialing `iroh_blobs::ALPN`, so both peers verify
+/// knowledge of `network_secret` even for transitive seeders or after a peer restart.
 pub async fn ensure_private_swarm_auth(
     endpoint: &Endpoint,
     db: &Database,
@@ -1071,22 +1275,16 @@ pub async fn ensure_private_swarm_auth(
         endpoint.addr().relay_urls().cloned(),
     );
     let handshake_timeout = std::time::Duration::from_secs(5);
-    let my_node_id = endpoint.id().to_string();
-    let my_version = env!("CARGO_PKG_VERSION").to_string();
+    let our_id = endpoint.id();
     let _ = tokio::time::timeout(handshake_timeout, async move {
         if let Ok(conn) = endpoint.connect(peer_addr, &alpn).await {
-            record_authenticated_swarm_peer(peer_id);
-            if let Ok((mut send, mut recv)) = conn.open_bi().await {
-                let msg = SyncMessage::NodeAnnounce {
-                    node_id: my_node_id,
-                    app_version: my_version,
-                };
-                if let Ok(bytes) = serde_json::to_vec(&msg) {
-                    let _ = send.write_all(&bytes).await;
-                    let _ = send.finish();
-                    // Wait briefly for remote CatalogSyncHandler to parse NodeAnnounce & register us
-                    let _ = recv.read_to_end(16 * 1024).await;
-                }
+            if perform_private_swarm_auth(&conn, db, our_id, peer_id, handshake_timeout)
+                .await
+                .is_ok()
+            {
+                record_authenticated_swarm_peer(peer_id);
+            } else {
+                conn.close(2u32.into(), b"unauthorized_swarm_peer");
             }
         }
     })
@@ -1127,11 +1325,7 @@ pub async fn sync_catalog_with_peer(
     // SECURITY (AUDIT-32): Bound connect and all stream I/O with explicit timeouts so a
     // stalling peer cannot permanently freeze background discovery/anti-entropy loops.
     let connection = match tokio::time::timeout(connect_timeout, endpoint.connect(peer_addr.clone(), &alpn)).await {
-        Ok(Ok(c)) => {
-            register_active_peer(peer_addr.id);
-            record_authenticated_swarm_peer(peer_addr.id);
-            c
-        }
+        Ok(Ok(c)) => c,
         Ok(Err(e)) => {
             unregister_active_peer(peer_addr.id);
             return Err(e.into());
@@ -1141,6 +1335,20 @@ pub async fn sync_catalog_with_peer(
             anyhow::bail!("Timed out connecting to peer {peer_id_str}");
         }
     };
+
+    // SECURITY: On private swarms, verify mutual knowledge of `network_secret` bound to both
+    // endpoint IDs BEFORE marking the peer authenticated or transmitting TombstoneDump/CatalogDump.
+    if alpn != DEFAULT_SYNC_ALPN {
+        if let Err(e) = perform_private_swarm_auth(&connection, db, endpoint.id(), peer_addr.id, io_timeout).await {
+            tracing::warn!(peer = %peer_id_str, error = %e, "Rejected unauthenticated private-swarm peer during sync");
+            unregister_active_peer(peer_addr.id);
+            connection.close(2u32.into(), b"unauthorized_swarm_peer");
+            return Err(e);
+        }
+    }
+
+    register_active_peer(peer_addr.id);
+    record_authenticated_swarm_peer(peer_addr.id);
 
     // Exchange version announcements for swarm median version calculation
     let my_node_id = endpoint.id().to_string();
@@ -2005,6 +2213,105 @@ mod tests {
         assert!(crate::storage::blob_tracker::is_blob_tombstoned(&db_b, hash_deleted).unwrap());
 
         let _ = router_a.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn private_swarm_auth_challenge_verifies_secret_and_endpoint_binding() {
+        let dir = TempDir::new().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("auth_test.db")).unwrap());
+        let secret = "top-secret-swarm-2026";
+        db.set_setting("network_secret", secret).unwrap();
+
+        let client_id = SecretKey::generate().public().to_string();
+        let server_id = SecretKey::generate().public().to_string();
+        let other_id = SecretKey::generate().public().to_string();
+        let handler = CatalogSyncHandler::new(db.clone(), None, server_id.clone());
+
+        let nonce = SecretKey::generate().to_bytes();
+        let valid_client_mac =
+            compute_swarm_auth_mac(secret, "client", &client_id, &server_id, &nonce);
+
+        // 1. Valid challenge returns valid server MAC
+        let reply = handler
+            .handle_message(
+                SyncMessage::SwarmAuthChallenge {
+                    nonce_hex: hex::encode(nonce),
+                    client_mac_hex: hex::encode(valid_client_mac),
+                },
+                Some(&client_id),
+            )
+            .await
+            .expect("valid challenge must succeed")
+            .expect("must return SwarmAuthResponse");
+
+        match reply {
+            SyncMessage::SwarmAuthResponse { server_mac_hex } => {
+                assert!(verify_swarm_auth_mac(
+                    secret,
+                    "server",
+                    &client_id,
+                    &server_id,
+                    &nonce,
+                    &server_mac_hex
+                ));
+                // Server MAC must not verify under swapped roles or wrong peer ID
+                assert!(!verify_swarm_auth_mac(
+                    secret,
+                    "client",
+                    &client_id,
+                    &server_id,
+                    &nonce,
+                    &server_mac_hex
+                ));
+                assert!(!verify_swarm_auth_mac(
+                    secret,
+                    "server",
+                    &other_id,
+                    &server_id,
+                    &nonce,
+                    &server_mac_hex
+                ));
+            }
+            other => panic!("Expected SwarmAuthResponse, got {other:?}"),
+        }
+
+        // 2. Wrong secret fails
+        let wrong_secret_mac =
+            compute_swarm_auth_mac("wrong-secret", "client", &client_id, &server_id, &nonce);
+        assert!(handler
+            .handle_message(
+                SyncMessage::SwarmAuthChallenge {
+                    nonce_hex: hex::encode(nonce),
+                    client_mac_hex: hex::encode(wrong_secret_mac),
+                },
+                Some(&client_id),
+            )
+            .await
+            .is_err());
+
+        // 3. Replay from a different EndpointId fails (bound to sender_peer_id)
+        assert!(handler
+            .handle_message(
+                SyncMessage::SwarmAuthChallenge {
+                    nonce_hex: hex::encode(nonce),
+                    client_mac_hex: hex::encode(valid_client_mac),
+                },
+                Some(&other_id),
+            )
+            .await
+            .is_err());
+
+        // 4. Short nonce fails
+        assert!(handler
+            .handle_message(
+                SyncMessage::SwarmAuthChallenge {
+                    nonce_hex: hex::encode([1u8; 8]),
+                    client_mac_hex: hex::encode(valid_client_mac),
+                },
+                Some(&client_id),
+            )
+            .await
+            .is_err());
     }
 
     fn auth_test_lock() -> &'static std::sync::Mutex<()> {

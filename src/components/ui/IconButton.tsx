@@ -13,8 +13,13 @@ export interface IconButtonProps
   children: React.ReactNode;
 }
 
+/**
+ * Shared icon button primitive enforcing both WCAG 2.2 SC 4.1.2 (required accessible
+ * name via `label` + decorative icon `aria-hidden="true"`) and SC 2.5.8 (Target Size
+ * Minimum via Technique C42 `min-w-6 min-h-6` = 24x24 CSS px).
+ */
 export const IconButton = React.forwardRef<HTMLButtonElement, IconButtonProps>(
-  ({ label, title, type = 'button', children, ...rest }, ref) => {
+  ({ label, title, type = 'button', className = '', children, ...rest }, ref) => {
     const resolvedTitle = title === true ? label : typeof title === 'string' ? title : undefined;
 
     const decorativeContent = React.isValidElement(children) ? (
@@ -31,6 +36,7 @@ export const IconButton = React.forwardRef<HTMLButtonElement, IconButtonProps>(
         type={type}
         aria-label={label}
         title={resolvedTitle}
+        className={`inline-flex items-center justify-center min-w-6 min-h-6 shrink-0 ${className}`.trim()}
         {...rest}
       >
         {decorativeContent}
