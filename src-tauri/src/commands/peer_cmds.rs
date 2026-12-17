@@ -20,8 +20,7 @@ pub struct PeerInfo {
 /// Return a list of currently connected peers.
 #[tauri::command]
 pub async fn list_peers(state: State<'_, AppState>) -> Result<Vec<PeerInfo>, String> {
-    let guard = state.engine.read().await;
-    let Some(engine) = guard.as_ref() else {
+    let Some(engine) = state.snapshot_engine().await else {
         return Ok(vec![]);
     };
 
@@ -80,8 +79,7 @@ pub async fn list_peers(state: State<'_, AppState>) -> Result<Vec<PeerInfo>, Str
 /// Always resolves immediately even if offline or before network engine starts.
 #[tauri::command]
 pub async fn get_node_id(state: State<'_, AppState>) -> Result<String, String> {
-    let guard = state.engine.read().await;
-    if let Some(engine) = guard.as_ref() {
+    if let Some(engine) = state.snapshot_engine().await {
         return Ok(engine.node_id().to_string());
     }
     // Fallback: load deterministic Ed25519 secret key from local disk
@@ -95,17 +93,14 @@ pub async fn get_node_id(state: State<'_, AppState>) -> Result<String, String> {
 #[tauri::command]
 pub async fn get_node_ticket(state: State<'_, AppState>) -> Result<String, String> {
     for _ in 0..15 {
-        {
-            let guard = state.engine.read().await;
-            if let Some(engine) = guard.as_ref() {
-                // If home relay is not yet connected, give it up to 500ms to finish handshake
-                if engine.endpoint.addr().relay_urls().next().is_none() {
-                    let _ = tokio::time::timeout(std::time::Duration::from_millis(500), engine.endpoint.online()).await;
-                }
-                let addr = crate::p2p::network_profile::get_sanitized_our_addr(&engine.endpoint, &state.db);
-                let ticket = iroh_tickets::endpoint::EndpointTicket::new(addr);
-                return Ok(ticket.to_string());
+        if let Some(engine) = state.snapshot_engine().await {
+            // If home relay is not yet connected, give it up to 500ms to finish handshake
+            if engine.endpoint.addr().relay_urls().next().is_none() {
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(500), engine.endpoint.online()).await;
             }
+            let addr = crate::p2p::network_profile::get_sanitized_our_addr(&engine.endpoint, &state.db);
+            let ticket = iroh_tickets::endpoint::EndpointTicket::new(addr);
+            return Ok(ticket.to_string());
         }
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
@@ -117,15 +112,12 @@ pub async fn get_node_ticket(state: State<'_, AppState>) -> Result<String, Strin
 #[tauri::command]
 pub async fn get_node_addr(state: State<'_, AppState>) -> Result<String, String> {
     for _ in 0..15 {
-        {
-            let guard = state.engine.read().await;
-            if let Some(engine) = guard.as_ref() {
-                if engine.endpoint.addr().relay_urls().next().is_none() {
-                    let _ = tokio::time::timeout(std::time::Duration::from_millis(500), engine.endpoint.online()).await;
-                }
-                let addr = crate::p2p::network_profile::get_sanitized_our_addr(&engine.endpoint, &state.db);
-                return serde_json::to_string(&addr).map_err(|e| e.to_string());
+        if let Some(engine) = state.snapshot_engine().await {
+            if engine.endpoint.addr().relay_urls().next().is_none() {
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(500), engine.endpoint.online()).await;
             }
+            let addr = crate::p2p::network_profile::get_sanitized_our_addr(&engine.endpoint, &state.db);
+            return serde_json::to_string(&addr).map_err(|e| e.to_string());
         }
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
@@ -204,8 +196,10 @@ pub async fn connect_peer(
 
     let raw_addr = parse_peer_address(&raw_input, relay_url)?;
 
-    let guard = state.engine.read().await;
-    let engine = guard.as_ref().ok_or("Iroh engine not yet started")?;
+    let engine = state
+        .snapshot_engine()
+        .await
+        .ok_or("Iroh engine not yet started")?;
 
     let addr = crate::p2p::network_profile::sanitize_endpoint_addr(
         &state.db,
@@ -286,7 +280,7 @@ pub async fn set_network_profile_override(
         .map_err(|e| e.to_string())?;
     crate::p2p::network_profile::invalidate_ssid_cache();
 
-    if let Some(engine) = state.engine.read().await.as_ref() {
+    if let Some(engine) = state.snapshot_engine().await {
         let (prof, _) = crate::p2p::network_profile::resolve_network_profile(
             &state.db,
             crate::p2p::network_profile::get_cached_or_detect_ssid().as_deref(),
@@ -306,7 +300,7 @@ pub async fn add_ssid_rule(
     crate::p2p::network_profile::save_ssid_rule(&state.db, &ssid, &profile).map_err(|e| e.to_string())?;
     crate::p2p::network_profile::invalidate_ssid_cache();
 
-    if let Some(engine) = state.engine.read().await.as_ref() {
+    if let Some(engine) = state.snapshot_engine().await {
         let (prof, _) = crate::p2p::network_profile::resolve_network_profile(
             &state.db,
             crate::p2p::network_profile::get_cached_or_detect_ssid().as_deref(),
@@ -330,7 +324,7 @@ pub async fn delete_ssid_rule(ssid: String, state: State<'_, AppState>) -> Resul
     crate::p2p::network_profile::delete_ssid_rule_db(&state.db, &ssid).map_err(|e| e.to_string())?;
     crate::p2p::network_profile::invalidate_ssid_cache();
 
-    if let Some(engine) = state.engine.read().await.as_ref() {
+    if let Some(engine) = state.snapshot_engine().await {
         let (prof, _) = crate::p2p::network_profile::resolve_network_profile(
             &state.db,
             crate::p2p::network_profile::get_cached_or_detect_ssid().as_deref(),
@@ -466,12 +460,9 @@ pub async fn verify_candidate_remote_seeds(
 pub async fn get_sole_seed_files(
     state: State<'_, AppState>,
 ) -> Result<Vec<crate::storage::blob_tracker::SoleSeedFile>, String> {
-    let (our_node_id, endpoint_opt) = {
-        let guard = state.engine.read().await;
-        (
-            guard.as_ref().map(|e| e.node_id().to_string()).unwrap_or_default(),
-            guard.as_ref().map(|e| e.endpoint.clone()),
-        )
+    let (our_node_id, endpoint_opt) = match state.snapshot_engine().await {
+        Some(e) => (e.node_id().to_string(), Some(e.endpoint)),
+        None => (String::new(), None),
     };
 
     if let Some(endpoint) = endpoint_opt {
@@ -487,16 +478,14 @@ pub async fn get_sole_seed_files(
 pub async fn refresh_swarm_catalog(state: State<'_, AppState>) -> Result<(), String> {
     crate::p2p::network_profile::invalidate_ssid_cache();
 
-    let guard = state.engine.read().await;
-    let Some(engine) = guard.as_ref() else {
+    let Some(engine) = state.snapshot_engine().await else {
         return Err("Iroh engine not started".to_string());
     };
-    let endpoint = engine.endpoint.clone();
-    let our_node_id = engine.node_id().to_string();
-    let secret_key = engine.secret_key.clone();
-    let store = engine.store.clone();
+    let endpoint = engine.endpoint;
+    let our_node_id = endpoint.id().to_string();
+    let secret_key = engine.secret_key;
+    let store = engine.store;
     let db = state.db.clone();
-    drop(guard);
 
     // 1. Trigger local LAN broadcast and HTTPS swarm discovery cycle in parallel
     let ep1 = endpoint.clone();
@@ -539,8 +528,7 @@ pub async fn refresh_swarm_catalog(state: State<'_, AppState>) -> Result<(), Str
 pub async fn reconnect_swarm(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     crate::p2p::network_profile::invalidate_ssid_cache();
 
-    let guard = state.engine.read().await;
-    let Some(engine) = guard.as_ref() else {
+    let Some(engine) = state.snapshot_engine().await else {
         return Err("Iroh engine not started".to_string());
     };
 
@@ -608,12 +596,10 @@ pub async fn trigger_swarm_discovery(state: State<'_, AppState>) -> Result<Strin
     let engine = {
         let mut acquired = None;
         for _ in 0..10 {
-            let guard = state.engine.read().await;
-            if let Some(ref e) = *guard {
-                acquired = Some(e.clone());
+            if let Some(e) = state.snapshot_engine().await {
+                acquired = Some(e);
                 break;
             }
-            drop(guard);
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
         acquired.ok_or_else(|| "P2P network engine is still starting up. Please wait a few seconds and try again.".to_string())?

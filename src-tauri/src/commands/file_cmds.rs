@@ -21,21 +21,18 @@ use crate::AppState;
 async fn resolve_upload_context(
     state: &AppState,
 ) -> Result<(iroh_blobs::store::fs::FsStore, String, Option<IrohEngine>), String> {
-    let engine_guard = state.engine.read().await;
-    if let Some(engine) = engine_guard.as_ref() {
+    if let Some(engine) = state.snapshot_engine().await {
         return Ok((
             engine.store.clone(),
             engine.node_id().to_string(),
-            Some(engine.clone()),
+            Some(engine),
         ));
     }
-    drop(engine_guard);
 
-    let store_guard = state.store.read().await;
-    let store = store_guard
-        .clone()
+    let store = state
+        .snapshot_store()
+        .await
         .ok_or_else(|| "Local storage is not ready yet. Please retry in a moment.".to_string())?;
-    drop(store_guard);
 
     let key = crate::p2p::identity::load_or_create_secret_key(&state.data_dir)
         .map_err(|e| format!("failed to load local identity: {e}"))?;
@@ -55,15 +52,11 @@ async fn broadcast_catalog_event_opt(engine: &Option<IrohEngine>, msg: SyncMessa
 async fn resolve_identity_context(
     state: &AppState,
 ) -> Result<(String, Option<IrohEngine>, iroh::SecretKey), String> {
-    let engine_guard = state.engine.read().await;
-    if let Some(engine) = engine_guard.as_ref() {
-        return Ok((
-            engine.node_id().to_string(),
-            Some(engine.clone()),
-            engine.secret_key.clone(),
-        ));
+    if let Some(engine) = state.snapshot_engine().await {
+        let node_id = engine.node_id().to_string();
+        let secret_key = engine.secret_key.clone();
+        return Ok((node_id, Some(engine), secret_key));
     }
-    drop(engine_guard);
 
     let key = crate::p2p::identity::load_or_create_secret_key(&state.data_dir)
         .map_err(|e| format!("failed to load local identity: {e}"))?;
@@ -73,13 +66,10 @@ async fn resolve_identity_context(
 
 /// Resolve the local blob store without requiring the P2P engine.
 async fn resolve_local_store(state: &AppState) -> Option<iroh_blobs::store::fs::FsStore> {
-    {
-        let engine_guard = state.engine.read().await;
-        if let Some(engine) = engine_guard.as_ref() {
-            return Some(engine.store.clone());
-        }
+    if let Some(engine) = state.snapshot_engine().await {
+        return Some(engine.store);
     }
-    state.store.read().await.clone()
+    state.snapshot_store().await
 }
 
 /// Progress event emitted during local file additions and ZIP archive extractions.
@@ -114,27 +104,20 @@ pub(crate) fn emit_import_progress(app: Option<&AppHandle>, payload: &ImportProg
 pub async fn list_files(state: State<'_, AppState>) -> Result<Vec<BlobRecord>, String> {
     let mut blobs = list_all_blobs_filtered(&state.db, true).map_err(|e| e.to_string())?;
 
-    // Determine our node ID (from running engine or persistent secret key on disk)
-    let my_node_id = {
-        let guard = state.engine.read().await;
-        if let Some(engine) = guard.as_ref() {
-            Some(engine.node_id().to_string())
-        } else {
-            crate::p2p::identity::load_or_create_secret_key(&state.data_dir)
-                .ok()
-                .map(|k| k.public().to_string())
-        }
+    // Determine our node ID and clone the local store handle before the catalog loop
+    // so neither engine nor store read locks are held across async I/O or disk scans.
+    let engine_opt = state.snapshot_engine().await;
+    let my_node_id = if let Some(engine) = engine_opt.as_ref() {
+        Some(engine.node_id().to_string())
+    } else {
+        crate::p2p::identity::load_or_create_secret_key(&state.data_dir)
+            .ok()
+            .map(|k| k.public().to_string())
     };
 
-    let engine_guard = state.engine.read().await;
-    let store_guard = state.store.read().await;
-
-    let maybe_store: Option<&iroh_blobs::store::fs::FsStore> = if let Some(engine) = engine_guard.as_ref() {
-        Some(&engine.store)
-    } else if let Some(store) = store_guard.as_ref() {
-        Some(store)
-    } else {
-        None
+    let maybe_store = match engine_opt {
+        Some(engine) => Some(engine.store),
+        None => state.snapshot_store().await,
     };
 
     let blob_dir = match state.db.get_setting("custom_blob_dir") {
@@ -146,7 +129,7 @@ pub async fn list_files(state: State<'_, AppState>) -> Result<Vec<BlobRecord>, S
     for blob in &mut blobs {
         if let Ok(parsed_hash) = blob.hash.parse::<iroh_blobs::Hash>() {
             let mut is_cached = false;
-            if let Some(store) = maybe_store {
+            if let Some(store) = maybe_store.as_ref() {
                 is_cached = is_blob_cached(store, &parsed_hash).await;
             }
             if !is_cached {
@@ -163,7 +146,7 @@ pub async fn list_files(state: State<'_, AppState>) -> Result<Vec<BlobRecord>, S
                 if let Some(f) = found_path {
                     is_cached = true;
                     // Auto-heal / re-index into store asynchronously (AUDIT-35: verify BLAKE3 hash first)
-                    if let Some(store) = maybe_store {
+                    if let Some(store) = maybe_store.as_ref() {
                         let s = store.clone();
                         let expected_hash = blob.hash.parse::<iroh_blobs::Hash>().ok();
                         tokio::spawn(async move {
@@ -285,18 +268,10 @@ pub async fn read_file_bytes(
         .map_err(|e| format!("invalid hash '{hash}': {e}"))?;
 
     // 1. Try reading from local blob store first (works 100% offline!)
-    let local_res = {
-        let engine_guard = state.engine.read().await;
-        if let Some(engine) = engine_guard.as_ref() {
-            engine.store.blobs().get_bytes(parsed_hash).await.map(|b| b.to_vec()).ok()
-        } else {
-            let store_guard = state.store.read().await;
-            if let Some(store) = store_guard.as_ref() {
-                store.blobs().get_bytes(parsed_hash).await.map(|b| b.to_vec()).ok()
-            } else {
-                None
-            }
-        }
+    let local_res = if let Some(store) = resolve_local_store(&state).await {
+        store.blobs().get_bytes(parsed_hash).await.map(|b| b.to_vec()).ok()
+    } else {
+        None
     };
 
     let data = match local_res {
@@ -319,8 +294,7 @@ pub async fn read_file_bytes(
             let verified_disk_bytes = if let Some(bytes) = disk_bytes {
                 let actual = iroh_blobs::Hash::new(&bytes);
                 if actual == parsed_hash {
-                    let engine_guard = state.engine.read().await;
-                    if let Some(engine) = engine_guard.as_ref() {
+                    if let Some(engine) = state.snapshot_engine().await {
                         let _ = engine.store.blobs().add_bytes(bytes::Bytes::copy_from_slice(&bytes)).await;
                     }
                     Some(bytes)
@@ -342,9 +316,9 @@ pub async fn read_file_bytes(
                 bytes
             } else {
                 // Blob is not in local cache: fetch on-demand from the swarm peers!
-                let guard = state.engine.read().await;
-                let engine = guard
-                    .as_ref()
+                let engine = state
+                    .snapshot_engine()
+                    .await
                     .ok_or_else(|| "File is not stored in local offline cache and peer network is currently disconnected.".to_string())?;
 
                 let blob_rec = get_blob(&state.db, &hash).ok().flatten();
@@ -1058,29 +1032,15 @@ pub async fn export_file(
     }
 
     // Read from the running engine if available, otherwise the preloaded store.
-    let data = {
-        let engine_guard = state.engine.read().await;
-        if let Some(engine) = engine_guard.as_ref() {
-            engine
-                .store
-                .blobs()
-                .get_bytes(parsed_hash)
-                .await
-                .map(|b| b.to_vec())
-                .ok()
-        } else {
-            drop(engine_guard);
-            let store_guard = state.store.read().await;
-            match store_guard.as_ref() {
-                Some(store) => store
-                    .blobs()
-                    .get_bytes(parsed_hash)
-                    .await
-                    .map(|b| b.to_vec())
-                    .ok(),
-                None => None,
-            }
-        }
+    let data = if let Some(store) = resolve_local_store(&state).await {
+        store
+            .blobs()
+            .get_bytes(parsed_hash)
+            .await
+            .map(|b| b.to_vec())
+            .ok()
+    } else {
+        None
     }
     .ok_or_else(|| {
         "File is not cached locally. Open or download it once before exporting.".to_string()
@@ -1136,20 +1096,14 @@ pub async fn export_file(
 
 /// Read a blob from the running engine, the preloaded store, or local disk fallback.
 async fn load_blob_bytes(state: &AppState, hash: iroh_blobs::Hash) -> Option<Vec<u8>> {
-    {
-        let engine_guard = state.engine.read().await;
-        if let Some(engine) = engine_guard.as_ref() {
-            if let Ok(bytes) = engine.store.blobs().get_bytes(hash).await {
-                return Some(bytes.to_vec());
-            }
+    if let Some(engine) = state.snapshot_engine().await {
+        if let Ok(bytes) = engine.store.blobs().get_bytes(hash).await {
+            return Some(bytes.to_vec());
         }
     }
-    {
-        let store_guard = state.store.read().await;
-        if let Some(store) = store_guard.as_ref() {
-            if let Ok(bytes) = store.blobs().get_bytes(hash).await {
-                return Some(bytes.to_vec());
-            }
+    if let Some(store) = state.snapshot_store().await {
+        if let Ok(bytes) = store.blobs().get_bytes(hash).await {
+            return Some(bytes.to_vec());
         }
     }
 
@@ -1179,8 +1133,7 @@ async fn load_blob_bytes(state: &AppState, hash: iroh_blobs::Hash) -> Option<Vec
                 return None;
             }
             // Auto-heal / re-index into store
-            let engine_guard = state.engine.read().await;
-            if let Some(engine) = engine_guard.as_ref() {
+            if let Some(engine) = state.snapshot_engine().await {
                 let _ = engine.store.blobs().add_bytes(bytes::Bytes::copy_from_slice(&bytes)).await;
             }
             let _ = crate::storage::blob_tracker::mark_blob_local(&state.db, &hash_hex);
@@ -1197,13 +1150,10 @@ async fn fetch_blob_from_peers(
     hash: &str,
     parsed_hash: iroh_blobs::Hash,
 ) -> Result<Vec<u8>, String> {
-    let engine = {
-        let engine_guard = state.engine.read().await;
-        engine_guard.as_ref().cloned().ok_or_else(|| {
-            "File is not stored in local offline cache and the peer network is currently disconnected."
-                .to_string()
-        })?
-    };
+    let engine = state.snapshot_engine().await.ok_or_else(|| {
+        "File is not stored in local offline cache and the peer network is currently disconnected."
+            .to_string()
+    })?;
     let my_node_id = engine.node_id().to_string();
     let blob_rec = get_blob(&state.db, hash).ok().flatten();
 
@@ -2431,8 +2381,10 @@ pub async fn rate_file(
     rating: i8,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    let guard = state.engine.read().await;
-    let engine = guard.as_ref().ok_or("Iroh engine not started")?;
+    let engine = state
+        .snapshot_engine()
+        .await
+        .ok_or("Iroh engine not started")?;
     let my_id = engine.node_id().to_string();
 
     crate::storage::blob_tracker::rate_file(&state.db, &hash, &my_id, rating)
@@ -2467,8 +2419,10 @@ pub async fn report_dangerous(
     reason: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<crate::storage::blob_tracker::QuarantineStatus, String> {
-    let guard = state.engine.read().await;
-    let engine = guard.as_ref().ok_or("Iroh engine not started")?;
+    let engine = state
+        .snapshot_engine()
+        .await
+        .ok_or("Iroh engine not started")?;
     let my_id = engine.node_id().to_string();
 
     let status = crate::storage::blob_tracker::report_dangerous(
@@ -2512,7 +2466,7 @@ pub async fn create_folder(
     crate::storage::blob_tracker::create_virtual_folder(&state.db, &path)
         .map_err(|e| e.to_string())?;
 
-    if let Some(engine) = state.engine.read().await.as_ref() {
+    if let Some(engine) = state.snapshot_engine().await {
         broadcast_catalog_event(
             &engine.endpoint,
             &engine.sync_alpn,
@@ -2588,7 +2542,7 @@ pub async fn delete_folder(
         crate::storage::blob_tracker::delete_virtual_folder(&state.db, &path)
             .map_err(|e| e.to_string())?;
 
-        if let Some(engine) = state.engine.read().await.as_ref() {
+        if let Some(engine) = state.snapshot_engine().await {
             broadcast_catalog_event(
                 &engine.endpoint,
                 &engine.sync_alpn,

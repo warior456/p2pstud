@@ -29,6 +29,19 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// Clone the `IrohEngine` handle and immediately drop the `RwLock` read guard
+    /// so async I/O and disk loops never starve writers (e.g. network switches).
+    pub async fn snapshot_engine(&self) -> Option<IrohEngine> {
+        let guard = self.engine.read().await;
+        guard.clone()
+    }
+
+    /// Clone the preloaded `FsStore` handle and immediately drop the `RwLock` read guard.
+    pub async fn snapshot_store(&self) -> Option<iroh_blobs::store::fs::FsStore> {
+        let guard = self.store.read().await;
+        guard.clone()
+    }
+
     pub fn approve_read_path(&self, path: &str) {
         if let Ok(mut set) = self.approved_read_paths.lock() {
             if set.len() > 1024 {
@@ -480,4 +493,168 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use tempfile::TempDir;
+    use tokio::sync::Notify;
+
+    async fn build_test_app_state() -> (TempDir, Arc<AppState>) {
+        let dir = TempDir::new().expect("tempdir");
+        let data_dir = dir.path().to_path_buf();
+        let db = Arc::new(Database::open(&data_dir.join("p2pstud.db")).expect("open db"));
+        let store = IrohEngine::load_store(&data_dir.join("blobs"))
+            .await
+            .expect("load store");
+        let engine = IrohEngine::start_for_test(&data_dir, db.clone(), store.clone())
+            .await
+            .expect("start test engine");
+
+        let state = Arc::new(AppState {
+            engine: Arc::new(RwLock::new(Some(engine))),
+            store: Arc::new(RwLock::new(Some(store))),
+            db,
+            bandwidth: Arc::new(BandwidthTracker::new()),
+            data_dir,
+            approved_read_paths: std::sync::Mutex::new(std::collections::HashSet::new()),
+            approved_write_paths: std::sync::Mutex::new(std::collections::HashSet::new()),
+        });
+        (dir, state)
+    }
+
+    #[tokio::test]
+    async fn snapshot_helpers_prevent_writer_and_reader_starvation_during_async_io() {
+        let (_dir, state) = build_test_app_state().await;
+        let simulated_io_duration = Duration::from_millis(200);
+
+        // --- Baseline: holding RwLockReadGuard across async I/O starves writer & follow-up reader ---
+        let baseline_started = Arc::new(Notify::new());
+        let baseline_started_clone = baseline_started.clone();
+        let state_baseline = state.clone();
+        let baseline_reader = tokio::spawn(async move {
+            let _guard = state_baseline.engine.read().await;
+            baseline_started_clone.notify_one();
+            tokio::time::sleep(simulated_io_duration).await;
+        });
+        baseline_started.notified().await;
+
+        let t0 = Instant::now();
+        let writer_handle = {
+            let state_w = state.clone();
+            tokio::spawn(async move {
+                let _w = state_w.engine.write().await;
+                Instant::now()
+            })
+        };
+        // Give writer a brief moment to enqueue on the write-preferring RwLock
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let reader_t0 = Instant::now();
+        let reader_handle = {
+            let state_r = state.clone();
+            tokio::spawn(async move {
+                let _r = state_r.engine.read().await;
+                Instant::now()
+            })
+        };
+        let baseline_write_elapsed = writer_handle.await.unwrap().duration_since(t0);
+        let baseline_read_elapsed = reader_handle.await.unwrap().duration_since(reader_t0);
+        baseline_reader.await.unwrap();
+
+        assert!(
+            baseline_write_elapsed >= Duration::from_millis(150),
+            "Baseline writer should have been blocked by held read guard, got {:?}",
+            baseline_write_elapsed
+        );
+        assert!(
+            baseline_read_elapsed >= Duration::from_millis(140),
+            "Baseline follow-up reader should have been blocked behind queued writer, got {:?}",
+            baseline_read_elapsed
+        );
+
+        // --- Post-fix: snapshot_engine() / snapshot_store() drop read guards before async I/O ---
+        let io_started = Arc::new(Notify::new());
+        let io_started_clone = io_started.clone();
+        let state_io = state.clone();
+        let slow_io_task = tokio::spawn(async move {
+            let engine = state_io
+                .snapshot_engine()
+                .await
+                .expect("engine should be present");
+            let store = state_io
+                .snapshot_store()
+                .await
+                .expect("store should be present");
+            io_started_clone.notify_one();
+
+            // Simulate slow P2P download / catalog sync / eviction pass
+            tokio::time::sleep(simulated_io_duration).await;
+
+            // Confirm cloned Arc-backed handles remain valid after concurrent network switch
+            let _ = engine.node_id();
+            let _ = store.blobs().status(iroh_blobs::Hash::EMPTY).await;
+        });
+        io_started.notified().await;
+
+        // Concurrent network switch write lock + follow-up read lock must complete well under 50ms
+        let write_start = Instant::now();
+        {
+            let mut guard = state.engine.write().await;
+            if let Some(engine) = guard.as_mut() {
+                engine.update_network_alpn(state.db.clone());
+            }
+        }
+        let post_fix_write_elapsed = write_start.elapsed();
+
+        let read_start = Instant::now();
+        let snap = state.snapshot_engine().await;
+        let post_fix_read_elapsed = read_start.elapsed();
+        assert!(snap.is_some());
+
+        let store_write_start = Instant::now();
+        {
+            let _guard = state.store.write().await;
+        }
+        let store_write_elapsed = store_write_start.elapsed();
+
+        let store_read_start = Instant::now();
+        let store_snap = state.snapshot_store().await;
+        let store_read_elapsed = store_read_start.elapsed();
+        assert!(store_snap.is_some());
+
+        eprintln!(
+            "Lock contention timing — baseline write: {:?}, baseline follow-up read: {:?} | post-fix engine write: {:?}, engine read: {:?}, store write: {:?}, store read: {:?}",
+            baseline_write_elapsed,
+            baseline_read_elapsed,
+            post_fix_write_elapsed,
+            post_fix_read_elapsed,
+            store_write_elapsed,
+            store_read_elapsed
+        );
+
+        assert!(
+            post_fix_write_elapsed < Duration::from_millis(50),
+            "engine.write() waited too long during active async I/O: {:?}",
+            post_fix_write_elapsed
+        );
+        assert!(
+            post_fix_read_elapsed < Duration::from_millis(50),
+            "snapshot_engine() waited too long during active async I/O: {:?}",
+            post_fix_read_elapsed
+        );
+        assert!(
+            store_write_elapsed < Duration::from_millis(50),
+            "store.write() waited too long during active async I/O: {:?}",
+            store_write_elapsed
+        );
+        assert!(
+            store_read_elapsed < Duration::from_millis(50),
+            "snapshot_store() waited too long during active async I/O: {:?}",
+            store_read_elapsed
+        );
+
+        slow_io_task.await.unwrap();
+    }
 }

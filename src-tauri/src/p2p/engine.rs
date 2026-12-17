@@ -290,4 +290,42 @@ impl IrohEngine {
     pub async fn peer_count(&self) -> usize {
         crate::p2p::sync::get_active_peer_ids().len()
     }
+
+    /// Lightweight offline-safe constructor for unit/concurrency tests (no external relay or discovery tasks).
+    #[cfg(test)]
+    pub async fn start_for_test(data_dir: &Path, db: Arc<Database>, store: BlobStore) -> Result<Self> {
+        let secret_key = load_or_create_secret_key(data_dir)?;
+        let node_id = secret_key.public();
+        let endpoint = Endpoint::builder(presets::N0)
+            .secret_key(secret_key.clone())
+            .relay_mode(iroh::RelayMode::Disabled)
+            .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
+            .bind()
+            .await?;
+        let sync_alpn = get_sync_alpn(&db);
+        let blobs = Arc::new(BlobsProtocol::new(&store, None));
+        let guarded_blobs = GuardedBlobsProtocol {
+            inner: (*blobs).clone(),
+            db: db.clone(),
+            expected_alpn: sync_alpn.clone(),
+        };
+        let sync_handler = Arc::new(CatalogSyncHandler::new(
+            db,
+            Some(store.clone()),
+            node_id.to_string(),
+        ));
+        let router = Router::builder(endpoint.clone())
+            .accept(iroh_blobs::ALPN, guarded_blobs)
+            .accept(sync_alpn.clone(), sync_handler);
+        let running_router = router.spawn();
+
+        Ok(IrohEngine {
+            endpoint,
+            blobs,
+            store,
+            sync_alpn,
+            secret_key,
+            _router: Arc::new(running_router),
+        })
+    }
 }

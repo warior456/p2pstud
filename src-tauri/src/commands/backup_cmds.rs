@@ -374,8 +374,10 @@ pub async fn export_folder_zip_preflight(
         })
         .collect();
 
-    let guard = state.engine.read().await;
-    let engine = guard.as_ref().ok_or("Iroh engine not yet started")?;
+    let engine = state
+        .snapshot_engine()
+        .await
+        .ok_or("Iroh engine not yet started")?;
 
     let mut locally_available = 0u32;
     let mut needs_download = 0u32;
@@ -436,10 +438,11 @@ pub async fn export_folder_zip(
         .collect();
 
     // SECURITY (AUDIT-38): Clone store handle and drop engine_lock.read() before disk/ZIP I/O.
-    let store = {
-        let guard = state.engine.read().await;
-        guard.as_ref().ok_or("Iroh engine not yet started")?.store.clone()
-    };
+    let store = state
+        .snapshot_engine()
+        .await
+        .ok_or("Iroh engine not yet started")?
+        .store;
 
     let dest = if Path::new(&dest_path).is_absolute() {
         // SECURITY (AUDIT-09): Absolute folder export destinations must come from the native save dialog.

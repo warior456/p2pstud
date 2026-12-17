@@ -126,30 +126,27 @@ pub async fn get_storage_stats(state: State<'_, AppState>) -> Result<StorageStat
             .unwrap_or(5_368_709_120)
     };
 
-    let (peer_count, relay_connected) = {
-        let guard = state.engine.read().await;
-        match guard.as_ref() {
-            Some(engine) => {
-                let mut home_status = engine.endpoint.home_relay_status();
-                let active_relays = home_status.get();
-                let relay_connected = !active_relays.is_empty();
-                let my_id = engine.node_id().to_string();
-                let fifteen_mins_ago = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs() as i64 - 900;
-                let count: i64 = {
-                    let conn = state.db.lock();
-                    conn.query_row(
-                        "SELECT COUNT(DISTINCT peer_node_id) FROM file_seeds WHERE peer_node_id != ?1 AND last_seen_at >= ?2",
-                        rusqlite::params![&my_id, fifteen_mins_ago],
-                        |r| r.get(0),
-                    ).unwrap_or(0)
-                };
-                (count.max(0) as usize, relay_connected)
-            }
-            None => (0, false),
+    let (peer_count, relay_connected) = match state.snapshot_engine().await {
+        Some(engine) => {
+            let mut home_status = engine.endpoint.home_relay_status();
+            let active_relays = home_status.get();
+            let relay_connected = !active_relays.is_empty();
+            let my_id = engine.node_id().to_string();
+            let fifteen_mins_ago = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64 - 900;
+            let count: i64 = {
+                let conn = state.db.lock();
+                conn.query_row(
+                    "SELECT COUNT(DISTINCT peer_node_id) FROM file_seeds WHERE peer_node_id != ?1 AND last_seen_at >= ?2",
+                    rusqlite::params![&my_id, fifteen_mins_ago],
+                    |r| r.get(0),
+                ).unwrap_or(0)
+            };
+            (count.max(0) as usize, relay_connected)
         }
+        None => (0, false),
     };
 
     let is_online = relay_connected || peer_count > 0;
@@ -208,10 +205,10 @@ pub async fn get_app_settings(state: State<'_, AppState>) -> Result<AppSettings,
         .unwrap_or_default()
         .eq_ignore_ascii_case("true");
 
-    let node_id = {
-        let guard = state.engine.read().await;
-        guard.as_ref().map(|e| e.node_id().to_string())
-    };
+    let node_id = state
+        .snapshot_engine()
+        .await
+        .map(|e| e.node_id().to_string());
 
     let network_secret = state
         .db
@@ -528,11 +525,12 @@ pub async fn set_full_mirror(enabled: bool, state: State<'_, AppState>) -> Resul
 #[tauri::command]
 pub async fn purge_cache(state: State<'_, AppState>) -> Result<u64, String> {
     let unpinned = oldest_unpinned(&state.db, 10_000).map_err(|e| e.to_string())?;
-    let (store, our_node_id) = {
-        let guard = state.engine.read().await;
-        let engine = guard.as_ref().ok_or("Iroh engine not yet started")?;
-        (engine.store.clone(), engine.node_id().to_string())
-    };
+    let engine = state
+        .snapshot_engine()
+        .await
+        .ok_or("Iroh engine not yet started")?;
+    let our_node_id = engine.node_id().to_string();
+    let store = engine.store;
 
     let sole_seeds: std::collections::HashSet<String> =
         crate::storage::blob_tracker::get_sole_seed_files(&state.db, &our_node_id)
@@ -799,9 +797,8 @@ pub async fn set_relay_url(relay_url: String, state: State<'_, AppState>) -> Res
 /// Retrieve comprehensive swarm connectivity, peer counts, and relay status.
 #[tauri::command]
 pub async fn get_connection_status(state: State<'_, AppState>) -> Result<ConnectionStatus, String> {
-    let (peer_count, iroh_relay_connected, _relay_url) = {
-        let guard = state.engine.read().await;
-        if let Some(engine) = guard.as_ref() {
+    let (peer_count, iroh_relay_connected, _relay_url) = match state.snapshot_engine().await {
+        Some(engine) => {
             let mut home_status = engine.endpoint.home_relay_status();
             let active_relays = home_status.get();
             let is_conn = active_relays.iter().any(|r| r.is_connected());
@@ -824,9 +821,8 @@ pub async fn get_connection_status(state: State<'_, AppState>) -> Result<Connect
                 ).unwrap_or(0)
             };
             (count.max(0) as usize, is_conn, first_relay)
-        } else {
-            (0, false, None)
         }
+        None => (0, false, None),
     };
 
     let effective_relay = Some(crate::p2p::relay::EU_RELAY_URL.to_string());
@@ -910,12 +906,9 @@ pub async fn transfer_network_files(
     target_secret: String,
     state: State<'_, AppState>,
 ) -> Result<crate::storage::db::TransferSummary, String> {
-    let our_node_id = {
-        let guard = state.engine.read().await;
-        match guard.as_ref() {
-            Some(e) => e.node_id().to_string(),
-            None => "local_node".to_string(),
-        }
+    let our_node_id = match state.snapshot_engine().await {
+        Some(e) => e.node_id().to_string(),
+        None => "local_node".to_string(),
     };
     state
         .db
