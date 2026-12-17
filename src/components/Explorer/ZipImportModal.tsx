@@ -1,5 +1,7 @@
 import React, { useId } from 'react';
 import { FileArchive, AlertTriangle, FolderInput, Upload, X, ShieldAlert } from 'lucide-react';
+import { formatBytes } from '../../utils/formatters';
+import { IconButton } from '../ui';
 import { ModalDialog } from '../Modals/ModalDialog';
 
 export interface ZipFileItem {
@@ -19,14 +21,6 @@ interface ZipImportModalProps {
   onUnpack: () => void;
   onUploadAsZip: () => void;
   onCancel: () => void;
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes === 0) return '0 B';
-  const k = 1024;
-  const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
 }
 
 export const ZipImportModal: React.FC<ZipImportModalProps> = ({
@@ -67,14 +61,14 @@ export const ZipImportModal: React.FC<ZipImportModalProps> = ({
               <p id={descriptionId} className="text-[11px] text-gray-500">Security & extraction options</p>
             </div>
           </div>
-          <button
-            type="button"
+          <IconButton
+            label="Close ZIP import dialog"
+            title="Close"
             onClick={onCancel}
-            aria-label="Close ZIP import dialog"
             className="p-1 text-gray-400 hover:text-gray-600 rounded-lg hover:bg-white/80 transition-colors cursor-pointer"
           >
-            <X className="w-4 h-4" aria-hidden="true" />
-          </button>
+            <X className="w-4 h-4" />
+          </IconButton>
         </div>
 
         {/* Content */}
@@ -89,7 +83,7 @@ export const ZipImportModal: React.FC<ZipImportModalProps> = ({
             </div>
             <div className="flex justify-between items-center">
               <span className="text-gray-500 font-medium">Size:</span>
-              <span className="font-semibold text-gray-700">{formatBytes(fileBytes)}</span>
+              <span className="font-semibold text-gray-700">{formatBytes(fileBytes, 2)}</span>
             </div>
             <div className="flex justify-between items-center">
               <span className="text-gray-500 font-medium">Destination:</span>

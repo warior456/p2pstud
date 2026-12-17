@@ -81,9 +81,7 @@ export interface AppSettings {
   node_id?: string;
   network_secret: string;
   onboarding_complete?: string;
-  network_profile_override?: string;
   bandwidth_cap?: string;
-  pause_on_battery?: boolean;
   battery_mode?: BatteryMode;
   warn_metered?: boolean;
   auto_host_public_files?: boolean;
@@ -127,16 +125,6 @@ export interface SoleSeedFile {
   hash: string;
   name: string | null;
   size_bytes: number;
-}
-
-export interface TransferQueueItem {
-  hash: string;
-  name: string | null;
-  total_bytes: number;
-  received_bytes: number;
-  source_peer: string | null;
-  created_at: number;
-  updated_at: number;
 }
 
 export interface ExportPreflightInfo {

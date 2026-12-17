@@ -12,7 +12,7 @@ use tokio::sync::RwLock;
 use crate::p2p::bandwidth::BandwidthTracker;
 use crate::p2p::engine::IrohEngine;
 use crate::p2p::sync::{broadcast_catalog_event, SyncMessage};
-use crate::storage::blob_tracker::{get_seed_count, list_all_blobs, touch_blob, BlobRecord};
+use crate::storage::blob_tracker::{list_all_blobs_for_node, touch_blob};
 use crate::storage::db::Database;
 
 /// Interval between cache fill evaluations.
@@ -107,7 +107,8 @@ pub async fn run_hosting_fill_pass(
     }
 
     let target_bytes = get_target_hosting_bytes(db)?;
-    let all_records = list_all_blobs(db)?;
+    let my_node_id = engine.node_id().to_string();
+    let all_records = list_all_blobs_for_node(db, Some(&my_node_id))?;
 
     // Calculate current locally cached bytes
     let mut current_cached_bytes = 0u64;
@@ -132,21 +133,16 @@ pub async fn run_hosting_fill_pass(
     // Smart Cache Prioritization: Sort missing files by least seeds first!
     // Rare/endangered files with fewest seeders across the swarm are replicated first,
     // ensuring files with only 1 seed never disappear from the campus network.
-    let my_node_id = engine.node_id().to_string();
-    let mut missing_with_seeds: Vec<(BlobRecord, usize)> = Vec::with_capacity(missing_blobs.len());
-    for missing in missing_blobs {
-        let seeds = get_seed_count(db, &missing.hash, Some(&my_node_id), false).unwrap_or(0);
-        missing_with_seeds.push((missing, seeds));
-    }
-
-    missing_with_seeds.sort_by(|a, b| {
-        a.1.cmp(&b.1)
-            .then_with(|| a.0.size_bytes.cmp(&b.0.size_bytes))
+    missing_blobs.sort_by(|a, b| {
+        a.seed_count
+            .cmp(&b.seed_count)
+            .then_with(|| a.size_bytes.cmp(&b.size_bytes))
     });
 
     let mut downloaded_count = 0;
 
-    for (missing, seeds) in missing_with_seeds {
+    for missing in missing_blobs {
+        let seeds = missing.seed_count;
         if current_cached_bytes >= target_bytes {
             break;
         }

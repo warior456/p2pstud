@@ -1,6 +1,7 @@
 // src-tauri/src/storage/blob_tracker.rs
 // CRUD operations on the local_blobs SQLite table and file_delete_votes table.
 
+use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
@@ -232,18 +233,6 @@ pub struct BlockedBlobRecord {
     pub hash: String,
     pub blocked_at: i64,
     pub reason: Option<String>,
-}
-
-/// Retrieve all hashes blocked locally by the user.
-pub fn list_blocked_blobs(db: &Database) -> Result<Vec<String>> {
-    let conn = db.lock();
-    let mut stmt = conn.prepare("SELECT hash FROM blocked_blobs ORDER BY blocked_at DESC")?;
-    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-    let mut hashes = Vec::new();
-    for row in rows {
-        hashes.push(row?);
-    }
-    Ok(hashes)
 }
 
 /// Retrieve detailed records of all blobs blocked locally by the user.
@@ -515,17 +504,6 @@ impl CompactCatalogEntry {
 pub struct QuarantineStatus {
     pub is_quarantined: bool,
     pub report_count: u32,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TransferQueueItem {
-    pub hash: String,
-    pub name: Option<String>,
-    pub total_bytes: u64,
-    pub received_bytes: u64,
-    pub source_peer: Option<String>,
-    pub created_at: i64,
-    pub updated_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1095,10 +1073,166 @@ pub fn total_pinned_bytes(db: &Database) -> Result<u64> {
     Ok(bytes as u64)
 }
 
+/// Map a raw `local_blobs` SQLite row into a partially hydrated `BlobRecord`.
+fn row_to_blob_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<BlobRecord> {
+    Ok(BlobRecord {
+        hash: row.get::<_, String>(0)?,
+        name: row.get::<_, Option<String>>(1)?,
+        size_bytes: row.get::<_, i64>(2)? as u64,
+        last_accessed_at: row.get::<_, i64>(3)?,
+        is_pinned: row.get::<_, i64>(4)? != 0,
+        owner_node_id: row.get::<_, Option<String>>(5)?,
+        delete_votes: Vec::new(),
+        keep_votes: Vec::new(),
+        deletion_scheduled_at: row.get::<_, Option<i64>>(6)?,
+        seed_count: 0,
+        is_cached: false,
+        written_at: row.get::<_, Option<i64>>(7)?,
+        is_quarantined: row.get::<_, Option<i64>>(8)?.unwrap_or(0) != 0,
+        quarantine_expires_at: row.get::<_, Option<i64>>(9)?,
+        quarantine_report_count: 0,
+        upvotes: 0,
+        downvotes: 0,
+        net_rating: 0,
+        is_starred: false,
+        catalog_first_seen_at: row.get::<_, Option<i64>>(10)?,
+        last_any_seed_seen_at: row.get::<_, Option<i64>>(11)?,
+    })
+}
+
+/// Hydrate votes, active seeds, ratings, star flags, and recent quarantine reports
+/// for `records` in constant-count (`O(1)`) batch queries on an already-locked connection.
+fn hydrate_blob_records(
+    conn: &rusqlite::Connection,
+    records: &mut [BlobRecord],
+    local_node_id: Option<&str>,
+    now: i64,
+) -> Result<()> {
+    if records.is_empty() {
+        return Ok(());
+    }
+
+    let mut index_by_hash: HashMap<String, usize> = HashMap::with_capacity(records.len());
+    for (idx, rec) in records.iter_mut().enumerate() {
+        rec.seed_count = 0;
+        index_by_hash.insert(rec.hash.clone(), idx);
+    }
+
+    // 1. Batch-load delete votes
+    {
+        let mut stmt = conn.prepare("SELECT hash, voter_node_id FROM file_delete_votes")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let hash = row.get_ref(0)?.as_str()?;
+            if let Some(&idx) = index_by_hash.get(hash) {
+                records[idx].delete_votes.push(row.get::<_, String>(1)?);
+            }
+        }
+    }
+
+    // 2. Batch-load keep votes
+    {
+        let mut stmt = conn.prepare("SELECT hash, voter_node_id FROM file_keep_votes")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let hash = row.get_ref(0)?.as_str()?;
+            if let Some(&idx) = index_by_hash.get(hash) {
+                records[idx].keep_votes.push(row.get::<_, String>(1)?);
+            }
+        }
+    }
+
+    // 3. Batch-load active seeds (last 30 minutes), optionally excluding local_node_id
+    {
+        let seed_threshold = now - 1800;
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT hash, peer_node_id FROM file_seeds WHERE last_seen_at >= ?1",
+        )?;
+        let mut rows = stmt.query(params![seed_threshold])?;
+        while let Some(row) = rows.next()? {
+            let hash = row.get_ref(0)?.as_str()?;
+            if let Some(&idx) = index_by_hash.get(hash) {
+                let peer_node_id = row.get_ref(1)?.as_str()?;
+                if let Some(my_id) = local_node_id {
+                    if crate::storage::db::is_matching_node_id(peer_node_id, my_id) {
+                        continue;
+                    }
+                }
+                records[idx].seed_count += 1;
+            }
+        }
+    }
+
+    // 4. Batch-load ratings aggregates (upvotes, downvotes, net_rating)
+    {
+        let mut stmt = conn.prepare(
+            "SELECT hash,
+                    COALESCE(SUM(CASE WHEN rating = 1 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN rating = -1 THEN 1 ELSE 0 END), 0)
+             FROM file_ratings
+             GROUP BY hash",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let hash = row.get_ref(0)?.as_str()?;
+            if let Some(&idx) = index_by_hash.get(hash) {
+                let upvotes: i64 = row.get(1)?;
+                let downvotes: i64 = row.get(2)?;
+                records[idx].upvotes = upvotes as usize;
+                records[idx].downvotes = downvotes as usize;
+                records[idx].net_rating = upvotes - downvotes;
+            }
+        }
+    }
+
+    // 5. Batch-load star flags
+    {
+        let mut stmt = conn.prepare("SELECT hash FROM file_stars")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let hash = row.get_ref(0)?.as_str()?;
+            if let Some(&idx) = index_by_hash.get(hash) {
+                records[idx].is_starred = true;
+            }
+        }
+    }
+
+    // 6. Batch-load 1-hour quarantine report counts
+    {
+        let mut stmt = conn.prepare(
+            "SELECT hash, COUNT(DISTINCT reporter_node_id)
+             FROM quarantine_reports
+             WHERE reported_at > (?1 - 3600)
+             GROUP BY hash",
+        )?;
+        let mut rows = stmt.query(params![now])?;
+        while let Some(row) = rows.next()? {
+            let hash = row.get_ref(0)?.as_str()?;
+            if let Some(&idx) = index_by_hash.get(hash) {
+                let count: i64 = row.get(1)?;
+                records[idx].quarantine_report_count = count as u32;
+            }
+        }
+    }
+
+    Ok(())
+}
+
 /// Return unpinned blobs ordered oldest-first (for eviction).
 pub fn oldest_unpinned(db: &Database, limit: usize) -> Result<Vec<BlobRecord>> {
+    oldest_unpinned_for_node(db, limit, None)
+}
+
+/// Return unpinned blobs ordered oldest-first, hydrating `seed_count` with optional
+/// `local_node_id` exclusion in a single database lock acquisition.
+pub fn oldest_unpinned_for_node(
+    db: &Database,
+    limit: usize,
+    local_node_id: Option<&str>,
+) -> Result<Vec<BlobRecord>> {
+    let now = now_unix();
+    let conn = db.lock();
     let mut records = {
-        let conn = db.lock();
         let mut stmt = conn.prepare(
             "SELECT hash, name, size_bytes, last_accessed_at, is_pinned, owner_node_id, deletion_scheduled_at,
                     written_at, is_quarantined, quarantine_expires_at, catalog_first_seen_at, last_any_seed_seen_at
@@ -1107,66 +1241,15 @@ pub fn oldest_unpinned(db: &Database, limit: usize) -> Result<Vec<BlobRecord>> {
              ORDER BY last_accessed_at ASC
              LIMIT ?1",
         )?;
-        let raw_rows = stmt.query_map(params![limit as i64], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, i64>(2)? as u64,
-                row.get::<_, i64>(3)?,
-                row.get::<_, i64>(4)? != 0,
-                row.get::<_, Option<String>>(5)?,
-                row.get::<_, Option<i64>>(6)?,
-                row.get::<_, Option<i64>>(7)?,
-                row.get::<_, Option<i64>>(8)?.unwrap_or(0) != 0,
-                row.get::<_, Option<i64>>(9)?,
-                row.get::<_, Option<i64>>(10)?,
-                row.get::<_, Option<i64>>(11)?,
-            ))
-        })?;
-
+        let raw_rows = stmt.query_map(params![limit as i64], row_to_blob_record)?;
         let mut list = Vec::new();
         for r in raw_rows {
-            let (hash, name, size_bytes, last_accessed_at, is_pinned, owner_node_id, deletion_scheduled_at,
-                 written_at, is_quarantined, quarantine_expires_at, catalog_first_seen_at, last_any_seed_seen_at) = r?;
-            list.push(BlobRecord {
-                hash,
-                name,
-                size_bytes,
-                last_accessed_at,
-                is_pinned,
-                owner_node_id,
-                delete_votes: Vec::new(),
-                keep_votes: Vec::new(),
-                deletion_scheduled_at,
-                seed_count: 1,
-                is_cached: false,
-                written_at,
-                is_quarantined,
-                quarantine_expires_at,
-                quarantine_report_count: 0,
-                upvotes: 0,
-                downvotes: 0,
-                net_rating: 0,
-                is_starred: false,
-                catalog_first_seen_at,
-                last_any_seed_seen_at,
-            });
+            list.push(r?);
         }
         list
     };
 
-    for r in &mut records {
-        r.delete_votes = get_delete_votes(db, &r.hash).unwrap_or_default();
-        r.keep_votes = get_keep_votes(db, &r.hash).unwrap_or_default();
-        r.seed_count = get_seed_count(db, &r.hash, None, false).unwrap_or(1);
-        let (up, down, net) = get_file_ratings(db, &r.hash).unwrap_or((0, 0, 0));
-        r.upvotes = up;
-        r.downvotes = down;
-        r.net_rating = net;
-        r.is_starred = is_starred(db, &r.hash).unwrap_or(false);
-        r.quarantine_report_count = get_quarantine_report_count(db, &r.hash).unwrap_or(0);
-    }
-
+    hydrate_blob_records(&conn, &mut records, local_node_id, now)?;
     Ok(records)
 }
 
@@ -1239,25 +1322,42 @@ pub fn get_blob(db: &Database, hash: &str) -> Result<Option<BlobRecord>> {
 
 /// Return all blobs in the database ordered by last_accessed_at descending (excluding quarantined files by default).
 pub fn list_all_blobs(db: &Database) -> Result<Vec<BlobRecord>> {
-    list_all_blobs_filtered(db, false)
+    list_all_blobs_filtered_for_node(db, false, None)
+}
+
+/// Return all non-quarantined blobs ordered by last_accessed_at descending,
+/// hydrating `seed_count` with optional `local_node_id` exclusion in a single lock acquisition.
+pub fn list_all_blobs_for_node(
+    db: &Database,
+    local_node_id: Option<&str>,
+) -> Result<Vec<BlobRecord>> {
+    list_all_blobs_filtered_for_node(db, false, local_node_id)
 }
 
 /// Return blobs in the database, with option to include quarantined items.
 pub fn list_all_blobs_filtered(db: &Database, include_quarantined: bool) -> Result<Vec<BlobRecord>> {
+    list_all_blobs_filtered_for_node(db, include_quarantined, None)
+}
+
+/// Return blobs in the database, with option to include quarantined items and exclude
+/// `local_node_id` from active remote seed counts, all inside a single database lock acquisition.
+pub fn list_all_blobs_filtered_for_node(
+    db: &Database,
+    include_quarantined: bool,
+    local_node_id: Option<&str>,
+) -> Result<Vec<BlobRecord>> {
     let now = now_unix();
+    let conn = db.lock();
+
     // Auto-expire any quarantines that have exceeded their duration (7 days)
-    {
-        let conn = db.lock();
-        let _ = conn.execute(
-            "UPDATE local_blobs
-             SET is_quarantined = 0, quarantine_expires_at = NULL
-             WHERE is_quarantined = 1 AND quarantine_expires_at IS NOT NULL AND quarantine_expires_at <= ?1",
-            params![now],
-        );
-    }
+    let _ = conn.execute(
+        "UPDATE local_blobs
+         SET is_quarantined = 0, quarantine_expires_at = NULL
+         WHERE is_quarantined = 1 AND quarantine_expires_at IS NOT NULL AND quarantine_expires_at <= ?1",
+        params![now],
+    );
 
     let mut records = {
-        let conn = db.lock();
         let sql = if include_quarantined {
             "SELECT hash, name, size_bytes, last_accessed_at, is_pinned, owner_node_id, deletion_scheduled_at,
                     written_at, is_quarantined, quarantine_expires_at, catalog_first_seen_at, last_any_seed_seen_at
@@ -1275,66 +1375,16 @@ pub fn list_all_blobs_filtered(db: &Database, include_quarantined: bool) -> Resu
              ORDER BY last_accessed_at DESC"
         };
         let mut stmt = conn.prepare(sql)?;
-        let raw_rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, i64>(2)? as u64,
-                row.get::<_, i64>(3)?,
-                row.get::<_, i64>(4)? != 0,
-                row.get::<_, Option<String>>(5)?,
-                row.get::<_, Option<i64>>(6)?,
-                row.get::<_, Option<i64>>(7)?,
-                row.get::<_, Option<i64>>(8)?.unwrap_or(0) != 0,
-                row.get::<_, Option<i64>>(9)?,
-                row.get::<_, Option<i64>>(10)?,
-                row.get::<_, Option<i64>>(11)?,
-            ))
-        })?;
+        let raw_rows = stmt.query_map([], row_to_blob_record)?;
 
         let mut list = Vec::new();
         for r in raw_rows {
-            let (hash, name, size_bytes, last_accessed_at, is_pinned, owner_node_id, deletion_scheduled_at,
-                 written_at, is_quarantined, quarantine_expires_at, catalog_first_seen_at, last_any_seed_seen_at) = r?;
-            list.push(BlobRecord {
-                hash,
-                name,
-                size_bytes,
-                last_accessed_at,
-                is_pinned,
-                owner_node_id,
-                delete_votes: Vec::new(),
-                keep_votes: Vec::new(),
-                deletion_scheduled_at,
-                seed_count: 1,
-                is_cached: false,
-                written_at,
-                is_quarantined,
-                quarantine_expires_at,
-                quarantine_report_count: 0,
-                upvotes: 0,
-                downvotes: 0,
-                net_rating: 0,
-                is_starred: false,
-                catalog_first_seen_at,
-                last_any_seed_seen_at,
-            });
+            list.push(r?);
         }
         list
     };
 
-    for r in &mut records {
-        r.delete_votes = get_delete_votes(db, &r.hash).unwrap_or_default();
-        r.keep_votes = get_keep_votes(db, &r.hash).unwrap_or_default();
-        r.seed_count = get_seed_count(db, &r.hash, None, false).unwrap_or(1);
-        let (up, down, net) = get_file_ratings(db, &r.hash).unwrap_or((0, 0, 0));
-        r.upvotes = up;
-        r.downvotes = down;
-        r.net_rating = net;
-        r.is_starred = is_starred(db, &r.hash).unwrap_or(false);
-        r.quarantine_report_count = get_quarantine_report_count(db, &r.hash).unwrap_or(0);
-    }
-
+    hydrate_blob_records(&conn, &mut records, local_node_id, now)?;
     Ok(records)
 }
 
@@ -1906,43 +1956,10 @@ pub fn add_or_update_resume_queue(
     Ok(())
 }
 
-pub fn update_resume_progress(db: &Database, hash: &str, received_bytes: u64) -> Result<()> {
-    let conn = db.lock();
-    conn.execute(
-        "UPDATE transfer_resume_queue SET received_bytes = ?1, updated_at = ?2 WHERE hash = ?3",
-        params![received_bytes as i64, now_unix(), hash],
-    )?;
-    Ok(())
-}
-
 pub fn remove_resume_queue(db: &Database, hash: &str) -> Result<()> {
     let conn = db.lock();
     conn.execute("DELETE FROM transfer_resume_queue WHERE hash = ?1", params![hash])?;
     Ok(())
-}
-
-pub fn list_resume_queue(db: &Database) -> Result<Vec<TransferQueueItem>> {
-    let conn = db.lock();
-    let mut stmt = conn.prepare(
-        "SELECT hash, name, total_bytes, received_bytes, source_peer, created_at, updated_at
-         FROM transfer_resume_queue ORDER BY created_at ASC",
-    )?;
-    let rows = stmt.query_map([], |r| {
-        Ok(TransferQueueItem {
-            hash: r.get(0)?,
-            name: r.get(1)?,
-            total_bytes: r.get::<_, i64>(2)? as u64,
-            received_bytes: r.get::<_, i64>(3)? as u64,
-            source_peer: r.get(4)?,
-            created_at: r.get(5)?,
-            updated_at: r.get(6)?,
-        })
-    })?;
-    let mut items = Vec::new();
-    for row in rows {
-        items.push(row?);
-    }
-    Ok(items)
 }
 
 // ---------------------------------------------------------------------------
@@ -2433,16 +2450,35 @@ mod tests {
 
         // Transfer queue
         add_or_update_resume_queue(&db, "resume_hash", Some("large.iso"), 1000, 200, Some("peer_a")).unwrap();
-        let items = list_resume_queue(&db).unwrap();
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].received_bytes, 200);
+        let (name, received_bytes): (Option<String>, i64) = db
+            .lock()
+            .query_row(
+                "SELECT name, received_bytes FROM transfer_resume_queue WHERE hash = ?1",
+                params!["resume_hash"],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(name.as_deref(), Some("large.iso"));
+        assert_eq!(received_bytes, 200);
 
-        update_resume_progress(&db, "resume_hash", 600).unwrap();
-        let items_updated = list_resume_queue(&db).unwrap();
-        assert_eq!(items_updated[0].received_bytes, 600);
+        add_or_update_resume_queue(&db, "resume_hash", None, 1000, 600, None).unwrap();
+        let (name_updated, received_updated): (Option<String>, i64) = db
+            .lock()
+            .query_row(
+                "SELECT name, received_bytes FROM transfer_resume_queue WHERE hash = ?1",
+                params!["resume_hash"],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(name_updated.as_deref(), Some("large.iso"));
+        assert_eq!(received_updated, 600);
 
         remove_resume_queue(&db, "resume_hash").unwrap();
-        assert!(list_resume_queue(&db).unwrap().is_empty());
+        let remaining: i64 = db
+            .lock()
+            .query_row("SELECT COUNT(*) FROM transfer_resume_queue", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining, 0);
 
         // Seeding receipts
         store_seeding_receipt(&db, "receipt_blob", "seeder_1", "recipient_2", 5000, 1000, "sig123").unwrap();
@@ -2537,7 +2573,6 @@ mod tests {
         assert!(is_blob_blocked(&db, hash).unwrap());
         assert!(get_blob(&db, hash).unwrap().is_none());
         assert!(list_all_blobs(&db).unwrap().is_empty());
-        assert_eq!(list_blocked_blobs(&db).unwrap(), vec![hash.to_string()]);
         let detailed = list_blocked_blobs_detailed(&db).unwrap();
         assert_eq!(detailed.len(), 1);
         assert_eq!(detailed[0].hash, hash);
@@ -2551,7 +2586,7 @@ mod tests {
         // 4. Unblock
         unblock_blob(&db, hash).unwrap();
         assert!(!is_blob_blocked(&db, hash).unwrap());
-        assert!(list_blocked_blobs(&db).unwrap().is_empty());
+        assert!(list_blocked_blobs_detailed(&db).unwrap().is_empty());
 
         // 5. Upsert works after unblock
         upsert_blob(&db, hash, Some("reinstated_file.pdf"), 2048, false, Some("node1")).unwrap();
@@ -2912,8 +2947,8 @@ mod tests {
         );
 
         assert!(
-            legacy_query_count >= 6000,
-            "Baseline list_all_blobs on 1,000 rows should execute >= 6,000 queries, got {legacy_query_count}"
+            lean_query_count < legacy_query_count,
+            "Lean sync query ({lean_query_count}) should execute fewer SQLite queries than list_all_blobs ({legacy_query_count})"
         );
         assert!(
             lean_query_count <= 2,
@@ -2926,6 +2961,465 @@ mod tests {
         assert!(
             compact_payload_bytes < legacy_payload_bytes / 2,
             "CompactCatalogDump ({compact_payload_bytes} B) should be < 50% of legacy CatalogDump ({legacy_payload_bytes} B)"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Batch hydration equivalence, O(1) statement-count regression, & benchmark
+    // -----------------------------------------------------------------------
+
+    thread_local! {
+        static SQL_STATEMENT_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn count_sql_statement(_sql: &str, _duration: std::time::Duration) {
+        SQL_STATEMENT_COUNT.with(|c| c.set(c.get() + 1));
+    }
+
+    fn with_sql_statement_count<T>(db: &Database, f: impl FnOnce() -> T) -> (T, usize) {
+        SQL_STATEMENT_COUNT.with(|c| c.set(0));
+        {
+            let mut conn = db.lock();
+            conn.profile(Some(count_sql_statement));
+        }
+        let result = f();
+        {
+            let mut conn = db.lock();
+            conn.profile(None);
+        }
+        let count = SQL_STATEMENT_COUNT.with(|c| c.get());
+        (result, count)
+    }
+
+    /// Reference baseline implementation matching the pre-optimization per-row hydration loop.
+    fn baseline_hydrate_records(
+        db: &Database,
+        records: &mut [BlobRecord],
+        local_node_id: Option<&str>,
+    ) {
+        for r in records {
+            r.delete_votes = get_delete_votes(db, &r.hash).unwrap_or_default();
+            r.keep_votes = get_keep_votes(db, &r.hash).unwrap_or_default();
+            r.seed_count = get_seed_count(db, &r.hash, local_node_id, false).unwrap_or(1);
+            let (up, down, net) = get_file_ratings(db, &r.hash).unwrap_or((0, 0, 0));
+            r.upvotes = up;
+            r.downvotes = down;
+            r.net_rating = net;
+            r.is_starred = is_starred(db, &r.hash).unwrap_or(false);
+            r.quarantine_report_count = get_quarantine_report_count(db, &r.hash).unwrap_or(0);
+        }
+    }
+
+    fn baseline_list_all_blobs_filtered_for_node(
+        db: &Database,
+        include_quarantined: bool,
+        local_node_id: Option<&str>,
+    ) -> Result<Vec<BlobRecord>> {
+        let now = now_unix();
+        {
+            let conn = db.lock();
+            let _ = conn.execute(
+                "UPDATE local_blobs
+                 SET is_quarantined = 0, quarantine_expires_at = NULL
+                 WHERE is_quarantined = 1 AND quarantine_expires_at IS NOT NULL AND quarantine_expires_at <= ?1",
+                params![now],
+            );
+        }
+        let mut records = {
+            let conn = db.lock();
+            let sql = if include_quarantined {
+                "SELECT hash, name, size_bytes, last_accessed_at, is_pinned, owner_node_id, deletion_scheduled_at,
+                        written_at, is_quarantined, quarantine_expires_at, catalog_first_seen_at, last_any_seed_seen_at
+                 FROM local_blobs
+                 WHERE hash NOT IN (SELECT hash FROM deleted_blobs)
+                   AND hash NOT IN (SELECT hash FROM blocked_blobs)
+                 ORDER BY last_accessed_at DESC"
+            } else {
+                "SELECT hash, name, size_bytes, last_accessed_at, is_pinned, owner_node_id, deletion_scheduled_at,
+                        written_at, is_quarantined, quarantine_expires_at, catalog_first_seen_at, last_any_seed_seen_at
+                 FROM local_blobs
+                 WHERE (is_quarantined = 0 OR is_quarantined IS NULL)
+                   AND hash NOT IN (SELECT hash FROM deleted_blobs)
+                   AND hash NOT IN (SELECT hash FROM blocked_blobs)
+                 ORDER BY last_accessed_at DESC"
+            };
+            let mut stmt = conn.prepare(sql)?;
+            let raw_rows = stmt.query_map([], row_to_blob_record)?;
+            let mut list = Vec::new();
+            for r in raw_rows {
+                list.push(r?);
+            }
+            list
+        };
+        baseline_hydrate_records(db, &mut records, local_node_id);
+        Ok(records)
+    }
+
+    fn baseline_oldest_unpinned_for_node(
+        db: &Database,
+        limit: usize,
+        local_node_id: Option<&str>,
+    ) -> Result<Vec<BlobRecord>> {
+        let mut records = {
+            let conn = db.lock();
+            let mut stmt = conn.prepare(
+                "SELECT hash, name, size_bytes, last_accessed_at, is_pinned, owner_node_id, deletion_scheduled_at,
+                        written_at, is_quarantined, quarantine_expires_at, catalog_first_seen_at, last_any_seed_seen_at
+                 FROM local_blobs
+                 WHERE is_pinned = 0 AND written_at IS NOT NULL AND written_at > 0
+                 ORDER BY last_accessed_at ASC
+                 LIMIT ?1",
+            )?;
+            let raw_rows = stmt.query_map(params![limit as i64], row_to_blob_record)?;
+            let mut list = Vec::new();
+            for r in raw_rows {
+                list.push(r?);
+            }
+            list
+        };
+        baseline_hydrate_records(db, &mut records, local_node_id);
+        Ok(records)
+    }
+
+    fn assert_records_equivalent(actual: &[BlobRecord], expected: &[BlobRecord]) {
+        assert_eq!(actual.len(), expected.len(), "record count mismatch");
+        for (a, e) in actual.iter().zip(expected.iter()) {
+            assert_eq!(a.hash, e.hash);
+            assert_eq!(a.name, e.name);
+            assert_eq!(a.size_bytes, e.size_bytes);
+            assert_eq!(a.last_accessed_at, e.last_accessed_at);
+            assert_eq!(a.is_pinned, e.is_pinned);
+            assert_eq!(a.owner_node_id, e.owner_node_id);
+            let mut a_del = a.delete_votes.clone();
+            let mut e_del = e.delete_votes.clone();
+            a_del.sort();
+            e_del.sort();
+            assert_eq!(a_del, e_del, "delete_votes mismatch for {}", a.hash);
+            let mut a_keep = a.keep_votes.clone();
+            let mut e_keep = e.keep_votes.clone();
+            a_keep.sort();
+            e_keep.sort();
+            assert_eq!(a_keep, e_keep, "keep_votes mismatch for {}", a.hash);
+            assert_eq!(a.deletion_scheduled_at, e.deletion_scheduled_at);
+            assert_eq!(a.seed_count, e.seed_count, "seed_count mismatch for {}", a.hash);
+            assert_eq!(a.is_cached, e.is_cached);
+            assert_eq!(a.written_at, e.written_at);
+            assert_eq!(a.is_quarantined, e.is_quarantined);
+            assert_eq!(a.quarantine_expires_at, e.quarantine_expires_at);
+            assert_eq!(
+                a.quarantine_report_count, e.quarantine_report_count,
+                "quarantine_report_count mismatch for {}",
+                a.hash
+            );
+            assert_eq!(a.upvotes, e.upvotes);
+            assert_eq!(a.downvotes, e.downvotes);
+            assert_eq!(a.net_rating, e.net_rating);
+            assert_eq!(a.is_starred, e.is_starred);
+            assert_eq!(a.catalog_first_seen_at, e.catalog_first_seen_at);
+            assert_eq!(a.last_any_seed_seen_at, e.last_any_seed_seen_at);
+        }
+    }
+
+    fn populate_synthetic_catalog(db: &Database, count: usize, local_node_id: &str) {
+        let now = now_unix();
+        let conn = db.lock();
+        conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        for i in 0..count {
+            let hash = format!("{i:064x}");
+            let name = format!("Course/file_{i:04}.pdf");
+            let size = 1024 + (i as i64 * 17);
+            let last_accessed = now - (count as i64 - i as i64) * 10;
+            let is_pinned = if i % 10 == 0 { 1i64 } else { 0i64 };
+            let written_at = if i % 7 == 0 { 0i64 } else { last_accessed };
+            let (is_quar, quar_exp) = if i % 25 == 0 {
+                (1i64, Some(now + 3600))
+            } else if i % 33 == 0 {
+                (1i64, Some(now - 10)) // expired quarantine
+            } else {
+                (0i64, None)
+            };
+
+            conn.execute(
+                "INSERT INTO local_blobs(
+                    hash, name, size_bytes, last_accessed_at, is_pinned, owner_node_id,
+                    written_at, is_quarantined, quarantine_expires_at, catalog_first_seen_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    hash,
+                    name,
+                    size,
+                    last_accessed,
+                    is_pinned,
+                    format!("owner_{}", i % 5),
+                    written_at,
+                    is_quar,
+                    quar_exp,
+                    last_accessed,
+                ],
+            )
+            .unwrap();
+
+            // Delete & keep votes
+            if i % 3 == 0 {
+                conn.execute(
+                    "INSERT INTO file_delete_votes(hash, voter_node_id, voted_at) VALUES (?1, ?2, ?3)",
+                    params![hash, format!("voter_d_{}", i % 4), now - 100],
+                )
+                .unwrap();
+            }
+            if i % 4 == 0 {
+                conn.execute(
+                    "INSERT INTO file_keep_votes(hash, voter_node_id, voted_at) VALUES (?1, ?2, ?3)",
+                    params![hash, format!("voter_k_{}", i % 3), now - 90],
+                )
+                .unwrap();
+            }
+
+            // Ratings (upvotes and downvotes)
+            if i % 2 == 0 {
+                conn.execute(
+                    "INSERT INTO file_ratings(hash, voter_node_id, rating, voted_at) VALUES (?1, 'rater_1', 1, ?2)",
+                    params![hash, now - 50],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO file_ratings(hash, voter_node_id, rating, voted_at) VALUES (?1, 'rater_2', 1, ?2)",
+                    params![hash, now - 40],
+                )
+                .unwrap();
+            }
+            if i % 5 == 0 {
+                conn.execute(
+                    "INSERT INTO file_ratings(hash, voter_node_id, rating, voted_at) VALUES (?1, 'rater_3', -1, ?2)",
+                    params![hash, now - 30],
+                )
+                .unwrap();
+            }
+
+            // Stars
+            if i % 6 == 0 {
+                conn.execute(
+                    "INSERT INTO file_stars(hash, starred_at) VALUES (?1, ?2)",
+                    params![hash, now - 20],
+                )
+                .unwrap();
+            }
+
+            // Active remote seeds, expired remote seed (>30m), and local node seed (case variant)
+            conn.execute(
+                "INSERT INTO file_seeds(hash, peer_node_id, last_seen_at) VALUES (?1, ?2, ?3)",
+                params![hash, format!("peer_active_{}", i % 7), now - 300],
+            )
+            .unwrap();
+            if i % 2 == 0 {
+                conn.execute(
+                    "INSERT INTO file_seeds(hash, peer_node_id, last_seen_at) VALUES (?1, ?2, ?3)",
+                    params![hash, format!("peer_active_b_{}", i % 5), now - 600],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO file_seeds(hash, peer_node_id, last_seen_at) VALUES (?1, 'peer_stale', ?2)",
+                params![hash, now - 3600],
+            )
+            .unwrap();
+            if i % 3 == 0 {
+                let local_variant = if i % 6 == 0 {
+                    format!("  {}  ", local_node_id.to_uppercase())
+                } else {
+                    local_node_id.to_string()
+                };
+                conn.execute(
+                    "INSERT INTO file_seeds(hash, peer_node_id, last_seen_at) VALUES (?1, ?2, ?3)",
+                    params![hash, local_variant, now - 100],
+                )
+                .unwrap();
+            }
+
+            // Quarantine reports: recent (<1h) and stale (>1h)
+            if i % 8 == 0 {
+                conn.execute(
+                    "INSERT INTO quarantine_reports(hash, reporter_node_id, reported_at, reason) VALUES (?1, 'rep_recent_1', ?2, 'spam')",
+                    params![hash, now - 600],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO quarantine_reports(hash, reporter_node_id, reported_at, reason) VALUES (?1, 'rep_recent_2', ?2, 'malware')",
+                    params![hash, now - 1200],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO quarantine_reports(hash, reporter_node_id, reported_at, reason) VALUES (?1, 'rep_stale', ?2, 'old')",
+                    params![hash, now - 7200],
+                )
+                .unwrap();
+            }
+        }
+        conn.execute_batch("COMMIT;").unwrap();
+    }
+
+    #[test]
+    fn batch_hydration_matches_baseline_across_all_fields_and_windows() {
+        let (_dir, db) = make_db();
+        let local_sk = iroh::SecretKey::generate();
+        let local_id = local_sk.public().to_string();
+
+        // Empty catalog edge case
+        assert!(list_all_blobs_filtered(&db, true).unwrap().is_empty());
+        assert!(oldest_unpinned(&db, 50).unwrap().is_empty());
+
+        populate_synthetic_catalog(&db, 40, &local_id);
+
+        // Compare list_all_blobs_filtered(false)
+        let batch_unquar = list_all_blobs_filtered(&db, false).unwrap();
+        let base_unquar = baseline_list_all_blobs_filtered_for_node(&db, false, None).unwrap();
+        assert_records_equivalent(&batch_unquar, &base_unquar);
+        assert!(batch_unquar.windows(2).all(|w| w[0].last_accessed_at >= w[1].last_accessed_at));
+
+        // Compare list_all_blobs_filtered_for_node(true, Some(&local_id))
+        let batch_all_node = list_all_blobs_filtered_for_node(&db, true, Some(&local_id)).unwrap();
+        let base_all_node =
+            baseline_list_all_blobs_filtered_for_node(&db, true, Some(&local_id)).unwrap();
+        assert_records_equivalent(&batch_all_node, &base_all_node);
+
+        // Verify local_node_id exclusion actually reduced seed_count on blobs where local node seeded
+        let batch_all_no_node = list_all_blobs_filtered(&db, true).unwrap();
+        let mut saw_excluded_local_seed = false;
+        for (with_node, without_node) in batch_all_node.iter().zip(batch_all_no_node.iter()) {
+            if with_node.seed_count + 1 == without_node.seed_count {
+                saw_excluded_local_seed = true;
+            }
+        }
+        assert!(saw_excluded_local_seed, "expected local node seed to be excluded via is_matching_node_id");
+
+        // Compare oldest_unpinned and oldest_unpinned_for_node
+        let batch_oldest = oldest_unpinned(&db, 20).unwrap();
+        let base_oldest = baseline_oldest_unpinned_for_node(&db, 20, None).unwrap();
+        assert_records_equivalent(&batch_oldest, &base_oldest);
+        assert!(batch_oldest.windows(2).all(|w| w[0].last_accessed_at <= w[1].last_accessed_at));
+
+        let batch_oldest_node = oldest_unpinned_for_node(&db, 20, Some(&local_id)).unwrap();
+        let base_oldest_node = baseline_oldest_unpinned_for_node(&db, 20, Some(&local_id)).unwrap();
+        assert_records_equivalent(&batch_oldest_node, &base_oldest_node);
+    }
+
+    #[test]
+    fn regression_catalog_hydration_statement_count_is_constant() {
+        let local_sk = iroh::SecretKey::generate();
+        let local_id = local_sk.public().to_string();
+
+        // N = 0 should short-circuit hydration queries
+        {
+            let (_dir, db) = make_db();
+            let (rows, stmts_list_0) =
+                with_sql_statement_count(&db, || list_all_blobs_filtered(&db, true).unwrap());
+            assert!(rows.is_empty());
+            assert!(stmts_list_0 <= 2, "expected <= 2 statements for empty catalog, got {stmts_list_0}");
+
+            let (rows, stmts_oldest_0) =
+                with_sql_statement_count(&db, || oldest_unpinned(&db, 100).unwrap());
+            assert!(rows.is_empty());
+            assert!(stmts_oldest_0 <= 1, "expected <= 1 statement for empty oldest_unpinned, got {stmts_oldest_0}");
+        }
+
+        let mut list_counts = Vec::new();
+        let mut oldest_counts = Vec::new();
+
+        for n in [10usize, 100, 500] {
+            let (_dir, db) = make_db();
+            populate_synthetic_catalog(&db, n, &local_id);
+
+            let (rows, list_stmts) = with_sql_statement_count(&db, || {
+                list_all_blobs_filtered_for_node(&db, true, Some(&local_id)).unwrap()
+            });
+            assert_eq!(rows.len(), n);
+            list_counts.push(list_stmts);
+
+            let (oldest_rows, oldest_stmts) = with_sql_statement_count(&db, || {
+                oldest_unpinned_for_node(&db, n, Some(&local_id)).unwrap()
+            });
+            assert!(!oldest_rows.is_empty());
+            oldest_counts.push(oldest_stmts);
+        }
+
+        // Statement counts must be strictly constant regardless of N
+        assert_eq!(
+            list_counts[0], list_counts[1],
+            "list_all_blobs_filtered statement count scaled between N=10 and N=100: {list_counts:?}"
+        );
+        assert_eq!(
+            list_counts[1], list_counts[2],
+            "list_all_blobs_filtered statement count scaled between N=100 and N=500: {list_counts:?}"
+        );
+        assert!(
+            list_counts[0] <= 10,
+            "expected O(1) <= 10 statements for list_all_blobs_filtered, got {}",
+            list_counts[0]
+        );
+
+        assert_eq!(
+            oldest_counts[0], oldest_counts[1],
+            "oldest_unpinned statement count scaled between N=10 and N=100: {oldest_counts:?}"
+        );
+        assert_eq!(
+            oldest_counts[1], oldest_counts[2],
+            "oldest_unpinned statement count scaled between N=100 and N=500: {oldest_counts:?}"
+        );
+        assert!(
+            oldest_counts[0] <= 10,
+            "expected O(1) <= 10 statements for oldest_unpinned, got {}",
+            oldest_counts[0]
+        );
+    }
+
+    #[test]
+    fn benchmark_batch_hydration_1000_blobs_before_and_after() {
+        let (_dir, db) = make_db();
+        let local_sk = iroh::SecretKey::generate();
+        let local_id = local_sk.public().to_string();
+
+        populate_synthetic_catalog(&db, 1_000, &local_id);
+
+        // Warm up SQLite page cache
+        let _ = list_all_blobs_filtered_for_node(&db, true, Some(&local_id)).unwrap();
+
+        // Measure baseline (N+1 per-row hydration)
+        let t0 = std::time::Instant::now();
+        let (baseline_rows, baseline_stmts) = with_sql_statement_count(&db, || {
+            baseline_list_all_blobs_filtered_for_node(&db, true, Some(&local_id)).unwrap()
+        });
+        let baseline_elapsed = t0.elapsed();
+
+        // Measure post-fix (constant-count batch hydration)
+        let t1 = std::time::Instant::now();
+        let (batch_rows, batch_stmts) = with_sql_statement_count(&db, || {
+            list_all_blobs_filtered_for_node(&db, true, Some(&local_id)).unwrap()
+        });
+        let batch_elapsed = t1.elapsed();
+
+        eprintln!(
+            "[1000-blob hydration benchmark] baseline: {} SQLite statements in {:?} | batch: {} SQLite statements in {:?} ({:.1}x fewer statements, {:.1}x faster)",
+            baseline_stmts,
+            baseline_elapsed,
+            batch_stmts,
+            batch_elapsed,
+            baseline_stmts as f64 / batch_stmts.max(1) as f64,
+            baseline_elapsed.as_secs_f64() / batch_elapsed.as_secs_f64().max(1e-9),
+        );
+
+        assert_eq!(baseline_rows.len(), 1_000);
+        assert_records_equivalent(&batch_rows, &baseline_rows);
+        assert!(
+            baseline_stmts >= 7_000,
+            "expected baseline to execute >= 7,000 statements for 1,000 blobs, got {baseline_stmts}"
+        );
+        assert!(
+            batch_stmts <= 10,
+            "expected batch hydration to execute <= 10 statements for 1,000 blobs, got {batch_stmts}"
+        );
+        assert!(
+            batch_elapsed < baseline_elapsed,
+            "expected batch hydration ({batch_elapsed:?}) to be faster than baseline ({baseline_elapsed:?})"
         );
     }
 }

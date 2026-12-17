@@ -1,19 +1,13 @@
-import React, { useState } from 'react';
-import { UploadCloud, CheckCircle2, AlertCircle, Loader2, ChevronDown, ChevronUp, X } from 'lucide-react';
+import React, { useId, useState } from 'react';
+import { UploadCloud, CheckCircle2, AlertCircle, Loader2, X } from 'lucide-react';
 import { UploadItem } from '../../types';
+import { formatBytes } from '../../utils/formatters';
+import { DisclosureHeader } from '../ui/DisclosureHeader';
 
 interface UploadQueueDrawerProps {
   queue: UploadItem[];
   onDismiss: (id: string) => void;
   onClearAll: () => void;
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes === 0) return '0 B';
-  const k = 1024;
-  const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
 }
 
 export const UploadQueueDrawer: React.FC<UploadQueueDrawerProps> = ({
@@ -22,6 +16,7 @@ export const UploadQueueDrawer: React.FC<UploadQueueDrawerProps> = ({
   onClearAll,
 }) => {
   const [isCollapsed, setIsCollapsed] = useState(false);
+  const drawerBodyId = useId();
 
   if (queue.length === 0) return null;
 
@@ -32,52 +27,52 @@ export const UploadQueueDrawer: React.FC<UploadQueueDrawerProps> = ({
   return (
     <div className="fixed bottom-10 right-6 z-50 w-96 max-w-[calc(100vw-2rem)] bg-white rounded-xl shadow-2xl border border-gray-200 overflow-hidden transition-all duration-200 animate-in slide-in-from-bottom-4">
       {/* Drawer Header */}
-      <div className="flex items-center justify-between px-4 py-3 bg-gray-900 text-white cursor-pointer select-none" onClick={() => setIsCollapsed(!isCollapsed)}>
-        <div className="flex items-center gap-2.5">
-          <div className="relative">
-            <UploadCloud className="w-5 h-5 text-blue-400" />
-            {activeCount > 0 && (
-              <span className="absolute -top-1 -right-1 flex h-2.5 w-2.5">
-                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-blue-400 opacity-75"></span>
-                <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-blue-500"></span>
-              </span>
-            )}
-          </div>
-          <div>
-            <h4 className="text-xs font-semibold">
-              {activeCount > 0
-                ? `Uploading ${activeCount} ${activeCount === 1 ? 'file' : 'files'}...`
-                : errorCount > 0
-                ? `Upload completed with ${errorCount} errors`
-                : `${completedCount} ${completedCount === 1 ? 'upload' : 'uploads'} completed`}
-            </h4>
-            <p className="text-[10px] text-gray-400">
-              {activeCount > 0 ? 'Broadcasting directly to campus swarm' : 'All files ready in shared workspace'}
-            </p>
-          </div>
-        </div>
-
-        <div className="flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
+      <DisclosureHeader
+        isExpanded={!isCollapsed}
+        controlsId={drawerBodyId}
+        onToggle={() => setIsCollapsed((prev) => !prev)}
+        toggleTitle={isCollapsed ? 'Expand upload queue' : 'Collapse upload queue'}
+        actions={
           <button
-            onClick={() => setIsCollapsed(!isCollapsed)}
-            className="p-1 text-gray-400 hover:text-white rounded hover:bg-gray-800 transition-colors"
-            title={isCollapsed ? 'Expand' : 'Collapse'}
-          >
-            {isCollapsed ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
-          </button>
-          <button
+            type="button"
             onClick={onClearAll}
-            className="p-1 text-gray-400 hover:text-white rounded hover:bg-gray-800 transition-colors"
+            className="p-1 text-gray-400 hover:text-white rounded hover:bg-gray-800 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 focus-visible:ring-offset-1 focus-visible:ring-offset-gray-900"
+            aria-label="Dismiss all uploads"
             title="Dismiss all"
           >
             <X className="w-4 h-4" />
           </button>
-        </div>
-      </div>
+        }
+      >
+        <span className="relative shrink-0">
+          <UploadCloud className="w-5 h-5 text-blue-400" />
+          {activeCount > 0 && (
+            <span className="absolute -top-1 -right-1 flex h-2.5 w-2.5">
+              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-blue-400 opacity-75"></span>
+              <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-blue-500"></span>
+            </span>
+          )}
+        </span>
+        <span className="min-w-0 block">
+          <span className="block text-xs font-semibold truncate">
+            {activeCount > 0
+              ? `Uploading ${activeCount} ${activeCount === 1 ? 'file' : 'files'}...`
+              : errorCount > 0
+              ? `Upload completed with ${errorCount} errors`
+              : `${completedCount} ${completedCount === 1 ? 'upload' : 'uploads'} completed`}
+          </span>
+          <span className="block text-[10px] text-gray-400 truncate">
+            {activeCount > 0 ? 'Broadcasting directly to campus swarm' : 'All files ready in shared workspace'}
+          </span>
+        </span>
+      </DisclosureHeader>
 
       {/* Drawer Body */}
       {!isCollapsed && (
-        <div className="max-h-64 overflow-y-auto divide-y divide-gray-100 bg-gray-50/60 p-2">
+        <div
+          id={drawerBodyId}
+          className="max-h-64 overflow-y-auto divide-y divide-gray-100 bg-gray-50/60 p-2"
+        >
           {queue.map((item) => (
             <div
               key={item.id}
@@ -102,8 +97,10 @@ export const UploadQueueDrawer: React.FC<UploadQueueDrawerProps> = ({
                     {formatBytes(item.size_bytes)}
                   </span>
                   <button
+                    type="button"
                     onClick={() => onDismiss(item.id)}
-                    className="text-gray-300 hover:text-gray-600 p-0.5 rounded transition-colors"
+                    className="text-gray-300 hover:text-gray-600 p-0.5 rounded transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+                    aria-label={`Dismiss ${item.name}`}
                     title="Dismiss"
                   >
                     <X className="w-3.5 h-3.5" />
