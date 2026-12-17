@@ -195,10 +195,7 @@ pub fn run() {
             let bandwidth = Arc::new(BandwidthTracker::new());
             crate::p2p::bandwidth::set_global_bandwidth(bandwidth.clone());
 
-            let blob_dir = match db.get_setting("custom_blob_dir") {
-                Ok(Some(custom)) if !custom.trim().is_empty() => std::path::PathBuf::from(custom.trim()),
-                _ => data_dir.join("blobs"),
-            };
+            let blob_dir = db.resolve_blob_dir();
             let _ = std::fs::create_dir_all(&blob_dir);
 
             let state = AppState {
