@@ -130,8 +130,11 @@ pub fn spawn_lifecycle_pruning_worker(
         loop {
             interval.tick().await;
 
-            let guard = engine_lock.read().await;
-            if let Err(err) = run_lifecycle_pruning_pass(&db, guard.as_ref()).await {
+            let engine_opt = {
+                let guard = engine_lock.read().await;
+                guard.clone()
+            };
+            if let Err(err) = run_lifecycle_pruning_pass(&db, engine_opt.as_ref()).await {
                 tracing::warn!("Lifecycle pruning pass error: {err:#}");
             }
         }

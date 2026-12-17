@@ -272,12 +272,17 @@ pub fn spawn_eviction_worker(
                 }
             }
 
-            let guard = engine_lock.read().await;
-            let Some(engine) = guard.as_ref() else {
+            let engine_opt = {
+                let guard = engine_lock.read().await;
+                guard.clone()
+            };
+            let Some(engine) = engine_opt else {
                 continue; // Iroh not yet started
             };
 
-            if let Err(e) = run_eviction_pass_with_cache(&db, engine, Some(&disk_size_cache)).await {
+            if let Err(e) =
+                run_eviction_pass_with_cache(&db, &engine, Some(&disk_size_cache)).await
+            {
                 tracing::error!("Eviction worker error: {e:#}");
             }
         }
@@ -457,5 +462,41 @@ mod tests {
 
         let candidates = select_eviction_candidates(&db, Some("my_node"), now).unwrap();
         assert!(candidates.is_empty(), "Sole seed blob (0 remote seeds) must NEVER be evicted");
+    }
+
+    #[tokio::test]
+    async fn eviction_worker_releases_engine_lock_before_pass() {
+        let (dir, db) = make_db();
+        let store = IrohEngine::load_store(&dir.path().join("blobs"))
+            .await
+            .expect("load store");
+        let engine = IrohEngine::start_for_test(dir.path(), db.clone(), store)
+            .await
+            .expect("start test engine");
+        let engine_lock = Arc::new(tokio::sync::RwLock::new(Some(engine)));
+
+        let tx = spawn_eviction_worker(
+            db.clone(),
+            engine_lock.clone(),
+            Arc::new(DiskSizeCache::new()),
+        );
+        tx.send(()).await.expect("trigger eviction pass");
+
+        // Give the worker a tick to start the pass, then verify write + read locks stay fast
+        tokio::task::yield_now().await;
+        let start = std::time::Instant::now();
+        {
+            let _w = engine_lock.write().await;
+        }
+        {
+            let _r = engine_lock.read().await;
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "engine_lock write+read stalled during eviction worker pass: {:?}",
+            elapsed
+        );
+        drop(tx);
     }
 }
