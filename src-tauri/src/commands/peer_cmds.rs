@@ -30,7 +30,6 @@ pub(crate) async fn list_peers_impl(state: &AppState) -> Result<Vec<PeerInfo>, S
 
     let my_node_id = engine.node_id().to_string();
     let endpoint = engine.endpoint.clone();
-    drop(guard);
 
     let mut peer_ids: Vec<String> = {
         let conn = state.db.lock();
