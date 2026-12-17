@@ -923,6 +923,35 @@ impl Database {
         Ok(())
     }
 
+    /// Clear all SSID classification rules and restore the default campus-only seed rows.
+    /// Handles pre-Migration 0007 databases gracefully when `network_ssid_rules` does not exist.
+    pub fn clear_network_ssid_rules(&self) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let table_exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'network_ssid_rules')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !table_exists {
+            return Ok(());
+        }
+
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM network_ssid_rules", [])?;
+        tx.execute(
+            "INSERT OR IGNORE INTO network_ssid_rules(ssid, profile, added_at)
+             VALUES ('eduroam', 'campus', unixepoch())",
+            [],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO network_ssid_rules(ssid, profile, added_at)
+             VALUES ('campusroam', 'campus', unixepoch())",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Checkpoints and truncates the SQLite WAL file to reclaim disk space and prevent WAL bloat.
     pub fn checkpoint_wal(&self) -> Result<()> {
         let conn = self.conn.lock().unwrap();
