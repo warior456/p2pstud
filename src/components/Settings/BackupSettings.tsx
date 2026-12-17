@@ -309,7 +309,7 @@ export function BackupSettings() {
                 readOnly
                 value={destPath}
                 placeholder="Click Browse or Export Backup to choose save location..."
-                className="flex-1 bg-gray-50 border border-gray-300 rounded-lg px-3 py-1.5 text-xs text-gray-900 placeholder-gray-400 focus:outline-none shadow-2xs font-mono"
+                className="flex-1 bg-gray-50 border border-gray-300 rounded-lg px-3 py-1.5 text-xs text-gray-900 placeholder-gray-400 shadow-2xs font-mono"
               />
               <button
                 onClick={handleBrowseExportPath}
@@ -373,7 +373,7 @@ export function BackupSettings() {
                 readOnly
                 value={restorePath}
                 placeholder="Click Select File to choose a p2pstud backup ZIP archive..."
-                className="flex-1 bg-gray-50 border border-gray-300 rounded-lg px-3 py-1.5 text-xs text-gray-900 placeholder-gray-400 focus:outline-none shadow-2xs font-mono"
+                className="flex-1 bg-gray-50 border border-gray-300 rounded-lg px-3 py-1.5 text-xs text-gray-900 placeholder-gray-400 shadow-2xs font-mono"
               />
               <button
                 onClick={handleBrowseRestorePath}

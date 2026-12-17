@@ -24,12 +24,14 @@ pub async fn list_peers(state: State<'_, AppState>) -> Result<Vec<PeerInfo>, Str
 }
 
 pub(crate) async fn list_peers_impl(state: &AppState) -> Result<Vec<PeerInfo>, String> {
-    let guard = state.engine.read().await;
-    let Some(engine) = guard.as_ref() else {
+    let Some(engine) = state.snapshot_engine().await else {
         return Ok(vec![]);
     };
 
     let my_node_id = engine.node_id().to_string();
+    let endpoint = engine.endpoint.clone();
+    drop(guard);
+
     let mut peer_ids: Vec<String> = {
         let conn = state.db.lock();
         let mut stmt = conn
@@ -59,23 +61,38 @@ pub(crate) async fn list_peers_impl(state: &AppState) -> Result<Vec<PeerInfo>, S
         }
     }
 
-    let mut peers = Vec::new();
-    for peer_id_str in peer_ids {
-        if let Ok(endpoint_id) = peer_id_str.parse::<iroh::EndpointId>() {
-            let remote_info = engine.endpoint.remote_info(endpoint_id).await;
-            let relay_url = remote_info.as_ref().and_then(|info| {
-                info.addrs().find_map(|a| match a.addr() {
-                    iroh::TransportAddr::Relay(url) => Some(url.to_string()),
-                    _ => None,
-                })
-            });
-            peers.push(PeerInfo {
-                node_id: peer_id_str,
-                relay_url,
-                latency_ms: None,
-            });
-        }
-    }
+    let valid_peers: Vec<(String, iroh::EndpointId)> = peer_ids
+        .into_iter()
+        .filter_map(|peer_id_str| {
+            peer_id_str
+                .parse::<iroh::EndpointId>()
+                .ok()
+                .map(|endpoint_id| (peer_id_str, endpoint_id))
+        })
+        .collect();
+
+    let peers = crate::p2p::sync::map_bounded_concurrent(
+        valid_peers,
+        crate::p2p::sync::DEFAULT_PEER_SYNC_CONCURRENCY,
+        move |(peer_id_str, endpoint_id)| {
+            let endpoint = endpoint.clone();
+            async move {
+                let remote_info = endpoint.remote_info(endpoint_id).await;
+                let relay_url = remote_info.as_ref().and_then(|info| {
+                    info.addrs().find_map(|a| match a.addr() {
+                        iroh::TransportAddr::Relay(url) => Some(url.to_string()),
+                        _ => None,
+                    })
+                });
+                PeerInfo {
+                    node_id: peer_id_str,
+                    relay_url,
+                    latency_ms: None,
+                }
+            }
+        },
+    )
+    .await;
 
     Ok(peers)
 }
@@ -88,8 +105,7 @@ pub async fn get_node_id(state: State<'_, AppState>) -> Result<String, String> {
 }
 
 pub(crate) async fn get_node_id_impl(state: &AppState) -> Result<String, String> {
-    let guard = state.engine.read().await;
-    if let Some(engine) = guard.as_ref() {
+    if let Some(engine) = state.snapshot_engine().await {
         return Ok(engine.node_id().to_string());
     }
     // Fallback: load deterministic Ed25519 secret key from local disk
@@ -103,17 +119,14 @@ pub(crate) async fn get_node_id_impl(state: &AppState) -> Result<String, String>
 #[tauri::command]
 pub async fn get_node_ticket(state: State<'_, AppState>) -> Result<String, String> {
     for _ in 0..15 {
-        {
-            let guard = state.engine.read().await;
-            if let Some(engine) = guard.as_ref() {
-                // If home relay is not yet connected, give it up to 500ms to finish handshake
-                if engine.endpoint.addr().relay_urls().next().is_none() {
-                    let _ = tokio::time::timeout(std::time::Duration::from_millis(500), engine.endpoint.online()).await;
-                }
-                let addr = crate::p2p::network_profile::get_sanitized_our_addr(&engine.endpoint, &state.db);
-                let ticket = iroh_tickets::endpoint::EndpointTicket::new(addr);
-                return Ok(ticket.to_string());
+        if let Some(engine) = state.snapshot_engine().await {
+            // If home relay is not yet connected, give it up to 500ms to finish handshake
+            if engine.endpoint.addr().relay_urls().next().is_none() {
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(500), engine.endpoint.online()).await;
             }
+            let addr = crate::p2p::network_profile::get_sanitized_our_addr(&engine.endpoint, &state.db);
+            let ticket = iroh_tickets::endpoint::EndpointTicket::new(addr);
+            return Ok(ticket.to_string());
         }
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
@@ -125,15 +138,12 @@ pub async fn get_node_ticket(state: State<'_, AppState>) -> Result<String, Strin
 #[tauri::command]
 pub async fn get_node_addr(state: State<'_, AppState>) -> Result<String, String> {
     for _ in 0..15 {
-        {
-            let guard = state.engine.read().await;
-            if let Some(engine) = guard.as_ref() {
-                if engine.endpoint.addr().relay_urls().next().is_none() {
-                    let _ = tokio::time::timeout(std::time::Duration::from_millis(500), engine.endpoint.online()).await;
-                }
-                let addr = crate::p2p::network_profile::get_sanitized_our_addr(&engine.endpoint, &state.db);
-                return serde_json::to_string(&addr).map_err(|e| e.to_string());
+        if let Some(engine) = state.snapshot_engine().await {
+            if engine.endpoint.addr().relay_urls().next().is_none() {
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(500), engine.endpoint.online()).await;
             }
+            let addr = crate::p2p::network_profile::get_sanitized_our_addr(&engine.endpoint, &state.db);
+            return serde_json::to_string(&addr).map_err(|e| e.to_string());
         }
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
@@ -212,8 +222,10 @@ pub async fn connect_peer(
 
     let raw_addr = parse_peer_address(&raw_input, relay_url)?;
 
-    let guard = state.engine.read().await;
-    let engine = guard.as_ref().ok_or("Iroh engine not yet started")?;
+    let engine = state
+        .snapshot_engine()
+        .await
+        .ok_or("Iroh engine not yet started")?;
 
     let addr = crate::p2p::network_profile::sanitize_endpoint_addr(
         &state.db,
@@ -294,7 +306,7 @@ pub async fn set_network_profile_override(
         .map_err(|e| e.to_string())?;
     crate::p2p::network_profile::invalidate_ssid_cache();
 
-    if let Some(engine) = state.engine.read().await.as_ref() {
+    if let Some(engine) = state.snapshot_engine().await {
         let (prof, _) = crate::p2p::network_profile::resolve_network_profile(
             &state.db,
             crate::p2p::network_profile::get_cached_or_detect_ssid().as_deref(),
@@ -322,7 +334,7 @@ pub(crate) async fn add_ssid_rule_impl(
     crate::p2p::network_profile::save_ssid_rule(&state.db, &ssid, &profile).map_err(|e| e.to_string())?;
     crate::p2p::network_profile::invalidate_ssid_cache();
 
-    if let Some(engine) = state.engine.read().await.as_ref() {
+    if let Some(engine) = state.snapshot_engine().await {
         let (prof, _) = crate::p2p::network_profile::resolve_network_profile(
             &state.db,
             crate::p2p::network_profile::get_cached_or_detect_ssid().as_deref(),
@@ -359,7 +371,7 @@ pub(crate) async fn delete_ssid_rule_impl(
     crate::p2p::network_profile::delete_ssid_rule_db(&state.db, &ssid).map_err(|e| e.to_string())?;
     crate::p2p::network_profile::invalidate_ssid_cache();
 
-    if let Some(engine) = state.engine.read().await.as_ref() {
+    if let Some(engine) = state.snapshot_engine().await {
         let (prof, _) = crate::p2p::network_profile::resolve_network_profile(
             &state.db,
             crate::p2p::network_profile::get_cached_or_detect_ssid().as_deref(),
@@ -510,12 +522,9 @@ pub async fn verify_candidate_remote_seeds(
 pub async fn get_sole_seed_files(
     state: State<'_, AppState>,
 ) -> Result<Vec<crate::storage::blob_tracker::SoleSeedFile>, String> {
-    let (our_node_id, endpoint_opt) = {
-        let guard = state.engine.read().await;
-        (
-            guard.as_ref().map(|e| e.node_id().to_string()).unwrap_or_default(),
-            guard.as_ref().map(|e| e.endpoint.clone()),
-        )
+    let (our_node_id, endpoint_opt) = match state.snapshot_engine().await {
+        Some(e) => (e.node_id().to_string(), Some(e.endpoint)),
+        None => (String::new(), None),
     };
 
     if let Some(endpoint) = endpoint_opt {
@@ -531,16 +540,14 @@ pub async fn get_sole_seed_files(
 pub async fn refresh_swarm_catalog(state: State<'_, AppState>) -> Result<(), String> {
     crate::p2p::network_profile::invalidate_ssid_cache();
 
-    let guard = state.engine.read().await;
-    let Some(engine) = guard.as_ref() else {
+    let Some(engine) = state.snapshot_engine().await else {
         return Err("Iroh engine not started".to_string());
     };
-    let endpoint = engine.endpoint.clone();
-    let our_node_id = engine.node_id().to_string();
-    let secret_key = engine.secret_key.clone();
-    let store = engine.store.clone();
+    let endpoint = engine.endpoint;
+    let our_node_id = endpoint.id().to_string();
+    let secret_key = engine.secret_key;
+    let store = engine.store;
     let db = state.db.clone();
-    drop(guard);
 
     // 1. Trigger local LAN broadcast and HTTPS swarm discovery cycle in parallel
     let ep1 = endpoint.clone();
@@ -548,22 +555,29 @@ pub async fn refresh_swarm_catalog(state: State<'_, AppState>) -> Result<(), Str
     let db1 = db.clone();
     let st1 = store.clone();
     tokio::spawn(async move {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(std::time::Duration::from_secs(6))
-            .build()
-            .unwrap_or_default();
+        let client = match crate::p2p::rendezvous::build_rendezvous_http_client(
+            std::time::Duration::from_secs(6),
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!("Failed to initialize rendezvous HTTP client: {e}");
+                return;
+            }
+        };
         let _ = crate::p2p::rendezvous::run_rendezvous_cycle(&client, &ep1, &sk1, &db1, &st1).await;
     });
 
     // 2. Perform live verification of all known candidate peers
     verify_candidate_remote_seeds(&endpoint, &db, &our_node_id).await;
 
-    // 3. For all verified active peers, sync catalog
-    for peer_id in crate::p2p::sync::get_active_peer_ids() {
-        if peer_id.to_string() != our_node_id {
+    // 3. For all verified active peers, sync catalog concurrently with bounded fan-out
+    let local_relays: Vec<iroh::RelayUrl> = endpoint.addr().relay_urls().cloned().collect();
+    let active_addrs: Vec<iroh::EndpointAddr> = crate::p2p::sync::get_active_peer_ids()
+        .into_iter()
+        .filter(|peer_id| peer_id.to_string() != our_node_id)
+        .map(|peer_id| {
             let mut addr = iroh::EndpointAddr::from(peer_id);
-            for relay in endpoint.addr().relay_urls() {
+            for relay in &local_relays {
                 addr = addr.with_relay_url(relay.clone());
             }
             if addr.relay_urls().next().is_none() {
@@ -571,9 +585,18 @@ pub async fn refresh_swarm_catalog(state: State<'_, AppState>) -> Result<(), Str
                     addr = addr.with_relay_url(relay);
                 }
             }
-            let _ = crate::p2p::sync::sync_catalog_with_peer(&endpoint, &db, Some(&store), addr).await;
-        }
-    }
+            addr
+        })
+        .collect();
+    crate::p2p::sync::sync_catalog_with_peers(
+        &endpoint,
+        &db,
+        Some(&store),
+        active_addrs,
+        crate::p2p::sync::DEFAULT_PEER_SYNC_CONCURRENCY,
+        crate::p2p::sync::DEFAULT_PEER_SYNC_TIMEOUT,
+    )
+    .await;
 
     Ok(())
 }
@@ -583,8 +606,7 @@ pub async fn refresh_swarm_catalog(state: State<'_, AppState>) -> Result<(), Str
 pub async fn reconnect_swarm(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     crate::p2p::network_profile::invalidate_ssid_cache();
 
-    let guard = state.engine.read().await;
-    let Some(engine) = guard.as_ref() else {
+    let Some(engine) = state.snapshot_engine().await else {
         return Err("Iroh engine not started".to_string());
     };
 
@@ -652,12 +674,10 @@ pub async fn trigger_swarm_discovery(state: State<'_, AppState>) -> Result<Strin
     let engine = {
         let mut acquired = None;
         for _ in 0..10 {
-            let guard = state.engine.read().await;
-            if let Some(ref e) = *guard {
-                acquired = Some(e.clone());
+            if let Some(e) = state.snapshot_engine().await {
+                acquired = Some(e);
                 break;
             }
-            drop(guard);
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
         acquired.ok_or_else(|| "P2P network engine is still starting up. Please wait a few seconds and try again.".to_string())?
@@ -668,10 +688,15 @@ pub async fn trigger_swarm_discovery(state: State<'_, AppState>) -> Result<Strin
     let secret_key = engine.secret_key.clone();
 
     tokio::spawn(async move {
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(8))
-            .build()
-            .unwrap_or_default();
+        let client = match crate::p2p::rendezvous::build_rendezvous_http_client(
+            std::time::Duration::from_secs(8),
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!("Failed to initialize rendezvous HTTP client: {e}");
+                return;
+            }
+        };
         let _ = crate::p2p::rendezvous::run_rendezvous_cycle(&client, &endpoint, &secret_key, &db, &store).await;
     });
 

@@ -269,21 +269,29 @@ impl IrohEngine {
                 }
 
                 // Also maintain periodic catalog synchronization with all active peers
-                for peer_id in crate::p2p::sync::get_active_peer_ids() {
-                    if peer_id != bg_endpoint.id() {
+                let local_relays: Vec<iroh::RelayUrl> =
+                    bg_endpoint.addr().relay_urls().cloned().collect();
+                let active_addrs: Vec<EndpointAddr> = crate::p2p::sync::get_active_peer_ids()
+                    .into_iter()
+                    .filter(|peer_id| *peer_id != bg_endpoint.id())
+                    .map(|peer_id| {
                         let addr = EndpointAddr::from(peer_id);
-                        let sanitized = crate::p2p::network_profile::sanitize_endpoint_addr(
+                        crate::p2p::network_profile::sanitize_endpoint_addr(
                             &bg_db,
                             addr,
-                            bg_endpoint.addr().relay_urls().cloned(),
-                        );
-                        let _ = tokio::time::timeout(
-                            std::time::Duration::from_secs(30),
-                            sync_catalog_with_peer_if_due(&bg_endpoint, &bg_db, Some(&bg_store), sanitized),
+                            local_relays.iter().cloned(),
                         )
-                        .await;
-                    }
-                }
+                    })
+                    .collect();
+                crate::p2p::sync::sync_catalog_with_peers_if_due(
+                    &bg_endpoint,
+                    &bg_db,
+                    Some(&bg_store),
+                    active_addrs,
+                    crate::p2p::sync::DEFAULT_PEER_SYNC_CONCURRENCY,
+                    crate::p2p::sync::DEFAULT_PEER_SYNC_TIMEOUT,
+                )
+                .await;
             }
         });
 
@@ -342,5 +350,40 @@ impl IrohEngine {
     /// Returns the number of currently connected peers.
     pub async fn peer_count(&self) -> usize {
         crate::p2p::sync::get_active_peer_ids().len()
+    }
+
+    /// Lightweight offline-safe constructor for unit/concurrency tests (no external relay or discovery tasks).
+    #[cfg(test)]
+    pub async fn start_for_test(data_dir: &Path, db: Arc<Database>, store: BlobStore) -> Result<Self> {
+        let secret_key = load_or_create_secret_key(data_dir)?;
+        let node_id = secret_key.public();
+        let endpoint = Endpoint::builder(presets::N0)
+            .secret_key(secret_key.clone())
+            .relay_mode(iroh::RelayMode::Disabled)
+            .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
+            .bind()
+            .await?;
+        let sync_alpn = get_sync_alpn(&db);
+        let blobs = Arc::new(BlobsProtocol::new(&store, None));
+        let guarded_blobs =
+            GuardedBlobsProtocol::new((*blobs).clone(), db.clone(), sync_alpn.clone());
+        let sync_handler = Arc::new(CatalogSyncHandler::new(
+            db,
+            Some(store.clone()),
+            node_id.to_string(),
+        ));
+        let router = Router::builder(endpoint.clone())
+            .accept(iroh_blobs::ALPN, guarded_blobs)
+            .accept(sync_alpn.clone(), sync_handler);
+        let running_router = router.spawn();
+
+        Ok(IrohEngine {
+            endpoint,
+            blobs,
+            store,
+            sync_alpn,
+            secret_key,
+            _router: Arc::new(running_router),
+        })
     }
 }

@@ -374,8 +374,10 @@ pub async fn export_folder_zip_preflight(
         })
         .collect();
 
-    let guard = state.engine.read().await;
-    let engine = guard.as_ref().ok_or("Iroh engine not yet started")?;
+    let engine = state
+        .snapshot_engine()
+        .await
+        .ok_or("Iroh engine not yet started")?;
 
     let mut locally_available = 0u32;
     let mut needs_download = 0u32;
@@ -459,18 +461,12 @@ pub(crate) async fn export_folder_zip_impl(
 
     // SECURITY (AUDIT-38): Clone store handle and drop engine_lock.read() before disk/ZIP I/O.
     // Fall back to the preloaded local store when the network engine is offline/uninitialized.
-    let store = {
-        let guard = state.engine.read().await;
-        if let Some(engine) = guard.as_ref() {
-            engine.store.clone()
-        } else {
-            drop(guard);
-            let store_guard = state.store.read().await;
-            store_guard
-                .as_ref()
-                .cloned()
-                .ok_or("Iroh engine not yet started")?
-        }
+    let store = match state.snapshot_engine().await {
+        Some(engine) => engine.store,
+        None => state
+            .snapshot_store()
+            .await
+            .ok_or("Iroh engine not yet started")?,
     };
 
     let dest = if Path::new(&dest_path).is_absolute() {

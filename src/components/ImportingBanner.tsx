@@ -37,7 +37,7 @@ export const ImportingBanner: React.FC<ImportingBannerProps> = ({ progress, onDi
     <StatusBanner
       urgency={isError ? 'assertive' : 'polite'}
       atomic={false}
-      className={`border-b px-4 py-2.5 transition-all duration-300 shadow-2xs select-none ${
+      className={`border-b px-4 py-2.5 transition-all duration-300 shadow-2xs ${
         isCompleted
           ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
           : isError
@@ -45,7 +45,7 @@ export const ImportingBanner: React.FC<ImportingBannerProps> = ({ progress, onDi
           : 'bg-indigo-50 border-indigo-200 text-indigo-950'
       }`}
     >
-      <div className="flex items-center justify-between gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-2 sm:gap-4">
         {/* Left: Icon & status title */}
         <div className="flex items-center gap-2.5 min-w-0">
           {isCompleted ? (
@@ -54,8 +54,8 @@ export const ImportingBanner: React.FC<ImportingBannerProps> = ({ progress, onDi
             <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
           ) : (
             <div className="relative shrink-0 flex items-center justify-center">
-              <PackageOpen className="w-4 h-4 text-indigo-600 animate-pulse" />
-              <Loader2 className="w-4 h-4 text-indigo-400 absolute animate-spin opacity-40" />
+              <PackageOpen className="w-4 h-4 text-indigo-600 animate-pulse motion-reduce:animate-none" />
+              <Loader2 className="w-4 h-4 text-indigo-400 absolute animate-spin motion-reduce:animate-none opacity-40" />
             </div>
           )}
 

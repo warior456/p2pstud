@@ -11,9 +11,9 @@ export const Breadcrumbs: React.FC<BreadcrumbsProps> = ({ paths, onNavigate }) =
   return (
     <nav
       aria-label="Breadcrumb"
-      className="flex items-center text-sm text-gray-600 bg-gray-50 px-4 py-2 border-b border-gray-200"
+      className="flex flex-wrap items-center gap-1 text-sm text-gray-600 bg-gray-50 px-4 py-2 border-b border-gray-200"
     >
-      <ol className="flex items-center space-x-1">
+      <ol className="flex flex-wrap items-center gap-1">
         <li className="flex items-center">
           <IconButton
             label="Root workspace"

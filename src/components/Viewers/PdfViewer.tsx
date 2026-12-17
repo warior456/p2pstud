@@ -305,7 +305,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({ data, isLoading = false, o
         tabIndex={0}
         role="region"
         aria-label="PDF document viewer"
-        className="flex-1 overflow-auto flex items-center justify-center p-6 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500"
+        className="flex-1 overflow-auto flex items-center justify-center p-6 focus-ring-inset focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500"
       >
         {loading && (
           <div

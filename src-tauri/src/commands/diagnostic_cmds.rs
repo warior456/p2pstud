@@ -49,9 +49,8 @@ pub async fn run_connection_doctor(
     };
 
     // Snapshot engine state without holding the read lock across network probes.
-    let (engine_started, bound_sockets, direct_addrs, relay_urls) = {
-        let guard = state.engine.read().await;
-        match guard.as_ref() {
+    let (engine_started, bound_sockets, direct_addrs, relay_urls) =
+        match state.snapshot_engine().await {
             Some(engine) => {
                 let addr = engine.endpoint.addr();
                 let direct: Vec<std::net::SocketAddr> = addr.ip_addrs().cloned().collect();
@@ -64,8 +63,7 @@ pub async fn run_connection_doctor(
                 )
             }
             None => (false, Vec::new(), Vec::new(), Vec::new()),
-        }
-    };
+        };
 
     // 1. Local engine / LAN discovery (informational)
     let has_private_socket = bound_sockets.iter().any(|sock| {

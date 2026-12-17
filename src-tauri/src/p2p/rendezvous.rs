@@ -239,6 +239,16 @@ pub fn get_active_peer_count(db: &Database, our_node_id: &str) -> usize {
     (count.max(0) as usize).max(in_memory)
 }
 
+/// Build a hardened HTTP client for rendezvous calls with redirects disabled.
+pub fn build_rendezvous_http_client(
+    timeout: Duration,
+) -> std::result::Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .build()
+}
+
 /// Spawn the automated swarm rendezvous background task.
 /// Periodically publishes our presence and fetches other active peers on the topic.
 /// Automatically adapts polling speed: fast (every 15s) when searching for initial peers,
@@ -253,11 +263,7 @@ pub fn start_swarm_rendezvous(
         // Wait briefly (up to 3s) for the endpoint to establish its home relay connection
         let _ = tokio::time::timeout(Duration::from_secs(3), endpoint.online()).await;
 
-        let client = match reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(8))
-            .build()
-        {
+        let client = match build_rendezvous_http_client(Duration::from_secs(8)) {
             Ok(c) => c,
             Err(e) => {
                 tracing::warn!("Failed to initialize rendezvous HTTP client: {e}");
@@ -395,8 +401,9 @@ pub async fn run_rendezvous_cycle(
                 if let Ok(poll_resp) = client.get(&poll_url).send().await {
                     if poll_resp.status().is_success() {
                         let text = read_response_text_capped(poll_resp, MAX_RENDEZVOUS_POLL_BYTES).await;
+                        let mut peers_to_dial: Vec<(String, String)> = Vec::new();
                         for line in text.lines() {
-                            if dials_attempted >= MAX_DIALS_PER_CYCLE {
+                            if dials_attempted + peers_to_dial.len() >= MAX_DIALS_PER_CYCLE {
                                 break;
                             }
                             let line = line.trim();
@@ -437,22 +444,39 @@ pub async fn run_rendezvous_cycle(
                                                 continue;
                                             };
 
-                                            let _ = tokio::time::timeout(
-                                                Duration::from_secs(30),
-                                                connect_and_sync_discovered_peer(
-                                                    endpoint,
-                                                    db,
-                                                    store,
-                                                    &ticket_str,
-                                                    &peer.node_id,
-                                                ),
-                                            )
-                                            .await;
-                                            dials_attempted += 1;
+                                            peers_to_dial.push((ticket_str, peer.node_id));
                                         }
                                     }
                                 }
                             }
+                        }
+
+                        dials_attempted += peers_to_dial.len();
+                        if !peers_to_dial.is_empty() {
+                            let ep = endpoint.clone();
+                            let db_clone = db.clone();
+                            let store_clone = store.clone();
+                            crate::p2p::sync::run_bounded_concurrent(
+                                peers_to_dial,
+                                MAX_DIALS_PER_CYCLE,
+                                Some(crate::p2p::sync::DEFAULT_PEER_SYNC_TIMEOUT),
+                                move |(ticket_str, node_id)| {
+                                    let ep = ep.clone();
+                                    let db_clone = db_clone.clone();
+                                    let store_clone = store_clone.clone();
+                                    async move {
+                                        connect_and_sync_discovered_peer(
+                                            &ep,
+                                            &db_clone,
+                                            &store_clone,
+                                            &ticket_str,
+                                            &node_id,
+                                        )
+                                        .await;
+                                    }
+                                },
+                            )
+                            .await;
                         }
                     }
                 }
@@ -607,6 +631,68 @@ mod tests {
 
         // Now must count 1 active peer
         assert_eq!(get_active_peer_count(&db, our_id), 1);
+    }
+
+    #[tokio::test]
+    async fn test_build_rendezvous_http_client_does_not_follow_redirects() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_hit = Arc::new(AtomicBool::new(false));
+        let target_hit_clone = Arc::clone(&target_hit);
+
+        let target_task = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = target_listener.accept().await {
+                target_hit_clone.store(true, Ordering::SeqCst);
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                    .await;
+            }
+        });
+
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        let location = format!("http://{target_addr}/internal");
+        let location_clone = location.clone();
+
+        let redirect_task = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = redirect_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let response = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {location_clone}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+
+        let client = build_rendezvous_http_client(Duration::from_secs(5))
+            .expect("rendezvous HTTP client must build");
+        let resp = client
+            .get(format!("http://{redirect_addr}/topic"))
+            .send()
+            .await
+            .expect("GET request to local redirect server must succeed");
+
+        assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
+        assert_eq!(
+            resp.headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some(location.as_str())
+        );
+        assert!(
+            !target_hit.load(Ordering::SeqCst),
+            "rendezvous HTTP client must not follow 302 redirects"
+        );
+
+        let _ = redirect_task.await;
+        target_task.abort();
     }
 
     fn make_legacy_v1_announcement(
