@@ -11,14 +11,16 @@ use iroh::protocol::ProtocolHandler;
 use serde::{Deserialize, Serialize};
 
 use crate::storage::blob_tracker::{
-    cast_delete_vote, cast_keep_vote, delete_blob, get_blob, list_all_blobs, record_peer_seed,
-    remove_delete_vote, remove_keep_vote, remove_peer_seed, rename_blob,
-    upsert_remote_catalog_blob, BlobRecord,
+    cast_delete_vote, cast_keep_vote, delete_blob, get_blob, list_sync_catalog_entries,
+    list_tombstones_limited, record_peer_seed, remove_delete_vote, remove_keep_vote,
+    remove_peer_seed, rename_blob, upsert_remote_catalog_blob, BlobRecord, DeletionTombstone,
 };
+pub use crate::storage::blob_tracker::CompactCatalogEntry;
 use crate::storage::db::Database;
 
 pub const DEFAULT_SYNC_ALPN: &[u8] = b"/p2pstud/sync/1";
 pub const SYNC_ALPN: &[u8] = b"/p2pstud/sync/1";
+pub const SYNC_BATCH_LIMIT: usize = 500;
 
 /// Compute the QUIC ALPN for catalog sync based on the workspace secret.
 /// If no secret is configured, uses DEFAULT_SYNC_ALPN.
@@ -136,6 +138,165 @@ pub enum SyncMessage {
         node_id: String,
         app_version: String,
     },
+    /// Initiator sends deterministic BLAKE3 digests of its top-500 catalog entries and tombstones
+    /// to skip redundant sync payloads when both peers match.
+    CatalogDigestCheck {
+        catalog_digest: String,
+        tombstone_digest: String,
+    },
+    /// Responder reports whether its top-500 catalog and tombstone digests match the initiator's.
+    CatalogDigestReply {
+        catalog_matches: bool,
+        tombstone_matches: bool,
+    },
+    /// Compact catalog sync carrying only the 7 consumed fields per record (capped at 500).
+    CompactCatalogDump(Vec<CompactCatalogEntry>),
+}
+
+/// Compute a deterministic BLAKE3 digest over the canonical top-500 sync catalog entries.
+/// Entries are sorted by `hash` ascending so the digest is independent of `last_accessed_at` order,
+/// and includes `is_cached`, `voted_delete`, and `voted_keep` so cache or vote changes always
+/// trigger a sync update.
+pub fn compute_catalog_digest(entries: &[CompactCatalogEntry]) -> String {
+    let mut sorted: Vec<&CompactCatalogEntry> = entries.iter().take(SYNC_BATCH_LIMIT).collect();
+    sorted.sort_by(|a, b| a.hash.cmp(&b.hash));
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"p2pstud:catalog-digest:v1\0");
+    hasher.update(&(sorted.len() as u64).to_le_bytes());
+    for entry in sorted {
+        hasher.update(&(entry.hash.len() as u64).to_le_bytes());
+        hasher.update(entry.hash.as_bytes());
+        match entry.name.as_deref() {
+            Some(name) => {
+                hasher.update(&[1u8]);
+                hasher.update(&(name.len() as u64).to_le_bytes());
+                hasher.update(name.as_bytes());
+            }
+            None => {
+                hasher.update(&[0u8]);
+            }
+        }
+        hasher.update(&entry.size_bytes.to_le_bytes());
+        match entry.owner_node_id.as_deref() {
+            Some(owner) => {
+                let canon = crate::storage::db::to_canonical_node_id(owner);
+                hasher.update(&[1u8]);
+                hasher.update(&(canon.len() as u64).to_le_bytes());
+                hasher.update(canon.as_bytes());
+            }
+            None => {
+                hasher.update(&[0u8]);
+            }
+        }
+        hasher.update(&[
+            u8::from(entry.is_cached),
+            u8::from(entry.voted_delete),
+            u8::from(entry.voted_keep),
+        ]);
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+/// Compute a deterministic BLAKE3 digest over the canonical top-500 tombstone hashes.
+pub fn compute_tombstone_digest(tombstones: &[DeletionTombstone]) -> String {
+    let mut hashes: Vec<&str> = tombstones
+        .iter()
+        .take(SYNC_BATCH_LIMIT)
+        .map(|t| t.hash.as_str())
+        .collect();
+    hashes.sort_unstable();
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"p2pstud:tombstone-digest:v1\0");
+    hasher.update(&(hashes.len() as u64).to_le_bytes());
+    for hash in hashes {
+        hasher.update(&(hash.len() as u64).to_le_bytes());
+        hasher.update(hash.as_bytes());
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+async fn load_sync_catalog_entries(
+    db: &Database,
+    store: Option<&iroh_blobs::store::fs::FsStore>,
+    our_node_id: &str,
+) -> Result<Vec<CompactCatalogEntry>> {
+    let mut entries = list_sync_catalog_entries(db, our_node_id, SYNC_BATCH_LIMIT)?;
+    if let Some(s) = store {
+        for entry in &mut entries {
+            if let Ok(parsed) = entry.hash.parse::<iroh_blobs::Hash>() {
+                entry.is_cached = matches!(
+                    s.blobs().status(parsed).await,
+                    Ok(iroh_blobs::api::blobs::BlobStatus::Complete { .. })
+                );
+            }
+        }
+    }
+    Ok(entries)
+}
+
+fn apply_compact_catalog_entries(
+    db: &Database,
+    mut remote_entries: Vec<CompactCatalogEntry>,
+    sender_peer_id: Option<&str>,
+) {
+    // SECURITY: Cap batch size to defend against memory exhaustion and SQLite write lockouts
+    remote_entries.truncate(SYNC_BATCH_LIMIT);
+    for r in remote_entries {
+        if !is_valid_blob_hash(&r.hash) {
+            continue;
+        }
+        // SECURITY (AUDIT-28): Do not short-circuit on is_blob_tombstoned here;
+        // let upsert_remote_catalog_blob validate and purge any unauthorized preemptive tombstone.
+        let clean_name = sanitize_incoming_name(r.name.as_deref());
+        let _ = upsert_remote_catalog_blob(
+            db,
+            &r.hash,
+            clean_name.as_deref(),
+            r.size_bytes.min(10 * 1024 * 1024 * 1024),
+            r.owner_node_id.as_deref(),
+            sender_peer_id,
+        );
+        if let Some(peer_id) = sender_peer_id {
+            // SECURITY (VULN-02 / AUDIT-04): Always bind votes and seeds strictly to canonical
+            // authenticated sender_peer_id.
+            if r.voted_delete {
+                let _ = cast_delete_vote(db, &r.hash, peer_id);
+            }
+            if r.voted_keep {
+                let _ = cast_keep_vote(db, &r.hash, peer_id);
+            }
+            if r.is_cached {
+                let _ = record_peer_seed(db, &r.hash, peer_id);
+            } else {
+                let _ = remove_peer_seed(db, &r.hash, peer_id);
+            }
+        }
+    }
+}
+
+async fn apply_remote_tombstones(
+    db: &Database,
+    store: Option<&iroh_blobs::store::fs::FsStore>,
+    mut remote_tombstones: Vec<DeletionTombstone>,
+) -> usize {
+    // SECURITY: Cap batch size to defend against memory exhaustion and SQLite write lockouts
+    remote_tombstones.truncate(SYNC_BATCH_LIMIT);
+    let mut applied = 0usize;
+    for t in remote_tombstones {
+        if !is_valid_blob_hash(&t.hash) {
+            continue;
+        }
+        let hash_clone = t.hash.clone();
+        if crate::storage::blob_tracker::record_deletion_tombstone(db, &t).unwrap_or(false) {
+            applied += 1;
+            if let Some(s) = store {
+                let _ = s.tags().delete(hash_clone.as_bytes()).await;
+            }
+        }
+    }
+    applied
 }
 
 /// Helper function to generate conflict-resolved filename preserving extension.
@@ -262,20 +423,38 @@ impl CatalogSyncHandler {
                         }
                     }
                 }
-                // Respond with our own catalog dump with accurate is_cached flags (capped to 500, AUDIT-07)
-                let mut my_records = list_all_blobs(&self.db).unwrap_or_default();
-                my_records.truncate(500);
-                if let Some(ref s) = self.store {
-                    for rec in &mut my_records {
-                        if let Ok(parsed) = rec.hash.parse::<iroh_blobs::Hash>() {
-                            rec.is_cached = matches!(
-                                s.blobs().status(parsed).await,
-                                Ok(iroh_blobs::api::blobs::BlobStatus::Complete { .. })
-                            );
-                        }
-                    }
-                }
+                // Respond with our own catalog dump built from the lean SQL-limited query (capped to 500, AUDIT-07)
+                let my_entries = load_sync_catalog_entries(&self.db, self.store.as_ref(), &self.our_node_id)
+                    .await
+                    .unwrap_or_default();
+                let my_records: Vec<BlobRecord> = my_entries
+                    .into_iter()
+                    .map(|e| e.into_legacy_blob_record(&self.our_node_id))
+                    .collect();
                 Ok(Some(SyncMessage::CatalogDump(my_records)))
+            }
+            SyncMessage::CatalogDigestCheck {
+                catalog_digest,
+                tombstone_digest,
+            } => {
+                let my_entries = load_sync_catalog_entries(&self.db, self.store.as_ref(), &self.our_node_id)
+                    .await
+                    .unwrap_or_default();
+                let my_tombstones = list_tombstones_limited(&self.db, SYNC_BATCH_LIMIT).unwrap_or_default();
+                let my_catalog_digest = compute_catalog_digest(&my_entries);
+                let my_tombstone_digest = compute_tombstone_digest(&my_tombstones);
+                Ok(Some(SyncMessage::CatalogDigestReply {
+                    catalog_matches: my_catalog_digest == catalog_digest,
+                    tombstone_matches: my_tombstone_digest == tombstone_digest,
+                }))
+            }
+            SyncMessage::CatalogDigestReply { .. } => Ok(None),
+            SyncMessage::CompactCatalogDump(remote_entries) => {
+                apply_compact_catalog_entries(&self.db, remote_entries, sender_peer_id);
+                let my_entries = load_sync_catalog_entries(&self.db, self.store.as_ref(), &self.our_node_id)
+                    .await
+                    .unwrap_or_default();
+                Ok(Some(SyncMessage::CompactCatalogDump(my_entries)))
             }
             SyncMessage::FileAdded(r) => {
                 if !is_valid_blob_hash(&r.hash) {
@@ -397,22 +576,9 @@ impl CatalogSyncHandler {
                 }
                 Ok(None)
             }
-            SyncMessage::TombstoneDump(mut remote_tombstones) => {
-                // SECURITY: Cap batch size to defend against memory exhaustion and SQLite write lockouts
-                remote_tombstones.truncate(500);
-                for t in remote_tombstones {
-                    if !is_valid_blob_hash(&t.hash) {
-                        continue;
-                    }
-                    let hash_clone = t.hash.clone();
-                    if crate::storage::blob_tracker::record_deletion_tombstone(&self.db, &t).unwrap_or(false) {
-                        if let Some(ref s) = self.store {
-                            let _ = s.tags().delete(hash_clone.as_bytes()).await;
-                        }
-                    }
-                }
-                let mut my_tombstones = crate::storage::blob_tracker::list_all_tombstones(&self.db).unwrap_or_default();
-                my_tombstones.truncate(500);
+            SyncMessage::TombstoneDump(remote_tombstones) => {
+                let _ = apply_remote_tombstones(&self.db, self.store.as_ref(), remote_tombstones).await;
+                let my_tombstones = list_tombstones_limited(&self.db, SYNC_BATCH_LIMIT).unwrap_or_default();
                 Ok(Some(SyncMessage::TombstoneDump(my_tombstones)))
             }
             SyncMessage::FileVoteDelete {
@@ -981,7 +1147,7 @@ pub async fn sync_catalog_with_peer(
     let my_version = env!("CARGO_PKG_VERSION").to_string();
     if let Ok(Ok((mut ann_send, mut ann_recv))) = tokio::time::timeout(io_timeout, connection.open_bi()).await {
         let ann_msg = SyncMessage::NodeAnnounce {
-            node_id: my_node_id,
+            node_id: my_node_id.clone(),
             app_version: my_version,
         };
         if let Ok(ann_bytes) = serde_json::to_vec(&ann_msg) {
@@ -1003,98 +1169,164 @@ pub async fn sync_catalog_with_peer(
         let _ = crate::storage::blob_tracker::record_peer_version(db, &peer_id_str, "0.1.0");
     }
 
-    // 1. Synchronize cryptographically signed deletion tombstones first
-    // so any files deleted by their legitimate owners are purged locally and remotely before catalog exchange
-    let mut my_tombstones = crate::storage::blob_tracker::list_all_tombstones(db).unwrap_or_default();
-    my_tombstones.truncate(500);
-    if let Ok(Ok((mut t_send, mut t_recv))) = tokio::time::timeout(io_timeout, connection.open_bi()).await {
-        let t_msg = SyncMessage::TombstoneDump(my_tombstones);
-        if let Ok(t_bytes) = serde_json::to_vec(&t_msg) {
-            let _ = tokio::time::timeout(io_timeout, t_send.write_all(&t_bytes)).await;
-            let _ = t_send.finish();
-            if let Ok(Ok(t_reply_bytes)) = tokio::time::timeout(io_timeout, t_recv.read_to_end(1024 * 1024)).await {
-                if let Ok(SyncMessage::TombstoneDump(mut remote_tombstones)) =
-                    serde_json::from_slice::<SyncMessage>(&t_reply_bytes)
+    // Load local top-500 tombstones and lean catalog entries once for digest negotiation
+    let my_tombstones = list_tombstones_limited(db, SYNC_BATCH_LIMIT).unwrap_or_default();
+    let mut my_entries = load_sync_catalog_entries(db, store, &my_node_id).await?;
+    let my_catalog_digest = compute_catalog_digest(&my_entries);
+    let my_tombstone_digest = compute_tombstone_digest(&my_tombstones);
+
+    // 1. Attempt 1-RTT digest negotiation with updated peers.
+    // Older peers fail JSON deserialization of CatalogDigestCheck and close the stream with 0 bytes,
+    // which triggers automatic fallback to legacy TombstoneDump + CatalogDump streams.
+    let mut digest_reply: Option<(bool, bool)> = None;
+    if let Ok(Ok((mut d_send, mut d_recv))) = tokio::time::timeout(io_timeout, connection.open_bi()).await {
+        let d_msg = SyncMessage::CatalogDigestCheck {
+            catalog_digest: my_catalog_digest,
+            tombstone_digest: my_tombstone_digest,
+        };
+        if let Ok(d_bytes) = serde_json::to_vec(&d_msg) {
+            let d_len = d_bytes.len() as u64;
+            if tokio::time::timeout(io_timeout, d_send.write_all(&d_bytes)).await.is_ok() {
+                crate::p2p::bandwidth::record_global_upload(d_len);
+                let _ = d_send.finish();
+                if let Ok(Ok(d_reply_bytes)) =
+                    tokio::time::timeout(io_timeout, d_recv.read_to_end(64 * 1024)).await
                 {
-                    remote_tombstones.truncate(500);
-                    for t in remote_tombstones {
-                        if !is_valid_blob_hash(&t.hash) {
-                            continue;
-                        }
-                        let hash_clone = t.hash.clone();
-                        if crate::storage::blob_tracker::record_deletion_tombstone(db, &t).unwrap_or(false) {
-                            if let Some(s) = store {
-                                let _ = s.tags().delete(hash_clone.as_bytes()).await;
-                            }
+                    if !d_reply_bytes.is_empty() {
+                        crate::p2p::bandwidth::record_global_download(d_reply_bytes.len() as u64);
+                        if let Ok(SyncMessage::CatalogDigestReply {
+                            catalog_matches,
+                            tombstone_matches,
+                        }) = serde_json::from_slice::<SyncMessage>(&d_reply_bytes)
+                        {
+                            digest_reply = Some((catalog_matches, tombstone_matches));
                         }
                     }
                 }
             }
         }
+    }
+
+    let (use_legacy_fallback, need_tombstones, need_catalog) = match digest_reply {
+        Some((catalog_matches, tombstone_matches)) => (false, !tombstone_matches, !catalog_matches),
+        None => (true, true, true),
+    };
+
+    if !need_tombstones && !need_catalog {
+        return Ok(());
+    }
+
+    // 2. Synchronize cryptographically signed deletion tombstones first when needed
+    // so any files deleted by their legitimate owners are purged locally and remotely before catalog exchange
+    if need_tombstones {
+        if let Ok(Ok((mut t_send, mut t_recv))) = tokio::time::timeout(io_timeout, connection.open_bi()).await {
+            let t_msg = SyncMessage::TombstoneDump(my_tombstones);
+            if let Ok(t_bytes) = serde_json::to_vec(&t_msg) {
+                let t_len = t_bytes.len() as u64;
+                if tokio::time::timeout(io_timeout, t_send.write_all(&t_bytes)).await.is_ok() {
+                    crate::p2p::bandwidth::record_global_upload(t_len);
+                }
+                let _ = t_send.finish();
+                if let Ok(Ok(t_reply_bytes)) = tokio::time::timeout(io_timeout, t_recv.read_to_end(1024 * 1024)).await {
+                    crate::p2p::bandwidth::record_global_download(t_reply_bytes.len() as u64);
+                    if let Ok(SyncMessage::TombstoneDump(remote_tombstones)) =
+                        serde_json::from_slice::<SyncMessage>(&t_reply_bytes)
+                    {
+                        let applied = apply_remote_tombstones(db, store, remote_tombstones).await;
+                        if applied > 0 && need_catalog {
+                            my_entries = load_sync_catalog_entries(db, store, &my_node_id).await?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !need_catalog {
+        return Ok(());
     }
 
     let (mut send, mut recv) = tokio::time::timeout(io_timeout, connection.open_bi())
         .await
         .map_err(|_| anyhow::anyhow!("Timed out opening catalog sync stream"))??;
 
-    let mut my_records = list_all_blobs(db)?;
-    my_records.truncate(500);
-    if let Some(s) = store {
-        for rec in &mut my_records {
-            if let Ok(parsed) = rec.hash.parse::<iroh_blobs::Hash>() {
-                if let Ok(status) = s.blobs().status(parsed).await {
-                    rec.is_cached = matches!(status, iroh_blobs::api::blobs::BlobStatus::Complete { .. });
+    if use_legacy_fallback {
+        // Legacy peer fallback: send CatalogDump built from the lean SQL-limited query
+        let my_records: Vec<BlobRecord> = my_entries
+            .into_iter()
+            .map(|e| e.into_legacy_blob_record(&my_node_id))
+            .collect();
+        let msg = SyncMessage::CatalogDump(my_records);
+        let bytes = serde_json::to_vec(&msg)?;
+
+        let len = bytes.len() as u64;
+        tokio::time::timeout(io_timeout, send.write_all(&bytes))
+            .await
+            .map_err(|_| anyhow::anyhow!("Timed out writing catalog sync payload"))??;
+        crate::p2p::bandwidth::record_global_upload(len);
+        let _ = send.finish();
+
+        // Read the remote legacy catalog response (preserving 2 MB limit)
+        if let Ok(Ok(reply_bytes)) = tokio::time::timeout(io_timeout, recv.read_to_end(2 * 1024 * 1024)).await {
+            crate::p2p::bandwidth::record_global_download(reply_bytes.len() as u64);
+            if let Ok(SyncMessage::CatalogDump(mut remote_records)) =
+                serde_json::from_slice::<SyncMessage>(&reply_bytes)
+            {
+                remote_records.truncate(SYNC_BATCH_LIMIT);
+                for r in remote_records {
+                    if !is_valid_blob_hash(&r.hash) {
+                        continue;
+                    }
+                    // SECURITY (AUDIT-28): Allow upsert_remote_catalog_blob to purge unauthorized tombstones.
+                    let clean_name = sanitize_incoming_name(r.name.as_deref());
+                    let _ = upsert_remote_catalog_blob(
+                        db,
+                        &r.hash,
+                        clean_name.as_deref(),
+                        r.size_bytes.min(10 * 1024 * 1024 * 1024),
+                        r.owner_node_id.as_deref(),
+                        Some(&peer_id_str),
+                    );
+                    for voter in r.delete_votes.into_iter().take(64) {
+                        // SECURITY (VULN-02 / AUDIT-04): Pass canonical authenticated peer_id_str
+                        if crate::storage::db::is_matching_node_id(&voter, &peer_id_str) {
+                            let _ = cast_delete_vote(db, &r.hash, &peer_id_str);
+                            break;
+                        }
+                    }
+                    for voter in r.keep_votes.into_iter().take(64) {
+                        if crate::storage::db::is_matching_node_id(&voter, &peer_id_str) {
+                            let _ = cast_keep_vote(db, &r.hash, &peer_id_str);
+                            break;
+                        }
+                    }
+                    if r.is_cached {
+                        let _ = record_peer_seed(db, &r.hash, &peer_id_str);
+                    } else {
+                        let _ = remove_peer_seed(db, &r.hash, &peer_id_str);
+                    }
                 }
             }
         }
-    }
-    let msg = SyncMessage::CatalogDump(my_records);
-    let bytes = serde_json::to_vec(&msg)?;
+    } else {
+        // Modern peer path: send compact 7-field catalog entries
+        let msg = SyncMessage::CompactCatalogDump(my_entries);
+        let bytes = serde_json::to_vec(&msg)?;
 
-    tokio::time::timeout(io_timeout, send.write_all(&bytes))
-        .await
-        .map_err(|_| anyhow::anyhow!("Timed out writing catalog sync payload"))??;
-    let _ = send.finish();
+        let len = bytes.len() as u64;
+        tokio::time::timeout(io_timeout, send.write_all(&bytes))
+            .await
+            .map_err(|_| anyhow::anyhow!("Timed out writing compact catalog sync payload"))??;
+        crate::p2p::bandwidth::record_global_upload(len);
+        let _ = send.finish();
 
-    // Read the remote catalog response
-    if let Ok(Ok(reply_bytes)) = tokio::time::timeout(io_timeout, recv.read_to_end(2 * 1024 * 1024)).await {
-        if let Ok(SyncMessage::CatalogDump(mut remote_records)) =
-            serde_json::from_slice::<SyncMessage>(&reply_bytes)
-        {
-            remote_records.truncate(500);
-            let peer_id_str = peer_addr.id.to_string();
-            for r in remote_records {
-                if !is_valid_blob_hash(&r.hash) {
-                    continue;
-                }
-                // SECURITY (AUDIT-28): Allow upsert_remote_catalog_blob to purge unauthorized tombstones.
-                let clean_name = sanitize_incoming_name(r.name.as_deref());
-                let _ = upsert_remote_catalog_blob(
-                    db,
-                    &r.hash,
-                    clean_name.as_deref(),
-                    r.size_bytes.min(10 * 1024 * 1024 * 1024),
-                    r.owner_node_id.as_deref(),
-                    Some(&peer_id_str),
-                );
-                for voter in r.delete_votes.into_iter().take(64) {
-                    // SECURITY (VULN-02 / AUDIT-04): Pass canonical authenticated peer_id_str
-                    if crate::storage::db::is_matching_node_id(&voter, &peer_id_str) {
-                        let _ = cast_delete_vote(db, &r.hash, &peer_id_str);
-                        break;
-                    }
-                }
-                for voter in r.keep_votes.into_iter().take(64) {
-                    if crate::storage::db::is_matching_node_id(&voter, &peer_id_str) {
-                        let _ = cast_keep_vote(db, &r.hash, &peer_id_str);
-                        break;
-                    }
-                }
-                if r.is_cached {
-                    let _ = record_peer_seed(db, &r.hash, &peer_id_str);
-                } else {
-                    let _ = remove_peer_seed(db, &r.hash, &peer_id_str);
-                }
+        // Read the remote compact catalog response (preserving 2 MB limit)
+        if let Ok(Ok(reply_bytes)) = tokio::time::timeout(io_timeout, recv.read_to_end(2 * 1024 * 1024)).await {
+            crate::p2p::bandwidth::record_global_download(reply_bytes.len() as u64);
+            if let Ok(SyncMessage::CompactCatalogDump(remote_entries)) =
+                serde_json::from_slice::<SyncMessage>(&reply_bytes)
+            {
+                apply_compact_catalog_entries(db, remote_entries, Some(&peer_id_str));
             }
         }
     }
@@ -1352,5 +1584,426 @@ mod tests {
             )
             .unwrap();
         assert_eq!(forged_count, 0);
+    }
+
+    #[test]
+    fn test_catalog_digest_determinism_and_sensitivity() {
+        let entry_a = CompactCatalogEntry {
+            hash: "0000000000000000000000000000000000000000000000000000000000000001".to_string(),
+            name: Some("Math/notes.pdf".to_string()),
+            size_bytes: 1024,
+            owner_node_id: Some("owner_a".to_string()),
+            is_cached: false,
+            voted_delete: false,
+            voted_keep: false,
+        };
+        let entry_b = CompactCatalogEntry {
+            hash: "0000000000000000000000000000000000000000000000000000000000000002".to_string(),
+            name: Some("Physics/lab.pdf".to_string()),
+            size_bytes: 2048,
+            owner_node_id: Some("owner_b".to_string()),
+            is_cached: true,
+            voted_delete: false,
+            voted_keep: false,
+        };
+
+        // Order independence (e.g. different last_accessed_at ordering on two peers)
+        let digest_ab = compute_catalog_digest(&[entry_a.clone(), entry_b.clone()]);
+        let digest_ba = compute_catalog_digest(&[entry_b.clone(), entry_a.clone()]);
+        assert_eq!(digest_ab, digest_ba);
+
+        // Changing is_cached must change the digest
+        let mut cached_flip = entry_a.clone();
+        cached_flip.is_cached = true;
+        assert_ne!(digest_ab, compute_catalog_digest(&[cached_flip, entry_b.clone()]));
+
+        // Changing voted_delete must change the digest
+        let mut delete_vote_flip = entry_a.clone();
+        delete_vote_flip.voted_delete = true;
+        assert_ne!(
+            digest_ab,
+            compute_catalog_digest(&[delete_vote_flip, entry_b.clone()])
+        );
+
+        // Changing voted_keep must change the digest
+        let mut keep_vote_flip = entry_a.clone();
+        keep_vote_flip.voted_keep = true;
+        assert_ne!(digest_ab, compute_catalog_digest(&[keep_vote_flip, entry_b]));
+
+        // Tombstone digest order-independence and sensitivity
+        let t1 = DeletionTombstone {
+            hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+            owner_node_id: "owner_a".to_string(),
+            deleted_at: 100,
+            signature: "00".repeat(64),
+        };
+        let t2 = DeletionTombstone {
+            hash: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+            owner_node_id: "owner_b".to_string(),
+            deleted_at: 200,
+            signature: "11".repeat(64),
+        };
+        assert_eq!(
+            compute_tombstone_digest(&[t1.clone(), t2.clone()]),
+            compute_tombstone_digest(&[t2, t1.clone()])
+        );
+        assert_ne!(compute_tombstone_digest(&[t1]), compute_tombstone_digest(&[]));
+    }
+
+    #[derive(Debug, Default)]
+    struct SyncStats {
+        digest_checks: std::sync::atomic::AtomicUsize,
+        compact_dumps: std::sync::atomic::AtomicUsize,
+        catalog_dumps: std::sync::atomic::AtomicUsize,
+        tombstone_dumps: std::sync::atomic::AtomicUsize,
+        unknown_closed: std::sync::atomic::AtomicUsize,
+        sync_wire_bytes: std::sync::atomic::AtomicUsize,
+    }
+
+    /// Test ProtocolHandler wrapper that delegates to `CatalogSyncHandler` while counting
+    /// message types and non-NodeAnnounce wire bytes.
+    #[derive(Debug, Clone)]
+    struct CountingSyncHandler {
+        inner: CatalogSyncHandler,
+        stats: Arc<SyncStats>,
+    }
+
+    impl ProtocolHandler for CountingSyncHandler {
+        fn accept(
+            &self,
+            connection: iroh::endpoint::Connection,
+        ) -> impl Future<Output = std::result::Result<(), iroh::protocol::AcceptError>> + Send {
+            let inner = self.inner.clone();
+            let stats = self.stats.clone();
+            async move {
+                let remote_id = connection.remote_id();
+                let sender_peer = Some(remote_id.to_string());
+                while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+                    let inner = inner.clone();
+                    let stats = stats.clone();
+                    let sender_peer = sender_peer.clone();
+                    tokio::spawn(async move {
+                        if let Ok(bytes) = recv.read_to_end(2 * 1024 * 1024).await {
+                            if let Ok(msg) = serde_json::from_slice::<SyncMessage>(&bytes) {
+                                use std::sync::atomic::Ordering::SeqCst;
+                                let is_announce = matches!(msg, SyncMessage::NodeAnnounce { .. });
+                                match &msg {
+                                    SyncMessage::CatalogDigestCheck { .. } => {
+                                        stats.digest_checks.fetch_add(1, SeqCst);
+                                    }
+                                    SyncMessage::CompactCatalogDump(_) => {
+                                        stats.compact_dumps.fetch_add(1, SeqCst);
+                                    }
+                                    SyncMessage::CatalogDump(_) => {
+                                        stats.catalog_dumps.fetch_add(1, SeqCst);
+                                    }
+                                    SyncMessage::TombstoneDump(_) => {
+                                        stats.tombstone_dumps.fetch_add(1, SeqCst);
+                                    }
+                                    _ => {}
+                                }
+                                if !is_announce {
+                                    stats.sync_wire_bytes.fetch_add(bytes.len(), SeqCst);
+                                }
+                                if let Ok(Some(reply)) =
+                                    inner.handle_message(msg, sender_peer.as_deref()).await
+                                {
+                                    if let Ok(reply_bytes) = serde_json::to_vec(&reply) {
+                                        if !is_announce {
+                                            stats.sync_wire_bytes.fetch_add(reply_bytes.len(), SeqCst);
+                                        }
+                                        let _ = send.write_all(&reply_bytes).await;
+                                    }
+                                }
+                            }
+                        }
+                        let _ = send.finish();
+                    });
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Simulates an older peer that only understands legacy sync messages (`NodeAnnounce`,
+    /// `TombstoneDump`, `CatalogDump`) and closes the stream with 0 bytes on unknown variants
+    /// like `CatalogDigestCheck` (mirroring pre-change `sync.rs:L742-L760`).
+    #[derive(Debug, Clone)]
+    struct LegacyOnlySyncHandler {
+        inner: CatalogSyncHandler,
+        stats: Arc<SyncStats>,
+    }
+
+    impl ProtocolHandler for LegacyOnlySyncHandler {
+        fn accept(
+            &self,
+            connection: iroh::endpoint::Connection,
+        ) -> impl Future<Output = std::result::Result<(), iroh::protocol::AcceptError>> + Send {
+            let inner = self.inner.clone();
+            let stats = self.stats.clone();
+            async move {
+                let remote_id = connection.remote_id();
+                let sender_peer = Some(remote_id.to_string());
+                while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+                    let inner = inner.clone();
+                    let stats = stats.clone();
+                    let sender_peer = sender_peer.clone();
+                    tokio::spawn(async move {
+                        use std::sync::atomic::Ordering::SeqCst;
+                        if let Ok(bytes) = recv.read_to_end(2 * 1024 * 1024).await {
+                            if let Ok(msg) = serde_json::from_slice::<SyncMessage>(&bytes) {
+                                match &msg {
+                                    SyncMessage::CatalogDigestCheck { .. }
+                                    | SyncMessage::CatalogDigestReply { .. }
+                                    | SyncMessage::CompactCatalogDump(_) => {
+                                        // Simulate legacy peer failing serde_json::from_slice and closing with 0 bytes
+                                        stats.unknown_closed.fetch_add(1, SeqCst);
+                                        let _ = send.finish();
+                                        return;
+                                    }
+                                    SyncMessage::CatalogDump(_) => {
+                                        stats.catalog_dumps.fetch_add(1, SeqCst);
+                                    }
+                                    SyncMessage::TombstoneDump(_) => {
+                                        stats.tombstone_dumps.fetch_add(1, SeqCst);
+                                    }
+                                    _ => {}
+                                }
+                                if let Ok(Some(reply)) =
+                                    inner.handle_message(msg, sender_peer.as_deref()).await
+                                {
+                                    if let Ok(reply_bytes) = serde_json::to_vec(&reply) {
+                                        let _ = send.write_all(&reply_bytes).await;
+                                    }
+                                }
+                            }
+                        }
+                        let _ = send.finish();
+                    });
+                }
+                Ok(())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_matching_500_file_catalogs_skip_full_transfer_over_quic() {
+        use iroh::endpoint::presets;
+        use iroh::protocol::Router;
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let dir_a = TempDir::new().unwrap();
+        let db_a = Arc::new(Database::open(&dir_a.path().join("a.db")).unwrap());
+        let dir_b = TempDir::new().unwrap();
+        let db_b = Arc::new(Database::open(&dir_b.path().join("b.db")).unwrap());
+        db_b.set_setting("network_profile_override", "trusted").unwrap();
+
+        let endpoint_a = Endpoint::builder(presets::N0)
+            .secret_key(SecretKey::generate())
+            .relay_mode(iroh::RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+        let endpoint_b = Endpoint::builder(presets::N0)
+            .secret_key(SecretKey::generate())
+            .relay_mode(iroh::RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+
+        let owner_id = endpoint_a.id().to_string();
+        let now = crate::storage::blob_tracker::now_unix();
+        // Insert identical 500 files into both DBs, but with reversed last_accessed_at order
+        for (db, reverse) in [(&db_a, false), (&db_b, true)] {
+            let conn = db.lock();
+            conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+            let mut stmt = conn
+                .prepare(
+                    "INSERT INTO local_blobs(hash, name, size_bytes, last_accessed_at, is_pinned, owner_node_id, written_at, catalog_first_seen_at)
+                     VALUES (?1, ?2, ?3, ?4, 0, ?5, ?4, ?4)",
+                )
+                .unwrap();
+            for i in 0..500usize {
+                let hash = format!("{i:064x}");
+                let name = format!("Notes/File_{i:04}.pdf");
+                let ts = if reverse {
+                    now - i as i64
+                } else {
+                    now - (500 - i) as i64
+                };
+                stmt.execute(rusqlite::params![hash, name, (i as i64 + 1) * 512, ts, owner_id])
+                    .unwrap();
+            }
+            conn.execute_batch("COMMIT").unwrap();
+        }
+
+        let stats = Arc::new(SyncStats::default());
+        let handler_a = CountingSyncHandler {
+            inner: CatalogSyncHandler::new(db_a.clone(), None, endpoint_a.id().to_string()),
+            stats: stats.clone(),
+        };
+        let alpn = get_sync_alpn(&db_a);
+        let router_a = Router::builder(endpoint_a.clone())
+            .accept(alpn, handler_a)
+            .spawn();
+
+        sync_catalog_with_peer(&endpoint_b, &db_b, None, endpoint_a.addr())
+            .await
+            .unwrap();
+
+        assert_eq!(stats.digest_checks.load(SeqCst), 1);
+        assert_eq!(stats.tombstone_dumps.load(SeqCst), 0);
+        assert_eq!(stats.compact_dumps.load(SeqCst), 0);
+        assert_eq!(stats.catalog_dumps.load(SeqCst), 0);
+        let wire_bytes = stats.sync_wire_bytes.load(SeqCst);
+        assert!(
+            wire_bytes > 0 && wire_bytes < 1024,
+            "Matching 500-file sync must transfer < 1 KB, transferred {wire_bytes} bytes"
+        );
+
+        let _ = router_a.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_differing_catalogs_exchange_compact_entries_and_converge_over_quic() {
+        use iroh::endpoint::presets;
+        use iroh::protocol::Router;
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let dir_a = TempDir::new().unwrap();
+        let db_a = Arc::new(Database::open(&dir_a.path().join("a.db")).unwrap());
+        let dir_b = TempDir::new().unwrap();
+        let db_b = Arc::new(Database::open(&dir_b.path().join("b.db")).unwrap());
+        db_b.set_setting("network_profile_override", "trusted").unwrap();
+
+        let endpoint_a = Endpoint::builder(presets::N0)
+            .secret_key(SecretKey::generate())
+            .relay_mode(iroh::RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+        let endpoint_b = Endpoint::builder(presets::N0)
+            .secret_key(SecretKey::generate())
+            .relay_mode(iroh::RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+
+        let id_a = endpoint_a.id().to_string();
+        let id_b = endpoint_b.id().to_string();
+
+        let hash_a = "1111111111111111111111111111111111111111111111111111111111111111";
+        let hash_b = "2222222222222222222222222222222222222222222222222222222222222222";
+        crate::storage::blob_tracker::upsert_blob(&db_a, hash_a, Some("A.pdf"), 1234, false, Some(&id_a)).unwrap();
+        cast_delete_vote(&db_a, hash_a, &id_a).unwrap();
+
+        crate::storage::blob_tracker::upsert_blob(&db_b, hash_b, Some("B.pdf"), 5678, false, Some(&id_b)).unwrap();
+        cast_keep_vote(&db_b, hash_b, &id_b).unwrap();
+
+        let stats = Arc::new(SyncStats::default());
+        let handler_a = CountingSyncHandler {
+            inner: CatalogSyncHandler::new(db_a.clone(), None, id_a.clone()),
+            stats: stats.clone(),
+        };
+        let alpn = get_sync_alpn(&db_a);
+        let router_a = Router::builder(endpoint_a.clone())
+            .accept(alpn, handler_a)
+            .spawn();
+
+        sync_catalog_with_peer(&endpoint_b, &db_b, None, endpoint_a.addr())
+            .await
+            .unwrap();
+
+        assert_eq!(stats.digest_checks.load(SeqCst), 1);
+        assert_eq!(stats.compact_dumps.load(SeqCst), 1);
+        assert_eq!(stats.catalog_dumps.load(SeqCst), 0);
+        assert_eq!(stats.tombstone_dumps.load(SeqCst), 0);
+
+        // Both peers converged to have both files and each other's authenticated votes
+        let a_on_b = get_blob(&db_b, hash_a).unwrap().unwrap();
+        assert_eq!(a_on_b.name.as_deref(), Some("A.pdf"));
+        assert!(a_on_b.delete_votes.iter().any(|v| crate::storage::db::is_matching_node_id(v, &id_a)));
+
+        let b_on_a = get_blob(&db_a, hash_b).unwrap().unwrap();
+        assert_eq!(b_on_a.name.as_deref(), Some("B.pdf"));
+        assert!(b_on_a.keep_votes.iter().any(|v| crate::storage::db::is_matching_node_id(v, &id_b)));
+
+        let _ = router_a.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_legacy_peer_fallback_converges_over_quic() {
+        use iroh::endpoint::presets;
+        use iroh::protocol::Router;
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let dir_a = TempDir::new().unwrap();
+        let db_a = Arc::new(Database::open(&dir_a.path().join("a.db")).unwrap());
+        let dir_b = TempDir::new().unwrap();
+        let db_b = Arc::new(Database::open(&dir_b.path().join("b.db")).unwrap());
+        db_b.set_setting("network_profile_override", "trusted").unwrap();
+
+        let sk_a = SecretKey::generate();
+        let endpoint_a = Endpoint::builder(presets::N0)
+            .secret_key(sk_a.clone())
+            .relay_mode(iroh::RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+        let endpoint_b = Endpoint::builder(presets::N0)
+            .secret_key(SecretKey::generate())
+            .relay_mode(iroh::RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+
+        let id_a = endpoint_a.id().to_string();
+        let id_b = endpoint_b.id().to_string();
+
+        let hash_a = "3333333333333333333333333333333333333333333333333333333333333333";
+        let hash_b = "4444444444444444444444444444444444444444444444444444444444444444";
+        let hash_deleted = "5555555555555555555555555555555555555555555555555555555555555555";
+
+        crate::storage::blob_tracker::upsert_blob(&db_a, hash_a, Some("LegacyA.pdf"), 1111, false, Some(&id_a)).unwrap();
+        // Node B has a file that Node A legitimately tombstoned, plus Node B's own file
+        crate::storage::blob_tracker::upsert_blob(&db_b, hash_deleted, Some("OldDeleted.pdf"), 999, false, Some(&id_a)).unwrap();
+        crate::storage::blob_tracker::upsert_blob(&db_b, hash_b, Some("ModernB.pdf"), 2222, false, Some(&id_b)).unwrap();
+
+        let tombstone = DeletionTombstone::create_signed(
+            hash_deleted.to_string(),
+            id_a.clone(),
+            crate::storage::blob_tracker::now_unix(),
+            &sk_a,
+        );
+        crate::storage::blob_tracker::upsert_blob(&db_a, hash_deleted, Some("OldDeleted.pdf"), 999, false, Some(&id_a)).unwrap();
+        assert!(crate::storage::blob_tracker::record_deletion_tombstone(&db_a, &tombstone).unwrap());
+
+        let stats = Arc::new(SyncStats::default());
+        let legacy_handler = LegacyOnlySyncHandler {
+            inner: CatalogSyncHandler::new(db_a.clone(), None, id_a.clone()),
+            stats: stats.clone(),
+        };
+        let alpn = get_sync_alpn(&db_a);
+        let router_a = Router::builder(endpoint_a.clone())
+            .accept(alpn, legacy_handler)
+            .spawn();
+
+        // Updated initiator (Node B) syncs with LegacyOnlySyncHandler (Node A)
+        sync_catalog_with_peer(&endpoint_b, &db_b, None, endpoint_a.addr())
+            .await
+            .unwrap();
+
+        // Digest check was rejected by legacy peer (0-byte close), triggering legacy TombstoneDump + CatalogDump
+        assert_eq!(stats.unknown_closed.load(SeqCst), 1);
+        assert_eq!(stats.tombstone_dumps.load(SeqCst), 1);
+        assert_eq!(stats.catalog_dumps.load(SeqCst), 1);
+
+        // Both peers converged: both have LegacyA.pdf & ModernB.pdf, and OldDeleted.pdf is purged on Node B
+        assert!(get_blob(&db_b, hash_a).unwrap().is_some());
+        assert!(get_blob(&db_a, hash_b).unwrap().is_some());
+        assert!(get_blob(&db_b, hash_deleted).unwrap().is_none());
+        assert!(crate::storage::blob_tracker::is_blob_tombstoned(&db_b, hash_deleted).unwrap());
+
+        let _ = router_a.shutdown().await;
     }
 }
