@@ -674,4 +674,132 @@ mod tests {
         let _ = redirect_task.await;
         target_task.abort();
     }
+
+    fn make_legacy_v1_announcement(
+        key: &SecretKey,
+        ticket: &str,
+        timestamp: u64,
+    ) -> RendezvousAnnouncement {
+        let node_id = key.public().to_string();
+        let payload_v1 = format!("{node_id}:{ticket}:{timestamp}");
+        let sig = key.sign(payload_v1.as_bytes());
+        RendezvousAnnouncement {
+            node_id,
+            ticket: ticket.to_string(),
+            timestamp,
+            signature: hex::encode(sig.to_bytes()),
+        }
+    }
+
+    fn make_legacy_v1_open_ticket(ticket: &str) -> String {
+        let key = iroh_blobs::Hash::new(b"p2pstud-open-ticket-v1");
+        let key_bytes = key.as_bytes();
+        let masked: Vec<u8> = ticket
+            .as_bytes()
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| b ^ key_bytes[i % key_bytes.len()])
+            .collect();
+        hex::encode(masked)
+    }
+
+    #[test]
+    fn test_verify_for_topic_compat_v2_binding_and_cross_topic_replay_rejection() {
+        let key = SecretKey::generate();
+        let topic_a = derive_rendezvous_topic("course-alpha");
+        let topic_b = derive_rendezvous_topic("course-beta");
+        let ann = RendezvousAnnouncement::sign_for_topic(
+            key.public().to_string(),
+            "v2:deadbeef".to_string(),
+            1_700_000_000,
+            &topic_a,
+            &key,
+        );
+
+        // Valid on the signed topic for both private and open compat flags
+        assert!(ann.verify_for_topic_compat(&topic_a, false));
+        assert!(ann.verify_for_topic_compat(&topic_a, true));
+
+        // Cross-topic replay must be rejected even if legacy open v1 fallback is enabled
+        assert!(!ann.verify_for_topic_compat(&topic_b, false));
+        assert!(!ann.verify_for_topic_compat(&topic_b, true));
+
+        // Tampered fields must fail
+        let mut tampered_ticket = ann.clone();
+        tampered_ticket.ticket = "v2:cafebabe".to_string();
+        assert!(!tampered_ticket.verify_for_topic_compat(&topic_a, true));
+
+        let mut tampered_ts = ann.clone();
+        tampered_ts.timestamp += 1;
+        assert!(!tampered_ts.verify_for_topic_compat(&topic_a, true));
+
+        // Malformed node_id or signature must fail
+        let mut bad_node = ann.clone();
+        bad_node.node_id = "not-a-public-key".to_string();
+        assert!(!bad_node.verify_for_topic_compat(&topic_a, true));
+
+        let mut short_sig = ann.clone();
+        short_sig.signature = "deadbeef".to_string();
+        assert!(!short_sig.verify_for_topic_compat(&topic_a, true));
+
+        let mut non_hex_sig = ann;
+        non_hex_sig.signature = "zzzz".to_string();
+        assert!(!non_hex_sig.verify_for_topic_compat(&topic_a, true));
+    }
+
+    #[test]
+    fn test_verify_for_topic_compat_v1_open_fallback_and_private_rejection() {
+        let key = SecretKey::generate();
+        let open_topic = derive_rendezvous_topic("");
+        let private_topic = derive_rendezvous_topic("private-study-group");
+        let legacy_ann = make_legacy_v1_announcement(&key, "legacy-ticket-abc", 1_700_000_123);
+
+        // Open swarm allows legacy v1 signatures for <= v0.1.61 peer compatibility
+        assert!(legacy_ann.verify_for_topic_compat(&open_topic, true));
+
+        // Private swarm strictly rejects legacy v1 signatures
+        assert!(!legacy_ann.verify_for_topic_compat(&private_topic, false));
+        assert!(!legacy_ann.verify_for_topic(&private_topic));
+    }
+
+    #[test]
+    fn test_deobfuscate_ticket_v2_and_v1_open_vs_private_rules() {
+        let original = "endpoint-ticket-test-payload-0123456789";
+
+        // v2 works on both open swarm (empty / whitespace secret) and private swarm
+        let v2_open = obfuscate_ticket(original, "");
+        assert!(v2_open.starts_with("v2:"));
+        assert_eq!(deobfuscate_ticket(&v2_open, ""), Some(original.to_string()));
+        assert_eq!(deobfuscate_ticket(&v2_open, "   "), Some(original.to_string()));
+        assert_eq!(deobfuscate_ticket(&v2_open, "wrong-secret"), None);
+
+        let v2_priv = obfuscate_ticket(original, "my-private-secret");
+        assert!(v2_priv.starts_with("v2:"));
+        assert_eq!(
+            deobfuscate_ticket(&v2_priv, "my-private-secret"),
+            Some(original.to_string())
+        );
+        assert_eq!(deobfuscate_ticket(&v2_priv, "other-secret"), None);
+        assert_eq!(deobfuscate_ticket(&v2_priv, ""), None);
+
+        // Tampered v2 ciphertext / MAC must be rejected
+        let mut raw = hex::decode(v2_priv.strip_prefix("v2:").unwrap()).unwrap();
+        let last_idx = raw.len() - 1;
+        raw[last_idx] ^= 0x01;
+        let tampered_tag = format!("v2:{}", hex::encode(&raw));
+        assert_eq!(deobfuscate_ticket(&tampered_tag, "my-private-secret"), None);
+
+        // Truncated v2 payload (< 24-byte nonce + 32-byte tag) must be rejected
+        assert_eq!(deobfuscate_ticket("v2:00112233", "my-private-secret"), None);
+        assert_eq!(deobfuscate_ticket("v2:00112233", ""), None);
+
+        // Legacy v1 XOR ticket: accepted ONLY on open swarm (empty/whitespace secret)
+        let v1_ticket = make_legacy_v1_open_ticket(original);
+        assert!(!v1_ticket.starts_with("v2:"));
+        assert_eq!(deobfuscate_ticket(&v1_ticket, ""), Some(original.to_string()));
+        assert_eq!(deobfuscate_ticket(&v1_ticket, "  \t "), Some(original.to_string()));
+
+        // Private swarm must strictly reject legacy v1 XOR tickets
+        assert_eq!(deobfuscate_ticket(&v1_ticket, "my-private-secret"), None);
+    }
 }

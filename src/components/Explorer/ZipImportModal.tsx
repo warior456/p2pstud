@@ -1,6 +1,7 @@
 import React, { useId } from 'react';
 import { FileArchive, AlertTriangle, FolderInput, Upload, X, ShieldAlert } from 'lucide-react';
 import { formatBytes } from '../../utils/formatters';
+import { IconButton } from '../ui';
 import { ModalDialog } from '../Modals/ModalDialog';
 
 export interface ZipFileItem {
@@ -60,14 +61,14 @@ export const ZipImportModal: React.FC<ZipImportModalProps> = ({
               <p id={descriptionId} className="text-[11px] text-gray-500">Security & extraction options</p>
             </div>
           </div>
-          <button
-            type="button"
+          <IconButton
+            label="Close ZIP import dialog"
+            title="Close"
             onClick={onCancel}
-            aria-label="Close ZIP import dialog"
-            className="p-1 text-gray-400 hover:text-gray-600 rounded-lg hover:bg-white/80 transition-colors cursor-pointer"
+            className="p-1 text-fg-icon hover:text-gray-600 rounded-lg hover:bg-white/80 transition-colors cursor-pointer"
           >
-            <X className="w-4 h-4" aria-hidden="true" />
-          </button>
+            <X className="w-4 h-4" />
+          </IconButton>
         </div>
 
         {/* Content */}
@@ -134,7 +135,7 @@ export const ZipImportModal: React.FC<ZipImportModalProps> = ({
             <button
               type="button"
               onClick={onCancel}
-              className="w-full py-1.5 text-xs font-medium text-gray-400 hover:text-gray-600 text-center transition-colors cursor-pointer"
+              className="w-full py-1.5 text-xs font-medium text-fg-muted hover:text-gray-600 text-center transition-colors cursor-pointer"
             >
               Cancel
             </button>

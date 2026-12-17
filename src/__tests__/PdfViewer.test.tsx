@@ -33,6 +33,7 @@ function createMockPage(baseWidth: number, baseHeight: number, renderTaskFactory
   return {
     getViewport,
     render: renderFn,
+    getTextContent: vi.fn().mockResolvedValue({ items: [], styles: {} }),
   };
 }
 
@@ -161,14 +162,14 @@ describe('PdfViewer Component', () => {
     expect(consoleErrSpy).not.toHaveBeenCalled();
 
     // Zoom in — should cancel the second render task and update zoom percentage
-    fireEvent.click(screen.getByTitle('Zoom In'));
+    fireEvent.click(screen.getByTitle('Zoom in'));
     await waitFor(() => {
       expect(screen.getByText('140%')).toBeInTheDocument();
       expect(secondCancel).toHaveBeenCalledTimes(1);
       expect(page.render).toHaveBeenCalledTimes(3);
     });
 
-    fireEvent.click(screen.getByTitle('Zoom Out'));
+    fireEvent.click(screen.getByTitle('Zoom out'));
     await waitFor(() => {
       expect(screen.getByText('120%')).toBeInTheDocument();
     });

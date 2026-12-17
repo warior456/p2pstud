@@ -1,8 +1,9 @@
-import React, { useState, useEffect, useRef, useMemo, useId } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { marked } from 'marked';
 import DOMPurify from 'dompurify';
 import { Save, CheckCircle2, Loader2 } from 'lucide-react';
 import { readFileBytes } from '../../utils/readFileBytes';
+import { FormField } from '../ui';
 
 interface MarkdownEditorProps {
   hash?: string;
@@ -23,7 +24,6 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
   const [saving, setSaving] = useState<boolean>(false);
   const [saved, setSaved] = useState<boolean>(true);
   const [loading, setLoading] = useState<boolean>(false);
-  const editorId = useId();
 
   // Load content if hash provided
   useEffect(() => {
@@ -122,11 +122,11 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
                 <Save className="w-3.5 h-3.5 animate-pulse" aria-hidden="true" /> Saving...
               </span>
             ) : saved ? (
-              <span className="flex items-center text-xs text-green-600 gap-1">
+              <span className="flex items-center text-xs text-status-success gap-1">
                 <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" /> Saved
               </span>
             ) : (
-              <span className="text-xs text-amber-600">Unsaved changes</span>
+              <span className="text-xs text-status-warning">Unsaved changes</span>
             )}
           </div>
         </div>
@@ -145,18 +145,21 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
       {/* Split Pane */}
       <div className="flex-1 flex overflow-hidden">
         {/* Editor Area */}
-        <div className="w-1/2 border-r border-gray-200 flex flex-col">
-          <label htmlFor={editorId} className="sr-only">
-            {isPlainText ? 'Plain text note editor' : 'Markdown note editor'}
-          </label>
-          <textarea
-            id={editorId}
-            value={content}
-            onChange={handleChange}
-            placeholder="Type markdown notes here..."
-            className="flex-1 p-4 font-mono text-sm resize-none focus:outline-none focus:ring-2 focus:ring-inset focus:ring-blue-500 leading-relaxed text-gray-800"
-          />
-        </div>
+        <FormField
+          label={isPlainText ? 'Plain text note editor' : 'Markdown note editor'}
+          visuallyHiddenLabel
+          className="w-1/2 border-r border-gray-200 flex flex-col"
+        >
+          {(controlProps) => (
+            <textarea
+              {...controlProps}
+              value={content}
+              onChange={handleChange}
+              placeholder="Type markdown notes here..."
+              className="flex-1 p-4 font-mono text-sm resize-none focus:outline-none focus:ring-2 focus:ring-inset focus:ring-blue-500 leading-relaxed text-gray-800"
+            />
+          )}
+        </FormField>
 
         {/* Live Preview Area */}
         <div

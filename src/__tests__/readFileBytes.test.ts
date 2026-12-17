@@ -1,70 +1,69 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { listen } from '@tauri-apps/api/event';
 
 const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }));
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
-vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn() }));
 
 import { readFileBytes } from '../utils/readFileBytes';
 
-type Handler = (event: { payload: any }) => void;
-
-const handlers: Record<string, Handler> = {};
-
 beforeEach(() => {
-  for (const key of Object.keys(handlers)) {
-    delete handlers[key];
-  }
   invokeMock.mockReset();
-  vi.mocked(listen).mockImplementation((async (name: string, cb: Handler) => {
-    handlers[name] = cb;
-    return () => {};
-  }) as any);
 });
 
 describe('readFileBytes', () => {
-  it('returns inline bytes for small files', async () => {
-    invokeMock.mockResolvedValue([1, 2, 3]);
+  it('returns a Uint8Array view over the ArrayBuffer returned by read_file_bytes', async () => {
+    const source = new Uint8Array([1, 2, 3, 255]);
+    invokeMock.mockResolvedValue(source.buffer);
 
     const result = await readFileBytes('small-hash');
 
-    expect(Array.from(result)).toEqual([1, 2, 3]);
+    expect(result).toBeInstanceOf(Uint8Array);
+    expect(result.buffer).toBe(source.buffer);
+    expect(Array.from(result)).toEqual([1, 2, 3, 255]);
+    expect(invokeMock).toHaveBeenCalledTimes(1);
     expect(invokeMock).toHaveBeenCalledWith('read_file_bytes', { hash: 'small-hash' });
   });
 
-  it('assembles streamed chunks for files larger than the inline limit', async () => {
-    invokeMock.mockImplementation(async () => {
-      // The backend emits all chunks before the command resolves.
-      handlers['file-chunk']({
-        payload: { hash: 'big-hash', offset: 0, total: 6, data: [1, 2, 3] },
-      });
-      handlers['file-chunk']({
-        payload: { hash: 'big-hash', offset: 3, total: 6, data: [4, 5, 6] },
-      });
-      handlers['file-chunk-done']({ payload: { hash: 'big-hash', total: 6 } });
-      return [];
-    });
+  it('handles empty ArrayBuffer responses cleanly', async () => {
+    invokeMock.mockResolvedValue(new ArrayBuffer(0));
 
-    const result = await readFileBytes('big-hash');
+    const result = await readFileBytes('empty-hash');
 
-    expect(Array.from(result)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(result).toBeInstanceOf(Uint8Array);
+    expect(result.byteLength).toBe(0);
+    expect(invokeMock).toHaveBeenCalledWith('read_file_bytes', { hash: 'empty-hash' });
   });
 
-  it('ignores chunks belonging to a different file', async () => {
-    invokeMock.mockImplementation(async () => {
-      handlers['file-chunk']({
-        payload: { hash: 'other-hash', offset: 0, total: 2, data: [9, 9] },
-      });
-      handlers['file-chunk']({
-        payload: { hash: 'target-hash', offset: 0, total: 2, data: [7, 8] },
-      });
-      handlers['file-chunk-done']({ payload: { hash: 'target-hash', total: 2 } });
-      return [];
-    });
+  it('handles multi-megabyte ArrayBuffer responses without chunking', async () => {
+    const size = 16 * 1024 * 1024;
+    const buffer = new ArrayBuffer(size);
+    const view = new Uint8Array(buffer);
+    view[0] = 0x25; // '%'
+    view[1] = 0x50; // 'P'
+    view[2] = 0x44; // 'D'
+    view[3] = 0x46; // 'F'
+    view[size - 1] = 0x7f;
 
-    const result = await readFileBytes('target-hash');
+    invokeMock.mockResolvedValue(buffer);
 
-    expect(Array.from(result)).toEqual([7, 8]);
+    const result = await readFileBytes('large-pdf-hash');
+
+    expect(result).toBeInstanceOf(Uint8Array);
+    expect(result.byteLength).toBe(size);
+    expect(result.buffer).toBe(buffer);
+    expect(result[0]).toBe(0x25);
+    expect(result[3]).toBe(0x46);
+    expect(result[size - 1]).toBe(0x7f);
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+    expect(invokeMock).toHaveBeenCalledWith('read_file_bytes', { hash: 'large-pdf-hash' });
+  });
+
+  it('propagates backend security and storage errors', async () => {
+    const securityError =
+      'File is quarantined by community security consensus. Reading bytes is restricted.';
+    invokeMock.mockRejectedValue(securityError);
+
+    await expect(readFileBytes('quarantined-hash')).rejects.toBe(securityError);
+    expect(invokeMock).toHaveBeenCalledWith('read_file_bytes', { hash: 'quarantined-hash' });
   });
 });

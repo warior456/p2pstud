@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import * as pdfjsLib from 'pdfjs-dist';
 import 'pdfjs-dist/web/pdf_viewer.css';
 import { ZoomIn, ZoomOut, ChevronLeft, ChevronRight, Loader2 } from 'lucide-react';
+import { IconButton } from '../ui';
 
 // Configure pdfjs worker
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
@@ -239,16 +240,15 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({ data, isLoading = false, o
       {/* Top control bar */}
       <div className="flex items-center justify-between px-4 py-2 bg-white border-b border-gray-200">
         <div className="flex items-center gap-2">
-          <button
-            type="button"
+          <IconButton
+            label="Previous page"
+            title
             onClick={handlePrevPage}
             disabled={pageNum <= 1}
-            aria-label="Previous page"
-            title="Previous page"
             className="p-1.5 rounded hover:bg-gray-100 disabled:opacity-40"
           >
-            <ChevronLeft className="w-5 h-5" aria-hidden="true" />
-          </button>
+            <ChevronLeft className="w-5 h-5" />
+          </IconButton>
           <span
             role="status"
             aria-live="polite"
@@ -256,40 +256,37 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({ data, isLoading = false, o
           >
             Page {pageNum} of {totalPages || 1}
           </span>
-          <button
-            type="button"
+          <IconButton
+            label="Next page"
+            title
             onClick={handleNextPage}
             disabled={pageNum >= totalPages}
-            aria-label="Next page"
-            title="Next page"
             className="p-1.5 rounded hover:bg-gray-100 disabled:opacity-40"
           >
-            <ChevronRight className="w-5 h-5" aria-hidden="true" />
-          </button>
+            <ChevronRight className="w-5 h-5" />
+          </IconButton>
         </div>
 
         <div className="flex items-center gap-2">
-          <button
-            type="button"
+          <IconButton
+            label="Zoom out"
+            title
             onClick={() => setScale((s) => Math.max(0.5, s - 0.2))}
             className="p-1.5 rounded hover:bg-gray-100"
-            aria-label="Zoom out"
-            title="Zoom out"
           >
-            <ZoomOut className="w-4 h-4" aria-hidden="true" />
-          </button>
+            <ZoomOut className="w-4 h-4" />
+          </IconButton>
           <span className="text-xs text-gray-500 w-12 text-center">
             {Math.round(scale * 100)}%
           </span>
-          <button
-            type="button"
+          <IconButton
+            label="Zoom in"
+            title
             onClick={() => setScale((s) => Math.min(2.5, s + 0.2))}
             className="p-1.5 rounded hover:bg-gray-100"
-            aria-label="Zoom in"
-            title="Zoom in"
           >
-            <ZoomIn className="w-4 h-4" aria-hidden="true" />
-          </button>
+            <ZoomIn className="w-4 h-4" />
+          </IconButton>
 
           {onClose && (
             <button

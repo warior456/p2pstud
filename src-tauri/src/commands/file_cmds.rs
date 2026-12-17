@@ -7,8 +7,8 @@ use crate::p2p::engine::IrohEngine;
 use crate::p2p::sync::{broadcast_catalog_event, SyncMessage};
 use crate::storage::blob_tracker::{
     cast_delete_vote, cast_keep_vote, delete_blob, get_blob, get_seed_count,
-    list_all_blobs_filtered, record_peer_seed, remove_delete_vote, remove_keep_vote, rename_blob,
-    set_pinned, touch_blob, upsert_blob, BlobRecord, DeletionTombstone,
+    list_all_blobs_filtered_for_node, record_peer_seed, remove_delete_vote, remove_keep_vote,
+    rename_blob, set_pinned, touch_blob, upsert_blob, BlobRecord, DeletionTombstone,
 };
 use crate::storage::hosting_worker::is_blob_cached;
 use crate::AppState;
@@ -112,8 +112,6 @@ pub(crate) fn emit_import_progress(app: Option<&AppHandle>, payload: &ImportProg
 /// Works 100% offline using the preloaded local store and SQLite metadata.
 #[tauri::command]
 pub async fn list_files(state: State<'_, AppState>) -> Result<Vec<BlobRecord>, String> {
-    let mut blobs = list_all_blobs_filtered(&state.db, true).map_err(|e| e.to_string())?;
-
     // Determine our node ID (from running engine or persistent secret key on disk)
     let my_node_id = {
         let guard = state.engine.read().await;
@@ -125,6 +123,9 @@ pub async fn list_files(state: State<'_, AppState>) -> Result<Vec<BlobRecord>, S
                 .map(|k| k.public().to_string())
         }
     };
+
+    let mut blobs = list_all_blobs_filtered_for_node(&state.db, true, my_node_id.as_deref())
+        .map_err(|e| e.to_string())?;
 
     let engine_guard = state.engine.read().await;
     let store_guard = state.store.read().await;
@@ -195,13 +196,7 @@ pub async fn list_files(state: State<'_, AppState>) -> Result<Vec<BlobRecord>, S
                 let _ = crate::storage::blob_tracker::mark_blob_remote(&state.db, &blob.hash);
                 blob.written_at = Some(0);
             }
-            blob.seed_count = get_seed_count(
-                &state.db,
-                &blob.hash,
-                my_node_id.as_deref(),
-                blob.is_cached,
-            )
-            .unwrap_or(if blob.is_cached { 1 } else { 0 });
+            blob.seed_count = blob.seed_count.saturating_add(usize::from(blob.is_cached));
         }
     }
     Ok(blobs)
@@ -253,22 +248,62 @@ pub async fn list_blocked_files_detailed(
         .map_err(|e| format!("failed to list blocked files: {e}"))
 }
 
+fn check_read_file_access(db: &crate::storage::db::Database, hash: &str) -> Result<(), String> {
+    if crate::storage::blob_tracker::is_quarantined(db, hash).unwrap_or(false) {
+        return Err(
+            "File is quarantined by community security consensus. Reading bytes is restricted."
+                .to_string(),
+        );
+    }
+    if crate::storage::blob_tracker::is_blob_blocked(db, hash).unwrap_or(false) {
+        return Err("File is blocked by local security policy.".to_string());
+    }
+    Ok(())
+}
+
+/// Attempt to download a blob from candidate peers in order, reading the blob
+/// bytes from the local store once after a peer download succeeds.
+async fn download_blob_single_read<FDown, FutDown, FRead, FutRead>(
+    candidates: &[String],
+    mut download_from_peer: FDown,
+    mut read_blob: FRead,
+) -> Option<(bytes::Bytes, String)>
+where
+    FDown: FnMut(&str) -> FutDown,
+    FutDown: std::future::Future<Output = bool>,
+    FRead: FnMut() -> FutRead,
+    FutRead: std::future::Future<Output = Option<bytes::Bytes>>,
+{
+    for peer_id in candidates {
+        if download_from_peer(peer_id).await {
+            if let Some(bytes) = read_blob().await {
+                return Some((bytes, peer_id.clone()));
+            }
+        }
+    }
+    None
+}
+
 /// Read a file's bytes from the local iroh-blobs store, automatically downloading
 /// on-demand from connected peers/swarm if not currently cached on disk.
+///
+/// Returns raw binary bytes via Tauri v2 `tauri::ipc::Response` for files of any
+/// size, avoiding JSON integer-array serialization and chunked event emitters.
 #[tauri::command]
 pub async fn read_file_bytes(
     hash: String,
-    app: AppHandle,
+    _app: AppHandle,
     state: State<'_, AppState>,
-) -> Result<Vec<u8>, String> {
-    const INLINE_LIMIT: u64 = 8 * 1024 * 1024; // 8 MB
+) -> Result<tauri::ipc::Response, String> {
+    let data = read_file_bytes_impl(&state, hash).await?;
+    Ok(tauri::ipc::Response::new(data))
+}
 
-    if crate::storage::blob_tracker::is_quarantined(&state.db, &hash).unwrap_or(false) {
-        return Err("File is quarantined by community security consensus. Reading bytes is restricted.".to_string());
-    }
-    if crate::storage::blob_tracker::is_blob_blocked(&state.db, &hash).unwrap_or(false) {
-        return Err("File is blocked by local security policy.".to_string());
-    }
+pub(crate) async fn read_file_bytes_impl(
+    state: &AppState,
+    hash: String,
+) -> Result<Vec<u8>, String> {
+    check_read_file_access(&state.db, &hash)?;
 
     // Update access timestamp (LRU tracking).
     let _ = touch_blob(&state.db, &hash);
@@ -281,11 +316,22 @@ pub async fn read_file_bytes(
     let local_res = {
         let engine_guard = state.engine.read().await;
         if let Some(engine) = engine_guard.as_ref() {
-            engine.store.blobs().get_bytes(parsed_hash).await.map(|b| b.to_vec()).ok()
+            engine
+                .store
+                .blobs()
+                .get_bytes(parsed_hash)
+                .await
+                .map(Vec::from)
+                .ok()
         } else {
             let store_guard = state.store.read().await;
             if let Some(store) = store_guard.as_ref() {
-                store.blobs().get_bytes(parsed_hash).await.map(|b| b.to_vec()).ok()
+                store
+                    .blobs()
+                    .get_bytes(parsed_hash)
+                    .await
+                    .map(Vec::from)
+                    .ok()
             } else {
                 None
             }
@@ -341,8 +387,6 @@ pub async fn read_file_bytes(
                     .ok_or_else(|| "File is not stored in local offline cache and peer network is currently disconnected.".to_string())?;
 
                 let blob_rec = get_blob(&state.db, &hash).ok().flatten();
-                let mut download_ok = false;
-                let mut successful_seeder_id: Option<String> = None;
 
                 // Track in resume queue before download starts
                 let _ = crate::storage::blob_tracker::add_or_update_resume_queue(
@@ -354,192 +398,160 @@ pub async fn read_file_bytes(
                     blob_rec.as_ref().and_then(|r| r.owner_node_id.as_deref()),
                 );
 
-                // Try the owner node first if known
+                // Try the owner node first if known, reading the blob once on success
                 let my_node_id = engine.node_id().to_string();
+                let mut owner_candidates = Vec::new();
                 if let Some(rec) = &blob_rec {
                     if let Some(owner) = &rec.owner_node_id {
                         if !crate::storage::db::is_matching_node_id(owner, &my_node_id) {
-                            if let Ok(owner_id) = owner.parse::<iroh::EndpointId>() {
-                                crate::p2p::sync::ensure_private_swarm_auth(&engine.endpoint, &state.db, owner_id).await;
+                            owner_candidates.push(owner.clone());
+                        }
+                    }
+                }
+
+                let db_ref: &crate::storage::db::Database = &state.db;
+                let mut downloaded_result = download_blob_single_read(
+                    &owner_candidates,
+                    |peer| {
+                        let peer = peer.to_string();
+                        async move {
+                            if let Ok(owner_id) = peer.parse::<iroh::EndpointId>() {
+                                crate::p2p::sync::ensure_private_swarm_auth(
+                                    &engine.endpoint,
+                                    db_ref,
+                                    owner_id,
+                                )
+                                .await;
                                 let downloader = engine.store.downloader(&engine.endpoint);
-                                if downloader.download(parsed_hash, vec![owner_id]).await.is_ok()
-                                    && engine.store.blobs().get_bytes(parsed_hash).await.is_ok()
-                                {
-                                    download_ok = true;
-                                    successful_seeder_id = Some(owner.clone());
+                                downloader.download(parsed_hash, vec![owner_id]).await.is_ok()
+                            } else {
+                                false
+                            }
+                        }
+                    },
+                    || async { engine.store.blobs().get_bytes(parsed_hash).await.ok() },
+                )
+                .await;
+
+                // Fallback: try all other known seeders for this blob
+                if downloaded_result.is_none() {
+                    let seeders: Vec<String> = {
+                        let conn = state.db.lock();
+                        let mut list = Vec::new();
+                        if let Ok(mut stmt) = conn.prepare(
+                            "SELECT peer_node_id FROM file_seeds WHERE hash = ?1 AND peer_node_id != ?2 ORDER BY last_seen_at DESC",
+                        ) {
+                            if let Ok(rows) = stmt.query_map(rusqlite::params![&hash, &my_node_id], |r| r.get(0)) {
+                                for r in rows.flatten() {
+                                    list.push(r);
                                 }
                             }
                         }
-                    }
-                }
+                        list
+                    };
 
-            // Fallback: try all other known seeders for this blob
-            if !download_ok {
-                let seeders: Vec<String> = {
-                    let conn = state.db.lock();
-                    let mut list = Vec::new();
-                    if let Ok(mut stmt) = conn.prepare(
-                        "SELECT peer_node_id FROM file_seeds WHERE hash = ?1 AND peer_node_id != ?2 ORDER BY last_seen_at DESC",
-                    ) {
-                        if let Ok(rows) = stmt.query_map(rusqlite::params![&hash, &my_node_id], |r| r.get(0)) {
-                            for r in rows.flatten() {
-                                list.push(r);
+                    downloaded_result = download_blob_single_read(
+                        &seeders,
+                        |peer| {
+                            let peer = peer.to_string();
+                            async move {
+                                if let Ok(seeder_id) = peer.parse::<iroh::EndpointId>() {
+                                    crate::p2p::sync::ensure_private_swarm_auth(
+                                        &engine.endpoint,
+                                        db_ref,
+                                        seeder_id,
+                                    )
+                                    .await;
+                                    let downloader = engine.store.downloader(&engine.endpoint);
+                                    downloader.download(parsed_hash, vec![seeder_id]).await.is_ok()
+                                } else {
+                                    false
+                                }
                             }
-                        }
-                    }
-                    list
-                };
-
-                for seeder in seeders {
-                    if let Ok(seeder_id) = seeder.parse::<iroh::EndpointId>() {
-                        crate::p2p::sync::ensure_private_swarm_auth(&engine.endpoint, &state.db, seeder_id).await;
-                        let downloader = engine.store.downloader(&engine.endpoint);
-                        if downloader.download(parsed_hash, vec![seeder_id]).await.is_ok()
-                            && engine.store.blobs().get_bytes(parsed_hash).await.is_ok()
-                        {
-                            download_ok = true;
-                            successful_seeder_id = Some(seeder);
-                            break;
-                        }
-                    }
+                        },
+                        || async { engine.store.blobs().get_bytes(parsed_hash).await.ok() },
+                    )
+                    .await;
                 }
-            }
 
-            if !download_ok {
-                return Err(format!(
-                    "Blob '{hash}' is not cached locally and no connected peers are currently hosting it."
-                ));
-            }
+                let (downloaded, successful_seeder_id) = downloaded_result.ok_or_else(|| {
+                    format!(
+                        "Blob '{hash}' is not cached locally and no connected peers are currently hosting it."
+                    )
+                })?;
 
-            let downloaded = engine
-                .store
-                .blobs()
-                .get_bytes(parsed_hash)
-                .await
-                .map_err(|e| format!("blob read failed after swarm download: {e}"))?;
+                // The blob now exists locally, so mark it present in the catalog.
+                let _ = crate::storage::blob_tracker::mark_blob_local(&state.db, &hash);
 
-            // The blob now exists locally, so mark it present in the catalog.
-            let _ = crate::storage::blob_tracker::mark_blob_local(&state.db, &hash);
+                // Record dynamic network download throughput
+                state.bandwidth.record_download(downloaded.len() as u64);
 
-            // Record dynamic network download throughput
-            state.bandwidth.record_download(downloaded.len() as u64);
+                // Remove from transfer resume queue on successful download completion
+                let _ = crate::storage::blob_tracker::remove_resume_queue(&state.db, &hash);
 
-            // Remove from transfer resume queue on successful download completion
-            let _ = crate::storage::blob_tracker::remove_resume_queue(&state.db, &hash);
-
-            // Step 41: Bilateral seeding receipt issuance
-            let my_node_id = engine.node_id().to_string();
-            if let Some(ref seeder_id) = successful_seeder_id {
-                if seeder_id != &my_node_id {
+                // Step 41: Bilateral seeding receipt issuance
+                if successful_seeder_id != my_node_id {
                     let now_unix = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .unwrap()
                         .as_secs() as i64;
                     let bytes_count = downloaded.len() as u64;
 
-                    if let Ok(data_dir) = app.path().app_data_dir() {
-                        if let Ok(key) = crate::p2p::identity::load_or_create_secret_key(&data_dir) {
-                            let net_domain = crate::p2p::sync::get_network_domain(&state.db);
-                            let payload = crate::p2p::sync::create_receipt_payload_for_network(
-                                &net_domain,
-                                &hash,
-                                seeder_id,
-                                &my_node_id,
-                                bytes_count,
-                                now_unix,
-                            );
-                            let signature_hex = crate::p2p::sync::sign_receipt(&key, &payload);
-                            let _ = crate::storage::blob_tracker::store_seeding_receipt(
-                                &state.db,
-                                &hash,
-                                seeder_id,
-                                &my_node_id,
-                                bytes_count,
-                                now_unix,
-                                &signature_hex,
-                            );
+                    let data_dir = &state.data_dir;
+                    if let Ok(key) = crate::p2p::identity::load_or_create_secret_key(data_dir) {
+                        let net_domain = crate::p2p::sync::get_network_domain(&state.db);
+                        let payload = crate::p2p::sync::create_receipt_payload_for_network(
+                            &net_domain,
+                            &hash,
+                            &successful_seeder_id,
+                            &my_node_id,
+                            bytes_count,
+                            now_unix,
+                        );
+                        let signature_hex = crate::p2p::sync::sign_receipt(&key, &payload);
+                        let _ = crate::storage::blob_tracker::store_seeding_receipt(
+                            &state.db,
+                            &hash,
+                            &successful_seeder_id,
+                            &my_node_id,
+                            bytes_count,
+                            now_unix,
+                            &signature_hex,
+                        );
 
-                            broadcast_catalog_event(
-                                &engine.endpoint,
-                                &engine.sync_alpn,
-                                SyncMessage::SeedingReceipt {
-                                    hash: hash.clone(),
-                                    seeder_node_id: seeder_id.clone(),
-                                    recipient_node_id: my_node_id.clone(),
-                                    bytes_transferred: bytes_count,
-                                    issued_at: now_unix,
-                                    signature_hex,
-                                },
-                            )
-                            .await;
-                        }
+                        broadcast_catalog_event(
+                            &engine.endpoint,
+                            &engine.sync_alpn,
+                            SyncMessage::SeedingReceipt {
+                                hash: hash.clone(),
+                                seeder_node_id: successful_seeder_id,
+                                recipient_node_id: my_node_id.clone(),
+                                bytes_transferred: bytes_count,
+                                issued_at: now_unix,
+                                signature_hex,
+                            },
+                        )
+                        .await;
                     }
                 }
+
+                // Broadcast to swarm that this node is now actively seeding this blob!
+                broadcast_catalog_event(
+                    &engine.endpoint,
+                    &engine.sync_alpn,
+                    SyncMessage::FileSeeded {
+                        hash: hash.clone(),
+                        seeder_node_id: my_node_id,
+                    },
+                )
+                .await;
+
+                Vec::from(downloaded)
             }
-
-            // Broadcast to swarm that this node is now actively seeding this blob!
-            broadcast_catalog_event(
-                &engine.endpoint,
-                &engine.sync_alpn,
-                SyncMessage::FileSeeded {
-                    hash: hash.clone(),
-                    seeder_node_id: my_node_id,
-                },
-            )
-            .await;
-
-            downloaded.to_vec()
         }
-    }
-};
+    };
 
-    if data.is_empty() {
-        // An empty file is indistinguishable from the streamed large-file path
-        // (both return an empty array), so explicitly signal completion.
-        app.emit(
-            "file-chunk-done",
-            serde_json::json!({ "hash": hash, "total": 0u64 }),
-        )
-        .map_err(|e| format!("event emit failed: {e}"))?;
-        return Ok(vec![]);
-    }
-
-    if data.len() as u64 <= INLINE_LIMIT {
-        // Small enough to return inline.
-        return Ok(data.to_vec());
-    }
-
-    // Large file: stream via events.
-    const CHUNK_SIZE: usize = 256 * 1024; // 256 KB per event
-    let total = data.len();
-    let mut offset = 0usize;
-
-    while offset < total {
-        let end = (offset + CHUNK_SIZE).min(total);
-        let chunk = &data[offset..end];
-
-        app.emit(
-            "file-chunk",
-            serde_json::json!({
-                "hash": hash,
-                "offset": offset,
-                "total": total,
-                "data": chunk,
-            }),
-        )
-        .map_err(|e| format!("event emit failed: {e}"))?;
-
-        offset = end;
-    }
-
-    // Signal completion.
-    app.emit(
-        "file-chunk-done",
-        serde_json::json!({ "hash": hash, "total": total }),
-    )
-    .map_err(|e| format!("event emit failed: {e}"))?;
-
-    Ok(vec![])
+    Ok(data)
 }
 
 /// Save edited note content, replacing the previous revision of the file.
@@ -1031,6 +1043,25 @@ pub async fn export_file(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    let trimmed = dest_path.trim();
+    let downloads_dir = if !trimmed.is_empty() && !std::path::Path::new(trimmed).is_absolute() {
+        Some(
+            app.path()
+                .download_dir()
+                .map_err(|e| format!("Failed to resolve Downloads folder: {e}"))?,
+        )
+    } else {
+        None
+    };
+    export_file_impl(&state, hash, dest_path, downloads_dir.as_deref()).await
+}
+
+pub(crate) async fn export_file_impl(
+    state: &AppState,
+    hash: String,
+    dest_path: String,
+    downloads_dir: Option<&std::path::Path>,
+) -> Result<(), String> {
     let dest_path = dest_path.trim();
     if dest_path.is_empty() {
         return Err("Destination path is empty".to_string());
@@ -1091,13 +1122,11 @@ pub async fn export_file(
         // to reject Windows ADS (::$DATA), trailing dots/spaces, DOS device names, and Bidi overrides.
         let clean_rel = crate::storage::path_utils::sanitize_virtual_path(dest_path)
             .map_err(|e| format!("Invalid relative destination path: {e}"))?;
-        let downloads = app
-            .path()
-            .download_dir()
-            .map_err(|e| format!("Failed to resolve Downloads folder: {e}"))?;
-        std::fs::create_dir_all(&downloads)
+        let downloads = downloads_dir
+            .ok_or_else(|| "Failed to resolve Downloads folder".to_string())?;
+        std::fs::create_dir_all(downloads)
             .map_err(|e| format!("Failed to create Downloads folder: {e}"))?;
-        crate::storage::path_utils::safe_join_new(&downloads, &clean_rel)
+        crate::storage::path_utils::safe_join_new(downloads, &clean_rel)
             .map_err(|e| format!("Invalid relative destination path: {e}"))?
     };
 
@@ -1386,6 +1415,19 @@ pub async fn download_file_to_downloads(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
+    let downloads = app
+        .path()
+        .download_dir()
+        .map_err(|e| format!("Failed to resolve Downloads folder: {e}"))?;
+    download_file_to_downloads_impl(&state, hash, file_name, &downloads).await
+}
+
+pub(crate) async fn download_file_to_downloads_impl(
+    state: &AppState,
+    hash: String,
+    file_name: Option<String>,
+    downloads_dir: &std::path::Path,
+) -> Result<String, String> {
     if crate::storage::blob_tracker::is_quarantined(&state.db, &hash).unwrap_or(false) {
         return Err("Security restriction: Downloading this file is blocked because it has been quarantined by community safety reports.".to_string());
     }
@@ -1393,18 +1435,14 @@ pub async fn download_file_to_downloads(
         return Err("Security restriction: Downloading this file is blocked because it is on your local blocklist.".to_string());
     }
 
-    let data = load_or_fetch_blob_bytes(&state, &hash).await?;
+    let data = load_or_fetch_blob_bytes(state, &hash).await?;
 
-    let downloads = app
-        .path()
-        .download_dir()
-        .map_err(|e| format!("Failed to resolve Downloads folder: {e}"))?;
-    std::fs::create_dir_all(&downloads)
+    std::fs::create_dir_all(downloads_dir)
         .map_err(|e| format!("Failed to create Downloads folder: {e}"))?;
 
     let fallback = format!("{}-{}", &hash[..hash.len().min(8)], "download");
     let name = safe_file_name(file_name.as_deref().unwrap_or(&fallback), &fallback);
-    let target = unique_destination(&downloads, &name);
+    let target = unique_destination(downloads_dir, &name);
 
     if is_executable_masquerading_as_doc(&target, &data) {
         return Err("Security alert: This file claims to be a document or image, but contains executable binary headers (masquerading attack). Download blocked.".to_string());
@@ -1535,29 +1573,31 @@ fn is_executable_masquerading_as_doc(path: &std::path::Path, data: &[u8]) -> boo
             !head.windows(5).any(|w| w == b"%PDF-")
         }
         "docx" | "xlsx" | "pptx" | "odt" | "ods" | "odp" => {
+            const MAX_DOC_ZIP_ENTRIES: usize = 4096;
             if data.len() < 4 || &data[0..4] != b"PK\x03\x04" {
                 return true;
             }
-            // SECURITY (AUDIT-52): Inspect ZIP entries of OOXML/ODF docs for embedded VBA/Basic macros
-            // or malformed archives; fail closed if macros are present.
+            // SECURITY (AUDIT-52): Inspect ZIP entries of OOXML/ODF docs for embedded VBA/Basic/XLM
+            // macros, ActiveX controls, embedded OLE objects, oversized archives, or unreadable entries;
+            // fail closed on any violation or error.
             let Ok(mut archive) = zip::ZipArchive::new(std::io::Cursor::new(data)) else {
                 return true;
             };
-            let entry_count = archive.len().min(4096);
-            for idx in 0..entry_count {
-                if let Ok(entry) = archive.by_index(idx) {
-                    if let Ok(raw_name) = entry.name() {
-                        let ename = raw_name.to_ascii_lowercase().replace('\\', "/");
-                        if ename.contains("vbaproject.bin")
-                            || ename.starts_with("basic/")
-                            || ename.contains("/basic/")
-                            || ename.starts_with("scripts/")
-                            || ename.contains("/macros/")
-                            || ename.ends_with(".vba")
-                        {
-                            return true;
-                        }
-                    }
+            if archive.len() > MAX_DOC_ZIP_ENTRIES {
+                return true;
+            }
+            for idx in 0..archive.len() {
+                let Ok(entry) = archive.by_index(idx) else {
+                    return true;
+                };
+                if std::str::from_utf8(entry.name_raw()).is_err() {
+                    return true;
+                }
+                let Ok(raw_name) = entry.name() else {
+                    return true;
+                };
+                if is_disallowed_doc_archive_entry(&raw_name) {
+                    return true;
                 }
             }
             false
@@ -1571,6 +1611,32 @@ fn is_executable_masquerading_as_doc(path: &std::path::Path, data: &[u8]) -> boo
     }
 }
 
+/// Returns `true` if a ZIP entry name inside an OOXML/ODF archive corresponds to
+/// VBA/Basic/XLM macros, dialog sheets, ActiveX controls, or embedded OLE objects.
+fn is_disallowed_doc_archive_entry(raw_name: &str) -> bool {
+    let normalized = raw_name.to_ascii_lowercase().replace('\\', "/");
+    let ename = normalized.trim_start_matches('/');
+    ename.contains("vbaproject.bin")
+        || ename.contains("vbaprojectsignature.bin")
+        || ename.contains("vbadata.xml")
+        || ename.ends_with(".vba")
+        || ename.starts_with("basic/")
+        || ename.contains("/basic/")
+        || ename.starts_with("scripts/")
+        || ename.contains("/scripts/")
+        || ename.starts_with("macros/")
+        || ename.contains("/macros/")
+        || ename.starts_with("xl/macrosheets/")
+        || ename.starts_with("macrosheets/")
+        || ename.contains("/macrosheets/")
+        || ename.starts_with("xl/dialogsheets/")
+        || ename.starts_with("dialogsheets/")
+        || ename.contains("/dialogsheets/")
+        || ename.starts_with("activex/")
+        || ename.contains("/activex/")
+        || ename.contains("oleobject")
+}
+
 /// Materialize a catalog file on disk and open it with the OS default application.
 #[tauri::command]
 pub async fn open_file_with_default_app(
@@ -1578,6 +1644,20 @@ pub async fn open_file_with_default_app(
     _file_name: Option<String>,
     app: AppHandle,
     state: State<'_, AppState>,
+) -> Result<String, String> {
+    let cache_dir = app
+        .path()
+        .app_cache_dir()
+        .unwrap_or_else(|_| std::env::temp_dir());
+    open_file_with_default_app_impl(&state, hash, _file_name, &cache_dir, true).await
+}
+
+pub(crate) async fn open_file_with_default_app_impl(
+    state: &AppState,
+    hash: String,
+    _file_name: Option<String>,
+    cache_dir: &std::path::Path,
+    spawn_opener: bool,
 ) -> Result<String, String> {
     if crate::storage::blob_tracker::is_quarantined(&state.db, &hash).unwrap_or(false) {
         return Err("Security restriction: Opening this file is blocked because it has been quarantined by community safety reports.".to_string());
@@ -1593,16 +1673,11 @@ pub async fn open_file_with_default_app(
         .and_then(|rec| rec.name)
         .ok_or_else(|| "Security restriction: File metadata not found in catalog database.".to_string())?;
 
-    let data = load_or_fetch_blob_bytes(&state, &hash).await?;
+    let data = load_or_fetch_blob_bytes(state, &hash).await?;
 
     // Namespace preview path by hash prefix to prevent basename collisions (AUDIT-52).
     let hash_prefix = &hash[..hash.len().min(12)];
-    let preview_dir = app
-        .path()
-        .app_cache_dir()
-        .unwrap_or_else(|_| std::env::temp_dir())
-        .join("preview")
-        .join(hash_prefix);
+    let preview_dir = cache_dir.join("preview").join(hash_prefix);
     std::fs::create_dir_all(&preview_dir)
         .map_err(|e| format!("Failed to create preview cache: {e}"))?;
 
@@ -1635,6 +1710,10 @@ pub async fn open_file_with_default_app(
         .to_string_lossy()
         .trim_start_matches(r"\\?\")
         .to_string();
+
+    if !spawn_opener {
+        return Ok(target_str);
+    }
 
     #[cfg(target_os = "windows")]
     let mut opener = {
@@ -2664,34 +2743,137 @@ mod tests {
         assert!(is_executable_masquerading_as_doc(Path::new("report.docx"), b"PK\x03\x04dummy"));
 
         // Legitimate macro-free OOXML .docx (valid ZIP containing word/document.xml)
-        let valid_docx = {
+        let build_zip = |entries: &[(&str, &[u8])]| -> Vec<u8> {
             use std::io::Write;
             let mut cursor = std::io::Cursor::new(Vec::new());
             {
                 let mut z = zip::ZipWriter::new(&mut cursor);
                 let opts = zip::write::SimpleFileOptions::default();
-                z.start_file("word/document.xml", opts).unwrap();
-                z.write_all(b"<w:document/>").unwrap();
+                for (name, content) in entries {
+                    z.start_file(*name, opts).unwrap();
+                    z.write_all(content).unwrap();
+                }
                 z.finish().unwrap();
             }
             cursor.into_inner()
         };
+
+        let valid_docx = build_zip(&[("word/document.xml", b"<w:document/>")]);
         assert!(!is_executable_masquerading_as_doc(Path::new("report.docx"), &valid_docx));
 
+        let valid_xlsx = build_zip(&[
+            ("xl/workbook.xml", b"<workbook/>"),
+            ("xl/worksheets/sheet1.xml", b"<worksheet/>"),
+        ]);
+        assert!(!is_executable_masquerading_as_doc(Path::new("sheet.xlsx"), &valid_xlsx));
+
         // AUDIT-52: OOXML .docx containing embedded VBA macros (word/vbaProject.bin) must be rejected
-        let macro_docx = {
+        let macro_docx = build_zip(&[("word/vbaProject.bin", b"macro-payload")]);
+        assert!(is_executable_masquerading_as_doc(Path::new("report.docx"), &macro_docx));
+
+        // 4097-entry .docx with word/vbaProject.bin at index 4096 must fail closed
+        let padded_4097_docx = {
             use std::io::Write;
             let mut cursor = std::io::Cursor::new(Vec::new());
             {
                 let mut z = zip::ZipWriter::new(&mut cursor);
-                let opts = zip::write::SimpleFileOptions::default();
+                let opts = zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Stored);
+                for i in 0..4096 {
+                    z.start_file(format!("pad/{i:04}.txt"), opts).unwrap();
+                }
                 z.start_file("word/vbaProject.bin", opts).unwrap();
                 z.write_all(b"macro-payload").unwrap();
                 z.finish().unwrap();
             }
             cursor.into_inner()
         };
-        assert!(is_executable_masquerading_as_doc(Path::new("report.docx"), &macro_docx));
+        assert!(is_executable_masquerading_as_doc(Path::new("notes.docx"), &padded_4097_docx));
+
+        // 4096-entry clean .docx at the inspection boundary must still be allowed
+        let clean_4096_docx = {
+            let mut cursor = std::io::Cursor::new(Vec::new());
+            {
+                let mut z = zip::ZipWriter::new(&mut cursor);
+                let opts = zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Stored);
+                for i in 0..4096 {
+                    z.start_file(format!("pad/{i:04}.txt"), opts).unwrap();
+                }
+                z.finish().unwrap();
+            }
+            cursor.into_inner()
+        };
+        assert!(!is_executable_masquerading_as_doc(Path::new("notes.docx"), &clean_4096_docx));
+
+        // Excel 4.0 XLM macro sheet must be rejected
+        let xlm_xlsx = build_zip(&[
+            ("xl/workbook.xml", b"<workbook/>"),
+            ("xl/macrosheets/sheet1.xml", b"<xm:macrosheet/>"),
+        ]);
+        assert!(is_executable_masquerading_as_doc(Path::new("sheet.xlsx"), &xlm_xlsx));
+
+        // Mixed-case & Windows backslash path normalization for XLM macro sheet
+        let backslash_xlm_xlsx = build_zip(&[
+            ("xl/workbook.xml", b"<workbook/>"),
+            (r"XL\MacroSheets\Sheet1.XML", b"<xm:macrosheet/>"),
+        ]);
+        assert!(is_executable_masquerading_as_doc(Path::new("sheet.xlsx"), &backslash_xlm_xlsx));
+
+        // Excel dialog sheet must be rejected
+        let dialog_xlsx = build_zip(&[
+            ("xl/workbook.xml", b"<workbook/>"),
+            ("xl/dialogsheets/sheet1.xml", b"<dialogsheet/>"),
+        ]);
+        assert!(is_executable_masquerading_as_doc(Path::new("sheet.xlsx"), &dialog_xlsx));
+
+        // ActiveX control in OOXML must be rejected
+        let activex_docx = build_zip(&[
+            ("word/document.xml", b"<w:document/>"),
+            ("word/activex/activeX1.xml", b"<ax:ocx/>"),
+        ]);
+        assert!(is_executable_masquerading_as_doc(Path::new("report.docx"), &activex_docx));
+
+        // Embedded OLE object in OOXML must be rejected
+        let ole_docx = build_zip(&[
+            ("word/document.xml", b"<w:document/>"),
+            ("word/embeddings/oleObject1.bin", b"ole-payload"),
+        ]);
+        assert!(is_executable_masquerading_as_doc(Path::new("report.docx"), &ole_docx));
+
+        // VBA data artifact in OOXML must be rejected
+        let vbadata_docx = build_zip(&[
+            ("word/document.xml", b"<w:document/>"),
+            ("word/vbaData.xml", b"<wne:vbaSuppData/>"),
+        ]);
+        assert!(is_executable_masquerading_as_doc(Path::new("report.docx"), &vbadata_docx));
+
+        // Non-UTF-8 entry name (with UTF-8 flag bit 11 set) must fail closed (entry.name() returns Err)
+        let mut non_utf8_docx = build_zip(&[("word/caf\u{00e9}.xml", b"<w:document/>")]);
+        let needle = "word/caf\u{00e9}.xml".as_bytes();
+        let replacement = b"word/caf\xff\xfe.xml";
+        assert_eq!(needle.len(), replacement.len());
+        let mut pos = 0;
+        let mut replaced = 0;
+        while let Some(idx) = non_utf8_docx[pos..].windows(needle.len()).position(|w| w == needle) {
+            let start = pos + idx;
+            non_utf8_docx[start..start + needle.len()].copy_from_slice(replacement);
+            pos = start + needle.len();
+            replaced += 1;
+        }
+        assert!(replaced >= 2, "expected filename in both local header and central directory");
+        assert!(is_executable_masquerading_as_doc(Path::new("report.docx"), &non_utf8_docx));
+
+        // Encrypted/unreadable entry must fail closed (archive.by_index() returns Err)
+        let mut encrypted_docx = build_zip(&[("word/document.xml", b"<w:document/>")]);
+        // Central directory header starts with PK\x01\x02; general purpose bit flag is at +8..+10.
+        // Setting bit 0 marks the entry as encrypted, causing archive.by_index(0) to return Err.
+        let cd_pos = encrypted_docx
+            .windows(4)
+            .position(|w| w == b"PK\x01\x02")
+            .expect("central directory header present");
+        encrypted_docx[cd_pos + 8] |= 0x01;
+        assert!(is_executable_masquerading_as_doc(Path::new("report.docx"), &encrypted_docx));
 
         // Legitimate PDF (starts with %PDF-)
         let real_pdf = b"%PDF-1.7\n%\xb5\xed\xae\xfb\n";
@@ -2722,5 +2904,486 @@ mod tests {
 
         // Total uncompressed overflow / > 5 GB rejected
         assert!(validate_zip_entry_bounds(2, 100 * 1024 * 1024, 50 * 1024 * 1024, MAX_TOTAL_UNCOMPRESSED).is_err());
+    }
+
+    /// Helper to seed a blob into the test AppState's FsStore and catalog DB.
+    async fn seed_test_blob(state: &AppState, name: Option<&str>, content: &[u8]) -> String {
+        let store = state.store.read().await.as_ref().unwrap().clone();
+        let tag = store
+            .blobs()
+            .add_bytes(bytes::Bytes::copy_from_slice(content))
+            .await
+            .expect("failed to seed blob into FsStore");
+        let hash = tag.hash.to_hex().to_string();
+        if name.is_some() {
+            crate::storage::blob_tracker::upsert_blob(
+                &state.db,
+                &hash,
+                name,
+                content.len() as u64,
+                false,
+                None,
+            )
+            .expect("failed to upsert test blob record");
+        }
+        hash
+    }
+
+    /// Build a minimal JPEG containing an APP1 EXIF segment for metadata-stripping assertions.
+    fn minimal_jpeg_with_exif() -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0xFF, 0xD8]); // SOI
+        // APP1 EXIF segment: marker (2) + length (2) + payload
+        let exif_payload = b"Exif\0\0CAMERA_GPS_SECRET";
+        let seg_len = (exif_payload.len() + 2) as u16;
+        out.extend_from_slice(&[0xFF, 0xE1]);
+        out.extend_from_slice(&seg_len.to_be_bytes());
+        out.extend_from_slice(exif_payload);
+        // Minimal SOS + image data + EOI
+        out.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00]);
+        out.extend_from_slice(&[0x00, 0xFF, 0xD9]);
+        out
+    }
+
+    #[tokio::test]
+    async fn cdc9eec_read_file_bytes_and_fetch_blob_from_peers_cache_and_offline_handling() {
+        let (state, _dir) = AppState::new_for_test().await;
+
+        // 1. Local FsStore cache hit works 100% offline.
+        let payload = b"Lecture 4 - Distributed Hash Tables";
+        let hash = seed_test_blob(&state, Some("courses/dht.txt"), payload).await;
+        let read = read_file_bytes_impl(&state, hash.clone())
+            .await
+            .unwrap();
+        assert_eq!(read, payload);
+
+        // 2. Quarantined and locally blocked blobs are rejected.
+        {
+            let conn = state.db.lock();
+            conn.execute(
+                "UPDATE local_blobs SET is_quarantined = 1 WHERE hash = ?1",
+                rusqlite::params![&hash],
+            )
+            .unwrap();
+        }
+        let q_err = read_file_bytes_impl(&state, hash.clone())
+            .await
+            .unwrap_err();
+        assert!(q_err.contains("quarantined"), "unexpected error: {q_err}");
+
+        {
+            let conn = state.db.lock();
+            conn.execute(
+                "UPDATE local_blobs SET is_quarantined = 0 WHERE hash = ?1",
+                rusqlite::params![&hash],
+            )
+            .unwrap();
+        }
+        crate::storage::blob_tracker::block_blob(&state.db, &hash, Some("test block")).unwrap();
+        let b_err = read_file_bytes_impl(&state, hash.clone())
+            .await
+            .unwrap_err();
+        assert!(b_err.contains("blocked"), "unexpected error: {b_err}");
+
+        // 3. Disk fallback verifies BLAKE3 integrity and purges corrupted disk files.
+        let disk_payload = b"valid disk fallback content";
+        let disk_hash = iroh_blobs::Hash::new(disk_payload).to_hex().to_string();
+        let disk_data_dir = state.data_dir.join("blobs").join("data");
+        std::fs::create_dir_all(&disk_data_dir).unwrap();
+        let disk_file = disk_data_dir.join(format!("{disk_hash}.data"));
+        std::fs::write(&disk_file, disk_payload).unwrap();
+        let fallback_read = read_file_bytes_impl(&state, disk_hash).await.unwrap();
+        assert_eq!(fallback_read, disk_payload);
+
+        let expected_missing = iroh_blobs::Hash::new(b"expected uncached payload");
+        let missing_hex = expected_missing.to_hex().to_string();
+        let tampered_file = disk_data_dir.join(format!("{missing_hex}.data"));
+        std::fs::write(&tampered_file, b"tampered bytes").unwrap();
+
+        // Missing/corrupted blob with disconnected engine returns clean offline error and purges tampered file.
+        let offline_err = read_file_bytes_impl(&state, missing_hex.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            offline_err.contains("disconnected"),
+            "unexpected offline error: {offline_err}"
+        );
+        assert!(
+            !tampered_file.exists(),
+            "corrupted disk fallback file must be purged"
+        );
+
+        // 4. fetch_blob_from_peers returns clean disconnected error when engine is offline.
+        let peer_err = fetch_blob_from_peers(&state, &missing_hex, expected_missing)
+            .await
+            .unwrap_err();
+        assert!(
+            peer_err.contains("disconnected"),
+            "unexpected fetch_blob_from_peers error: {peer_err}"
+        );
+
+        // 5. Empty 0-byte blob returns Ok(vec![]) cleanly.
+        let empty_hash = seed_test_blob(&state, Some("empty.txt"), b"").await;
+        let empty_bytes = read_file_bytes_impl(&state, empty_hash)
+            .await
+            .unwrap();
+        assert!(empty_bytes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cdc9eec_export_file_and_download_to_downloads_security_and_metadata_stripping() {
+        let (state, dir) = AppState::new_for_test().await;
+        let downloads_dir = dir.path().join("downloads");
+        std::fs::create_dir_all(&downloads_dir).unwrap();
+
+        let jpeg_bytes = minimal_jpeg_with_exif();
+        assert!(jpeg_bytes.windows(17).any(|w| w == b"CAMERA_GPS_SECRET"));
+        let jpeg_hash = seed_test_blob(&state, Some("slides/photo.jpg"), &jpeg_bytes).await;
+
+        // 1. Absolute export destination requires prior native-dialog write allowlist approval.
+        let abs_dest = dir.path().join("exported.jpg");
+        let abs_dest_str = abs_dest.to_string_lossy().to_string();
+        let unapproved = export_file_impl(&state, jpeg_hash.clone(), abs_dest_str.clone(), None)
+            .await
+            .unwrap_err();
+        assert!(
+            unapproved.contains("native save dialog"),
+            "unexpected error: {unapproved}"
+        );
+        assert!(!abs_dest.exists());
+
+        // Approve once -> succeeds and strips EXIF metadata.
+        state.approve_write_path(&abs_dest_str);
+        export_file_impl(&state, jpeg_hash.clone(), abs_dest_str.clone(), None)
+            .await
+            .unwrap();
+        let exported = std::fs::read(&abs_dest).unwrap();
+        assert!(
+            !exported.windows(17).any(|w| w == b"CAMERA_GPS_SECRET"),
+            "EXIF metadata must be stripped on export"
+        );
+
+        // Single-use allowlist entry must be consumed; second export to same path fails.
+        let replay = export_file_impl(&state, jpeg_hash.clone(), abs_dest_str, None)
+            .await
+            .unwrap_err();
+        assert!(replay.contains("native save dialog"));
+
+        // 2. Relative path resolves under downloads_dir and rejects traversal.
+        export_file_impl(
+            &state,
+            jpeg_hash.clone(),
+            "sub/clean.jpg".to_string(),
+            Some(&downloads_dir),
+        )
+        .await
+        .unwrap();
+        assert!(downloads_dir.join("sub/clean.jpg").exists());
+
+        let traversal = export_file_impl(
+            &state,
+            jpeg_hash.clone(),
+            "../escape.jpg".to_string(),
+            Some(&downloads_dir),
+        )
+        .await
+        .unwrap_err();
+        assert!(traversal.contains("Invalid relative destination path"));
+
+        // 3. Masquerading executable (MZ header claiming .pdf) is blocked on export and download.
+        let fake_pdf_hash = seed_test_blob(&state, Some("fake.pdf"), b"MZ\x90\x00evil").await;
+        let fake_dest = dir.path().join("fake.pdf");
+        let fake_dest_str = fake_dest.to_string_lossy().to_string();
+        state.approve_write_path(&fake_dest_str);
+        let masq_export = export_file_impl(&state, fake_pdf_hash.clone(), fake_dest_str, None)
+            .await
+            .unwrap_err();
+        assert!(masq_export.contains("masquerading"));
+        assert!(!fake_dest.exists());
+
+        let masq_dl = download_file_to_downloads_impl(
+            &state,
+            fake_pdf_hash,
+            Some("fake.pdf".to_string()),
+            &downloads_dir,
+        )
+        .await
+        .unwrap_err();
+        assert!(masq_dl.contains("masquerading"));
+
+        // 4. download_file_to_downloads strips metadata and avoids filename collisions.
+        let dl1 = download_file_to_downloads_impl(
+            &state,
+            jpeg_hash.clone(),
+            Some("photo.jpg".to_string()),
+            &downloads_dir,
+        )
+        .await
+        .unwrap();
+        let dl2 = download_file_to_downloads_impl(
+            &state,
+            jpeg_hash.clone(),
+            Some("photo.jpg".to_string()),
+            &downloads_dir,
+        )
+        .await
+        .unwrap();
+        assert_ne!(dl1, dl2);
+        let dl_bytes = std::fs::read(&dl1).unwrap();
+        assert!(!dl_bytes.windows(17).any(|w| w == b"CAMERA_GPS_SECRET"));
+
+        // 5. Quarantined and blocked blobs are rejected by both export_file and download_file_to_downloads.
+        {
+            let conn = state.db.lock();
+            conn.execute(
+                "UPDATE local_blobs SET is_quarantined = 1 WHERE hash = ?1",
+                rusqlite::params![&jpeg_hash],
+            )
+            .unwrap();
+        }
+        assert!(export_file_impl(
+            &state,
+            jpeg_hash.clone(),
+            "q.jpg".to_string(),
+            Some(&downloads_dir),
+        )
+        .await
+        .unwrap_err()
+        .contains("quarantined"));
+        assert!(download_file_to_downloads_impl(
+            &state,
+            jpeg_hash.clone(),
+            Some("q.jpg".to_string()),
+            &downloads_dir,
+        )
+        .await
+        .unwrap_err()
+        .contains("quarantined"));
+
+        {
+            let conn = state.db.lock();
+            conn.execute(
+                "UPDATE local_blobs SET is_quarantined = 0 WHERE hash = ?1",
+                rusqlite::params![&jpeg_hash],
+            )
+            .unwrap();
+        }
+        crate::storage::blob_tracker::block_blob(&state.db, &jpeg_hash, Some("blocked")).unwrap();
+        assert!(export_file_impl(
+            &state,
+            jpeg_hash.clone(),
+            "b.jpg".to_string(),
+            Some(&downloads_dir),
+        )
+        .await
+        .unwrap_err()
+        .contains("blocklist"));
+        assert!(download_file_to_downloads_impl(
+            &state,
+            jpeg_hash,
+            Some("b.jpg".to_string()),
+            &downloads_dir,
+        )
+        .await
+        .unwrap_err()
+        .contains("blocklist"));
+    }
+
+    #[tokio::test]
+    async fn cdc9eec_open_file_with_default_app_enforces_catalog_name_prefix_commas_and_safety() {
+        let (state, dir) = AppState::new_for_test().await;
+        let cache_dir = dir.path().join("cache");
+
+        // 1. Missing catalog DB metadata is rejected even if IPC supplies a safe file_name.
+        let uncataloged_hash = seed_test_blob(&state, None, b"%PDF-1.7\nbody").await;
+        let no_meta = open_file_with_default_app_impl(
+            &state,
+            uncataloged_hash,
+            Some("spoofed.pdf".to_string()),
+            &cache_dir,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            no_meta.contains("catalog database"),
+            "unexpected error: {no_meta}"
+        );
+
+        // 2. Valid PDF with commas in catalog filename is materialized under preview/<hash_prefix>/
+        // with commas replaced by underscores, without spawning an OS process.
+        let pdf_bytes = b"%PDF-1.7\nlecture notes";
+        let pdf_hash = seed_test_blob(&state, Some("math/week1, part2, final.pdf"), pdf_bytes).await;
+        let target_str = open_file_with_default_app_impl(
+            &state,
+            pdf_hash.clone(),
+            Some("ignored.exe".to_string()),
+            &cache_dir,
+            false,
+        )
+        .await
+        .unwrap();
+        let target_path = Path::new(&target_str);
+        assert!(target_path.exists());
+        assert_eq!(std::fs::read(target_path).unwrap(), pdf_bytes);
+
+        let expected_prefix = &pdf_hash[..12];
+        assert!(
+            target_str.contains(&format!("preview{}{}", std::path::MAIN_SEPARATOR, expected_prefix)),
+            "preview path must be namespaced by hash prefix: {target_str}"
+        );
+        let file_name = target_path.file_name().unwrap().to_string_lossy();
+        assert!(
+            !file_name.contains(','),
+            "commas must be replaced for explorer.exe safety: {file_name}"
+        );
+        assert_eq!(file_name, "week1_ part2_ final.pdf");
+
+        // 3. Unsafe extensions (e.g. .exe, .html) are blocked.
+        let exe_hash = seed_test_blob(&state, Some("tools/runner.exe"), b"MZ\x90\x00").await;
+        let ext_err = open_file_with_default_app_impl(
+            &state,
+            exe_hash,
+            Some("spoof.pdf".to_string()),
+            &cache_dir,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            ext_err.contains("file type"),
+            "unexpected extension error: {ext_err}"
+        );
+
+        // 4. Executable masquerading as a .pdf is blocked.
+        let masq_hash = seed_test_blob(&state, Some("docs/syllabus.pdf"), b"MZ\x90\x00payload").await;
+        let masq_err = open_file_with_default_app_impl(&state, masq_hash, None, &cache_dir, false)
+            .await
+            .unwrap_err();
+        assert!(
+            masq_err.contains("masquerading"),
+            "unexpected masquerading error: {masq_err}"
+        );
+
+        // 5. Quarantined and blocked files are rejected.
+        {
+            let conn = state.db.lock();
+            conn.execute(
+                "UPDATE local_blobs SET is_quarantined = 1 WHERE hash = ?1",
+                rusqlite::params![&pdf_hash],
+            )
+            .unwrap();
+        }
+        assert!(
+            open_file_with_default_app_impl(&state, pdf_hash.clone(), None, &cache_dir, false)
+                .await
+                .unwrap_err()
+                .contains("quarantined")
+        );
+        {
+            let conn = state.db.lock();
+            conn.execute(
+                "UPDATE local_blobs SET is_quarantined = 0 WHERE hash = ?1",
+                rusqlite::params![&pdf_hash],
+            )
+            .unwrap();
+        }
+        crate::storage::blob_tracker::block_blob(&state.db, &pdf_hash, Some("blocked")).unwrap();
+        assert!(
+            open_file_with_default_app_impl(&state, pdf_hash, None, &cache_dir, false)
+                .await
+                .unwrap_err()
+                .contains("blocklist")
+        );
+    }
+
+    #[test]
+    fn test_read_file_access_security_guards() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::storage::db::Database::open(&dir.path().join("test.db")).unwrap();
+
+        let clean_hash = "a".repeat(64);
+        assert!(check_read_file_access(&db, &clean_hash).is_ok());
+
+        // Quarantined blob must return the exact consensus quarantine error
+        let quarantined_hash = "b".repeat(64);
+        upsert_blob(&db, &quarantined_hash, Some("suspect.pdf"), 1024, false, None).unwrap();
+        {
+            let conn = db.lock();
+            conn.execute(
+                "UPDATE local_blobs SET is_quarantined = 1 WHERE hash = ?1",
+                rusqlite::params![&quarantined_hash],
+            )
+            .unwrap();
+        }
+        let err = check_read_file_access(&db, &quarantined_hash).unwrap_err();
+        assert_eq!(
+            err,
+            "File is quarantined by community security consensus. Reading bytes is restricted."
+        );
+
+        // Locally blocked blob must return the exact local security policy error
+        let blocked_hash = "c".repeat(64);
+        crate::storage::blob_tracker::block_blob(&db, &blocked_hash, Some("local block")).unwrap();
+        let err = check_read_file_access(&db, &blocked_hash).unwrap_err();
+        assert_eq!(err, "File is blocked by local security policy.");
+    }
+
+    #[tokio::test]
+    async fn test_download_blob_single_read_calls_get_bytes_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let read_calls = Arc::new(AtomicUsize::new(0));
+        let payload = bytes::Bytes::from(vec![42u8; 1024 * 1024]);
+
+        // First candidate fails download, second succeeds -> get_bytes must be called exactly once
+        let candidates = vec!["peer-offline".to_string(), "peer-online".to_string()];
+        let read_calls_clone = Arc::clone(&read_calls);
+        let payload_clone = payload.clone();
+
+        let result = download_blob_single_read(
+            &candidates,
+            |peer| {
+                let ok = peer == "peer-online";
+                async move { ok }
+            },
+            || {
+                let calls = Arc::clone(&read_calls_clone);
+                let data = payload_clone.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Some(data)
+                }
+            },
+        )
+        .await;
+
+        let (bytes, seeder) = result.expect("expected download to succeed on second peer");
+        assert_eq!(seeder, "peer-online");
+        assert_eq!(bytes.len(), 1024 * 1024);
+        assert_eq!(
+            read_calls.load(Ordering::SeqCst),
+            1,
+            "get_bytes must be called exactly once after downloader.download succeeds"
+        );
+    }
+
+    #[test]
+    fn test_binary_ipc_response_raw_payload_exact_size() {
+        use tauri::ipc::IpcResponse;
+
+        for &size in &[0usize, 1024 * 1024, 16 * 1024 * 1024] {
+            let input = vec![0xABu8; size];
+            let resp = tauri::ipc::Response::new(input);
+            match resp.body().expect("response body should succeed") {
+                tauri::ipc::InvokeResponseBody::Raw(raw) => {
+                    assert_eq!(raw.len(), size);
+                }
+                tauri::ipc::InvokeResponseBody::Json(_) => {
+                    panic!("expected raw binary IPC response, got JSON");
+                }
+            }
+        }
     }
 }

@@ -81,9 +81,7 @@ export interface AppSettings {
   node_id?: string;
   network_secret: string;
   onboarding_complete?: string;
-  network_profile_override?: string;
   bandwidth_cap?: string;
-  pause_on_battery?: boolean;
   battery_mode?: BatteryMode;
   warn_metered?: boolean;
   auto_host_public_files?: boolean;
