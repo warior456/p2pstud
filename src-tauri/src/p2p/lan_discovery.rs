@@ -219,6 +219,16 @@ pub fn start_lan_discovery(
                             continue;
                         };
 
+                        let Ok(parsed_peer_id) = peer.node_id.parse::<iroh::EndpointId>() else {
+                            continue;
+                        };
+                        if !crate::p2p::sync::is_peer_sync_due(
+                            parsed_peer_id,
+                            crate::p2p::sync::DEFAULT_PEER_SYNC_COOLDOWN,
+                        ) {
+                            continue;
+                        }
+
                         // Bound cooldown map size (only updated after signature + ticket auth succeed)
                         if !record_peer_cooldown(&mut peer_cooldowns, canonical_peer, now_inst) {
                             continue;

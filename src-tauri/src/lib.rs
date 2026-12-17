@@ -14,6 +14,7 @@ use tokio::sync::RwLock;
 use crate::p2p::bandwidth::BandwidthTracker;
 use crate::p2p::engine::IrohEngine;
 use crate::storage::db::Database;
+use crate::storage::path_utils::DiskSizeCache;
 
 /// Shared application state injected into every Tauri command via `tauri::State`.
 pub struct AppState {
@@ -22,6 +23,8 @@ pub struct AppState {
     pub db: Arc<Database>,
     pub bandwidth: Arc<BandwidthTracker>,
     pub data_dir: std::path::PathBuf,
+    /// Shared O(1) cache of the blob storage directory byte size.
+    pub disk_size_cache: Arc<DiskSizeCache>,
     /// Backend-only single-use allowlist of paths approved via native `rfd` open dialogs (AUDIT-09).
     approved_read_paths: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Backend-only single-use allowlist of paths approved via native `rfd` save dialogs (AUDIT-09).
@@ -29,6 +32,26 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub fn new(
+        engine: Arc<RwLock<Option<IrohEngine>>>,
+        store: Arc<RwLock<Option<iroh_blobs::store::fs::FsStore>>>,
+        db: Arc<Database>,
+        bandwidth: Arc<BandwidthTracker>,
+        data_dir: std::path::PathBuf,
+        disk_size_cache: Arc<DiskSizeCache>,
+    ) -> Self {
+        Self {
+            engine,
+            store,
+            db,
+            bandwidth,
+            data_dir,
+            disk_size_cache,
+            approved_read_paths: std::sync::Mutex::new(std::collections::HashSet::new()),
+            approved_write_paths: std::sync::Mutex::new(std::collections::HashSet::new()),
+        }
+    }
+
     /// Clone the `IrohEngine` handle and immediately drop the `RwLock` read guard
     /// so async I/O and disk loops never starve writers (e.g. network switches).
     pub async fn snapshot_engine(&self) -> Option<IrohEngine> {
@@ -41,7 +64,6 @@ impl AppState {
         let guard = self.store.read().await;
         guard.clone()
     }
-
     pub fn approve_read_path(&self, path: &str) {
         if let Ok(mut set) = self.approved_read_paths.lock() {
             if set.len() > 1024 {
@@ -97,6 +119,7 @@ impl AppState {
             db,
             bandwidth: Arc::new(BandwidthTracker::new()),
             data_dir,
+            disk_size_cache: Arc::new(DiskSizeCache::new()),
             approved_read_paths: std::sync::Mutex::new(std::collections::HashSet::new()),
             approved_write_paths: std::sync::Mutex::new(std::collections::HashSet::new()),
         };
@@ -185,7 +208,8 @@ pub fn run() {
                 let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
                 loop {
                     interval.tick().await;
-                    let _ = db_wal_cleaner.checkpoint_wal();
+                    let db_for_wal = db_wal_cleaner.clone();
+                    let _ = tokio::task::spawn_blocking(move || db_for_wal.checkpoint_wal()).await;
                 }
             });
 
@@ -193,21 +217,28 @@ pub fn run() {
             let engine: Arc<RwLock<Option<IrohEngine>>> = Arc::new(RwLock::new(None));
             let store: Arc<RwLock<Option<iroh_blobs::store::fs::FsStore>>> = Arc::new(RwLock::new(None));
             let bandwidth = Arc::new(BandwidthTracker::new());
+            let disk_size_cache = Arc::new(DiskSizeCache::new());
             crate::p2p::bandwidth::set_global_bandwidth(bandwidth.clone());
 
             let blob_dir = db.resolve_blob_dir();
             let _ = std::fs::create_dir_all(&blob_dir);
 
-            let state = AppState {
-                engine: engine.clone(),
-                store: store.clone(),
-                db: db.clone(),
-                bandwidth: bandwidth.clone(),
-                data_dir: data_dir.clone(),
-                approved_read_paths: std::sync::Mutex::new(std::collections::HashSet::new()),
-                approved_write_paths: std::sync::Mutex::new(std::collections::HashSet::new()),
-            };
+            let state = AppState::new(
+                engine.clone(),
+                store.clone(),
+                db.clone(),
+                bandwidth.clone(),
+                data_dir.clone(),
+                disk_size_cache.clone(),
+            );
             app.manage(state);
+
+            // Warm the blob directory disk-size cache asynchronously on startup.
+            let startup_disk_cache = disk_size_cache.clone();
+            let startup_blob_dir = blob_dir.clone();
+            tauri::async_runtime::spawn(async move {
+                startup_disk_cache.refresh_now(startup_blob_dir).await;
+            });
 
             // Create system tray icon and background persistence menu
             let show_item = MenuItem::with_id(app, "show", "Open P2P Campus Workspace", true, None::<&str>)?;
@@ -298,6 +329,7 @@ pub fn run() {
             let engine_clone = engine.clone();
             let store_clone = store.clone();
             let bw_clone = bandwidth.clone();
+            let disk_cache_clone = disk_size_cache.clone();
             let app_handle_for_workers = app.handle().clone();
 
             tauri::async_runtime::spawn(async move {
@@ -318,9 +350,16 @@ pub fn run() {
                 let heal_store = loaded_store.clone();
                 let heal_blob_dir = blob_dir.clone();
                 let heal_db = db_clone.clone();
+                let heal_disk_cache = disk_cache_clone.clone();
                 tauri::async_runtime::spawn(async move {
                     // First prune any orphaned files on disk left over from old sessions / database resets
-                    let _ = storage::path_utils::cleanup_orphaned_disk_blobs(&heal_blob_dir, &heal_db);
+                    let cleanup_dir = heal_blob_dir.clone();
+                    let cleanup_db = heal_db.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        storage::path_utils::cleanup_orphaned_disk_blobs(&cleanup_dir, &cleanup_db)
+                    })
+                    .await;
+                    heal_disk_cache.mark_dirty();
 
                     let heal_data_dir = heal_blob_dir.join("data");
                     if let Ok(mut dir_entries) = tokio::fs::read_dir(&heal_data_dir).await {
@@ -369,6 +408,9 @@ pub fn run() {
                             }
                         }
                     }
+
+                    // Refresh disk-size cache after startup auto-heal & orphan cleanup complete
+                    heal_disk_cache.refresh_now(heal_blob_dir).await;
                 });
 
                 // 2. Start the Iroh node with the loaded store (shared store, no file lock conflict).
@@ -380,7 +422,11 @@ pub fn run() {
                             *engine_clone.write().await = Some(e);
                             let _ = app_handle_for_workers.emit("iroh-node-ready", ());
                             // Start background eviction, hosting, scarcity, and pruning workers
-                            storage::eviction::spawn_eviction_worker(db_clone.clone(), engine_clone.clone());
+                            storage::eviction::spawn_eviction_worker(
+                                db_clone.clone(),
+                                engine_clone.clone(),
+                                disk_cache_clone.clone(),
+                            );
                             storage::hosting_worker::spawn_hosting_worker(db_clone.clone(), engine_clone.clone(), bw_clone.clone());
                             storage::scarcity::spawn_scarcity_worker(db_clone.clone(), engine_clone.clone(), bw_clone, app_handle_for_workers.clone());
                             storage::pruning::spawn_lifecycle_pruning_worker(db_clone.clone(), engine_clone.clone());
@@ -532,15 +578,14 @@ mod tests {
             .await
             .expect("start test engine");
 
-        let state = Arc::new(AppState {
-            engine: Arc::new(RwLock::new(Some(engine))),
-            store: Arc::new(RwLock::new(Some(store))),
+        let state = Arc::new(AppState::new(
+            Arc::new(RwLock::new(Some(engine))),
+            Arc::new(RwLock::new(Some(store))),
             db,
-            bandwidth: Arc::new(BandwidthTracker::new()),
+            Arc::new(BandwidthTracker::new()),
             data_dir,
-            approved_read_paths: std::sync::Mutex::new(std::collections::HashSet::new()),
-            approved_write_paths: std::sync::Mutex::new(std::collections::HashSet::new()),
-        });
+            Arc::new(DiskSizeCache::new()),
+        ));
         (dir, state)
     }
 

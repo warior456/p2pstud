@@ -12,7 +12,7 @@ use anyhow::Result;
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
 use serde::{Deserialize, Serialize};
 
-use crate::p2p::sync::sync_catalog_with_peer;
+use crate::p2p::sync::{sync_catalog_with_peer_if_due, PeerSyncOutcome};
 use crate::storage::db::Database;
 
 /// Payload broadcasted by active peers on the shared swarm topic.
@@ -509,8 +509,10 @@ pub(crate) async fn connect_and_sync_discovered_peer(
         endpoint.addr().relay_urls().cloned(),
     );
 
-    // Connect using swarm sync ALPN directly
-    if let Ok(()) = sync_catalog_with_peer(endpoint, db, Some(store), addr.clone()).await {
+    // Connect using swarm sync ALPN with shared cooldown and in-flight deduplication
+    if let Ok(PeerSyncOutcome::Synced) =
+        sync_catalog_with_peer_if_due(endpoint, db, Some(store), addr.clone()).await
+    {
         tracing::info!(peer = %node_id_str, "Successfully auto-connected to peer via swarm rendezvous!");
         // Warm up blobs connection in background for fast file transfers (bounded by timeout, AUDIT-32)
         let bg_ep = endpoint.clone();

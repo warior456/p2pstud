@@ -327,6 +327,158 @@ pub fn calculate_dir_size(path: &Path) -> u64 {
     total
 }
 
+/// Default refresh window for cached blob directory size reads.
+pub const DEFAULT_DISK_SIZE_REFRESH_WINDOW: std::time::Duration =
+    std::time::Duration::from_secs(60);
+
+#[derive(Debug)]
+struct DiskSizeCacheInner {
+    bytes: u64,
+    dirty: bool,
+    generation: u64,
+    last_refreshed: Option<std::time::Instant>,
+    refresh_in_flight: bool,
+    cached_dir: Option<PathBuf>,
+    refresh_window: std::time::Duration,
+}
+
+/// Shared O(1) cache for the blob storage directory's total byte size.
+///
+/// Serves `get_storage_stats` without walking the filesystem on Tokio worker threads,
+/// and triggers asynchronous `spawn_blocking` refreshes only when marked dirty or past
+/// its refresh window.
+#[derive(Debug)]
+pub struct DiskSizeCache {
+    inner: std::sync::Mutex<DiskSizeCacheInner>,
+}
+
+impl Default for DiskSizeCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DiskSizeCache {
+    pub fn new() -> Self {
+        Self::with_refresh_window(DEFAULT_DISK_SIZE_REFRESH_WINDOW)
+    }
+
+    pub fn with_refresh_window(refresh_window: std::time::Duration) -> Self {
+        Self {
+            inner: std::sync::Mutex::new(DiskSizeCacheInner {
+                bytes: 0,
+                dirty: true,
+                generation: 0,
+                last_refreshed: None,
+                refresh_in_flight: false,
+                cached_dir: None,
+                refresh_window,
+            }),
+        }
+    }
+
+    /// Mark the cached directory size as stale so the next read or refresh recalculates it.
+    pub fn mark_dirty(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.dirty = true;
+            guard.generation = guard.generation.wrapping_add(1);
+        }
+    }
+
+    /// Record a freshly computed directory size directly into the cache.
+    pub fn update(&self, blob_dir: PathBuf, bytes: u64) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.bytes = bytes;
+            guard.cached_dir = Some(blob_dir);
+            guard.dirty = false;
+            guard.last_refreshed = Some(std::time::Instant::now());
+            guard.refresh_in_flight = false;
+        }
+    }
+
+    /// Return the currently cached byte count in O(1) time without triggering a refresh.
+    pub fn get_cached(&self) -> u64 {
+        self.inner.lock().map(|g| g.bytes).unwrap_or(0)
+    }
+
+    /// Return whether the cache is currently marked dirty.
+    pub fn is_dirty(&self) -> bool {
+        self.inner.lock().map(|g| g.dirty).unwrap_or(true)
+    }
+
+    /// Return the cached byte count in O(1) time and spawn a background `spawn_blocking`
+    /// directory scan only when the cache is dirty, the blob directory changed, or the
+    /// refresh window has elapsed.
+    pub fn get_or_trigger_refresh(self: &std::sync::Arc<Self>, blob_dir: PathBuf) -> u64 {
+        let (cached_bytes, should_refresh, started_gen) = {
+            let Ok(mut guard) = self.inner.lock() else {
+                return 0;
+            };
+            let stale_window = guard
+                .last_refreshed
+                .map_or(true, |t| t.elapsed() >= guard.refresh_window);
+            let dir_changed = guard.cached_dir.as_ref() != Some(&blob_dir);
+            let needs_refresh = !guard.refresh_in_flight && (guard.dirty || dir_changed || stale_window);
+            if needs_refresh {
+                guard.refresh_in_flight = true;
+            }
+            (guard.bytes, needs_refresh, guard.generation)
+        };
+
+        if should_refresh {
+            let cache = std::sync::Arc::clone(self);
+            tokio::spawn(async move {
+                let scan_dir = blob_dir.clone();
+                let res = tokio::task::spawn_blocking(move || calculate_dir_size(&scan_dir)).await;
+                if let Ok(mut guard) = cache.inner.lock() {
+                    guard.refresh_in_flight = false;
+                    if let Ok(size) = res {
+                        guard.bytes = size;
+                        guard.cached_dir = Some(blob_dir);
+                        guard.last_refreshed = Some(std::time::Instant::now());
+                        if guard.generation == started_gen {
+                            guard.dirty = false;
+                        }
+                    }
+                }
+            });
+        }
+
+        cached_bytes
+    }
+
+    /// Explicitly recalculate the blob directory size on a blocking thread and update the cache.
+    pub async fn refresh_now(self: &std::sync::Arc<Self>, blob_dir: PathBuf) -> u64 {
+        let started_gen = {
+            let Ok(mut guard) = self.inner.lock() else {
+                return 0;
+            };
+            guard.refresh_in_flight = true;
+            guard.generation
+        };
+
+        let scan_dir = blob_dir.clone();
+        let res = tokio::task::spawn_blocking(move || calculate_dir_size(&scan_dir)).await;
+
+        let Ok(mut guard) = self.inner.lock() else {
+            return res.unwrap_or(0);
+        };
+        guard.refresh_in_flight = false;
+        match res {
+            Ok(size) => {
+                guard.bytes = size;
+                guard.cached_dir = Some(blob_dir);
+                guard.last_refreshed = Some(std::time::Instant::now());
+                if guard.generation == started_gen {
+                    guard.dirty = false;
+                }
+                size
+            }
+            Err(_) => guard.bytes,
+        }
+    }
+}
+
 /// Validate that a blob hash is strictly a 64-character ASCII hexadecimal BLAKE3 digest.
 /// Rejects path separators, traversal sequences, whitespace, and malformed strings.
 pub fn is_valid_blob_hash(h: &str) -> bool {
