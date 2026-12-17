@@ -156,7 +156,7 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
               value={content}
               onChange={handleChange}
               placeholder="Type markdown notes here..."
-              className="flex-1 p-4 font-mono text-sm resize-none focus:outline-none focus:ring-2 focus:ring-inset focus:ring-blue-500 leading-relaxed text-gray-800"
+              className="flex-1 p-4 font-mono text-sm resize-none focus-ring-inset focus:ring-2 focus:ring-inset focus:ring-blue-500 leading-relaxed text-gray-800"
             />
           )}
         </FormField>
@@ -166,7 +166,7 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
           tabIndex={0}
           role="region"
           aria-label={isPlainText ? 'Plain text preview' : 'Markdown preview'}
-          className="w-1/2 p-6 overflow-y-auto bg-gray-50 prose prose-sm max-w-none focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500"
+          className="w-1/2 p-6 overflow-y-auto bg-gray-50 prose prose-sm max-w-none focus-ring-inset focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500"
           onClick={handlePreviewLinkEvent}
           onAuxClick={handlePreviewLinkEvent}
           onContextMenu={handlePreviewLinkEvent}

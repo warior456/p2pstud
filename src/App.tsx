@@ -1758,7 +1758,7 @@ export default function App() {
                 placeholder="Search workspace files & hashes..."
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                className="w-full pl-9 pr-4 py-1.5 bg-gray-100 hover:bg-gray-100/80 focus:bg-white border border-transparent focus:border-blue-500 rounded-lg text-xs transition-all outline-hidden"
+                className="w-full pl-9 pr-4 py-1.5 bg-gray-100 hover:bg-gray-100/80 focus:bg-white border border-transparent focus:border-blue-500 rounded-lg text-xs transition-all"
               />
             </div>
           )}
@@ -2516,7 +2516,7 @@ export default function App() {
                   placeholder="e.g. Python Scripts, Datasets"
                   value={newFilterName}
                   onChange={(e) => setNewFilterName(e.target.value)}
-                  className="w-full px-3 py-1.5 border border-gray-300 rounded-lg text-xs focus:border-blue-500 focus:outline-none"
+                  className="w-full px-3 py-1.5 border border-gray-300 rounded-lg text-xs focus:border-blue-500"
                 />
               )}
             </FormField>
@@ -2534,7 +2534,7 @@ export default function App() {
                   placeholder="e.g. .py, .ipynb or .csv, .parquet"
                   value={newFilterExts}
                   onChange={(e) => setNewFilterExts(e.target.value)}
-                  className="w-full px-3 py-1.5 border border-gray-300 rounded-lg text-xs focus:border-blue-500 focus:outline-none"
+                  className="w-full px-3 py-1.5 border border-gray-300 rounded-lg text-xs focus:border-blue-500"
                 />
               )}
             </FormField>

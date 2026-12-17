@@ -10,11 +10,39 @@
   --status-info: #1d4ed8;     /* 6.70:1 on #fff, 5.76:1 on #e4effd */
   --status-success: #047857;  /* 5.48:1 on #fff, 5.25:1 on #f9fafb, 5.01:1 on #ecfdf5 */
   --status-warning: #b45309;  /* 5.02:1 on #fff, 4.81:1 on #f9fafb */
+
+  /* WCAG 2.2 AA two-color focus indicator tokens (Techniques C40 & G195) */
+  --focus-ring-color: #1d4ed8;    /* 6.70:1 on #fff, 6.02:1 on #f3f4f6, 5.36:1 on #e5e7eb */
+  --focus-ring-contrast: #ffffff; /* 14.6:1 on #1e293b (slate-800), 17.9:1 on #0f172a (slate-900) */
+}
+
+@layer base {
+  :focus-visible {
+    outline: 2px solid var(--focus-ring-color);
+    outline-offset: 2px;
+    --tw-ring-offset-shadow: 0 0 0 2px var(--focus-ring-contrast);
+    box-shadow: var(--tw-ring-offset-shadow), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow, 0 0 #0000);
+  }
 }
 
 @layer components {
   .target-min {
     @apply min-w-6 min-h-6 inline-flex items-center justify-center;
+  }
+
+  /* Two-color focus indicator for visually hidden sr-only peer inputs (e.g. toggle switches) */
+  .peer:focus-visible ~ .focus-ring-peer {
+    outline: 2px solid var(--focus-ring-color);
+    outline-offset: 2px;
+    --tw-ring-offset-shadow: 0 0 0 2px var(--focus-ring-contrast);
+    box-shadow: var(--tw-ring-offset-shadow), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow, 0 0 #0000);
+  }
+
+  /* Inset two-color focus indicator for controls inside overflow-hidden panes */
+  .focus-ring-inset:focus-visible {
+    outline: 2px solid var(--focus-ring-color);
+    outline-offset: -2px;
+    box-shadow: inset 0 0 0 4px var(--focus-ring-contrast);
   }
 }
 

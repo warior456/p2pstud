@@ -199,7 +199,7 @@ export const SecurityDetailsModal: React.FC<SecurityDetailsModalProps> = ({
                     onChange={(e) => setReportReason(e.target.value)}
                     placeholder="Describe the threat (e.g., malware executable, phishing link, scam)..."
                     rows={2}
-                    className="w-full text-xs p-2 rounded-lg border border-gray-300 focus:outline-hidden focus:ring-1 focus:ring-red-500"
+                    className="w-full text-xs p-2 rounded-lg border border-gray-300 focus:ring-1 focus:ring-red-500"
                   />
                 )}
               </FormField>

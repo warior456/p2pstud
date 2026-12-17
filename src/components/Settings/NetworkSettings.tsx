@@ -480,7 +480,7 @@ export function NetworkSettings() {
                   type="text"
                   readOnly
                   value={nodeId || 'Generating node identity...'}
-                  className="w-full text-xs font-mono bg-gray-50 border border-gray-200 rounded-lg px-3 py-2 text-gray-600 select-all focus:outline-none"
+                  className="w-full text-xs font-mono bg-gray-50 border border-gray-200 rounded-lg px-3 py-2 text-gray-600 select-all"
                 />
                 <button
                   onClick={() => copyToClipboard(nodeId, false)}
@@ -507,7 +507,7 @@ export function NetworkSettings() {
                   type="text"
                   readOnly
                   value={nodeTicket || 'Generating ticket...'}
-                  className="w-full text-xs font-mono bg-gray-50 border border-gray-200 rounded-lg px-3 py-2 text-gray-600 select-all focus:outline-none"
+                  className="w-full text-xs font-mono bg-gray-50 border border-gray-200 rounded-lg px-3 py-2 text-gray-600 select-all"
                 />
                 <button
                   onClick={() => copyToClipboard(nodeTicket, true)}
@@ -596,7 +596,7 @@ export function NetworkSettings() {
                 placeholder="node... or 64-char hex Node ID (e.g. node_id@ip:port)"
                 value={peerInput}
                 onChange={(e) => setPeerInput(e.target.value)}
-                className="w-full mt-1 text-xs font-mono bg-gray-50 border border-gray-200 rounded-lg px-3 py-2 focus:bg-white focus:border-blue-500 focus:outline-none transition-all"
+                className="w-full mt-1 text-xs font-mono bg-gray-50 border border-gray-200 rounded-lg px-3 py-2 focus:bg-white focus:border-blue-500 transition-all"
               />
             )}
           </FormField>
@@ -612,7 +612,7 @@ export function NetworkSettings() {
                 placeholder="Leave empty to use default relay"
                 value={peerRelayInput}
                 onChange={(e) => setPeerRelayInput(e.target.value)}
-                className="w-full mt-1 text-xs font-mono bg-gray-50 border border-gray-200 rounded-lg px-3 py-2 focus:bg-white focus:border-blue-500 focus:outline-none transition-all"
+                className="w-full mt-1 text-xs font-mono bg-gray-50 border border-gray-200 rounded-lg px-3 py-2 focus:bg-white focus:border-blue-500 transition-all"
               />
             )}
           </FormField>
@@ -794,7 +794,7 @@ export function NetworkSettings() {
                   placeholder="Wi-Fi SSID name (e.g. eduroam, LibraryGuest)"
                   value={newSsid}
                   onChange={(e) => setNewSsid(e.target.value)}
-                  className="w-full bg-white border border-gray-300 rounded-lg px-3 py-1.5 text-xs text-gray-900 placeholder-gray-400 focus:outline-none focus:border-blue-500 shadow-2xs"
+                  className="w-full bg-white border border-gray-300 rounded-lg px-3 py-1.5 text-xs text-gray-900 placeholder-gray-400 focus:border-blue-500 shadow-2xs"
                 />
               )}
             </FormField>
@@ -807,7 +807,7 @@ export function NetworkSettings() {
                   {...controlProps}
                   value={newProfile}
                   onChange={(e) => setNewProfile(e.target.value as 'campus' | 'trusted')}
-                  className="bg-white border border-gray-300 rounded-lg px-3 py-1.5 text-xs text-gray-800 focus:outline-none focus:border-blue-500 shadow-2xs"
+                  className="bg-white border border-gray-300 rounded-lg px-3 py-1.5 text-xs text-gray-800 focus:border-blue-500 shadow-2xs"
                 >
                   <option value="campus">Campus Stealth</option>
                   <option value="trusted">Trusted Network</option>
@@ -959,7 +959,7 @@ export function NetworkSettings() {
                     placeholder="Enter target network secret (or leave blank for Default Open Network)"
                     value={transferTarget}
                     onChange={(e) => setTransferTarget(e.target.value)}
-                    className="w-full text-xs font-mono bg-white border border-gray-200 rounded-lg px-3 py-2 pr-16 focus:border-indigo-500 focus:outline-none"
+                    className="w-full text-xs font-mono bg-white border border-gray-200 rounded-lg px-3 py-2 pr-16 focus:border-indigo-500"
                   />
                   <button
                     type="button"
@@ -1030,7 +1030,7 @@ export function NetworkSettings() {
                   placeholder="Enter secret passphrase (e.g. course-group-2026)"
                   value={networkSecret}
                   onChange={(e) => setNetworkSecret(e.target.value)}
-                  className="w-full text-xs font-mono bg-gray-50 border border-gray-200 rounded-lg pl-3 pr-12 py-2 focus:bg-white focus:border-indigo-500 focus:outline-none transition-all"
+                  className="w-full text-xs font-mono bg-gray-50 border border-gray-200 rounded-lg pl-3 pr-12 py-2 focus:bg-white focus:border-indigo-500 transition-all"
                 />
                 <IconButton
                   label={showSecret ? "Hide passphrase" : "Show passphrase"}
@@ -1091,7 +1091,7 @@ export function NetworkSettings() {
                 value={relayUrl}
                 onChange={(e) => setRelayUrl(e.target.value)}
                 placeholder="https://euc1-1.relay.n0.iroh.link/"
-                className="w-full mt-1 text-xs font-mono bg-gray-50 border border-gray-200 rounded-lg px-3 py-2 focus:bg-white focus:border-blue-500 focus:outline-none transition-all"
+                className="w-full mt-1 text-xs font-mono bg-gray-50 border border-gray-200 rounded-lg px-3 py-2 focus:bg-white focus:border-blue-500 transition-all"
               />
             )}
           </FormField>
