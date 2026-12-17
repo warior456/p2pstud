@@ -220,4 +220,121 @@ describe('OnboardingWizard workflows', () => {
     });
     expect(screen.queryByText(/Could not save settings/i)).not.toBeInTheDocument();
   });
+
+  it('pre-populates and preserves an active private network_secret in Quick Setup when completed without edits', async () => {
+    const user = userEvent.setup();
+    const onComplete = vi.fn();
+
+    harness = createTauriIpcHarness({
+      settings: {
+        onboarding_complete: 'true',
+        network_secret: 'private-study-cohort-98',
+      },
+    });
+    harness.bind(invokeMock);
+
+    render(<OnboardingWizard onComplete={onComplete} onCancel={vi.fn()} />);
+
+    await user.click(screen.getByRole('button', { name: /Quick Setup/i }));
+
+    const passphraseInput = screen.getByPlaceholderText(/e\.g\. compsci-2026-fall/i) as HTMLInputElement;
+    await waitFor(() => {
+      expect(passphraseInput.value).toBe('private-study-cohort-98');
+    });
+    expect(screen.getByText(/Private Cohort Swarm/i)).toBeInTheDocument();
+
+    // Continue without editing the passphrase
+    await user.click(screen.getByRole('button', { name: /Continue/i }));
+    await user.click(screen.getByRole('button', { name: /Complete Setup/i }));
+
+    await waitFor(() => {
+      expect(onComplete).toHaveBeenCalledTimes(1);
+    });
+
+    const updateCalls = harness.getCalls('update_app_settings');
+    expect(updateCalls).toHaveLength(1);
+    expect((updateCalls[0].args.settings as { network_secret: string }).network_secret).toBe(
+      'private-study-cohort-98'
+    );
+    expect(harness.state.settings.network_secret).toBe('private-study-cohort-98');
+    expect(harness.state.settings.onboarding_complete).toBe('true');
+  });
+
+  it('pre-populates and preserves an active private network_secret in Advanced Setup when completed without edits', async () => {
+    const user = userEvent.setup();
+    const onComplete = vi.fn();
+
+    harness = createTauriIpcHarness({
+      settings: {
+        onboarding_complete: 'true',
+        network_secret: 'advanced-private-cohort',
+      },
+    });
+    harness.bind(invokeMock);
+
+    render(<OnboardingWizard onComplete={onComplete} onCancel={vi.fn()} />);
+
+    await user.click(screen.getByRole('button', { name: /Custom \/ Advanced Setup/i }));
+
+    const passphraseInput = screen.getByPlaceholderText(/e\.g\. compsci-2026-fall/i) as HTMLInputElement;
+    await waitFor(() => {
+      expect(passphraseInput.value).toBe('advanced-private-cohort');
+    });
+    expect(screen.getByText(/Private Cohort Swarm/i)).toBeInTheDocument();
+
+    // Advance through all 5 steps without editing the passphrase
+    await user.click(screen.getByRole('button', { name: /Continue/i }));
+    await user.click(screen.getByRole('button', { name: /^Next$/i }));
+    await user.click(screen.getByRole('button', { name: /^Next$/i }));
+    await user.click(screen.getByRole('button', { name: /^Next$/i }));
+    await user.click(screen.getByRole('button', { name: /Complete Setup/i }));
+
+    await waitFor(() => {
+      expect(onComplete).toHaveBeenCalledTimes(1);
+    });
+
+    const updateCalls = harness.getCalls('update_app_settings');
+    expect(updateCalls).toHaveLength(1);
+    expect((updateCalls[0].args.settings as { network_secret: string }).network_secret).toBe(
+      'advanced-private-cohort'
+    );
+    expect(harness.state.settings.network_secret).toBe('advanced-private-cohort');
+  });
+
+  it('switches to public workspace when the user explicitly clears the pre-populated private passphrase', async () => {
+    const user = userEvent.setup();
+    const onComplete = vi.fn();
+
+    harness = createTauriIpcHarness({
+      settings: {
+        onboarding_complete: 'true',
+        network_secret: 'private-to-clear',
+      },
+    });
+    harness.bind(invokeMock);
+
+    render(<OnboardingWizard onComplete={onComplete} onCancel={vi.fn()} />);
+
+    await user.click(screen.getByRole('button', { name: /Quick Setup/i }));
+
+    const passphraseInput = screen.getByPlaceholderText(/e\.g\. compsci-2026-fall/i) as HTMLInputElement;
+    await waitFor(() => {
+      expect(passphraseInput.value).toBe('private-to-clear');
+    });
+
+    await user.clear(passphraseInput);
+    expect(screen.getByText(/Public Swarm Transparency & Safety/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /Continue/i }));
+    await user.click(screen.getByRole('button', { name: /Complete Setup/i }));
+
+    await waitFor(() => {
+      expect(onComplete).toHaveBeenCalledTimes(1);
+    });
+
+    const updateCalls = harness.getCalls('update_app_settings');
+    expect(updateCalls).toHaveLength(1);
+    expect((updateCalls[0].args.settings as { network_secret: string }).network_secret).toBe('');
+    expect(harness.state.settings.network_secret).toBe('');
+  });
 });

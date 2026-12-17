@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { KeyRound, ShieldCheck, ShieldAlert, Info } from 'lucide-react';
 import { FormField } from '../ui';
 
@@ -6,11 +6,24 @@ interface CredentialsStepProps {
   initialValue?: string;
   onComplete: (passphrase: string) => void;
   onBack?: () => void;
+  onEdit?: (value: string) => void;
 }
 
-export function CredentialsStep({ initialValue = '', onComplete, onBack }: CredentialsStepProps) {
+export function CredentialsStep({
+  initialValue = '',
+  onComplete,
+  onBack,
+  onEdit,
+}: CredentialsStepProps) {
   const [passphrase, setPassphrase] = useState(initialValue);
+  const [hasEdited, setHasEdited] = useState(false);
   const [showPassphrase, setShowPassphrase] = useState(false);
+
+  useEffect(() => {
+    if (!hasEdited) {
+      setPassphrase(initialValue);
+    }
+  }, [initialValue, hasEdited]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -41,7 +54,11 @@ export function CredentialsStep({ initialValue = '', onComplete, onBack }: Crede
                 {...controlProps}
                 type={showPassphrase ? 'text' : 'password'}
                 value={passphrase}
-                onChange={(e) => setPassphrase(e.target.value)}
+                onChange={(e) => {
+                  setHasEdited(true);
+                  setPassphrase(e.target.value);
+                  onEdit?.(e.target.value);
+                }}
                 placeholder="e.g. compsci-2026-fall (leave blank for public swarm)"
                 className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 pr-16 text-sm text-slate-200 placeholder-slate-500 focus:border-blue-500 transition"
                 autoFocus

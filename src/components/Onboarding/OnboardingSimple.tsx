@@ -1,18 +1,35 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { HardDrive, CheckCircle2 } from 'lucide-react';
 import { CredentialsStep } from './CredentialsStep';
 import { FormField } from '../ui';
 
 interface OnboardingSimpleProps {
-  onFinish: (settings: { passphrase: string; cacheQuotaBytes: number; fullMirror: boolean }) => void;
+  initialPassphrase?: string;
+  onFinish: (settings: {
+    passphrase: string;
+    passphraseExplicitlyCleared?: boolean;
+    cacheQuotaBytes: number;
+    fullMirror: boolean;
+  }) => void;
   onBackToModeSelect: () => void;
 }
 
-export function OnboardingSimple({ onFinish, onBackToModeSelect }: OnboardingSimpleProps) {
+export function OnboardingSimple({
+  initialPassphrase = '',
+  onFinish,
+  onBackToModeSelect,
+}: OnboardingSimpleProps) {
   const [step, setStep] = useState<'passphrase' | 'quota'>('passphrase');
-  const [passphrase, setPassphrase] = useState('');
+  const [passphrase, setPassphrase] = useState(initialPassphrase);
+  const [hasEditedPassphrase, setHasEditedPassphrase] = useState(false);
   const [quotaGb, setQuotaGb] = useState<number>(5);
   const [fullMirror, setFullMirror] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (!hasEditedPassphrase) {
+      setPassphrase(initialPassphrase);
+    }
+  }, [initialPassphrase, hasEditedPassphrase]);
 
   const handlePassphraseComplete = (val: string) => {
     setPassphrase(val);
@@ -23,6 +40,7 @@ export function OnboardingSimple({ onFinish, onBackToModeSelect }: OnboardingSim
     const quotaBytes = fullMirror ? 0 : quotaGb * 1024 * 1024 * 1024;
     onFinish({
       passphrase,
+      passphraseExplicitlyCleared: hasEditedPassphrase && passphrase.trim() === '',
       cacheQuotaBytes: quotaBytes,
       fullMirror,
     });
@@ -32,6 +50,7 @@ export function OnboardingSimple({ onFinish, onBackToModeSelect }: OnboardingSim
     return (
       <CredentialsStep
         initialValue={passphrase}
+        onEdit={() => setHasEditedPassphrase(true)}
         onComplete={handlePassphraseComplete}
         onBack={onBackToModeSelect}
       />

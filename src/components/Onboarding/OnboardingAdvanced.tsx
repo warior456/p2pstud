@@ -1,11 +1,13 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { CheckCircle2, ChevronRight } from 'lucide-react';
 import { CredentialsStep } from './CredentialsStep';
 import { FormField } from '../ui';
 
 interface OnboardingAdvancedProps {
+  initialPassphrase?: string;
   onFinish: (settings: {
     passphrase: string;
+    passphraseExplicitlyCleared?: boolean;
     cacheQuotaBytes: number;
     fullMirror: boolean;
     campusModeDefault: boolean;
@@ -17,9 +19,14 @@ interface OnboardingAdvancedProps {
   onBackToModeSelect: () => void;
 }
 
-export function OnboardingAdvanced({ onFinish, onBackToModeSelect }: OnboardingAdvancedProps) {
+export function OnboardingAdvanced({
+  initialPassphrase = '',
+  onFinish,
+  onBackToModeSelect,
+}: OnboardingAdvancedProps) {
   const [step, setStep] = useState<number>(1);
-  const [passphrase, setPassphrase] = useState<string>('');
+  const [passphrase, setPassphrase] = useState<string>(initialPassphrase);
+  const [hasEditedPassphrase, setHasEditedPassphrase] = useState<boolean>(false);
   const [quotaGb, setQuotaGb] = useState<number>(5);
   const [fullMirror, setFullMirror] = useState<boolean>(false);
   const [campusModeDefault, setCampusModeDefault] = useState<boolean>(true);
@@ -28,10 +35,17 @@ export function OnboardingAdvanced({ onFinish, onBackToModeSelect }: OnboardingA
   const [pauseOnBattery, setPauseOnBattery] = useState<boolean>(true);
   const [relayUrl, setRelayUrl] = useState<string>('https://euc1-1.relay.n0.iroh.link/');
 
+  useEffect(() => {
+    if (!hasEditedPassphrase) {
+      setPassphrase(initialPassphrase);
+    }
+  }, [initialPassphrase, hasEditedPassphrase]);
+
   const handleFinish = () => {
     const quotaBytes = fullMirror ? 0 : quotaGb * 1024 * 1024 * 1024;
     onFinish({
       passphrase,
+      passphraseExplicitlyCleared: hasEditedPassphrase && passphrase.trim() === '',
       cacheQuotaBytes: quotaBytes,
       fullMirror,
       campusModeDefault,
@@ -59,6 +73,7 @@ export function OnboardingAdvanced({ onFinish, onBackToModeSelect }: OnboardingA
       {step === 1 && (
         <CredentialsStep
           initialValue={passphrase}
+          onEdit={() => setHasEditedPassphrase(true)}
           onComplete={(val) => {
             setPassphrase(val);
             setStep(2);

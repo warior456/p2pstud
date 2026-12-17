@@ -11,6 +11,9 @@ use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 
+const ONBOARDING_COMPLETE_KEY: &str = "onboarding_complete";
+const ONBOARDING_COMPLETE_FILE: &str = "onboarding_complete.txt";
+
 /// Information about a network database instance.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NetworkDatabaseInfo {
@@ -502,7 +505,103 @@ impl Database {
         };
 
         let _ = db.register_known_network(&initial_secret);
+        db.migrate_global_onboarding_complete();
         Ok(db)
+    }
+
+    /// Path to the app-global onboarding completion state file inside `data_dir`.
+    fn onboarding_complete_path(&self) -> PathBuf {
+        self.data_dir.join(ONBOARDING_COMPLETE_FILE)
+    }
+
+    /// Read the app-global onboarding completion state if present and non-empty.
+    fn read_global_onboarding_complete(&self) -> Option<String> {
+        let path = self.onboarding_complete_path();
+        if !path.exists() {
+            return None;
+        }
+        fs::read_to_string(&path)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Persist the app-global onboarding completion state with owner-only permissions.
+    fn write_global_onboarding_complete(&self, value: &str) -> Result<()> {
+        let trimmed = value.trim();
+        let path = self.onboarding_complete_path();
+        Self::write_private_file(&path, trimmed.as_bytes())
+    }
+
+    /// Query a SQLite connection for `onboarding_complete = 'true'`.
+    fn conn_has_onboarding_complete(conn: &Connection) -> bool {
+        conn.query_row::<String, _, _>(
+            "SELECT value FROM settings WHERE key = ?1",
+            params![ONBOARDING_COMPLETE_KEY],
+            |row| row.get(0),
+        )
+        .map(|v| v.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    }
+
+    /// One-time migration: when the global onboarding marker file is missing, inspect
+    /// the active database, both default public database filenames (`p2pstud.db` and
+    /// `p2pstud_default.db`), and any databases listed in `known_networks.json`.
+    /// If any database records `onboarding_complete = 'true'`, write `'true'` to the
+    /// global marker file and mirror it into the active database.
+    fn migrate_global_onboarding_complete(&self) {
+        if self.onboarding_complete_path().exists() {
+            return;
+        }
+
+        let mut completed = {
+            let conn = self.conn.lock().unwrap();
+            Self::conn_has_onboarding_complete(&conn)
+        };
+
+        if !completed {
+            let active_secret = self.active_network_secret();
+            let active_db_path = self.get_network_db_path(&active_secret);
+
+            let mut candidate_paths = HashSet::new();
+            candidate_paths.insert(self.data_dir.join("p2pstud.db"));
+            candidate_paths.insert(self.data_dir.join("p2pstud_default.db"));
+
+            let registry_path = self.data_dir.join("known_networks.json");
+            if registry_path.exists() {
+                if let Ok(content) = fs::read_to_string(&registry_path) {
+                    if let Ok(known) = serde_json::from_str::<Vec<String>>(&content) {
+                        for secret in known {
+                            candidate_paths.insert(self.get_network_db_path(&secret));
+                        }
+                    }
+                }
+            }
+
+            for candidate in candidate_paths {
+                if candidate == active_db_path || !candidate.exists() {
+                    continue;
+                }
+                if let Ok(conn) =
+                    Connection::open_with_flags(&candidate, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                {
+                    if Self::conn_has_onboarding_complete(&conn) {
+                        completed = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if completed {
+            let _ = self.write_global_onboarding_complete("true");
+            let conn = self.conn.lock().unwrap();
+            let _ = conn.execute(
+                "INSERT INTO settings(key, value) VALUES(?1, 'true')
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![ONBOARDING_COMPLETE_KEY],
+            );
+        }
     }
 
     /// Return the currently active network secret passphrase.
@@ -584,6 +683,19 @@ impl Database {
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![&trimmed],
         )?;
+
+        // Mirror global onboarding completion into the target DB for downgrade consistency
+        if self
+            .read_global_onboarding_complete()
+            .map(|v| v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+        {
+            let _ = new_conn.execute(
+                "INSERT INTO settings(key, value) VALUES(?1, 'true')
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![ONBOARDING_COMPLETE_KEY],
+            );
+        }
 
         // Atomically replace active connection
         {
@@ -892,6 +1004,11 @@ impl Database {
 
     /// Retrieve a settings value by key. Returns `Ok(None)` if not set.
     pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        if key == ONBOARDING_COMPLETE_KEY {
+            if let Some(global_val) = self.read_global_onboarding_complete() {
+                return Ok(Some(global_val));
+            }
+        }
         let conn = self.lock();
         let result = conn.query_row(
             "SELECT value FROM settings WHERE key = ?1",
@@ -907,17 +1024,30 @@ impl Database {
 
     /// Upsert a settings value.
     pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        let value_to_store = if key == ONBOARDING_COMPLETE_KEY {
+            let trimmed = value.trim();
+            self.write_global_onboarding_complete(trimmed)?;
+            trimmed
+        } else {
+            value
+        };
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO settings(key, value) VALUES(?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![key, value],
+            params![key, value_to_store],
         )?;
         Ok(())
     }
 
     /// Delete a settings value by key.
     pub fn delete_setting(&self, key: &str) -> Result<()> {
+        if key == ONBOARDING_COMPLETE_KEY {
+            let path = self.onboarding_complete_path();
+            if path.exists() {
+                let _ = fs::remove_file(&path);
+            }
+        }
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM settings WHERE key = ?1", params![key])?;
         Ok(())
@@ -1932,5 +2062,187 @@ mod tests {
         // Deleting custom_blob_dir restores default fallback
         db.delete_setting("custom_blob_dir").unwrap();
         assert_eq!(db.resolve_blob_dir(), default_blobs);
+    }
+
+    #[test]
+    fn test_onboarding_complete_fresh_install_returns_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("p2pstud.db")).unwrap();
+
+        assert_eq!(
+            db.get_setting("onboarding_complete").unwrap().as_deref(),
+            Some("false")
+        );
+        assert!(
+            !dir.path().join(ONBOARDING_COMPLETE_FILE).exists(),
+            "fresh install should not create a global onboarding_complete marker"
+        );
+    }
+
+    #[test]
+    fn test_onboarding_complete_persists_across_switch_network_and_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("p2pstud.db");
+
+        {
+            let db = Database::open(&db_path).unwrap();
+            assert_eq!(
+                db.get_setting("onboarding_complete").unwrap().as_deref(),
+                Some("false")
+            );
+
+            // Complete onboarding in public workspace
+            db.set_setting("onboarding_complete", "true").unwrap();
+
+            // Verify global marker file exists (and has 0o600 permissions on Unix)
+            let marker = dir.path().join(ONBOARDING_COMPLETE_FILE);
+            assert!(marker.exists());
+            assert_eq!(fs::read_to_string(&marker).unwrap().trim(), "true");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(&marker).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600);
+            }
+
+            // Verify write was mirrored into active SQLite settings table
+            {
+                let conn = db.lock();
+                let sqlite_val: String = conn
+                    .query_row(
+                        "SELECT value FROM settings WHERE key = 'onboarding_complete'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(sqlite_val, "true");
+            }
+
+            // Switch to a brand-new private workspace
+            db.switch_network("private-study-group-2026").unwrap();
+            assert_eq!(db.active_network_secret(), "private-study-group-2026");
+            assert_eq!(
+                db.get_setting("onboarding_complete").unwrap().as_deref(),
+                Some("true")
+            );
+        }
+
+        // Simulate app restart via Database::open
+        let reopened = Database::open(&db_path).unwrap();
+        assert_eq!(reopened.active_network_secret(), "private-study-group-2026");
+        assert_eq!(
+            reopened
+                .get_setting("onboarding_complete")
+                .unwrap()
+                .as_deref(),
+            Some("true")
+        );
+    }
+
+    #[test]
+    fn test_onboarding_complete_migrates_from_v0_1_64_default_db_while_on_private_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("p2pstud.db");
+
+        // Simulate v0.1.64 state:
+        // 1. Default public DB (`p2pstud.db`) has onboarding_complete = 'true'
+        // 2. Private workspace DB has onboarding_complete = 'false'
+        // 3. `active_network.txt` points to the private workspace
+        // 4. No `onboarding_complete.txt` global marker exists
+        {
+            let public_conn = Connection::open(&db_path).unwrap();
+            apply_migrations_to_conn(&public_conn).unwrap();
+            public_conn
+                .execute(
+                    "UPDATE settings SET value = 'true' WHERE key = 'onboarding_complete'",
+                    [],
+                )
+                .unwrap();
+
+            let secret = "legacy-private-cohort";
+            let hash = iroh_blobs::Hash::new(format!("p2pstud-net-secret:{secret}").as_bytes());
+            let short = &hash.to_hex()[..16];
+            let private_db_path = dir.path().join(format!("p2pstud_net_{short}.db"));
+            let private_conn = Connection::open(&private_db_path).unwrap();
+            apply_migrations_to_conn(&private_conn).unwrap();
+            // Explicitly ensure private DB still has 'false' (Migration 0008 default)
+            let val: String = private_conn
+                .query_row(
+                    "SELECT value FROM settings WHERE key = 'onboarding_complete'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(val, "false");
+
+            fs::write(dir.path().join("active_network.txt"), secret).unwrap();
+        }
+
+        assert!(!dir.path().join(ONBOARDING_COMPLETE_FILE).exists());
+
+        // Opening the database should detect completion in p2pstud.db and migrate globally
+        let db = Database::open(&db_path).unwrap();
+        assert_eq!(db.active_network_secret(), "legacy-private-cohort");
+        assert_eq!(
+            db.get_setting("onboarding_complete").unwrap().as_deref(),
+            Some("true")
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join(ONBOARDING_COMPLETE_FILE))
+                .unwrap()
+                .trim(),
+            "true"
+        );
+    }
+
+    #[test]
+    fn test_onboarding_complete_migrates_from_known_networks_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("p2pstud.db");
+
+        // Simulate state where an inactive known private DB has onboarding_complete = 'true',
+        // while the active private DB and default DB both have 'false' and no global marker exists.
+        {
+            let completed_secret = "completed-cohort";
+            let completed_hash = iroh_blobs::Hash::new(
+                format!("p2pstud-net-secret:{completed_secret}").as_bytes(),
+            );
+            let completed_path = dir
+                .path()
+                .join(format!("p2pstud_net_{}.db", &completed_hash.to_hex()[..16]));
+            let completed_conn = Connection::open(&completed_path).unwrap();
+            apply_migrations_to_conn(&completed_conn).unwrap();
+            completed_conn
+                .execute(
+                    "UPDATE settings SET value = 'true' WHERE key = 'onboarding_complete'",
+                    [],
+                )
+                .unwrap();
+
+            let active_secret = "active-uncompleted-cohort";
+            let active_hash = iroh_blobs::Hash::new(
+                format!("p2pstud-net-secret:{active_secret}").as_bytes(),
+            );
+            let active_path = dir
+                .path()
+                .join(format!("p2pstud_net_{}.db", &active_hash.to_hex()[..16]));
+            let active_conn = Connection::open(&active_path).unwrap();
+            apply_migrations_to_conn(&active_conn).unwrap();
+
+            fs::write(dir.path().join("active_network.txt"), active_secret).unwrap();
+            fs::write(
+                dir.path().join("known_networks.json"),
+                serde_json::to_string(&vec![completed_secret, active_secret]).unwrap(),
+            )
+            .unwrap();
+        }
+
+        let db = Database::open(&db_path).unwrap();
+        assert_eq!(db.active_network_secret(), "active-uncompleted-cohort");
+        assert_eq!(
+            db.get_setting("onboarding_complete").unwrap().as_deref(),
+            Some("true")
+        );
+        assert!(dir.path().join(ONBOARDING_COMPLETE_FILE).exists());
     }
 }

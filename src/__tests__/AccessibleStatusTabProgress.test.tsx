@@ -501,7 +501,12 @@ describe('Migrated Views Accessibility Verification', () => {
 
   it('OnboardingWizard renders assertive alert live region when saving fails', async () => {
     const user = userEvent.setup();
-    mockedInvoke.mockRejectedValueOnce(new Error('Disk full'));
+    mockedInvoke.mockImplementation(async (cmd) => {
+      if (cmd === 'get_app_settings') {
+        return { network_secret: '' };
+      }
+      throw new Error('Disk full');
+    });
 
     render(<OnboardingWizard onComplete={vi.fn()} onCancel={vi.fn()} />);
     await user.click(screen.getByRole('button', { name: /Quick Setup/i }));

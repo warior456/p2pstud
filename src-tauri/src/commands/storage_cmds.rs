@@ -1010,4 +1010,45 @@ mod tests {
         assert!(err.contains("Invalid relay URL"), "unexpected error: {err}");
         assert_eq!(state.db.active_network_secret(), "");
     }
+
+    #[tokio::test]
+    async fn onboarding_complete_persists_across_private_workspace_switch_and_restart() {
+        let (state, dir) = AppState::new_for_test().await;
+
+        // Fresh install reports onboarding_complete = "false"
+        let fresh = get_app_settings_impl(&state).await.unwrap();
+        assert_eq!(fresh.onboarding_complete.as_deref(), Some("false"));
+
+        // Complete onboarding in the default public workspace
+        let completed = AppSettings {
+            relay_url: "default".to_string(),
+            cache_limit_bytes: 5_000_000_000,
+            full_mirror: false,
+            node_id: None,
+            network_secret: String::new(),
+            onboarding_complete: Some("true".to_string()),
+            bandwidth_cap: Some("512kb".to_string()),
+            battery_mode: Some("pause".to_string()),
+            warn_metered: Some(true),
+            auto_host_public_files: Some(false),
+        };
+        update_app_settings_impl(&state, completed).await.unwrap();
+
+        // Switch to a brand-new private workspace (same operation as set_network_secret / switch_network_database)
+        state.db.switch_network("private-cohort-98").unwrap();
+        let after_switch = get_app_settings_impl(&state).await.unwrap();
+        assert_eq!(after_switch.network_secret, "private-cohort-98");
+        assert_eq!(after_switch.onboarding_complete.as_deref(), Some("true"));
+
+        // Simulate app restart by reopening Database on the same data_dir
+        let reopened_db = crate::storage::db::Database::open(dir.path()).unwrap();
+        assert_eq!(reopened_db.active_network_secret(), "private-cohort-98");
+        assert_eq!(
+            reopened_db
+                .get_setting("onboarding_complete")
+                .unwrap()
+                .as_deref(),
+            Some("true")
+        );
+    }
 }

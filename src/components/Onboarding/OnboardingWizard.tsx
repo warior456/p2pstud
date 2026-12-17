@@ -1,6 +1,7 @@
-import { useId, useState } from 'react';
+import { useEffect, useId, useState } from 'react';
 import { Sparkles, Sliders, BookOpen, X } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
+import type { AppSettings } from '../../types';
 import { OnboardingSimple } from './OnboardingSimple';
 import { OnboardingAdvanced } from './OnboardingAdvanced';
 import { ModalDialog } from '../Modals/ModalDialog';
@@ -15,11 +16,30 @@ interface OnboardingWizardProps {
 export function OnboardingWizard({ isOpen = true, onComplete, onCancel }: OnboardingWizardProps) {
   const [mode, setMode] = useState<'select' | 'simple' | 'advanced'>('select');
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [initialPassphrase, setInitialPassphrase] = useState<string>('');
   const titleId = useId();
   const dismissible = Boolean(onCancel);
 
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const appSettings = await invoke<AppSettings>('get_app_settings');
+        if (!cancelled && typeof appSettings?.network_secret === 'string') {
+          setInitialPassphrase(appSettings.network_secret.trim());
+        }
+      } catch {
+        // Ignore load failure and fall back to empty initial passphrase
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   const finishWizard = async (settings: {
     passphrase?: string;
+    passphraseExplicitlyCleared?: boolean;
     cacheQuotaBytes?: number;
     fullMirror?: boolean;
     relayUrl?: string;
@@ -29,8 +49,16 @@ export function OnboardingWizard({ isOpen = true, onComplete, onCancel }: Onboar
     warnMetered?: boolean;
   }) => {
     try {
-      if (settings.passphrase !== undefined && settings.passphrase.trim()) {
-        await invoke('set_network_secret', { secret: settings.passphrase.trim() });
+      const trimmedPassphrase = settings.passphrase?.trim() ?? '';
+      const effectiveNetworkSecret =
+        trimmedPassphrase !== ''
+          ? trimmedPassphrase
+          : settings.passphraseExplicitlyCleared
+            ? ''
+            : initialPassphrase;
+
+      if (effectiveNetworkSecret) {
+        await invoke('set_network_secret', { secret: effectiveNetworkSecret });
       }
 
       if (settings.fullMirror !== undefined) {
@@ -68,7 +96,7 @@ export function OnboardingWizard({ isOpen = true, onComplete, onCancel }: Onboar
           relay_url: settings.relayUrl || 'https://euc1-1.relay.n0.iroh.link/',
           cache_limit_bytes: settings.cacheQuotaBytes || 5368709120,
           full_mirror: Boolean(settings.fullMirror),
-          network_secret: settings.passphrase || '',
+          network_secret: effectiveNetworkSecret,
           onboarding_complete: 'true',
           bandwidth_cap: settings.bandwidthCap || '512kb',
           battery_mode: batteryMode,
@@ -172,8 +200,10 @@ export function OnboardingWizard({ isOpen = true, onComplete, onCancel }: Onboar
 
         {mode === 'simple' && (
           <OnboardingSimple
+            initialPassphrase={initialPassphrase}
             onFinish={(res) => finishWizard({
               passphrase: res.passphrase,
+              passphraseExplicitlyCleared: res.passphraseExplicitlyCleared,
               cacheQuotaBytes: res.cacheQuotaBytes,
               fullMirror: res.fullMirror,
             })}
@@ -183,8 +213,10 @@ export function OnboardingWizard({ isOpen = true, onComplete, onCancel }: Onboar
 
         {mode === 'advanced' && (
           <OnboardingAdvanced
+            initialPassphrase={initialPassphrase}
             onFinish={(res) => finishWizard({
               passphrase: res.passphrase,
+              passphraseExplicitlyCleared: res.passphraseExplicitlyCleared,
               cacheQuotaBytes: res.cacheQuotaBytes,
               fullMirror: res.fullMirror,
               campusModeDefault: res.campusModeDefault,
