@@ -105,7 +105,7 @@ export function OnboardingAdvanced({ onFinish, onBackToModeSelect }: OnboardingA
                 type="checkbox"
                 checked={fullMirror}
                 onChange={(e) => setFullMirror(e.target.checked)}
-                className="rounded border-slate-700 text-blue-600 focus:ring-0"
+                className="rounded border-slate-700 text-blue-600"
               />
               <span>Full Mirror Mode (download all files)</span>
             </label>
@@ -142,7 +142,7 @@ export function OnboardingAdvanced({ onFinish, onBackToModeSelect }: OnboardingA
                 type="checkbox"
                 checked={campusModeDefault}
                 onChange={(e) => setCampusModeDefault(e.target.checked)}
-                className="mt-0.5 rounded border-slate-700 text-blue-600 focus:ring-0"
+                className="mt-0.5 rounded border-slate-700 text-blue-600"
               />
               <div className="space-y-1">
                 <span className="text-xs font-medium text-slate-200 block">
@@ -159,7 +159,7 @@ export function OnboardingAdvanced({ onFinish, onBackToModeSelect }: OnboardingA
                 type="checkbox"
                 checked={warnMetered}
                 onChange={(e) => setWarnMetered(e.target.checked)}
-                className="mt-0.5 rounded border-slate-700 text-blue-600 focus:ring-0"
+                className="mt-0.5 rounded border-slate-700 text-blue-600"
               />
               <div className="space-y-1">
                 <span className="text-xs font-medium text-slate-200 block">
@@ -208,7 +208,7 @@ export function OnboardingAdvanced({ onFinish, onBackToModeSelect }: OnboardingA
                   {...controlProps}
                   value={bandwidthCap}
                   onChange={(e) => setBandwidthCap(e.target.value)}
-                  className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-blue-500"
+                  className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:border-blue-500"
                 >
                   <option value="128kb">128 KB/s (Minimal impact during lectures)</option>
                   <option value="512kb">512 KB/s (Recommended for campus networks)</option>
@@ -223,7 +223,7 @@ export function OnboardingAdvanced({ onFinish, onBackToModeSelect }: OnboardingA
                 type="checkbox"
                 checked={pauseOnBattery}
                 onChange={(e) => setPauseOnBattery(e.target.checked)}
-                className="rounded border-slate-700 text-blue-600 focus:ring-0"
+                className="rounded border-slate-700 text-blue-600"
               />
               <span>Pause background seeding when running on battery</span>
             </label>
@@ -269,7 +269,7 @@ export function OnboardingAdvanced({ onFinish, onBackToModeSelect }: OnboardingA
                   value={relayUrl}
                   onChange={(e) => setRelayUrl(e.target.value)}
                   placeholder="https://euc1-1.relay.n0.iroh.link/"
-                  className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-blue-500"
+                  className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:border-blue-500"
                 />
               )}
             </FormField>

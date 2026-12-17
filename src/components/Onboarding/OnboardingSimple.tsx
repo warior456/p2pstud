@@ -86,7 +86,7 @@ export function OnboardingSimple({ onFinish, onBackToModeSelect }: OnboardingSim
             id="full_mirror_checkbox"
             checked={fullMirror}
             onChange={(e) => setFullMirror(e.target.checked)}
-            className="rounded border-slate-700 text-blue-600 focus:ring-0"
+            className="rounded border-slate-700 text-blue-600"
           />
           <label htmlFor="full_mirror_checkbox" className="text-xs text-slate-300 cursor-pointer">
             Full Mirror Mode (permanently mirror the entire course catalog)
