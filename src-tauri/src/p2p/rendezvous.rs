@@ -25,6 +25,14 @@ pub struct RendezvousAnnouncement {
     pub signature: String,
 }
 
+/// Typed representation of a single JSON line returned by an ntfy poll endpoint.
+/// Extra ntfy metadata fields (`id`, `time`, `topic`, `title`, etc.) are intentionally ignored.
+#[derive(Debug, Deserialize)]
+struct NtfyPollLine {
+    event: Option<String>,
+    message: Option<String>,
+}
+
 impl RendezvousAnnouncement {
     /// Create and cryptographically sign a rendezvous announcement with explicit domain/topic separation (AUDIT-60).
     pub fn sign_for_topic(
@@ -412,11 +420,11 @@ pub async fn run_rendezvous_cycle(
                             }
 
                             // Each line from ntfy is a JSON object with { event, message, time, ... }
-                            if let Ok(val) = serde_json::from_str::<serde_json::Value>(line) {
-                                if val.get("event").and_then(|v| v.as_str()) != Some("message") {
+                            if let Ok(poll_line) = serde_json::from_str::<NtfyPollLine>(line) {
+                                if poll_line.event.as_deref() != Some("message") {
                                     continue;
                                 }
-                                if let Some(msg_str) = val.get("message").and_then(|v| v.as_str()) {
+                                if let Some(msg_str) = poll_line.message.as_deref() {
                                     if let Ok(peer) = serde_json::from_str::<RendezvousAnnouncement>(msg_str) {
                                         if peer.node_id != our_node_id
                                             && is_valid_announcement_timestamp(peer.timestamp, now)
@@ -821,5 +829,120 @@ mod tests {
 
         // Private swarm must strictly reject legacy v1 XOR tickets
         assert_eq!(deobfuscate_ticket(&v1_ticket, "my-private-secret"), None);
+    }
+
+    #[test]
+    fn test_ntfy_poll_line_valid_message_with_extra_fields() {
+        let key = SecretKey::generate();
+        let topic = derive_rendezvous_topic("course-2026");
+        let ann = RendezvousAnnouncement::sign_for_topic(
+            key.public().to_string(),
+            obfuscate_ticket("endpoint-ticket-xyz", "course-2026"),
+            1_700_000_000,
+            &topic,
+            &key,
+        );
+        let ann_json = serde_json::to_string(&ann).expect("must serialize announcement");
+        let ntfy_line = serde_json::json!({
+            "id": "abc123def456",
+            "time": 1_700_000_000u64,
+            "expires": 1_700_043_200u64,
+            "event": "message",
+            "topic": topic,
+            "title": "p2pstud-peer",
+            "tags": ["peer"],
+            "message": ann_json,
+        })
+        .to_string();
+
+        let parsed: NtfyPollLine =
+            serde_json::from_str(&ntfy_line).expect("valid ntfy message line must parse");
+        assert_eq!(parsed.event.as_deref(), Some("message"));
+        let msg = parsed.message.as_deref().expect("message field must be present");
+        let parsed_ann: RendezvousAnnouncement =
+            serde_json::from_str(msg).expect("nested announcement must deserialize");
+        assert_eq!(parsed_ann, ann);
+        assert!(parsed_ann.verify_for_topic(&topic));
+    }
+
+    #[test]
+    fn test_ntfy_poll_line_non_message_and_missing_fields() {
+        for line in [
+            r#"{"id":"1","time":1700000000,"event":"open","topic":"p2pstud-test"}"#,
+            r#"{"id":"2","time":1700000000,"event":"keepalive","topic":"p2pstud-test"}"#,
+            r#"{"id":"3","time":1700000000,"topic":"p2pstud-test"}"#,
+        ] {
+            let parsed: NtfyPollLine =
+                serde_json::from_str(line).expect("valid JSON line should parse into NtfyPollLine");
+            assert_ne!(parsed.event.as_deref(), Some("message"));
+        }
+
+        // Message event with missing or null message field must deserialize cleanly with None
+        for line in [
+            r#"{"event":"message","time":1700000000}"#,
+            r#"{"event":"message","message":null}"#,
+        ] {
+            let parsed: NtfyPollLine = serde_json::from_str(line)
+                .expect("message event without string message should parse with None");
+            assert_eq!(parsed.event.as_deref(), Some("message"));
+            assert!(parsed.message.is_none());
+        }
+    }
+
+    #[test]
+    fn test_ntfy_poll_line_malformed_and_wrong_types() {
+        for bad_line in [
+            "not json at all",
+            "{unclosed",
+            "[]",
+            r#"{"event":123,"message":"hello"}"#,
+            r#"{"event":"message","message":{"nested":true}}"#,
+            r#"{"event":"message","message":42}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<NtfyPollLine>(bad_line).is_err(),
+                "expected parse error for input: {bad_line}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_ntfy_poll_line_handles_deeply_nested_raw_value_payloads_safely() {
+        // Regression test for RUSTSEC-2026-0650: deeply nested $serde_json::private::RawValue
+        // payloads must not overflow the stack.
+        let depth = 4096;
+        let open = r#"{"$serde_json::private::RawValue":"#.repeat(depth);
+        let close = "}".repeat(depth);
+        let top_level_payload = format!("{open}0{close}");
+
+        // With serde_json 1.0.157+, Value enforces the recursion limit instead of overflowing the stack.
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&top_level_payload).is_err(),
+            "deeply nested RawValue payload must return an error for serde_json::Value on 1.0.157+"
+        );
+
+        // NtfyPollLine skips unknown fields iteratively (no recursion) and must either error or
+        // produce a non-message line that run_rendezvous_cycle skips without panicking.
+        if let Ok(parsed) = serde_json::from_str::<NtfyPollLine>(&top_level_payload) {
+            assert_ne!(parsed.event.as_deref(), Some("message"));
+            assert!(parsed.message.is_none());
+        }
+
+        // Deeply nested RawValue in the typed `message` field must be rejected as a type error.
+        let nested_in_message_field =
+            format!(r#"{{"event":"message","message":{top_level_payload}}}"#);
+        assert!(
+            serde_json::from_str::<NtfyPollLine>(&nested_in_message_field).is_err(),
+            "deeply nested RawValue in typed message field must return a parse error"
+        );
+
+        // Deeply nested RawValue in an unknown metadata field must not panic or overflow the stack.
+        let nested_in_unknown_field =
+            format!(r#"{{"event":"message","message":"{{}}","extra":{top_level_payload}}}"#);
+        if let Ok(parsed) = serde_json::from_str::<NtfyPollLine>(&nested_in_unknown_field) {
+            assert_eq!(parsed.event.as_deref(), Some("message"));
+            let msg = parsed.message.as_deref().unwrap_or_default();
+            assert!(serde_json::from_str::<RendezvousAnnouncement>(msg).is_err());
+        }
     }
 }
