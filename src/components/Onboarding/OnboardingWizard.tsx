@@ -4,6 +4,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { OnboardingSimple } from './OnboardingSimple';
 import { OnboardingAdvanced } from './OnboardingAdvanced';
 import { ModalDialog } from '../Modals/ModalDialog';
+import { StatusBanner } from '../ui';
 
 interface OnboardingWizardProps {
   isOpen?: boolean;
@@ -106,11 +107,14 @@ export function OnboardingWizard({ isOpen = true, onComplete, onCancel }: Onboar
             {mode === 'simple' ? 'Quick Setup' : 'Custom / Advanced Setup'}
           </h1>
         )}
-        {saveError && (
-          <div className="p-3 rounded-lg bg-red-950/60 border border-red-800 text-xs text-red-200">
-            {saveError}
-          </div>
-        )}
+        <StatusBanner
+          urgency="assertive"
+          visible={Boolean(saveError)}
+          keepMounted
+          className="p-3 rounded-lg bg-red-950/60 border border-red-800 text-xs text-red-200"
+        >
+          {saveError}
+        </StatusBanner>
         {mode === 'select' && (
           <div className="space-y-6 text-center">
             <div className="w-14 h-14 bg-blue-600/10 text-blue-400 rounded-2xl flex items-center justify-center mx-auto border border-blue-500/20 shadow-inner">

@@ -15,7 +15,7 @@ import {
 } from 'lucide-react';
 import { StorageStats, BlockedFileRecord } from '../../types';
 import { formatGigabytes } from '../../utils/formatters';
-import { FormField } from '../ui';
+import { FormField, StatusBanner } from '../ui';
 
 interface CacheSliderProps {
   stats: StorageStats | null;
@@ -374,7 +374,7 @@ export const CacheSlider: React.FC<CacheSliderProps> = ({ stats, onStatsUpdated 
                 onChange={handleToggleAutostart}
                 className="sr-only peer"
               />
-              <div className="w-9 h-5 bg-gray-300 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-indigo-600"></div>
+              <div className="w-9 h-5 bg-gray-300 focus-ring-peer rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-indigo-600"></div>
             </label>
           </div>
           <div className="text-[10px] text-fg-muted pl-11 flex items-center gap-1.5">
@@ -410,7 +410,7 @@ export const CacheSlider: React.FC<CacheSliderProps> = ({ stats, onStatsUpdated 
                     readOnly
                     value={customCacheDirInput}
                     placeholder="Select a folder via native picker"
-                    className="flex-1 bg-gray-100 border border-gray-300 rounded-lg px-3 py-1.5 text-xs font-mono text-gray-800 placeholder-gray-400 focus:outline-none shadow-2xs"
+                    className="flex-1 bg-gray-100 border border-gray-300 rounded-lg px-3 py-1.5 text-xs font-mono text-gray-800 placeholder-gray-400 shadow-2xs"
                   />
                   <button
                     onClick={handlePickCacheDir}
@@ -430,11 +430,14 @@ export const CacheSlider: React.FC<CacheSliderProps> = ({ stats, onStatsUpdated 
                 </div>
               )}
             </FormField>
-            {cacheDirFeedback && (
-              <div className={`p-2 rounded text-[11px] font-medium ${cacheDirFeedback.isError ? 'bg-red-50 text-red-700 border border-red-200' : 'bg-emerald-50 text-emerald-800 border border-emerald-200'}`}>
-                {cacheDirFeedback.msg}
-              </div>
-            )}
+            <StatusBanner
+              urgency={cacheDirFeedback?.isError ? 'assertive' : 'polite'}
+              visible={Boolean(cacheDirFeedback)}
+              keepMounted
+              className={`p-2 rounded text-[11px] font-medium ${cacheDirFeedback?.isError ? 'bg-red-50 text-red-700 border border-red-200' : 'bg-emerald-50 text-emerald-800 border border-emerald-200'}`}
+            >
+              {cacheDirFeedback?.msg}
+            </StatusBanner>
           </div>
         </div>
 
@@ -475,11 +478,14 @@ export const CacheSlider: React.FC<CacheSliderProps> = ({ stats, onStatsUpdated 
               {optimizingDb ? 'Optimizing...' : 'Flush WAL & Optimize Database'}
             </button>
           </div>
-          {dbOptimizedMsg && (
-            <div className="p-2 rounded text-[11px] font-medium bg-emerald-50 text-emerald-800 border border-emerald-200">
-              {dbOptimizedMsg}
-            </div>
-          )}
+          <StatusBanner
+            urgency="polite"
+            visible={Boolean(dbOptimizedMsg)}
+            keepMounted
+            className="p-2 rounded text-[11px] font-medium bg-emerald-50 text-emerald-800 border border-emerald-200"
+          >
+            {dbOptimizedMsg}
+          </StatusBanner>
         </div>
 
         {/* Locally Blocked Content */}

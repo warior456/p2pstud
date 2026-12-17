@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback, useRef, useId } from 'react';
 import { 
   Plus, 
   Trash2, 
@@ -26,11 +26,12 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { NetworkProfileInfo, SsidRule, PeerInfo, NetworkDatabaseInfo, TransferSummary, AppSettings } from '../../types';
 import { ConnectionDoctor } from '../Onboarding/ConnectionDoctor';
-import { FormField, IconButton } from '../ui';
+import { FormField, IconButton, StatusBanner, Tabs } from '../ui';
 import { useInterval } from '../../hooks/useInterval';
 import { areArraysEqual, areShallowEqual } from '../../utils/equality';
 
 export function NetworkSettings() {
+  const doctorPanelId = useId();
   // Network Profile & Stealth
   const [profileInfo, setProfileInfo] = useState<NetworkProfileInfo | null>(null);
   const [ssidRules, setSsidRules] = useState<SsidRule[]>([]);
@@ -414,6 +415,9 @@ export function NetworkSettings() {
         </div>
 
         <button
+          type="button"
+          aria-expanded={networkSection === 'overview' && showDoctor}
+          aria-controls={doctorPanelId}
           onClick={() => {
             setNetworkSection('overview');
             setShowDoctor(!showDoctor);
@@ -426,32 +430,32 @@ export function NetworkSettings() {
       </div>
 
       {/* Section navigation keeps the previously oversized network tab scannable */}
-      <div className="flex flex-wrap gap-1 p-1 bg-gray-100 rounded-xl border border-gray-200">
-        {(
+      <Tabs
+        tabs={
           [
             { id: 'overview', label: 'Overview & Campus' },
             { id: 'peers', label: 'Peers & Identity' },
             { id: 'workspaces', label: 'Workspaces' },
             { id: 'security', label: 'Security & Relay' },
           ] as const
-        ).map((section) => (
-          <button
-            key={section.id}
-            onClick={() => setNetworkSection(section.id)}
-            className={`flex-1 min-w-[120px] px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
-              networkSection === section.id
-                ? 'bg-white text-gray-900 shadow-xs'
-                : 'text-gray-600 hover:text-gray-900 hover:bg-white/60'
-            }`}
-          >
-            {section.label}
-          </button>
-        ))}
-      </div>
-
+        }
+        activeTab={networkSection}
+        onChange={setNetworkSection}
+        ariaLabel="Network settings sections"
+        className="space-y-6"
+        listClassName="flex flex-wrap gap-1 p-1 bg-gray-100 rounded-xl border border-gray-200"
+        tabClassName={(isActive) =>
+          `flex-1 min-w-[120px] px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
+            isActive
+              ? 'bg-white text-gray-900 shadow-xs'
+              : 'text-gray-600 hover:text-gray-900 hover:bg-white/60'
+          }`
+        }
+        panelClassName="space-y-6"
+      >
       {/* Connection Doctor Diagnostic Tool */}
       {networkSection === 'overview' && showDoctor && (
-        <div className="animate-in fade-in slide-in-from-top duration-200">
+        <div id={doctorPanelId} className="animate-in fade-in slide-in-from-top duration-200">
           <ConnectionDoctor />
         </div>
       )}
@@ -480,7 +484,7 @@ export function NetworkSettings() {
                   type="text"
                   readOnly
                   value={nodeId || 'Generating node identity...'}
-                  className="w-full text-xs font-mono bg-gray-50 border border-gray-200 rounded-lg px-3 py-2 text-gray-600 select-all focus:outline-none"
+                  className="w-full text-xs font-mono bg-gray-50 border border-gray-200 rounded-lg px-3 py-2 text-gray-600 select-all"
                 />
                 <button
                   onClick={() => copyToClipboard(nodeId, false)}
@@ -507,7 +511,7 @@ export function NetworkSettings() {
                   type="text"
                   readOnly
                   value={nodeTicket || 'Generating ticket...'}
-                  className="w-full text-xs font-mono bg-gray-50 border border-gray-200 rounded-lg px-3 py-2 text-gray-600 select-all focus:outline-none"
+                  className="w-full text-xs font-mono bg-gray-50 border border-gray-200 rounded-lg px-3 py-2 text-gray-600 select-all"
                 />
                 <button
                   onClick={() => copyToClipboard(nodeTicket, true)}
@@ -560,17 +564,18 @@ export function NetworkSettings() {
           <p className="text-[11px] text-indigo-900 leading-relaxed">
             Automated discovery runs continuously: every 15s when searching for peers, and automatically relaxes to every 60s once swarm peers are connected. Once connected, workspace files synchronize directly peer-to-peer or via the encrypted EU relay.
           </p>
-          {discoveryMsg && (
-            <div
-              className={`mt-2 text-xs font-medium p-2 rounded border ${
-                discoveryMsg.toLowerCase().includes('fail') || discoveryMsg.toLowerCase().includes('wait')
-                  ? 'text-amber-800 bg-amber-50 border-amber-200'
-                  : 'text-emerald-800 bg-emerald-50 border-emerald-200'
-              }`}
-            >
-              {discoveryMsg}
-            </div>
-          )}
+          <StatusBanner
+            urgency={discoveryMsg?.toLowerCase().includes('fail') ? 'assertive' : 'polite'}
+            visible={Boolean(discoveryMsg)}
+            keepMounted
+            className={`mt-2 text-xs font-medium p-2 rounded border ${
+              discoveryMsg?.toLowerCase().includes('fail') || discoveryMsg?.toLowerCase().includes('wait')
+                ? 'text-amber-800 bg-amber-50 border-amber-200'
+                : 'text-emerald-800 bg-emerald-50 border-emerald-200'
+            }`}
+          >
+            {discoveryMsg}
+          </StatusBanner>
         </div>
       </div>
 
@@ -596,7 +601,7 @@ export function NetworkSettings() {
                 placeholder="node... or 64-char hex Node ID (e.g. node_id@ip:port)"
                 value={peerInput}
                 onChange={(e) => setPeerInput(e.target.value)}
-                className="w-full mt-1 text-xs font-mono bg-gray-50 border border-gray-200 rounded-lg px-3 py-2 focus:bg-white focus:border-blue-500 focus:outline-none transition-all"
+                className="w-full mt-1 text-xs font-mono bg-gray-50 border border-gray-200 rounded-lg px-3 py-2 focus:bg-white focus:border-blue-500 transition-all"
               />
             )}
           </FormField>
@@ -612,16 +617,19 @@ export function NetworkSettings() {
                 placeholder="Leave empty to use default relay"
                 value={peerRelayInput}
                 onChange={(e) => setPeerRelayInput(e.target.value)}
-                className="w-full mt-1 text-xs font-mono bg-gray-50 border border-gray-200 rounded-lg px-3 py-2 focus:bg-white focus:border-blue-500 focus:outline-none transition-all"
+                className="w-full mt-1 text-xs font-mono bg-gray-50 border border-gray-200 rounded-lg px-3 py-2 focus:bg-white focus:border-blue-500 transition-all"
               />
             )}
           </FormField>
 
-          {connectStatus && (
-            <div className={`p-3 rounded-lg text-xs font-medium ${connectStatus.isError ? 'bg-red-50 text-red-700 border border-red-200' : 'bg-emerald-50 text-emerald-700 border border-emerald-200'}`}>
-              {connectStatus.msg}
-            </div>
-          )}
+          <StatusBanner
+            urgency={connectStatus?.isError ? 'assertive' : 'polite'}
+            visible={Boolean(connectStatus)}
+            keepMounted
+            className={`p-3 rounded-lg text-xs font-medium ${connectStatus?.isError ? 'bg-red-50 text-red-700 border border-red-200' : 'bg-emerald-50 text-emerald-700 border border-emerald-200'}`}
+          >
+            {connectStatus?.msg}
+          </StatusBanner>
 
           <button
             type="submit"
@@ -701,6 +709,8 @@ export function NetworkSettings() {
           <label className="text-xs font-semibold text-gray-700 block mb-1.5">Profile Override Mode</label>
           <div className="grid grid-cols-3 gap-2">
             <button
+              type="button"
+              aria-pressed={overrideMode === 'auto'}
               onClick={() => handleSetOverride('auto')}
               className={`p-2.5 rounded-lg border text-left transition cursor-pointer ${
                 overrideMode === 'auto'
@@ -716,6 +726,8 @@ export function NetworkSettings() {
             </button>
 
             <button
+              type="button"
+              aria-pressed={overrideMode === 'campus'}
               onClick={() => handleSetOverride('campus')}
               className={`p-2.5 rounded-lg border text-left transition cursor-pointer ${
                 overrideMode === 'campus'
@@ -731,6 +743,8 @@ export function NetworkSettings() {
             </button>
 
             <button
+              type="button"
+              aria-pressed={overrideMode === 'trusted'}
               onClick={() => handleSetOverride('trusted')}
               className={`p-2.5 rounded-lg border text-left transition cursor-pointer ${
                 overrideMode === 'trusted'
@@ -794,7 +808,7 @@ export function NetworkSettings() {
                   placeholder="Wi-Fi SSID name (e.g. eduroam, LibraryGuest)"
                   value={newSsid}
                   onChange={(e) => setNewSsid(e.target.value)}
-                  className="w-full bg-white border border-gray-300 rounded-lg px-3 py-1.5 text-xs text-gray-900 placeholder-gray-400 focus:outline-none focus:border-blue-500 shadow-2xs"
+                  className="w-full bg-white border border-gray-300 rounded-lg px-3 py-1.5 text-xs text-gray-900 placeholder-gray-400 focus:border-blue-500 shadow-2xs"
                 />
               )}
             </FormField>
@@ -807,7 +821,7 @@ export function NetworkSettings() {
                   {...controlProps}
                   value={newProfile}
                   onChange={(e) => setNewProfile(e.target.value as 'campus' | 'trusted')}
-                  className="bg-white border border-gray-300 rounded-lg px-3 py-1.5 text-xs text-gray-800 focus:outline-none focus:border-blue-500 shadow-2xs"
+                  className="bg-white border border-gray-300 rounded-lg px-3 py-1.5 text-xs text-gray-800 focus:border-blue-500 shadow-2xs"
                 >
                   <option value="campus">Campus Stealth</option>
                   <option value="trusted">Trusted Network</option>
@@ -959,7 +973,7 @@ export function NetworkSettings() {
                     placeholder="Enter target network secret (or leave blank for Default Open Network)"
                     value={transferTarget}
                     onChange={(e) => setTransferTarget(e.target.value)}
-                    className="w-full text-xs font-mono bg-white border border-gray-200 rounded-lg px-3 py-2 pr-16 focus:border-indigo-500 focus:outline-none"
+                    className="w-full text-xs font-mono bg-white border border-gray-200 rounded-lg px-3 py-2 pr-16 focus:border-indigo-500"
                   />
                   <button
                     type="button"
@@ -972,20 +986,27 @@ export function NetworkSettings() {
               )}
             </FormField>
 
-            {transferSummary && (
-              <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs space-y-1">
-                <div className="flex items-center gap-1 text-emerald-800 font-bold">
-                  <CheckCircle2 className="w-4 h-4" />
-                  Transfer Completed!
-                </div>
-                <p className="text-emerald-700">
-                  Transferred <strong>{transferSummary.transferred_count}</strong> seedable file(s) ({Math.round(transferSummary.total_bytes_transferred / (1024 * 1024))} MB).
-                  {transferSummary.skipped_cloud_only_count > 0 && (
-                    <span> Skipped {transferSummary.skipped_cloud_only_count} cloud-only un-cached file(s).</span>
-                  )}
-                </p>
-              </div>
-            )}
+            <StatusBanner
+              urgency="polite"
+              visible={Boolean(transferSummary)}
+              keepMounted
+              className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs space-y-1"
+            >
+              {transferSummary && (
+                <>
+                  <div className="flex items-center gap-1 text-emerald-800 font-bold">
+                    <CheckCircle2 className="w-4 h-4" />
+                    Transfer Completed!
+                  </div>
+                  <p className="text-emerald-700">
+                    Transferred <strong>{transferSummary.transferred_count}</strong> seedable file(s) ({Math.round(transferSummary.total_bytes_transferred / (1024 * 1024))} MB).
+                    {transferSummary.skipped_cloud_only_count > 0 && (
+                      <span> Skipped {transferSummary.skipped_cloud_only_count} cloud-only un-cached file(s).</span>
+                    )}
+                  </p>
+                </>
+              )}
+            </StatusBanner>
 
             <button
               onClick={handleExecuteTransfer}
@@ -1030,7 +1051,7 @@ export function NetworkSettings() {
                   placeholder="Enter secret passphrase (e.g. course-group-2026)"
                   value={networkSecret}
                   onChange={(e) => setNetworkSecret(e.target.value)}
-                  className="w-full text-xs font-mono bg-gray-50 border border-gray-200 rounded-lg pl-3 pr-12 py-2 focus:bg-white focus:border-indigo-500 focus:outline-none transition-all"
+                  className="w-full text-xs font-mono bg-gray-50 border border-gray-200 rounded-lg pl-3 pr-12 py-2 focus:bg-white focus:border-indigo-500 transition-all"
                 />
                 <IconButton
                   label={showSecret ? "Hide passphrase" : "Show passphrase"}
@@ -1091,7 +1112,7 @@ export function NetworkSettings() {
                 value={relayUrl}
                 onChange={(e) => setRelayUrl(e.target.value)}
                 placeholder="https://euc1-1.relay.n0.iroh.link/"
-                className="w-full mt-1 text-xs font-mono bg-gray-50 border border-gray-200 rounded-lg px-3 py-2 focus:bg-white focus:border-blue-500 focus:outline-none transition-all"
+                className="w-full mt-1 text-xs font-mono bg-gray-50 border border-gray-200 rounded-lg px-3 py-2 focus:bg-white focus:border-blue-500 transition-all"
               />
             )}
           </FormField>
@@ -1117,6 +1138,7 @@ export function NetworkSettings() {
       </div>
         </>
       )}
+      </Tabs>
     </div>
   );
 }

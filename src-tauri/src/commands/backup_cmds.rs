@@ -374,8 +374,10 @@ pub async fn export_folder_zip_preflight(
         })
         .collect();
 
-    let guard = state.engine.read().await;
-    let engine = guard.as_ref().ok_or("Iroh engine not yet started")?;
+    let engine = state
+        .snapshot_engine()
+        .await
+        .ok_or("Iroh engine not yet started")?;
 
     let mut locally_available = 0u32;
     let mut needs_download = 0u32;
@@ -459,18 +461,12 @@ pub(crate) async fn export_folder_zip_impl(
 
     // SECURITY (AUDIT-38): Clone store handle and drop engine_lock.read() before disk/ZIP I/O.
     // Fall back to the preloaded local store when the network engine is offline/uninitialized.
-    let store = {
-        let guard = state.engine.read().await;
-        if let Some(engine) = guard.as_ref() {
-            engine.store.clone()
-        } else {
-            drop(guard);
-            let store_guard = state.store.read().await;
-            store_guard
-                .as_ref()
-                .cloned()
-                .ok_or("Iroh engine not yet started")?
-        }
+    let store = match state.snapshot_engine().await {
+        Some(engine) => engine.store,
+        None => state
+            .snapshot_store()
+            .await
+            .ok_or("Iroh engine not yet started")?,
     };
 
     let dest = if Path::new(&dest_path).is_absolute() {
@@ -612,10 +608,13 @@ fn clear_all_untrusted_restored_settings(db: &Database) {
         "rendezvous_url",
         "bootstrap_peer",
         "auto_host_public_files",
-        "network_ssid_rules",
+        "network_profile_override",
     ] {
         let _ = db.delete_setting(key);
     }
+    let _ = db.clear_network_ssid_rules();
+    crate::p2p::network_profile::set_campus_stealth_flag(true);
+    crate::p2p::network_profile::invalidate_ssid_cache();
 }
 
 /// Reject update URLs that are not HTTPS release downloads from the official p2pstud GitHub repo (AUDIT-03).
@@ -1732,6 +1731,8 @@ mod tests {
         db.set_setting("update_installer_path", "/tmp/evil.exe").unwrap();
         db.set_setting("update_installer_hash", "deadbeef").unwrap();
         db.set_setting("custom_blob_dir", "/etc").unwrap();
+        db.set_setting("network_profile_override", "trusted").unwrap();
+        crate::p2p::network_profile::save_ssid_rule(&db, "corp-wifi", "trusted").unwrap();
 
         clear_all_untrusted_restored_settings(&db);
 
@@ -1739,6 +1740,42 @@ mod tests {
         assert!(db.get_setting("update_installer_path").unwrap().is_none());
         assert!(db.get_setting("update_installer_hash").unwrap().is_none());
         assert!(db.get_setting("custom_blob_dir").unwrap().is_none());
+        assert!(db.get_setting("network_profile_override").unwrap().is_none());
+
+        let rules = crate::p2p::network_profile::list_all_ssid_rules(&db).unwrap();
+        assert!(
+            rules.iter().all(|r| r.profile != "trusted"),
+            "No 'trusted' SSID rules should survive backup restore: {rules:?}"
+        );
+        assert!(
+            crate::p2p::network_profile::get_rule_for_ssid(&db, "corp-wifi")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            crate::p2p::network_profile::resolve_network_profile(&db, Some("corp-wifi")),
+            (crate::p2p::network_profile::NetworkProfile::Campus, None)
+        );
+        assert_eq!(
+            crate::p2p::network_profile::resolve_network_profile(&db, Some("eduroam")),
+            (crate::p2p::network_profile::NetworkProfile::Campus, None)
+        );
+    }
+
+    #[test]
+    fn audit_03_clear_untrusted_restored_settings_handles_missing_ssid_table() {
+        let dir = TempDir::new().unwrap();
+        let db = Database::open(&dir.path().join("legacy.db")).unwrap();
+        db.set_setting("network_profile_override", "trusted").unwrap();
+        {
+            let conn = db.lock();
+            conn.execute("DROP TABLE network_ssid_rules", []).unwrap();
+        }
+
+        // Should succeed without panicking or erroring on pre-Migration 0007 databases.
+        db.clear_network_ssid_rules().unwrap();
+        clear_all_untrusted_restored_settings(&db);
+        assert!(db.get_setting("network_profile_override").unwrap().is_none());
     }
 
     #[tokio::test]

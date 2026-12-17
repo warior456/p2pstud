@@ -531,7 +531,7 @@ export const FileRow: React.FC<FileRowProps> = React.memo(({
         {file.is_dir ? (
           <Folder className="w-5 h-5 text-blue-500 fill-blue-50 shrink-0" />
         ) : file.is_quarantined ? (
-          <ShieldAlert className="w-5 h-5 text-red-600 shrink-0 animate-pulse" />
+          <ShieldAlert className="w-5 h-5 text-red-600 shrink-0 animate-pulse motion-reduce:animate-none" />
         ) : (
           <FileText className="w-5 h-5 text-fg-icon shrink-0" />
         )}
@@ -579,7 +579,7 @@ export const FileRow: React.FC<FileRowProps> = React.memo(({
 
             {isScheduledForDeletion ? (
               <span
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-red-100 text-red-800 border border-red-300 animate-pulse"
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-red-100 text-red-800 border border-red-300 animate-pulse motion-reduce:animate-none"
                 title={`Consensus reached (>= 86%). Scheduled for permanent deletion in ${timeRemaining}. Cast a Keep vote to defend and rescue this file!`}
               >
                 <Clock className="w-3 h-3 text-red-600" />
@@ -598,6 +598,7 @@ export const FileRow: React.FC<FileRowProps> = React.memo(({
             {!file.is_dir && !isOwner && (isScheduledForDeletion || deleteVotes.length > 0) && (
               <button
                 type="button"
+                aria-pressed={hasVotedKeep}
                 onClick={(e) => {
                   e.stopPropagation();
                   if (hasVotedKeep) {

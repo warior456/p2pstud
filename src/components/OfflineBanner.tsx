@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { WifiOff, AlertTriangle, RefreshCw } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
+import { StatusBanner } from './ui';
 
 interface OfflineBannerProps {
   isOnline: boolean;
@@ -34,8 +35,9 @@ export function OfflineBanner({
   const isRelayIssue = disconnectReason === 'relay_unreachable';
 
   return (
-    <div
-      className={`border-b px-4 py-2.5 flex items-center justify-between text-xs shadow-2xs transition-all ${
+    <StatusBanner
+      urgency={isRelayIssue ? 'assertive' : 'polite'}
+      className={`border-b px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs shadow-2xs transition-all ${
         isRelayIssue
           ? 'bg-rose-50 border-rose-200 text-rose-950'
           : 'bg-amber-50 border-amber-200 text-amber-950'
@@ -90,6 +92,6 @@ export function OfflineBanner({
           <span>{reconnecting ? 'Reconnecting...' : 'Retry Connection'}</span>
         </button>
       </div>
-    </div>
+    </StatusBanner>
   );
 }

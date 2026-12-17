@@ -3,7 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { Gauge, BatteryCharging, Wifi, ArrowUpRight, ArrowDownLeft, Shield, CheckCircle2, Leaf, Power } from 'lucide-react';
 import { AppSettings, BatteryMode, StorageStats } from '../../types';
 import { formatSpeed } from '../../utils/formatters';
-import { FormField, FieldsetGroup } from '../ui';
+import { FormField, FieldsetGroup, StatusBanner } from '../ui';
 
 interface BandwidthSettingsProps {
   stats?: StorageStats | null;
@@ -120,7 +120,7 @@ export const BandwidthSettings: React.FC<BandwidthSettingsProps> = ({ stats }) =
                 {...controlProps}
                 value={bandwidthCap}
                 onChange={(e) => setBandwidthCap(e.target.value)}
-                className="w-full text-xs bg-gray-50 border border-gray-200 rounded-lg px-3 py-2.5 text-gray-800 font-medium focus:bg-white focus:border-indigo-500 focus:outline-none transition-all cursor-pointer"
+                className="w-full text-xs bg-gray-50 border border-gray-200 rounded-lg px-3 py-2.5 text-gray-800 font-medium focus:bg-white focus:border-indigo-500 transition-all cursor-pointer"
               >
                 <option value="128kb">128 KB/s — Ultra-stealth / strict lecture hall mode</option>
                 <option value="512kb">512 KB/s — Recommended for university campus networks</option>
@@ -179,7 +179,7 @@ export const BandwidthSettings: React.FC<BandwidthSettingsProps> = ({ stats }) =
                         value={option.value}
                         checked={active}
                         onChange={() => setBatteryMode(option.value)}
-                        className="mt-0.5 border-gray-300 text-indigo-600 focus:ring-0 cursor-pointer"
+                        className="mt-0.5 border-gray-300 text-indigo-600 cursor-pointer"
                       />
                       <div className="space-y-0.5">
                         <span className="text-xs font-bold text-gray-900 flex items-center gap-1.5">
@@ -200,7 +200,7 @@ export const BandwidthSettings: React.FC<BandwidthSettingsProps> = ({ stats }) =
                 type="checkbox"
                 checked={warnMetered}
                 onChange={(e) => setWarnMetered(e.target.checked)}
-                className="mt-0.5 rounded border-gray-300 text-indigo-600 focus:ring-0 cursor-pointer"
+                className="mt-0.5 rounded border-gray-300 text-indigo-600 cursor-pointer"
               />
               <div className="space-y-0.5">
                 <span className="text-xs font-bold text-gray-900 flex items-center gap-1.5">
@@ -223,12 +223,16 @@ export const BandwidthSettings: React.FC<BandwidthSettingsProps> = ({ stats }) =
               <Gauge className="w-4 h-4" />
               {saving ? 'Saving...' : 'Save Bandwidth & Battery Settings'}
             </button>
-            {savedSuccess && (
-              <span className="text-xs text-emerald-600 font-semibold flex items-center gap-1">
-                <CheckCircle2 className="w-4 h-4 text-emerald-500" />
-                Settings saved successfully!
-              </span>
-            )}
+            <StatusBanner
+              as="span"
+              urgency="polite"
+              visible={savedSuccess}
+              keepMounted
+              className="text-xs text-emerald-600 font-semibold flex items-center gap-1"
+            >
+              <CheckCircle2 className="w-4 h-4 text-emerald-500" />
+              Settings saved successfully!
+            </StatusBanner>
           </div>
         </form>
       </div>

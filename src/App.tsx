@@ -19,7 +19,8 @@ import {
   Plus,
   Trash2,
   Filter,
-  Loader2
+  Loader2,
+  Menu
 } from 'lucide-react';
 import { 
   FileEntry, 
@@ -50,7 +51,7 @@ import { TelemetryBar } from './components/Footer/TelemetryBar';
 import { readFileBytes } from './utils/readFileBytes';
 import { OfflineBanner } from './components/OfflineBanner';
 import { SoleSeedBanner } from './components/SoleSeedBanner';
-import { FormField, IconButton } from './components/ui';
+import { FormField, IconButton, ProgressBar, StatusBanner, Tabs } from './components/ui';
 import { ImportingBanner } from './components/ImportingBanner';
 import { OnboardingWizard } from './components/Onboarding/OnboardingWizard';
 import { ZipImportModal, ZipFileItem } from './components/Explorer/ZipImportModal';
@@ -181,6 +182,74 @@ export default function App() {
   const [soleSeedsOnQuit, setSoleSeedsOnQuit] = useState<any[]>([]);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
   const [isVerifyingQuit, setIsVerifyingQuit] = useState<boolean>(false);
+  const [isNavDrawerOpen, setIsNavDrawerOpen] = useState<boolean>(false);
+  const navToggleRef = useRef<HTMLButtonElement>(null);
+  const navCloseButtonRef = useRef<HTMLButtonElement>(null);
+  const navDrawerRef = useRef<HTMLElement>(null);
+  const [reduceMotion, setReduceMotion] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('p2pstud_reduce_motion') === 'true';
+    } catch {
+      return false;
+    }
+  });
+
+  useEffect(() => {
+    if (reduceMotion) {
+      document.documentElement.setAttribute('data-reduce-motion', 'true');
+    } else {
+      document.documentElement.removeAttribute('data-reduce-motion');
+    }
+    try {
+      localStorage.setItem('p2pstud_reduce_motion', String(reduceMotion));
+    } catch (err) {
+      console.warn('Could not save reduce motion preference:', err);
+    }
+  }, [reduceMotion]);
+
+  const closeNavDrawer = useCallback((restoreFocus = true) => {
+    setIsNavDrawerOpen((wasOpen) => {
+      if (wasOpen && restoreFocus) {
+        setTimeout(() => {
+          navToggleRef.current?.focus();
+        }, 0);
+      }
+      return false;
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!isNavDrawerOpen) return;
+
+    const focusTarget =
+      navCloseButtonRef.current ||
+      navDrawerRef.current?.querySelector<HTMLElement>('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])');
+    focusTarget?.focus();
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeNavDrawer(true);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isNavDrawerOpen, closeNavDrawer]);
+
+  useEffect(() => {
+    if (typeof window.matchMedia !== 'function') return;
+    const mql = window.matchMedia('(min-width: 768px)');
+    const handleChange = (e: MediaQueryListEvent) => {
+      if (e.matches) {
+        setIsNavDrawerOpen(false);
+      }
+    };
+    if (typeof mql.addEventListener === 'function') {
+      mql.addEventListener('change', handleChange);
+      return () => mql.removeEventListener('change', handleChange);
+    }
+    return undefined;
+  }, []);
 
   const { stats, refetch: refetchStats } = useStorageStats();
   const { nodeId } = usePeerStatus(3000, { pollPeers: false });
@@ -1703,7 +1772,19 @@ export default function App() {
   }
 
   return (
-    <div className="flex flex-col h-screen w-screen overflow-hidden bg-gray-50 text-gray-900 select-none">
+    <div className="flex flex-col min-h-screen w-full md:h-screen md:overflow-hidden bg-gray-50 text-gray-900">
+      <a
+        href="#main-content"
+        onClick={(e) => {
+          e.preventDefault();
+          const mainEl = document.getElementById('main-content');
+          mainEl?.focus();
+        }}
+        className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:px-4 focus:py-2 focus:bg-blue-700 focus:text-white focus:rounded-lg focus:shadow-lg focus:text-sm focus:font-semibold focus:outline-none focus:ring-2 focus:ring-white focus:ring-offset-2 focus:ring-offset-blue-700"
+      >
+        Skip to main content
+      </a>
+
       <input
         type="file"
         ref={fileInputRef}
@@ -1719,13 +1800,24 @@ export default function App() {
       />
 
       {/* Top Application Header */}
-      <header className="h-14 bg-white border-b border-gray-200 px-4 flex items-center justify-between z-10">
-        <div className="flex items-center gap-3">
-          <div className="p-2 bg-blue-600 rounded-lg text-white shadow-xs">
-            <FolderGit2 className="w-5 h-5" />
+      <header className="min-h-14 py-2 bg-white border-b border-gray-200 px-3 sm:px-4 flex flex-wrap items-center justify-between gap-x-3 gap-y-2 z-10">
+        <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+          <button
+            ref={navToggleRef}
+            type="button"
+            aria-label={isNavDrawerOpen ? 'Close workspace navigation' : 'Open workspace navigation'}
+            aria-expanded={isNavDrawerOpen}
+            aria-controls="workspace-navigation-drawer"
+            onClick={() => setIsNavDrawerOpen((prev) => !prev)}
+            className="md:hidden target-min p-1.5 hover:bg-gray-100 rounded-lg text-gray-600 hover:text-gray-900 transition-colors cursor-pointer select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+          >
+            <Menu className="w-5 h-5" aria-hidden="true" />
+          </button>
+          <div className="p-2 bg-blue-600 rounded-lg text-white shadow-xs shrink-0">
+            <FolderGit2 className="w-5 h-5" aria-hidden="true" />
           </div>
-          <div>
-            <h1 className="text-sm font-bold tracking-tight text-gray-900">
+          <div className="min-w-0">
+            <h1 className="text-sm font-bold tracking-tight text-gray-900 truncate">
               P2P Shared Cloud
             </h1>
             <button
@@ -1735,7 +1827,7 @@ export default function App() {
                   setToastMessage(`Copied Node ID to clipboard: ${nodeId.slice(0, 16)}...`);
                 }
               }}
-              className="text-[10px] font-mono text-fg-muted hover:text-blue-600 truncate max-w-[200px] text-left cursor-pointer transition-colors block"
+              className="text-[10px] font-mono text-fg-muted hover:text-blue-600 truncate max-w-[160px] sm:max-w-[200px] text-left cursor-pointer transition-colors block"
               title={nodeId ? `Click to copy full Node ID: ${nodeId}` : 'Connecting to Iroh Swarm...'}
             >
               {nodeId ? `Node: ${nodeId.slice(0, 16)}...` : 'Connecting to Iroh Swarm...'}
@@ -1747,7 +1839,7 @@ export default function App() {
         <FormField
           label="Search workspace files and hashes"
           visuallyHiddenLabel
-          className="flex-1 max-w-md mx-8"
+          className="order-3 w-full md:order-none md:flex-1 md:max-w-md md:mx-4 lg:mx-8"
         >
           {(controlProps) => (
             <div className="relative">
@@ -1758,29 +1850,29 @@ export default function App() {
                 placeholder="Search workspace files & hashes..."
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                className="w-full pl-9 pr-4 py-1.5 bg-gray-100 hover:bg-gray-100/80 focus:bg-white border border-transparent focus:border-blue-500 rounded-lg text-xs transition-all outline-hidden"
+                className="w-full pl-9 pr-4 py-1.5 bg-gray-100 hover:bg-gray-100/80 focus:bg-white border border-transparent focus:border-blue-500 rounded-lg text-xs transition-all"
               />
             </div>
           )}
         </FormField>
 
         {/* Global Action Buttons */}
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
           <button
             onClick={handleTriggerZipImport}
             disabled={importingZip}
-            className="px-3 py-1.5 bg-white border border-gray-300 hover:bg-gray-50 text-gray-700 rounded-lg text-xs font-semibold flex items-center gap-1.5 shadow-2xs transition-colors disabled:opacity-50 cursor-pointer"
+            className="px-2.5 sm:px-3 py-1.5 bg-white border border-gray-300 hover:bg-gray-50 text-gray-700 rounded-lg text-xs font-semibold flex items-center gap-1.5 shadow-2xs transition-colors disabled:opacity-50 cursor-pointer select-none"
             title="Import and unpack a ZIP archive of course files directly into the active folder"
           >
-            <FileArchive className="w-3.5 h-3.5 text-amber-600" />
+            <FileArchive className="w-3.5 h-3.5 text-amber-600 shrink-0" />
             <span>{importingZip ? 'Importing ZIP...' : 'Import ZIP'}</span>
           </button>
           <button
             onClick={handleTriggerUpload}
-            className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer"
+            className="px-2.5 sm:px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer select-none"
           >
-            <Upload className="w-3.5 h-3.5" />
-            Upload File
+            <Upload className="w-3.5 h-3.5 shrink-0" />
+            <span>Upload File</span>
           </button>
           <IconButton
             label="Refresh Swarm Catalog & Verify Online Seeds"
@@ -1798,15 +1890,16 @@ export default function App() {
               await refreshNetworkProfile();
               setIsRefreshing(false);
             }}
-            className="p-1.5 hover:bg-gray-100 rounded-lg text-gray-500 hover:text-gray-700 transition-colors cursor-pointer"
+            className="p-1.5 hover:bg-gray-100 rounded-lg text-gray-500 hover:text-gray-700 transition-colors cursor-pointer select-none"
           >
-            <RefreshCw className={`w-4 h-4 ${isRefreshing ? 'animate-spin text-blue-600' : ''}`} />
+            <RefreshCw className={`w-4 h-4 ${isRefreshing ? 'animate-spin motion-reduce:animate-none text-blue-600' : ''}`} />
           </IconButton>
           <IconButton
             label={currentView === 'settings' ? 'Return to Files Explorer' : 'Application Settings'}
             title
+            aria-pressed={currentView === 'settings'}
             onClick={() => setCurrentView((prev) => (prev === 'settings' ? 'explorer' : 'settings'))}
-            className={`p-1.5 rounded-lg transition-colors cursor-pointer ${
+            className={`p-1.5 rounded-lg transition-colors cursor-pointer select-none ${
               currentView === 'settings'
                 ? 'bg-blue-100 text-blue-700 font-semibold'
                 : 'hover:bg-gray-100 text-gray-500 hover:text-gray-700'
@@ -1819,197 +1912,272 @@ export default function App() {
             title
             onClick={handleRequestQuit}
             disabled={isVerifyingQuit}
-            className={`p-1.5 hover:bg-rose-50 text-gray-500 hover:text-rose-600 rounded-lg transition-colors cursor-pointer ${
+            className={`p-1.5 hover:bg-rose-50 text-gray-500 hover:text-rose-600 rounded-lg transition-colors cursor-pointer select-none ${
               isVerifyingQuit ? 'opacity-50 cursor-wait' : ''
             }`}
           >
-            <Power className={`w-4 h-4 ${isVerifyingQuit ? 'animate-pulse text-amber-500' : ''}`} />
+            <Power className={`w-4 h-4 ${isVerifyingQuit ? 'animate-pulse motion-reduce:animate-none text-amber-500' : ''}`} />
           </IconButton>
         </div>
       </header>
 
       {/* Toast Notification */}
-      {toastMessage && (
-        <div className="bg-blue-600 text-white text-xs px-4 py-2 font-medium flex items-center justify-between shadow-md z-30 transition-all">
-          <span>{toastMessage}</span>
-          <IconButton
-            label="Dismiss notification"
-            title="Dismiss"
-            onClick={() => setToastMessage(null)}
-            className="ml-4 text-blue-200 hover:text-white"
-          >
-            ✕
-          </IconButton>
-        </div>
-      )}
+      <StatusBanner
+        urgency="polite"
+        visible={Boolean(toastMessage)}
+        keepMounted
+        className="bg-blue-600 text-white text-xs px-4 py-2 font-medium flex flex-wrap items-center justify-between gap-2 shadow-md z-30 transition-all"
+      >
+        <span>{toastMessage}</span>
+        <IconButton
+          label="Dismiss notification"
+          title="Dismiss"
+          onClick={() => setToastMessage(null)}
+          className="ml-auto text-blue-200 hover:text-white select-none"
+        >
+          ✕
+        </IconButton>
+      </StatusBanner>
 
       {/* Main Body */}
-      <div className="flex-1 flex overflow-hidden">
-        {/* Left Sidebar */}
-        <aside className="w-60 bg-gray-50 border-r border-gray-200 flex flex-col justify-between py-4 select-none shrink-0 overflow-y-auto">
+      <div className="flex-1 flex flex-col md:flex-row md:overflow-hidden relative">
+        {/* Narrow-viewport drawer backdrop */}
+        {isNavDrawerOpen && (
+          <div
+            aria-hidden="true"
+            onClick={() => closeNavDrawer(true)}
+            className="md:hidden fixed inset-0 bg-black/40 z-30"
+          />
+        )}
+
+        {/* Left Sidebar / Responsive Navigation Drawer */}
+        <aside
+          id="workspace-navigation-drawer"
+          ref={navDrawerRef}
+          tabIndex={-1}
+          className={`${
+            isNavDrawerOpen
+              ? 'fixed inset-y-0 left-0 z-40 flex w-64 max-w-[85vw] shadow-xl'
+              : 'hidden'
+          } md:static md:z-auto md:flex md:w-60 md:max-w-none md:shadow-none bg-gray-50 border-r border-gray-200 flex-col justify-between py-4 shrink-0 overflow-y-auto focus:outline-none`}
+        >
           <div className="space-y-6">
-            <div>
-              <span className="px-3 text-[11px] font-semibold tracking-wider text-fg-muted uppercase">
-                Workspaces
-              </span>
-              <div className="mt-1.5 space-y-0.5">
-                <button
-                  onClick={() => {
-                    setCurrentView('explorer');
-                    handleNavigateBreadcrumbs(0);
-                  }}
-                  className={`w-full flex items-center gap-2.5 px-3 py-1.5 text-xs font-medium rounded-lg transition-colors cursor-pointer ${
-                    currentView === 'explorer' && !activeFilterId && !showAllFavorites
-                      ? 'bg-blue-50 text-blue-700 font-semibold'
-                      : 'text-gray-600 hover:bg-gray-100'
-                  }`}
-                >
-                  <Share2 className="w-4 h-4 text-blue-500 shrink-0" />
-                  <span className="truncate">Shared Cloud Folder</span>
-                </button>
-              </div>
+            <div className="md:hidden flex items-center justify-between px-3 pb-2 border-b border-gray-200">
+              <span className="text-xs font-bold text-gray-900">Workspace Navigation</span>
+              <button
+                ref={navCloseButtonRef}
+                type="button"
+                aria-label="Close workspace navigation"
+                onClick={() => closeNavDrawer(true)}
+                className="target-min p-1 rounded-lg text-gray-600 hover:bg-gray-200 hover:text-gray-900 transition-colors cursor-pointer select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+              >
+                <X className="w-4 h-4" aria-hidden="true" />
+              </button>
             </div>
 
-            <div>
-              <div className="flex items-center justify-between px-3">
-                <span className="text-[11px] font-semibold tracking-wider text-fg-muted uppercase">
-                  Quick Filters
+            <nav aria-label="Workspace navigation" className="space-y-6">
+              <div>
+                <span className="px-3 text-[11px] font-semibold tracking-wider text-fg-muted uppercase">
+                  Workspaces
                 </span>
-                <button
-                  onClick={() => setShowAddFilterModal(true)}
-                  className="flex items-center gap-1 text-[11px] text-blue-600 hover:text-blue-700 font-semibold cursor-pointer px-1 py-0.5 rounded hover:bg-blue-50 transition-colors"
-                  title="Add custom file filter"
-                >
-                  <Plus className="w-3 h-3" />
-                  <span>Add</span>
-                </button>
+                <div className="mt-1.5 space-y-0.5">
+                  <button
+                    onClick={() => {
+                      setCurrentView('explorer');
+                      handleNavigateBreadcrumbs(0);
+                      closeNavDrawer(true);
+                    }}
+                    className={`w-full flex items-center gap-2.5 px-3 py-1.5 text-xs font-medium rounded-lg transition-colors cursor-pointer select-none ${
+                      currentView === 'explorer' && !activeFilterId && !showAllFavorites
+                        ? 'bg-blue-50 text-blue-700 font-semibold'
+                        : 'text-gray-600 hover:bg-gray-100'
+                    }`}
+                  >
+                    <Share2 className="w-4 h-4 text-blue-500 shrink-0" />
+                    <span className="truncate">Shared Cloud Folder</span>
+                  </button>
+                </div>
               </div>
-              <div className="mt-1.5 space-y-0.5">
-                {allQuickFilters.map((filter) => {
-                  const isActive = activeFilterId === filter.id && currentView === 'explorer';
-                  return (
-                    <div
-                      key={filter.id}
-                      className="group flex items-center justify-between rounded-lg transition-colors"
-                    >
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setCurrentView('explorer');
-                          setActiveFilterId((prev) => (prev === filter.id ? null : filter.id));
-                        }}
-                        className={`flex-1 flex items-center gap-2 px-3 py-1.5 text-xs rounded-lg transition-colors text-left truncate cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-1 ${
-                          isActive
-                            ? 'bg-blue-50 text-blue-700 font-semibold ring-1 ring-blue-200'
-                            : 'text-gray-600 hover:bg-gray-100'
-                        }`}
-                        title={
-                          isActive
-                            ? `Active: ${filter.name} (${filter.extensions.join(', ')}). Click to clear.`
-                            : `Filter by ${filter.extensions.join(', ')}`
-                        }
+              <div>
+                <div className="flex items-center justify-between px-3">
+                  <span className="text-[11px] font-semibold tracking-wider text-fg-muted uppercase">
+                    Quick Filters
+                  </span>
+                  <button
+                    onClick={() => {
+                      closeNavDrawer(false);
+                      setShowAddFilterModal(true);
+                    }}
+                    className="flex items-center gap-1 text-[11px] text-blue-600 hover:text-blue-700 font-semibold cursor-pointer select-none px-1 py-0.5 rounded hover:bg-blue-50 transition-colors"
+                    title="Add custom file filter"
+                  >
+                    <Plus className="w-3 h-3" />
+                    <span>Add</span>
+                  </button>
+                </div>
+                <div className="mt-1.5 space-y-0.5">
+                  {allQuickFilters.map((filter) => {
+                    const isActive = activeFilterId === filter.id && currentView === 'explorer';
+                    return (
+                      <div
+                        key={filter.id}
+                        className="group flex items-center justify-between rounded-lg transition-colors"
                       >
-                        <Filter className={`w-3.5 h-3.5 shrink-0 ${isActive ? 'text-blue-600' : 'text-fg-icon'}`} />
-                        <span className="truncate">{filter.name}</span>
-                        {isActive && (
-                          <span className="ml-auto text-[10px] bg-blue-100 text-blue-700 px-1.5 py-0.2 rounded font-mono">
-                            active
-                          </span>
-                        )}
-                      </button>
-                      {filter.isCustom && (
-                        <IconButton
-                          label={`Delete custom filter ${filter.name}`}
-                          title={`Delete custom filter "${filter.name}"`}
-                          onClick={(e) => handleDeleteCustomFilter(filter.id, filter.name, e)}
-                          className="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 text-fg-icon hover:text-rose-600 focus-visible:text-rose-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 focus-visible:ring-offset-1 rounded transition-opacity cursor-pointer mr-1"
+                        <button
+                          type="button"
+                          aria-pressed={isActive}
+                          onClick={() => {
+                            setCurrentView('explorer');
+                            setActiveFilterId((prev) => (prev === filter.id ? null : filter.id));
+                            closeNavDrawer(true);
+                          }}
+                          className={`flex-1 flex items-center gap-2 px-3 py-1.5 text-xs rounded-lg transition-colors text-left truncate cursor-pointer select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-1 ${
+                            isActive
+                              ? 'bg-blue-50 text-blue-700 font-semibold ring-1 ring-blue-200'
+                              : 'text-gray-600 hover:bg-gray-100'
+                          }`}
+                          title={
+                            isActive
+                              ? `Active: ${filter.name} (${filter.extensions.join(', ')}). Click to clear.`
+                              : `Filter by ${filter.extensions.join(', ')}`
+                          }
                         >
-                          <Trash2 className="w-3 h-3" />
-                        </IconButton>
-                      )}
-                    </div>
-                  );
-                })}
+                          <Filter className={`w-3.5 h-3.5 shrink-0 ${isActive ? 'text-blue-600' : 'text-fg-icon'}`} />
+                          <span className="truncate">{filter.name}</span>
+                          {isActive && (
+                            <span className="ml-auto text-[10px] bg-blue-100 text-blue-700 px-1.5 py-0.2 rounded font-mono">
+                              active
+                            </span>
+                          )}
+                        </button>
+                        {filter.isCustom && (
+                          <IconButton
+                            label={`Delete custom filter ${filter.name}`}
+                            title={`Delete custom filter "${filter.name}"`}
+                            onClick={(e) => handleDeleteCustomFilter(filter.id, filter.name, e)}
+                            className="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 text-fg-icon hover:text-rose-600 focus-visible:text-rose-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 focus-visible:ring-offset-1 rounded transition-opacity cursor-pointer select-none mr-1"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </IconButton>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
-            </div>
 
-            <div>
-              <span className="px-3 text-[11px] font-semibold tracking-wider text-fg-muted uppercase">
-                Configuration
-              </span>
-              <div className="mt-1.5 space-y-0.5">
-                <button
-                  onClick={() => {
-                    setCurrentView('settings');
-                    setSettingsTab('cache');
-                  }}
-                  className={`w-full flex items-center justify-between px-3 py-1.5 text-xs rounded-lg transition-colors cursor-pointer ${
-                    currentView === 'settings' && settingsTab === 'cache'
-                      ? 'bg-blue-50 text-blue-700 font-semibold ring-1 ring-blue-200'
-                      : 'text-gray-600 hover:bg-gray-100'
-                  }`}
-                  title="Configure cache limits and eviction rules"
-                >
-                  <span className="flex items-center gap-2.5 truncate">
-                    <HardDrive className="w-3.5 h-3.5 text-blue-500 shrink-0" />
-                    <span className="truncate">Cache & Quota</span>
-                  </span>
-                  <span className="text-[10px] font-bold text-status-info bg-blue-100/70 px-1.5 py-0.2 rounded ml-1 shrink-0">
-                    {stats ? `${Math.round(stats.quota_bytes / (1024 * 1024 * 1024))}GB` : '5GB'}
-                  </span>
-                </button>
-                <button
-                  onClick={() => {
-                    setCurrentView('settings');
-                    setSettingsTab('bandwidth');
-                  }}
-                  className={`w-full flex items-center gap-2.5 px-3 py-1.5 text-xs rounded-lg transition-colors cursor-pointer ${
-                    currentView === 'settings' && settingsTab === 'bandwidth'
-                      ? 'bg-blue-50 text-blue-700 font-semibold ring-1 ring-blue-200'
-                      : 'text-gray-600 hover:bg-gray-100'
-                  }`}
-                  title="Configure download/upload caps and battery eco mode"
-                >
-                  <Gauge className="w-3.5 h-3.5 text-amber-500 shrink-0" />
-                  <span className="truncate">Bandwidth & Battery</span>
-                </button>
-                <button
-                  onClick={() => {
-                    setCurrentView('settings');
-                    setSettingsTab('network');
-                  }}
-                  className={`w-full flex items-center gap-2.5 px-3 py-1.5 text-xs rounded-lg transition-colors cursor-pointer ${
-                    currentView === 'settings' && settingsTab === 'network'
-                      ? 'bg-blue-50 text-blue-700 font-semibold ring-1 ring-blue-200'
-                      : 'text-gray-600 hover:bg-gray-100'
-                  }`}
-                  title="Manage Wi-Fi network stealth and swarm peers"
-                >
-                  <Wifi className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
-                  <span className="truncate">Network & Stealth</span>
-                </button>
-                <button
-                  onClick={() => {
-                    setCurrentView('settings');
-                    setSettingsTab('backup');
-                  }}
-                  className={`w-full flex items-center gap-2.5 px-3 py-1.5 text-xs rounded-lg transition-colors cursor-pointer ${
-                    currentView === 'settings' && settingsTab === 'backup'
-                      ? 'bg-blue-50 text-blue-700 font-semibold ring-1 ring-blue-200'
-                      : 'text-gray-600 hover:bg-gray-100'
-                  }`}
-                  title="Snapshot backups, restore, and update manager"
-                >
-                  <DatabaseBackup className="w-3.5 h-3.5 text-purple-500 shrink-0" />
-                  <span className="truncate">Backups & Updates</span>
-                </button>
+              <div>
+                <span className="px-3 text-[11px] font-semibold tracking-wider text-fg-muted uppercase">
+                  Configuration
+                </span>
+                <div className="mt-1.5 space-y-0.5">
+                  <button
+                    onClick={() => {
+                      setCurrentView('settings');
+                      setSettingsTab('cache');
+                      closeNavDrawer(true);
+                    }}
+                    className={`w-full flex items-center justify-between px-3 py-1.5 text-xs rounded-lg transition-colors cursor-pointer select-none ${
+                      currentView === 'settings' && settingsTab === 'cache'
+                        ? 'bg-blue-50 text-blue-700 font-semibold ring-1 ring-blue-200'
+                        : 'text-gray-600 hover:bg-gray-100'
+                    }`}
+                    title="Configure cache limits and eviction rules"
+                  >
+                    <span className="flex items-center gap-2.5 truncate">
+                      <HardDrive className="w-3.5 h-3.5 text-blue-500 shrink-0" />
+                      <span className="truncate">Cache & Quota</span>
+                    </span>
+                    <span className="text-[10px] font-bold text-status-info bg-blue-100/70 px-1.5 py-0.2 rounded ml-1 shrink-0">
+                      {stats ? `${Math.round(stats.quota_bytes / (1024 * 1024 * 1024))}GB` : '5GB'}
+                    </span>
+                  </button>
+                  <button
+                    onClick={() => {
+                      setCurrentView('settings');
+                      setSettingsTab('bandwidth');
+                      closeNavDrawer(true);
+                    }}
+                    className={`w-full flex items-center gap-2.5 px-3 py-1.5 text-xs rounded-lg transition-colors cursor-pointer select-none ${
+                      currentView === 'settings' && settingsTab === 'bandwidth'
+                        ? 'bg-blue-50 text-blue-700 font-semibold ring-1 ring-blue-200'
+                        : 'text-gray-600 hover:bg-gray-100'
+                    }`}
+                    title="Configure download/upload caps and battery eco mode"
+                  >
+                    <Gauge className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                    <span className="truncate">Bandwidth & Battery</span>
+                  </button>
+                  <button
+                    onClick={() => {
+                      setCurrentView('settings');
+                      setSettingsTab('network');
+                      closeNavDrawer(true);
+                    }}
+                    className={`w-full flex items-center gap-2.5 px-3 py-1.5 text-xs rounded-lg transition-colors cursor-pointer select-none ${
+                      currentView === 'settings' && settingsTab === 'network'
+                        ? 'bg-blue-50 text-blue-700 font-semibold ring-1 ring-blue-200'
+                        : 'text-gray-600 hover:bg-gray-100'
+                    }`}
+                    title="Manage Wi-Fi network stealth and swarm peers"
+                  >
+                    <Wifi className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+                    <span className="truncate">Network & Stealth</span>
+                  </button>
+                  <button
+                    onClick={() => {
+                      setCurrentView('settings');
+                      setSettingsTab('backup');
+                      closeNavDrawer(true);
+                    }}
+                    className={`w-full flex items-center gap-2.5 px-3 py-1.5 text-xs rounded-lg transition-colors cursor-pointer select-none ${
+                      currentView === 'settings' && settingsTab === 'backup'
+                        ? 'bg-blue-50 text-blue-700 font-semibold ring-1 ring-blue-200'
+                        : 'text-gray-600 hover:bg-gray-100'
+                    }`}
+                    title="Snapshot backups, restore, and update manager"
+                  >
+                    <DatabaseBackup className="w-3.5 h-3.5 text-purple-500 shrink-0" />
+                    <span className="truncate">Backups & Updates</span>
+                  </button>
+                </div>
               </div>
-            </div>
+            </nav>
+          </div>
+
+          {/* Accessibility / Motion Preference Toggle */}
+          <div className="px-3 pt-4 mt-4 border-t border-gray-200">
+            <button
+              type="button"
+              role="switch"
+              aria-checked={reduceMotion}
+              onClick={() => setReduceMotion((prev) => !prev)}
+              className="w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg text-xs text-gray-700 hover:bg-gray-100 transition-colors cursor-pointer select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+              title="Stop all continuous animations and transitions across the workspace"
+            >
+              <span className="font-medium truncate">Reduce motion</span>
+              <span
+                aria-hidden="true"
+                className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${
+                  reduceMotion ? 'bg-blue-600' : 'bg-gray-300'
+                }`}
+              >
+                <span
+                  className={`inline-block h-3 w-3 transform rounded-full bg-white shadow transition-transform ${
+                    reduceMotion ? 'translate-x-3.5' : 'translate-x-0.5'
+                  }`}
+                />
+              </span>
+            </button>
           </div>
         </aside>
 
         {/* Center / Content Area */}
-        <main className="flex-1 flex flex-col bg-white overflow-hidden">
+        <main
+          id="main-content"
+          tabIndex={-1}
+          className="flex-1 flex flex-col bg-white min-w-0 md:overflow-hidden focus:outline-none"
+        >
           {/* Top Banners */}
           <SoleSeedBanner
             onShowSoleSeeds={async () => {
@@ -2039,47 +2207,54 @@ export default function App() {
           <ImportingBanner progress={importProgress} onDismiss={() => setImportProgress(null)} />
 
           {/* Unrecognized Network Prompt (R17.4) */}
-          {networkProfile?.ssid && !networkProfile?.is_known_network && !dismissedNetworkPrompt && (
-            <div className="bg-gradient-to-r from-blue-900 via-indigo-900 to-blue-950 text-white px-4 py-2.5 flex items-center justify-between text-xs border-b border-indigo-700/60 shadow-md animate-in fade-in">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <Wifi className="w-4 h-4 text-cyan-400 shrink-0" />
-                <span className="truncate">
-                  New Wi-Fi detected: <strong className="text-white font-mono">{networkProfile.ssid}</strong>. How should P2PStud classify this network?
-                </span>
-              </div>
-              <div className="flex items-center gap-2 shrink-0">
-                <button
-                  onClick={() => handleClassifyNetwork(networkProfile.ssid!, 'campus')}
-                  className="px-2.5 py-1 bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold rounded text-xs transition cursor-pointer shadow-2xs"
-                  title="Limit background sync speeds to 512 KB/s and enable lecture stealth"
-                >
-                  Campus Stealth
-                </button>
-                <button
-                  onClick={() => handleClassifyNetwork(networkProfile.ssid!, 'trusted')}
-                  className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-500 text-white font-semibold rounded text-xs transition cursor-pointer shadow-2xs"
-                  title="Enable unrestricted high-speed sync for home or lab Wi-Fi"
-                >
-                  Trusted Network
-                </button>
-                <IconButton
-                  label="Dismiss prompt for this session"
-                  title
-                  onClick={() => setDismissedNetworkPrompt(true)}
-                  className="text-gray-400 hover:text-white text-xs rounded cursor-pointer"
-                >
-                  ✕
-                </IconButton>
-              </div>
-            </div>
-          )}
+          <StatusBanner
+            urgency="polite"
+            visible={Boolean(networkProfile?.ssid && !networkProfile?.is_known_network && !dismissedNetworkPrompt)}
+            keepMounted
+            className="bg-gradient-to-r from-blue-900 via-indigo-900 to-blue-950 text-white px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs border-b border-indigo-700/60 shadow-md animate-in fade-in"
+          >
+            {networkProfile?.ssid && (
+              <>
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <Wifi className="w-4 h-4 text-cyan-400 shrink-0" />
+                  <span className="truncate">
+                    New Wi-Fi detected: <strong className="text-white font-mono">{networkProfile.ssid}</strong>. How should P2PStud classify this network?
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    onClick={() => handleClassifyNetwork(networkProfile.ssid!, 'campus')}
+                    className="px-2.5 py-1 bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold rounded text-xs transition cursor-pointer shadow-2xs"
+                    title="Limit background sync speeds to 512 KB/s and enable lecture stealth"
+                  >
+                    Campus Stealth
+                  </button>
+                  <button
+                    onClick={() => handleClassifyNetwork(networkProfile.ssid!, 'trusted')}
+                    className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-500 text-white font-semibold rounded text-xs transition cursor-pointer shadow-2xs"
+                    title="Enable unrestricted high-speed sync for home or lab Wi-Fi"
+                  >
+                    Trusted Network
+                  </button>
+                  <IconButton
+                    label="Dismiss prompt for this session"
+                    title
+                    onClick={() => setDismissedNetworkPrompt(true)}
+                    className="text-gray-400 hover:text-white text-xs rounded cursor-pointer"
+                  >
+                    ✕
+                  </IconButton>
+                </div>
+              </>
+            )}
+          </StatusBanner>
 
           {currentView === 'explorer' && (
             <>
               <Breadcrumbs paths={paths} onNavigate={handleNavigateBreadcrumbs} />
               {activeFilter && (
-                <div className="flex items-center justify-between px-4 py-2 bg-blue-50/80 border-b border-blue-200/80 text-xs">
-                  <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 bg-blue-50/80 border-b border-blue-200/80 text-xs">
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
                     <Filter className="w-3.5 h-3.5 text-blue-600 shrink-0" />
                     <span className="text-gray-700">
                       Active filter: <strong className="text-blue-900">{activeFilter.name}</strong> ({activeFilter.extensions.join(', ')})
@@ -2192,14 +2367,14 @@ export default function App() {
           )}
 
           {currentView === 'settings' && (
-            <div className="flex-1 p-8 bg-gray-50 overflow-y-auto">
+            <div className="flex-1 p-4 sm:p-8 bg-gray-50 overflow-y-auto">
               <div className="max-w-3xl mx-auto space-y-6">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <h2 className="text-xl font-bold text-gray-900">Application Settings</h2>
                     <p className="text-xs text-gray-500">Configure cache, stealth network rules, diagnostics, and backups.</p>
                   </div>
-                  <div className="flex items-center gap-3">
+                  <div className="flex flex-wrap items-center gap-3">
                     <button
                       type="button"
                       onClick={() => setShowOnboardingModal(true)}
@@ -2219,74 +2394,64 @@ export default function App() {
                 </div>
 
                 {/* Settings Navigation Tabs */}
-                <div className="grid grid-cols-2 lg:grid-cols-4 gap-2">
-                  {(
+                <Tabs
+                  tabs={
                     [
-                      {
-                        id: 'cache' as const,
-                        icon: HardDrive,
-                        title: 'Cache & Quota',
-                        desc: 'Disk usage, quotas and eviction',
-                      },
-                      {
-                        id: 'bandwidth' as const,
-                        icon: Gauge,
-                        title: 'Bandwidth & Battery',
-                        desc: 'Speed caps and power behaviour',
-                      },
-                      {
-                        id: 'network' as const,
-                        icon: Network,
-                        title: 'Network & Swarm',
-                        desc: 'Wi-Fi profile, peers and relay',
-                      },
-                      {
-                        id: 'backup' as const,
-                        icon: DatabaseBackup,
-                        title: 'Backup & Updates',
-                        desc: 'Export, restore and app updates',
-                      },
-                    ]
-                  ).map((tab) => {
-                    const Icon = tab.icon;
-                    const active = settingsTab === tab.id;
+                      { id: 'cache', label: 'Cache & Quota' },
+                      { id: 'bandwidth', label: 'Bandwidth & Battery' },
+                      { id: 'network', label: 'Network & Swarm' },
+                      { id: 'backup', label: 'Backup & Updates' },
+                    ] as const
+                  }
+                  activeTab={settingsTab}
+                  onChange={setSettingsTab}
+                  ariaLabel="Application settings sections"
+                  className="space-y-6"
+                  listClassName="grid grid-cols-2 lg:grid-cols-4 gap-2"
+                  tabClassName={(active) =>
+                    `text-left p-3 rounded-xl border transition cursor-pointer ${
+                      active
+                        ? 'bg-blue-50 border-blue-300 ring-1 ring-blue-200'
+                        : 'bg-white border-gray-200 hover:border-gray-300 hover:bg-gray-50'
+                    }`
+                  }
+                  renderTab={(tab, active) => {
+                    const meta = {
+                      cache: { icon: HardDrive, desc: 'Disk usage, quotas and eviction' },
+                      bandwidth: { icon: Gauge, desc: 'Speed caps and power behaviour' },
+                      network: { icon: Network, desc: 'Wi-Fi profile, peers and relay' },
+                      backup: { icon: DatabaseBackup, desc: 'Export, restore and app updates' },
+                    }[tab.id];
+                    const Icon = meta.icon;
                     return (
-                      <button
-                        key={tab.id}
-                        onClick={() => setSettingsTab(tab.id)}
-                        className={`text-left p-3 rounded-xl border transition cursor-pointer ${
-                          active
-                            ? 'bg-blue-50 border-blue-300 ring-1 ring-blue-200'
-                            : 'bg-white border-gray-200 hover:border-gray-300 hover:bg-gray-50'
-                        }`}
-                      >
+                      <>
                         <span className={`flex items-center gap-1.5 text-xs font-bold ${active ? 'text-blue-700' : 'text-gray-800'}`}>
                           <Icon className={`w-4 h-4 ${active ? 'text-blue-600' : 'text-fg-icon'}`} />
-                          {tab.title}
+                          {tab.label}
                         </span>
                         <span className="block mt-0.5 text-[10px] leading-snug text-fg-muted">
-                          {tab.desc}
+                          {meta.desc}
                         </span>
-                      </button>
+                      </>
                     );
-                  })}
-                </div>
+                  }}
+                >
+                  {settingsTab === 'cache' && (
+                    <CacheSlider stats={stats} onStatsUpdated={refetchStats} />
+                  )}
 
-                {settingsTab === 'cache' && (
-                  <CacheSlider stats={stats} onStatsUpdated={refetchStats} />
-                )}
+                  {settingsTab === 'bandwidth' && (
+                    <BandwidthSettings stats={stats} onStatsUpdated={refetchStats} />
+                  )}
 
-                {settingsTab === 'bandwidth' && (
-                  <BandwidthSettings stats={stats} onStatsUpdated={refetchStats} />
-                )}
+                  {settingsTab === 'network' && (
+                    <NetworkSettings />
+                  )}
 
-                {settingsTab === 'network' && (
-                  <NetworkSettings />
-                )}
-
-                {settingsTab === 'backup' && (
-                  <BackupSettings />
-                )}
+                  {settingsTab === 'backup' && (
+                    <BackupSettings />
+                  )}
+                </Tabs>
               </div>
             </div>
           )}
@@ -2339,8 +2504,14 @@ export default function App() {
       />
 
       {/* Non-intrusive Update Available Toast (R23.3) */}
-      {availableUpdate && (
-        <div className="fixed bottom-12 right-6 bg-slate-900 text-white p-4 rounded-xl shadow-2xl border border-slate-700 z-50 max-w-sm animate-in fade-in slide-in-from-bottom-4">
+      <StatusBanner
+        urgency="polite"
+        atomic={false}
+        visible={Boolean(availableUpdate)}
+        keepMounted
+        className="fixed bottom-12 right-6 bg-slate-900 text-white p-4 rounded-xl shadow-2xl border border-slate-700 z-50 max-w-sm animate-in fade-in slide-in-from-bottom-4"
+      >
+        {availableUpdate && (
           <div className="flex items-start gap-3">
             <Sparkles className="w-5 h-5 text-blue-400 shrink-0 mt-0.5" />
             <div className="flex-1 min-w-0">
@@ -2352,12 +2523,12 @@ export default function App() {
                     <span>Downloading: {(downloadProgress.downloaded_bytes / (1024 * 1024)).toFixed(1)} / {(downloadProgress.total_bytes / (1024 * 1024)).toFixed(1)} MB</span>
                     <span>{downloadProgress.percentage.toFixed(0)}%</span>
                   </div>
-                  <div className="w-full bg-slate-700 rounded-full h-1.5 overflow-hidden">
-                    <div
-                      className="bg-blue-400 h-1.5 rounded-full transition-all duration-150"
-                      style={{ width: `${downloadProgress.percentage}%` }}
-                    />
-                  </div>
+                  <ProgressBar
+                    value={downloadProgress.percentage}
+                    label={`Update download progress for v${availableUpdate.version}`}
+                    className="w-full bg-slate-700 rounded-full h-1.5 overflow-hidden"
+                    indicatorClassName="bg-blue-400 h-1.5 rounded-full transition-all duration-150"
+                  />
                 </div>
               )}
               <div className="flex flex-wrap items-center gap-2 mt-3">
@@ -2394,8 +2565,8 @@ export default function App() {
               <X className="w-4 h-4" />
             </IconButton>
           </div>
-        </div>
-      )}
+        )}
+      </StatusBanner>
 
       {/* Quit Intercept / Safe Shutdown Confirmation Modal (R16.2/3, R23.3) */}
       <ModalDialog
@@ -2516,7 +2687,7 @@ export default function App() {
                   placeholder="e.g. Python Scripts, Datasets"
                   value={newFilterName}
                   onChange={(e) => setNewFilterName(e.target.value)}
-                  className="w-full px-3 py-1.5 border border-gray-300 rounded-lg text-xs focus:border-blue-500 focus:outline-none"
+                  className="w-full px-3 py-1.5 border border-gray-300 rounded-lg text-xs focus:border-blue-500"
                 />
               )}
             </FormField>
@@ -2534,7 +2705,7 @@ export default function App() {
                   placeholder="e.g. .py, .ipynb or .csv, .parquet"
                   value={newFilterExts}
                   onChange={(e) => setNewFilterExts(e.target.value)}
-                  className="w-full px-3 py-1.5 border border-gray-300 rounded-lg text-xs focus:border-blue-500 focus:outline-none"
+                  className="w-full px-3 py-1.5 border border-gray-300 rounded-lg text-xs focus:border-blue-500"
                 />
               )}
             </FormField>
