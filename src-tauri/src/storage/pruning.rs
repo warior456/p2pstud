@@ -191,5 +191,149 @@ mod tests {
         assert!(!purged.contains(&"pinned_dead_blob".to_string()));
         assert!(get_blob(&db, "pinned_dead_blob").unwrap().is_some());
     }
+
+    fn current_unix_secs() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+    }
+
+    #[tokio::test]
+    async fn test_recent_file_seed_refreshes_last_any_seed_seen_at_and_prevents_pruning() {
+        let (_dir, db) = make_test_db();
+        let now = current_unix_secs();
+        let three_years_ago = now - (TWO_YEARS_SECS + 10_000);
+
+        upsert_blob(&db, "revived_blob", Some("active.pdf"), 500, false, None).unwrap();
+        {
+            let conn = db.lock();
+            conn.execute(
+                "UPDATE local_blobs SET catalog_first_seen_at = ?1, last_any_seed_seen_at = ?1 WHERE hash = 'revived_blob'",
+                rusqlite::params![three_years_ago],
+            )
+            .unwrap();
+            // Recent seed seen within last 3600 seconds must refresh last_any_seed_seen_at
+            conn.execute(
+                "INSERT INTO file_seeds (hash, peer_node_id, last_seen_at) VALUES ('revived_blob', 'peer_recent', ?1)",
+                rusqlite::params![now - 60],
+            )
+            .unwrap();
+        }
+
+        let purged = run_lifecycle_pruning_pass(&db, None).await.unwrap();
+        assert!(!purged.contains(&"revived_blob".to_string()));
+
+        let rec = get_blob(&db, "revived_blob").unwrap().expect("Revived blob must survive");
+        assert!(
+            rec.last_any_seed_seen_at.unwrap_or(0) >= now - 5,
+            "last_any_seed_seen_at should be refreshed to current timestamp"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_stale_file_seed_does_not_refresh_and_blob_is_purged() {
+        let (_dir, db) = make_test_db();
+        let now = current_unix_secs();
+        let three_years_ago = now - (TWO_YEARS_SECS + 10_000);
+
+        upsert_blob(&db, "stale_seed_blob", Some("stale.pdf"), 500, false, None).unwrap();
+        {
+            let conn = db.lock();
+            conn.execute(
+                "UPDATE local_blobs SET catalog_first_seen_at = ?1, last_any_seed_seen_at = ?1 WHERE hash = 'stale_seed_blob'",
+                rusqlite::params![three_years_ago],
+            )
+            .unwrap();
+            // Stale seed older than 3600 seconds must NOT refresh last_any_seed_seen_at
+            conn.execute(
+                "INSERT INTO file_seeds (hash, peer_node_id, last_seen_at) VALUES ('stale_seed_blob', 'peer_stale', ?1)",
+                rusqlite::params![now - 7200],
+            )
+            .unwrap();
+        }
+
+        let purged = run_lifecycle_pruning_pass(&db, None).await.unwrap();
+        assert!(purged.contains(&"stale_seed_blob".to_string()));
+        assert!(get_blob(&db, "stale_seed_blob").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_null_last_any_seed_seen_at_uses_catalog_first_seen_at_fallback() {
+        let (_dir, db) = make_test_db();
+        let now = current_unix_secs();
+        let three_years_ago = now - (TWO_YEARS_SECS + 10_000);
+
+        // Old blob with last_any_seed_seen_at IS NULL -> must be purged via catalog_first_seen_at fallback
+        upsert_blob(&db, "null_seed_old", Some("old_null.pdf"), 500, false, None).unwrap();
+        // Recent blob with last_any_seed_seen_at IS NULL -> must survive
+        upsert_blob(&db, "null_seed_recent", Some("new_null.pdf"), 500, false, None).unwrap();
+
+        {
+            let conn = db.lock();
+            conn.execute(
+                "UPDATE local_blobs SET catalog_first_seen_at = ?1, last_any_seed_seen_at = NULL WHERE hash = 'null_seed_old'",
+                rusqlite::params![three_years_ago],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE local_blobs SET catalog_first_seen_at = ?1, last_any_seed_seen_at = NULL WHERE hash = 'null_seed_recent'",
+                rusqlite::params![now - 1000],
+            )
+            .unwrap();
+        }
+
+        let purged = run_lifecycle_pruning_pass(&db, None).await.unwrap();
+        assert!(purged.contains(&"null_seed_old".to_string()));
+        assert!(!purged.contains(&"null_seed_recent".to_string()));
+        assert!(get_blob(&db, "null_seed_old").unwrap().is_none());
+        assert!(get_blob(&db, "null_seed_recent").unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn test_pruning_deletes_physical_blob_files_from_disk() {
+        let (_dir, db) = make_test_db();
+        let now = current_unix_secs();
+        let three_years_ago = now - (TWO_YEARS_SECS + 10_000);
+
+        // Use valid 64-character hex BLAKE3 digests (required by delete_blob_files_from_disk)
+        let dead_hash = iroh_blobs::Hash::new(b"dead-disk-blob").to_hex().to_string();
+        let alive_hash = iroh_blobs::Hash::new(b"alive-disk-blob").to_hex().to_string();
+
+        upsert_blob(&db, &dead_hash, Some("dead_disk.pdf"), 1024, false, None).unwrap();
+        upsert_blob(&db, &alive_hash, Some("alive_disk.pdf"), 1024, false, None).unwrap();
+        {
+            let conn = db.lock();
+            conn.execute(
+                "UPDATE local_blobs SET catalog_first_seen_at = ?1, last_any_seed_seen_at = ?1 WHERE hash = ?2",
+                rusqlite::params![three_years_ago, &dead_hash],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE local_blobs SET catalog_first_seen_at = ?1, last_any_seed_seen_at = ?1 WHERE hash = ?2",
+                rusqlite::params![now - 100, &alive_hash],
+            )
+            .unwrap();
+        }
+
+        let blob_data_dir = db.resolve_blob_dir().join("data");
+        std::fs::create_dir_all(&blob_data_dir).unwrap();
+        let dead_data = blob_data_dir.join(format!("{dead_hash}.data"));
+        let dead_obao = blob_data_dir.join(format!("{dead_hash}.obao4"));
+        let dead_sizes = blob_data_dir.join(format!("{dead_hash}.sizes4"));
+        let alive_data = blob_data_dir.join(format!("{alive_hash}.data"));
+
+        std::fs::write(&dead_data, b"dead payload").unwrap();
+        std::fs::write(&dead_obao, b"dead obao").unwrap();
+        std::fs::write(&dead_sizes, b"dead sizes").unwrap();
+        std::fs::write(&alive_data, b"alive payload").unwrap();
+
+        let purged = run_lifecycle_pruning_pass(&db, None).await.unwrap();
+        assert_eq!(purged, vec![dead_hash.clone()]);
+        assert!(!dead_data.exists(), "Purged blob .data file must be deleted");
+        assert!(!dead_obao.exists(), "Purged blob .obao4 file must be deleted");
+        assert!(!dead_sizes.exists(), "Purged blob .sizes4 file must be deleted");
+        assert!(alive_data.exists(), "Surviving blob .data file must remain intact");
+    }
 }
 

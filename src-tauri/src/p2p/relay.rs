@@ -147,4 +147,117 @@ mod tests {
         assert!(validate_https_remote_url("https://[::1]/relay").is_err());
         assert!(validate_https_remote_url("https://[fe80::1]/relay").is_err());
     }
+
+    #[test]
+    fn validate_https_remote_url_rejects_cgnat_ipv4_mapped_ula_and_local_domains() {
+        // CGNAT 100.64.0.0/10 rejected; adjacent public IPs allowed.
+        assert!(validate_https_remote_url("https://100.64.0.1/relay").is_err());
+        assert!(validate_https_remote_url("https://100.127.255.254/relay").is_err());
+        assert!(validate_https_remote_url("https://100.63.255.254/relay").is_ok());
+        assert!(validate_https_remote_url("https://100.128.0.1/relay").is_ok());
+
+        // IPv4-mapped IPv6 addresses targeting private, loopback, link-local, or CGNAT ranges.
+        assert!(validate_https_remote_url("https://[::ffff:127.0.0.1]/relay").is_err());
+        assert!(validate_https_remote_url("https://[::ffff:10.0.0.1]/relay").is_err());
+        assert!(validate_https_remote_url("https://[::ffff:192.168.1.10]/relay").is_err());
+        assert!(validate_https_remote_url("https://[::ffff:169.254.169.254]/relay").is_err());
+        assert!(validate_https_remote_url("https://[::ffff:100.64.0.5]/relay").is_err());
+        assert!(validate_https_remote_url("https://[::ffff:1.1.1.1]/relay").is_ok());
+
+        // IPv6 ULA (fc00::/7), unspecified, and multicast.
+        assert!(validate_https_remote_url("https://[fc00::1]/relay").is_err());
+        assert!(validate_https_remote_url("https://[fd12:3456:789a::1]/relay").is_err());
+        assert!(validate_https_remote_url("https://[::]/relay").is_err());
+        assert!(validate_https_remote_url("https://[ff02::1]/relay").is_err());
+
+        // Local/internal domains (including uppercase and trailing dots).
+        assert!(validate_https_remote_url("https://relay.local/").is_err());
+        assert!(validate_https_remote_url("https://Relay.LOCAL./").is_err());
+        assert!(validate_https_remote_url("https://relay.internal/").is_err());
+        assert!(validate_https_remote_url("https://service.internal./").is_err());
+        assert!(validate_https_remote_url("https://sub.localhost/").is_err());
+        assert!(validate_https_remote_url("https://LOCALHOST./").is_err());
+    }
+
+    #[test]
+    fn parse_relay_url_migrates_empty_and_legacy_urls_and_rejects_private() {
+        // Empty / whitespace inputs migrate to DEFAULT_RELAY_URL.
+        assert_eq!(parse_relay_url("").unwrap().as_str(), DEFAULT_RELAY_URL);
+        assert_eq!(parse_relay_url("   ").unwrap().as_str(), DEFAULT_RELAY_URL);
+
+        // Obsolete Iroh 0.x domains migrate to DEFAULT_RELAY_URL.
+        for legacy in [
+            "https://euw1-1.relay.iroh.network/",
+            "https://use1-1.relay.iroh.network/",
+            "https://use1-1.relay.n0.iroh.link/",
+            "https://euw1-1.relay.n0.iroh.link/",
+        ] {
+            assert_eq!(
+                parse_relay_url(legacy).unwrap().as_str(),
+                DEFAULT_RELAY_URL,
+                "expected legacy URL '{legacy}' to migrate to DEFAULT_RELAY_URL"
+            );
+        }
+
+        // Valid custom HTTPS URL is preserved.
+        assert_eq!(
+            parse_relay_url("  https://relay.example.com/  ").unwrap().as_str(),
+            "https://relay.example.com/"
+        );
+
+        // Private, local, and cleartext HTTP URLs are rejected.
+        assert!(parse_relay_url("http://relay.example.com/").is_err());
+        assert!(parse_relay_url("https://127.0.0.1/").is_err());
+        assert!(parse_relay_url("https://10.0.0.5/").is_err());
+        assert!(parse_relay_url("https://100.64.1.2/").is_err());
+        assert!(parse_relay_url("https://relay.local/").is_err());
+    }
+
+    #[test]
+    fn build_relay_mode_handles_default_eu_custom_and_invalid_fallbacks() {
+        // Default / global / empty inputs select RelayMode::Default.
+        for input in ["", "  ", "default", "DEFAULT", "global", "Global"] {
+            let (mode, label) = build_relay_mode(input);
+            assert!(
+                matches!(mode, RelayMode::Default),
+                "expected RelayMode::Default for '{input}'"
+            );
+            assert_eq!(label, "Default Global Pool (Lowest Latency)");
+        }
+
+        // EU shorthand and EU relay hostnames select RelayMode::Custom with EU_RELAY_URL.
+        for input in [
+            "eu",
+            "EU",
+            "https://euw1-1.relay.iroh.network/",
+            "https://euc1-1.relay.n0.iroh.link/",
+        ] {
+            let (mode, label) = build_relay_mode(input);
+            assert!(
+                matches!(mode, RelayMode::Custom(_)),
+                "expected RelayMode::Custom for '{input}'"
+            );
+            assert_eq!(label, EU_RELAY_URL);
+        }
+
+        // Valid custom HTTPS relay URL selects RelayMode::Custom with trimmed label.
+        let (mode, label) = build_relay_mode("  https://relay.example.com/  ");
+        assert!(matches!(mode, RelayMode::Custom(_)));
+        assert_eq!(label, "https://relay.example.com/");
+
+        // Invalid or rejected URLs fall back cleanly to RelayMode::Default.
+        for invalid in [
+            "not-a-valid-url",
+            "http://relay.example.com/",
+            "https://127.0.0.1/relay",
+            "https://relay.internal/",
+        ] {
+            let (mode, label) = build_relay_mode(invalid);
+            assert!(
+                matches!(mode, RelayMode::Default),
+                "expected fallback to RelayMode::Default for '{invalid}'"
+            );
+            assert_eq!(label, "Default Global Pool (Lowest Latency)");
+        }
+    }
 }

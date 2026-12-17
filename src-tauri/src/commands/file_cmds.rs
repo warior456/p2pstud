@@ -108,6 +108,148 @@ pub(crate) fn emit_import_progress(app: Option<&AppHandle>, payload: &ImportProg
     }
 }
 
+/// Compute single-file upload speed (bytes/sec), ignoring sub-20ms spikes.
+fn compute_upload_speed_bps(size_bytes: u64, elapsed_secs: f64) -> u64 {
+    if elapsed_secs > 0.02 { (size_bytes as f64 / elapsed_secs) as u64 } else { 0 }
+}
+
+enum SingleFileProgressState {
+    Importing,
+    Error(String),
+    Completed { bytes_per_sec: u64 },
+}
+
+fn build_single_file_progress_payload(
+    import_id: String,
+    clean_name: &str,
+    total_bytes: u64,
+    state: SingleFileProgressState,
+) -> ImportProgressPayload {
+    let (current_entry, bytes_processed, bytes_per_sec, status, error) = match state {
+        SingleFileProgressState::Importing => (0, 0, 0, "importing", None),
+        SingleFileProgressState::Error(err) => (0, 0, 0, "error", Some(err)),
+        SingleFileProgressState::Completed { bytes_per_sec } => (1, total_bytes, bytes_per_sec, "completed", None),
+    };
+    ImportProgressPayload {
+        import_id,
+        archive_name: clean_name.to_string(),
+        current_entry,
+        total_entries: 1,
+        bytes_processed,
+        total_bytes,
+        current_file: clean_name.to_string(),
+        bytes_per_sec,
+        status: status.to_string(),
+        error,
+    }
+}
+
+/// Upsert blob metadata, record the local peer seed, assemble `BlobRecord`, and broadcast `FileAdded`.
+async fn publish_catalog_blob(
+    db: &crate::storage::db::Database,
+    engine: &Option<IrohEngine>,
+    hash: &str,
+    clean_name: &str,
+    size_bytes: u64,
+    owner_node_id: &str,
+    last_accessed_at: i64,
+) -> anyhow::Result<BlobRecord> {
+    upsert_blob(db, hash, Some(clean_name), size_bytes, false, Some(owner_node_id))?;
+    let _ = record_peer_seed(db, hash, owner_node_id);
+
+    let record = BlobRecord {
+        hash: hash.to_string(),
+        name: Some(clean_name.to_string()),
+        size_bytes,
+        last_accessed_at,
+        is_pinned: false,
+        owner_node_id: Some(owner_node_id.to_string()),
+        delete_votes: Vec::new(),
+        keep_votes: Vec::new(),
+        deletion_scheduled_at: None,
+        seed_count: 1,
+        is_cached: true,
+        ..Default::default()
+    };
+    broadcast_catalog_event_opt(engine, SyncMessage::FileAdded(record.clone())).await;
+    Ok(record)
+}
+
+enum UploadIngestError {
+    Direct(String),
+    Store { message: String, total_bytes: u64 },
+}
+
+/// Shared orchestration for single-file uploads (`upload_file_bytes` and `upload_file_path`).
+async fn upload_single_file<F, Fut>(
+    app: Option<&AppHandle>,
+    state: &AppState,
+    clean_name: &str,
+    initial_size_bytes: u64,
+    create_parent_folders: bool,
+    ingest_error_prefix: &str,
+    ingest: F,
+) -> Result<(String, String, u64), String>
+where
+    F: FnOnce(iroh_blobs::store::fs::FsStore) -> Fut,
+    Fut: std::future::Future<Output = Result<(iroh_blobs::api::proto::TagInfo, u64), UploadIngestError>>,
+{
+    let import_id = format!(
+        "upload-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+    );
+    emit_import_progress(
+        app,
+        &build_single_file_progress_payload(import_id.clone(), clean_name, initial_size_bytes, SingleFileProgressState::Importing),
+    );
+
+    let start_time = std::time::Instant::now();
+    let (store, owner_node_id, engine) = resolve_upload_context(state).await?;
+
+    let (tag_info, size_bytes) = match ingest(store.clone()).await {
+        Ok(res) => res,
+        Err(UploadIngestError::Direct(err)) => return Err(err),
+        Err(UploadIngestError::Store { message, total_bytes }) => {
+            let err_msg = format!("{ingest_error_prefix}: {message}");
+            emit_import_progress(
+                app,
+                &build_single_file_progress_payload(import_id, clean_name, total_bytes, SingleFileProgressState::Error(err_msg.clone())),
+            );
+            return Err(err_msg);
+        }
+    };
+
+    let hash = tag_info.hash.to_hex().to_string();
+    let _ = store.tags().set(clean_name.as_bytes(), tag_info).await;
+
+    if create_parent_folders {
+        if let Some((parent, _)) = clean_name.rsplit_once('/') {
+            let _ = crate::storage::blob_tracker::create_virtual_folder(&state.db, parent);
+        }
+    }
+
+    // Clear any prior deletion tombstone since the owner is intentionally re-uploading.
+    let _ = crate::storage::blob_tracker::remove_deletion_tombstone(&state.db, &hash);
+    state.bandwidth.record_upload(size_bytes);
+    state.disk_size_cache.mark_dirty();
+
+    let now = crate::storage::blob_tracker::now_unix();
+    publish_catalog_blob(&state.db, &engine, &hash, clean_name, size_bytes, &owner_node_id, now)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let speed = compute_upload_speed_bps(size_bytes, start_time.elapsed().as_secs_f64());
+    emit_import_progress(
+        app,
+        &build_single_file_progress_payload(import_id, clean_name, size_bytes, SingleFileProgressState::Completed { bytes_per_sec: speed }),
+    );
+
+    Ok((hash, owner_node_id, size_bytes))
+}
+
 /// List all tracked files and blobs from the SQLite database with live cache status.
 /// Works 100% offline using the preloaded local store and SQLite metadata.
 #[tauri::command]
@@ -476,32 +618,9 @@ pub async fn save_note(
         }
     }
 
-    upsert_blob(
-        &state.db,
-        &new_hash,
-        Some(&clean_name),
-        size_bytes,
-        false,
-        Some(&owner_node_id),
-    )
-    .map_err(|e| e.to_string())?;
-    let _ = record_peer_seed(&state.db, &new_hash, &owner_node_id);
-
-    let record = BlobRecord {
-        hash: new_hash.clone(),
-        name: Some(clean_name.clone()),
-        size_bytes,
-        last_accessed_at: now,
-        is_pinned: false,
-        owner_node_id: Some(owner_node_id.clone()),
-        delete_votes: Vec::new(),
-        keep_votes: Vec::new(),
-        deletion_scheduled_at: None,
-        seed_count: 1,
-        is_cached: true,
-        ..Default::default()
-    };
-    broadcast_catalog_event_opt(&engine, SyncMessage::FileAdded(record)).await;
+    publish_catalog_blob(&state.db, &engine, &new_hash, &clean_name, size_bytes, &owner_node_id, now)
+        .await
+        .map_err(|e| e.to_string())?;
     state.disk_size_cache.mark_dirty();
 
     tracing::info!(old_hash = %hash, new_hash = %new_hash, name = %clean_name, "Saved note revision");
@@ -516,144 +635,32 @@ pub async fn upload_file_bytes(
     data: Vec<u8>,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
-    // Sanitize virtual path
     let clean_name = crate::storage::path_utils::sanitize_virtual_path(&name)
         .map_err(|e| format!("Invalid filename: {e}"))?;
 
     // Privacy guard (AUDIT-36): strictly strip EXIF/GPS/text metadata (fail closed on malformed images)
     let data = crate::storage::metadata_stripper::strip_metadata_strict(&data)?;
-
     let size_bytes = data.len() as u64;
-    let import_id = format!(
-        "upload-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis()
-    );
 
-    emit_import_progress(
+    let (hash, owner_node_id, final_size) = upload_single_file(
         Some(&app),
-        &ImportProgressPayload {
-            import_id: import_id.clone(),
-            archive_name: clean_name.clone(),
-            current_entry: 0,
-            total_entries: 1,
-            bytes_processed: 0,
-            total_bytes: size_bytes,
-            current_file: clean_name.clone(),
-            bytes_per_sec: 0,
-            status: "importing".to_string(),
-            error: None,
-        },
-    );
-
-    let start_time = std::time::Instant::now();
-
-    let (store, owner_node_id, engine) = resolve_upload_context(&state).await?;
-
-    let tag_info = match store
-        .blobs()
-        .add_bytes(bytes::Bytes::from(data))
-        .await
-    {
-        Ok(t) => t,
-        Err(e) => {
-            let err_msg = format!("blob import failed: {e}");
-            emit_import_progress(
-                Some(&app),
-                &ImportProgressPayload {
-                    import_id: import_id.clone(),
-                    archive_name: clean_name.clone(),
-                    current_entry: 0,
-                    total_entries: 1,
-                    bytes_processed: 0,
-                    total_bytes: size_bytes,
-                    current_file: clean_name.clone(),
-                    bytes_per_sec: 0,
-                    status: "error".to_string(),
-                    error: Some(err_msg.clone()),
-                },
-            );
-            return Err(err_msg);
-        }
-    };
-
-    let hash = tag_info.hash.to_hex().to_string();
-
-    let _ = store
-        .tags()
-        .set(
-            clean_name.as_bytes(),
-            tag_info,
-        )
-        .await;
-
-    // If this hash previously had a deletion tombstone, clear it since the owner is intentionally re-uploading
-    let _ = crate::storage::blob_tracker::remove_deletion_tombstone(&state.db, &hash);
-
-    // Record in SQLite with filename and owner node ID.
-    upsert_blob(
-        &state.db,
-        &hash,
-        Some(&clean_name),
+        &state,
+        &clean_name,
         size_bytes,
         false,
-        Some(&owner_node_id),
-    )
-    .map_err(|e| e.to_string())?;
-
-    // Record initial seed for the local node
-    let _ = record_peer_seed(&state.db, &hash, &owner_node_id);
-
-    // Record upload bandwidth (once per successful upload)
-    state.bandwidth.record_upload(size_bytes);
-    state.disk_size_cache.mark_dirty();
-
-    // Broadcast file addition to the swarm
-    let record = BlobRecord {
-        hash: hash.clone(),
-        name: Some(clean_name.clone()),
-        size_bytes,
-        last_accessed_at: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64,
-        is_pinned: false,
-        owner_node_id: Some(owner_node_id.clone()),
-        delete_votes: Vec::new(),
-        keep_votes: Vec::new(),
-        deletion_scheduled_at: None,
-        seed_count: 1,
-        is_cached: true,
-        ..Default::default()
-    };
-    broadcast_catalog_event_opt(&engine, SyncMessage::FileAdded(record)).await;
-
-    let elapsed = start_time.elapsed().as_secs_f64();
-    let speed = if elapsed > 0.02 {
-        (size_bytes as f64 / elapsed) as u64
-    } else {
-        0
-    };
-
-    emit_import_progress(
-        Some(&app),
-        &ImportProgressPayload {
-            import_id,
-            archive_name: clean_name.clone(),
-            current_entry: 1,
-            total_entries: 1,
-            bytes_processed: size_bytes,
-            total_bytes: size_bytes,
-            current_file: clean_name.clone(),
-            bytes_per_sec: speed,
-            status: "completed".to_string(),
-            error: None,
+        "blob import failed",
+        |store| async move {
+            store
+                .blobs()
+                .add_bytes(bytes::Bytes::from(data))
+                .await
+                .map(|tag_info| (tag_info, size_bytes))
+                .map_err(|e| UploadIngestError::Store { message: e.to_string(), total_bytes: size_bytes })
         },
-    );
+    )
+    .await?;
 
-    tracing::info!(hash = %hash, name = %clean_name, owner = %owner_node_id, bytes = size_bytes, "Uploaded file to workspace");
+    tracing::info!(hash = %hash, name = %clean_name, owner = %owner_node_id, bytes = final_size, "Uploaded file to workspace");
     Ok(hash)
 }
 
@@ -2096,10 +2103,7 @@ pub async fn import_zip_archive_internal<R: std::io::Read + std::io::Seek + Send
             hash: hash.clone(),
             name: Some(sanitized_path.clone()),
             size_bytes,
-            last_accessed_at: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as i64,
+            last_accessed_at: crate::storage::blob_tracker::now_unix(),
             is_pinned: false,
             owner_node_id: Some(owner_node_id.clone()),
             delete_votes: Vec::new(),
@@ -2111,7 +2115,6 @@ pub async fn import_zip_archive_internal<R: std::io::Read + std::io::Seek + Send
         };
 
         broadcast_catalog_event_opt(&engine, SyncMessage::FileAdded(record)).await;
-
         summary.files_imported += 1;
         summary.total_bytes += size_bytes;
         state.bandwidth.record_upload(size_bytes);
@@ -2247,155 +2250,49 @@ pub async fn upload_file_path(
     let clean_name = crate::storage::path_utils::sanitize_virtual_path(&raw_name)
         .map_err(|e| format!("Invalid filename: {e}"))?;
 
-    let import_id = format!(
-        "upload-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis()
-    );
-
-    emit_import_progress(
+    let path_buf = path.to_path_buf();
+    let (hash, _, _) = upload_single_file(
         Some(&app),
-        &ImportProgressPayload {
-            import_id: import_id.clone(),
-            archive_name: clean_name.clone(),
-            current_entry: 0,
-            total_entries: 1,
-            bytes_processed: 0,
-            total_bytes: size_bytes,
-            current_file: clean_name.clone(),
-            bytes_per_sec: 0,
-            status: "importing".to_string(),
-            error: None,
-        },
-    );
-
-    let start_time = std::time::Instant::now();
-
-    let (store, owner_node_id, engine) = resolve_upload_context(&state).await?;
-
-    // AUDIT-17: Inspect magic bytes (not file extension) so renamed JPEGs/PNGs are always stripped,
-    // fail closed on malformed images instead of falling back to raw bytes, and record stripped.len().
-    let mut header_buf = [0u8; 8];
-    let header_len = {
-        use std::io::Read;
-        let mut f = std::fs::File::open(path).map_err(|e| format!("failed opening file: {e}"))?;
-        f.read(&mut header_buf).unwrap_or(0)
-    };
-    let is_strippable_image =
-        crate::storage::metadata_stripper::is_strippable_image_magic(&header_buf[..header_len]);
-
-    let (add_result, final_size_bytes) = if is_strippable_image {
-        const MAX_STRIPPABLE_IMAGE_BYTES: u64 = 100 * 1024 * 1024; // 100 MB
-        if size_bytes > MAX_STRIPPABLE_IMAGE_BYTES {
-            return Err("Image exceeds 100 MB metadata-stripping safety limit.".to_string());
-        }
-        let raw_bytes = tokio::fs::read(path)
-            .await
-            .map_err(|e| format!("failed reading image for EXIF stripping: {e}"))?;
-        let stripped = crate::storage::metadata_stripper::strip_metadata_strict(&raw_bytes)?;
-        let stripped_len = stripped.len() as u64;
-        (store.blobs().add_bytes(bytes::Bytes::from(stripped)).await, stripped_len)
-    } else {
-        (store.blobs().add_path(path).await, size_bytes)
-    };
-    let size_bytes = final_size_bytes;
-
-    let outcome = match add_result {
-        Ok(tag_info) => {
-            let h = tag_info.hash;
-            let _ = store.tags().set(clean_name.as_bytes(), tag_info).await;
-            h
-        }
-        Err(e) => {
-            let err_msg = format!("failed streaming file import: {e}");
-            emit_import_progress(
-                Some(&app),
-                &ImportProgressPayload {
-                    import_id: import_id.clone(),
-                    archive_name: clean_name.clone(),
-                    current_entry: 0,
-                    total_entries: 1,
-                    bytes_processed: 0,
-                    total_bytes: size_bytes,
-                    current_file: clean_name.clone(),
-                    bytes_per_sec: 0,
-                    status: "error".to_string(),
-                    error: Some(err_msg.clone()),
-                },
-            );
-            return Err(err_msg);
-        }
-    };
-
-    let hash = outcome.to_hex().to_string();
-
-    // Auto-create parent folders
-    if let Some((parent, _)) = clean_name.rsplit_once('/') {
-        let _ = crate::storage::blob_tracker::create_virtual_folder(&state.db, parent);
-    }
-
-    let _ = crate::storage::blob_tracker::remove_deletion_tombstone(&state.db, &hash);
-
-    upsert_blob(
-        &state.db,
-        &hash,
-        Some(&clean_name),
+        &state,
+        &clean_name,
         size_bytes,
-        false,
-        Some(&owner_node_id),
+        true,
+        "failed streaming file import",
+        |store| async move {
+            // AUDIT-17: Inspect magic bytes (not file extension) so renamed JPEGs/PNGs are always stripped,
+            // fail closed on malformed images instead of falling back to raw bytes, and record stripped.len().
+            let mut header_buf = [0u8; 8];
+            let header_len = {
+                use std::io::Read;
+                let mut f = std::fs::File::open(&path_buf)
+                    .map_err(|e| UploadIngestError::Direct(format!("failed opening file: {e}")))?;
+                f.read(&mut header_buf).unwrap_or(0)
+            };
+            let is_strippable_image =
+                crate::storage::metadata_stripper::is_strippable_image_magic(&header_buf[..header_len]);
+
+            let (add_result, final_size_bytes) = if is_strippable_image {
+                const MAX_STRIPPABLE_IMAGE_BYTES: u64 = 100 * 1024 * 1024; // 100 MB
+                if size_bytes > MAX_STRIPPABLE_IMAGE_BYTES {
+                    return Err(UploadIngestError::Direct("Image exceeds 100 MB metadata-stripping safety limit.".to_string()));
+                }
+                let raw_bytes = tokio::fs::read(&path_buf)
+                    .await
+                    .map_err(|e| UploadIngestError::Direct(format!("failed reading image for EXIF stripping: {e}")))?;
+                let stripped = crate::storage::metadata_stripper::strip_metadata_strict(&raw_bytes)
+                    .map_err(UploadIngestError::Direct)?;
+                let stripped_len = stripped.len() as u64;
+                (store.blobs().add_bytes(bytes::Bytes::from(stripped)).await, stripped_len)
+            } else {
+                (store.blobs().add_path(&path_buf).await, size_bytes)
+            };
+
+            add_result
+                .map(|tag_info| (tag_info, final_size_bytes))
+                .map_err(|e| UploadIngestError::Store { message: e.to_string(), total_bytes: final_size_bytes })
+        },
     )
-    .map_err(|e| e.to_string())?;
-
-    let _ = record_peer_seed(&state.db, &hash, &owner_node_id);
-
-    // Record upload bandwidth
-    state.bandwidth.record_upload(size_bytes);
-    state.disk_size_cache.mark_dirty();
-
-    let record = BlobRecord {
-        hash: hash.clone(),
-        name: Some(clean_name.clone()),
-        size_bytes,
-        last_accessed_at: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64,
-        is_pinned: false,
-        owner_node_id: Some(owner_node_id.clone()),
-        delete_votes: Vec::new(),
-        keep_votes: Vec::new(),
-        deletion_scheduled_at: None,
-        seed_count: 1,
-        is_cached: true,
-        ..Default::default()
-    };
-
-    broadcast_catalog_event_opt(&engine, SyncMessage::FileAdded(record)).await;
-
-    let elapsed = start_time.elapsed().as_secs_f64();
-    let speed = if elapsed > 0.02 {
-        (size_bytes as f64 / elapsed) as u64
-    } else {
-        0
-    };
-
-    emit_import_progress(
-        Some(&app),
-        &ImportProgressPayload {
-            import_id,
-            archive_name: clean_name.clone(),
-            current_entry: 1,
-            total_entries: 1,
-            bytes_processed: size_bytes,
-            total_bytes: size_bytes,
-            current_file: clean_name.clone(),
-            bytes_per_sec: speed,
-            status: "completed".to_string(),
-            error: None,
-        },
-    );
+    .await?;
 
     Ok(hash)
 }
@@ -3416,6 +3313,59 @@ mod tests {
                 .unwrap_err()
                 .contains("blocklist")
         );
+    }
+
+    #[test]
+    fn test_compute_upload_speed_bps() {
+        assert_eq!(compute_upload_speed_bps(10_000, 0.0), 0);
+        assert_eq!(compute_upload_speed_bps(10_000, 0.019), 0);
+        assert_eq!(compute_upload_speed_bps(10_000, 0.02), 0);
+        assert_eq!(compute_upload_speed_bps(10_000, 0.5), 20_000);
+        assert_eq!(compute_upload_speed_bps(0, 1.0), 0);
+        assert_eq!(compute_upload_speed_bps(1_048_576, 2.0), 524_288);
+    }
+
+    #[test]
+    fn test_build_single_file_progress_payload_states() {
+        let importing = build_single_file_progress_payload(
+            "upload-1".into(), "notes/lecture1.pdf", 4096, SingleFileProgressState::Importing,
+        );
+        assert_eq!((importing.import_id.as_str(), importing.archive_name.as_str(), importing.current_file.as_str()), ("upload-1", "notes/lecture1.pdf", "notes/lecture1.pdf"));
+        assert_eq!((importing.current_entry, importing.total_entries, importing.bytes_processed, importing.total_bytes, importing.bytes_per_sec), (0, 1, 0, 4096, 0));
+        assert_eq!((importing.status.as_str(), importing.error.as_deref()), ("importing", None));
+
+        let err = build_single_file_progress_payload(
+            "upload-2".into(), "photo.png", 2048, SingleFileProgressState::Error("blob import failed: disk full".into()),
+        );
+        assert_eq!((err.current_entry, err.total_entries, err.bytes_processed, err.total_bytes, err.bytes_per_sec), (0, 1, 0, 2048, 0));
+        assert_eq!((err.status.as_str(), err.error.as_deref()), ("error", Some("blob import failed: disk full")));
+
+        let completed = build_single_file_progress_payload(
+            "upload-3".into(), "slides/week2.pdf", 8192, SingleFileProgressState::Completed { bytes_per_sec: 16384 },
+        );
+        assert_eq!((completed.current_entry, completed.total_entries, completed.bytes_processed, completed.total_bytes, completed.bytes_per_sec), (1, 1, 8192, 8192, 16384));
+        assert_eq!((completed.status.as_str(), completed.error.as_deref()), ("completed", None));
+    }
+
+    #[tokio::test]
+    async fn test_publish_catalog_blob_persists_records_and_propagates_errors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = crate::storage::db::Database::open(&dir.path().join("catalog.db")).expect("open db");
+        let (hash_a, hash_b, owner, custom_ts) = ("a".repeat(64), "b".repeat(64), "node-owner-123", 1_700_000_123i64);
+
+        let record = publish_catalog_blob(&db, &None, &hash_a, "docs/readme.md", 512, owner, custom_ts)
+            .await
+            .expect("publish should succeed");
+        assert_eq!((record.hash.as_str(), record.name.as_deref(), record.size_bytes, record.last_accessed_at), (hash_a.as_str(), Some("docs/readme.md"), 512, custom_ts));
+        assert_eq!((record.is_pinned, record.owner_node_id.as_deref(), record.seed_count, record.is_cached), (false, Some(owner), 1, true));
+
+        let stored = get_blob(&db, &hash_a).expect("get_blob").expect("blob should exist");
+        assert_eq!((stored.name.as_deref(), stored.size_bytes, stored.owner_node_id.as_deref()), (Some("docs/readme.md"), 512, Some(owner)));
+        assert_eq!(get_seed_count(&db, &hash_a, Some(owner), true).expect("seed count"), 1);
+
+        // Path collision with a different hash must propagate the upsert_blob error
+        assert!(publish_catalog_blob(&db, &None, &hash_b, "docs/readme.md", 1024, owner, custom_ts + 10).await.is_err());
+        assert!(get_blob(&db, &hash_b).expect("get_blob").is_none());
     }
 
     #[test]
