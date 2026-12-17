@@ -236,6 +236,21 @@ const MIGRATIONS: &[&str] = &[
     WHERE id NOT IN (SELECT MIN(id) FROM seeding_receipts GROUP BY signature);
     CREATE UNIQUE INDEX IF NOT EXISTS idx_receipts_signature_unique ON seeding_receipts(signature);
     "#,
+    // Migration 0021 — Secondary indexes for hot catalog, quarantine, and peer-status filters
+    r#"
+    CREATE INDEX IF NOT EXISTS idx_local_blobs_name
+        ON local_blobs(name);
+    CREATE INDEX IF NOT EXISTS idx_local_blobs_owner_written
+        ON local_blobs(owner_node_id, written_at);
+    CREATE INDEX IF NOT EXISTS idx_local_blobs_quarantine_expires
+        ON local_blobs(is_quarantined, quarantine_expires_at);
+    CREATE INDEX IF NOT EXISTS idx_file_seeds_last_seen_peer
+        ON file_seeds(last_seen_at, peer_node_id);
+    CREATE INDEX IF NOT EXISTS idx_peer_versions_last_seen_node
+        ON peer_versions(last_seen_at, node_id);
+    CREATE INDEX IF NOT EXISTS idx_quarantine_reports_hash_reported
+        ON quarantine_reports(hash, reported_at);
+    "#,
 ];
 
 fn apply_migrations_to_conn(conn: &Connection) -> Result<()> {
@@ -1021,5 +1036,417 @@ mod tests {
         db.delete_network_database("course-cs-2026").unwrap();
         let dbs_after = db.list_network_databases().unwrap();
         assert!(dbs_after.iter().all(|d| d.network_secret != "course-cs-2026"));
+    }
+
+    fn explain_query_plan(conn: &Connection, sql: &str, params: &[&dyn rusqlite::ToSql]) -> Vec<String> {
+        let explain_sql = format!("EXPLAIN QUERY PLAN {sql}");
+        let mut stmt = conn.prepare(&explain_sql).expect("prepare EXPLAIN QUERY PLAN");
+        stmt.query_map(params, |row| row.get::<_, String>(3))
+            .expect("query EXPLAIN QUERY PLAN")
+            .map(|r| r.expect("read plan detail"))
+            .collect()
+    }
+
+    #[test]
+    fn test_migration_0021_secondary_indexes_and_edge_cases() {
+        let expected_indexes = [
+            "idx_local_blobs_name",
+            "idx_local_blobs_owner_written",
+            "idx_local_blobs_quarantine_expires",
+            "idx_file_seeds_last_seen_peer",
+            "idx_peer_versions_last_seen_node",
+            "idx_quarantine_reports_hash_reported",
+        ];
+
+        // 1. Fresh database + multi-network switch applies Migration 0021 once per network DB
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("p2pstud.db");
+        let db = Database::open(&db_path).unwrap();
+
+        for secret in ["", "course-index-test"] {
+            if !secret.is_empty() {
+                db.switch_network(secret).unwrap();
+            }
+            let conn = db.lock();
+            let user_version: i64 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(user_version, MIGRATIONS.len() as i64);
+
+            for idx in &expected_indexes {
+                let exists: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                        params![idx],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(exists, 1, "index {idx} missing in network '{secret}'");
+            }
+        }
+
+        // 2. Existing v20 database upgrade with NULL values in indexed columns + idempotency
+        let conn = Connection::open_in_memory().unwrap();
+        for sql in &MIGRATIONS[..20] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.execute_batch("PRAGMA user_version = 20;").unwrap();
+
+        // Seed rows with NULLs in name, owner_node_id, and quarantine_expires_at
+        conn.execute(
+            "INSERT INTO local_blobs (hash, size_bytes, last_accessed_at, is_pinned, name, owner_node_id, written_at, is_quarantined, quarantine_expires_at)
+             VALUES ('h_nulls', 100, 1000, 0, NULL, NULL, NULL, 0, NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO local_blobs (hash, size_bytes, last_accessed_at, is_pinned, name, owner_node_id, written_at, is_quarantined, quarantine_expires_at)
+             VALUES ('h_quar_null_exp', 200, 1000, 0, 'doc.pdf', 'owner_a', 0, 1, NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO local_blobs (hash, size_bytes, last_accessed_at, is_pinned, name, owner_node_id, written_at, is_quarantined, quarantine_expires_at)
+             VALUES ('h_quar_expired', 300, 1000, 0, 'expired.pdf', 'owner_a', NULL, 1, 500)",
+            [],
+        )
+        .unwrap();
+
+        // Pre-create one index to verify CREATE INDEX IF NOT EXISTS idempotency
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_local_blobs_name ON local_blobs(name);")
+            .unwrap();
+
+        apply_migrations_to_conn(&conn).unwrap();
+        // Calling a second time must be a clean no-op
+        apply_migrations_to_conn(&conn).unwrap();
+
+        let user_version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(user_version, MIGRATIONS.len() as i64);
+
+        // Confirm NULL values do not break queries on indexed columns
+        let found: Option<String> = conn
+            .query_row(
+                "SELECT hash FROM local_blobs WHERE name = ?1 LIMIT 1",
+                params!["doc.pdf"],
+                |r| r.get(0),
+            )
+            .ok();
+        assert_eq!(found.as_deref(), Some("h_quar_null_exp"));
+
+        let uncached_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM local_blobs WHERE owner_node_id = ?1 AND (written_at IS NULL OR written_at = 0)",
+                params!["owner_a"],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(uncached_count, 2);
+
+        let updated = conn
+            .execute(
+                "UPDATE local_blobs
+                 SET is_quarantined = 0, quarantine_expires_at = NULL
+                 WHERE is_quarantined = 1 AND quarantine_expires_at IS NOT NULL AND quarantine_expires_at <= ?1",
+                params![1000i64],
+            )
+            .unwrap();
+        assert_eq!(updated, 1);
+    }
+
+    #[test]
+    fn test_hot_queries_use_secondary_indexes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("p2pstud.db");
+        let db = Database::open(&db_path).unwrap();
+        let conn = db.lock();
+
+        // Seed representative rows so SQLite's query planner has realistic table data
+        conn.execute_batch("BEGIN TRANSACTION;").unwrap();
+        for i in 0..200i64 {
+            conn.execute(
+                "INSERT INTO local_blobs (hash, size_bytes, last_accessed_at, is_pinned, name, owner_node_id, written_at, is_quarantined, quarantine_expires_at)
+                 VALUES (?1, 1024, ?2, 0, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    format!("hash_{i}"),
+                    10_000 + i,
+                    format!("course/file_{i}.pdf"),
+                    format!("owner_{}", i % 10),
+                    if i % 2 == 0 { Some(0i64) } else { Some(10_000 + i) },
+                    if i % 20 == 0 { 1i64 } else { 0i64 },
+                    if i % 20 == 0 { Some(10_000 + i) } else { None },
+                ],
+            )
+            .unwrap();
+
+            conn.execute(
+                "INSERT INTO file_seeds (hash, peer_node_id, last_seen_at) VALUES (?1, ?2, ?3)",
+                params![format!("hash_{i}"), format!("peer_{}", i % 25), 10_000 + i],
+            )
+            .unwrap();
+
+            conn.execute(
+                "INSERT INTO peer_versions (node_id, app_version, last_seen_at) VALUES (?1, '0.1.58', ?2)",
+                params![format!("peer_{i}"), 10_000 + i],
+            )
+            .unwrap();
+
+            conn.execute(
+                "INSERT INTO quarantine_reports (hash, reporter_node_id, reported_at) VALUES (?1, ?2, ?3)",
+                params![format!("hash_{}", i % 5), format!("reporter_{i}"), 10_000 + i],
+            )
+            .unwrap();
+        }
+        conn.execute_batch("COMMIT;").unwrap();
+
+        // 1. upsert_blob_internal: name lookup (blob_tracker.rs:L828)
+        let plan_name = explain_query_plan(
+            &conn,
+            "SELECT hash FROM local_blobs WHERE name = ?1 LIMIT 1",
+            &[&"course/file_42.pdf"],
+        );
+        assert!(
+            plan_name.iter().any(|d| d.contains("SEARCH local_blobs USING") && d.contains("idx_local_blobs_name")),
+            "Expected SEARCH using idx_local_blobs_name, got: {plan_name:?}"
+        );
+        assert!(
+            plan_name.iter().all(|d| !d.contains("SCAN local_blobs")),
+            "Unexpected SCAN on local_blobs: {plan_name:?}"
+        );
+
+        // 2. upsert_blob_internal: owner_node_id uncached cap check (blob_tracker.rs:L893)
+        let plan_owner = explain_query_plan(
+            &conn,
+            "SELECT COUNT(*) FROM local_blobs WHERE owner_node_id = ?1 AND (written_at IS NULL OR written_at = 0)",
+            &[&"owner_1"],
+        );
+        assert!(
+            plan_owner.iter().any(|d| d.contains("SEARCH local_blobs USING") && d.contains("idx_local_blobs_owner_written")),
+            "Expected SEARCH using idx_local_blobs_owner_written, got: {plan_owner:?}"
+        );
+        assert!(
+            plan_owner.iter().all(|d| !d.contains("SCAN local_blobs")),
+            "Unexpected SCAN on local_blobs: {plan_owner:?}"
+        );
+
+        // 3. list_all_blobs_filtered: auto-expire quarantines (blob_tracker.rs:L1185-L1190)
+        let plan_quarantine = explain_query_plan(
+            &conn,
+            "UPDATE local_blobs
+             SET is_quarantined = 0, quarantine_expires_at = NULL
+             WHERE is_quarantined = 1 AND quarantine_expires_at IS NOT NULL AND quarantine_expires_at <= ?1",
+            &[&10_100i64],
+        );
+        assert!(
+            plan_quarantine.iter().any(|d| d.contains("SEARCH local_blobs USING") && d.contains("idx_local_blobs_quarantine_expires")),
+            "Expected SEARCH using idx_local_blobs_quarantine_expires, got: {plan_quarantine:?}"
+        );
+        assert!(
+            plan_quarantine.iter().all(|d| !d.contains("SCAN local_blobs")),
+            "Unexpected SCAN on local_blobs: {plan_quarantine:?}"
+        );
+
+        // 4. get_quarantine_report_count (blob_tracker.rs:L1494)
+        let plan_reports = explain_query_plan(
+            &conn,
+            "SELECT COUNT(DISTINCT reporter_node_id) FROM quarantine_reports WHERE hash = ?1 AND reported_at > (?2 - 3600)",
+            &[&"hash_1", &12_000i64],
+        );
+        assert!(
+            plan_reports.iter().any(|d| d.contains("SEARCH quarantine_reports USING") && d.contains("idx_quarantine_reports_hash_reported")),
+            "Expected SEARCH using idx_quarantine_reports_hash_reported, got: {plan_reports:?}"
+        );
+        assert!(
+            plan_reports.iter().all(|d| !d.contains("SCAN quarantine_reports")),
+            "Unexpected SCAN on quarantine_reports: {plan_reports:?}"
+        );
+
+        // 5. get_storage_stats: active peers from file_seeds (storage_cmds.rs:L144)
+        let plan_stats = explain_query_plan(
+            &conn,
+            "SELECT COUNT(DISTINCT peer_node_id) FROM file_seeds WHERE peer_node_id != ?1 AND last_seen_at >= ?2",
+            &[&"my_node_id", &10_150i64],
+        );
+        assert!(
+            plan_stats.iter().any(|d| d.contains("SEARCH file_seeds USING") && d.contains("idx_file_seeds_last_seen_peer")),
+            "Expected SEARCH using idx_file_seeds_last_seen_peer, got: {plan_stats:?}"
+        );
+        assert!(
+            plan_stats.iter().all(|d| !d.contains("SCAN file_seeds")),
+            "Unexpected SCAN on file_seeds: {plan_stats:?}"
+        );
+
+        // 6. get_connection_status: UNION of file_seeds and peer_versions (storage_cmds.rs:L817-L821)
+        let plan_conn = explain_query_plan(
+            &conn,
+            "SELECT COUNT(DISTINCT peer_id) FROM (
+                SELECT peer_node_id AS peer_id, last_seen_at FROM file_seeds
+                UNION
+                SELECT node_id AS peer_id, last_seen_at FROM peer_versions
+            ) WHERE peer_id != ?1 AND last_seen_at >= ?2",
+            &[&"my_node_id", &10_150i64],
+        );
+        assert!(
+            plan_conn.iter().any(|d| d.contains("SEARCH file_seeds USING") && d.contains("idx_file_seeds_last_seen_peer")),
+            "Expected SEARCH file_seeds using idx_file_seeds_last_seen_peer, got: {plan_conn:?}"
+        );
+        assert!(
+            plan_conn.iter().any(|d| d.contains("SEARCH peer_versions USING") && d.contains("idx_peer_versions_last_seen_node")),
+            "Expected SEARCH peer_versions using idx_peer_versions_last_seen_node, got: {plan_conn:?}"
+        );
+        assert!(
+            plan_conn.iter().all(|d| !d.contains("SCAN file_seeds") && !d.contains("SCAN peer_versions")),
+            "Unexpected table SCAN in connection status query: {plan_conn:?}"
+        );
+    }
+
+    #[test]
+    fn test_secondary_indexes_benchmark_comparison() {
+        use std::time::Instant;
+
+        let conn = Connection::open_in_memory().unwrap();
+        // Apply migrations 0001..=0020 (baseline without Migration 0021 secondary indexes)
+        for sql in &MIGRATIONS[..20] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.execute_batch("PRAGMA user_version = 20;").unwrap();
+
+        // Seed fixed dataset: 5,000 local_blobs and 10,000 file_seeds
+        conn.execute_batch("BEGIN TRANSACTION;").unwrap();
+        {
+            let mut blob_stmt = conn
+                .prepare(
+                    "INSERT INTO local_blobs (hash, size_bytes, last_accessed_at, is_pinned, name, owner_node_id, written_at)
+                     VALUES (?1, 4096, ?2, 0, ?3, ?4, ?5)",
+                )
+                .unwrap();
+            for i in 0..5_000i64 {
+                blob_stmt
+                    .execute(params![
+                        format!("blob_hash_{i:05}"),
+                        1_700_000_000 + i,
+                        format!("courses/cs101/lecture_{i:05}.pdf"),
+                        format!("owner_peer_{:03}", i % 100),
+                        if i % 3 == 0 { 0i64 } else { 1_700_000_000 + i },
+                    ])
+                    .unwrap();
+            }
+
+            let mut seed_stmt = conn
+                .prepare("INSERT INTO file_seeds (hash, peer_node_id, last_seen_at) VALUES (?1, ?2, ?3)")
+                .unwrap();
+            for i in 0..10_000i64 {
+                seed_stmt
+                    .execute(params![
+                        format!("blob_hash_{:05}", i % 5_000),
+                        format!("seeder_peer_{:03}", (i / 5_000) * 100 + (i % 100)),
+                        1_700_000_000 + i,
+                    ])
+                    .unwrap();
+            }
+        }
+        conn.execute_batch("COMMIT;").unwrap();
+
+        let run_queries = |c: &Connection| -> (u128, u128, u128, usize, i64, i64) {
+            let iterations = 100i64;
+
+            // 1. Bulk name lookups
+            let t0 = Instant::now();
+            let mut found_names = 0usize;
+            {
+                let mut stmt = c
+                    .prepare_cached("SELECT hash FROM local_blobs WHERE name = ?1 LIMIT 1")
+                    .unwrap();
+                for i in 0..iterations {
+                    let target = format!("courses/cs101/lecture_{:05}.pdf", (i * 47) % 5_000);
+                    let res: Option<String> = stmt.query_row(params![target], |r| r.get(0)).ok();
+                    if res.is_some() {
+                        found_names += 1;
+                    }
+                }
+            }
+            let name_us = t0.elapsed().as_micros();
+
+            // 2. owner_node_id uncached cap checks
+            let t1 = Instant::now();
+            let mut total_uncached = 0i64;
+            {
+                let mut stmt = c
+                    .prepare_cached(
+                        "SELECT COUNT(*) FROM local_blobs WHERE owner_node_id = ?1 AND (written_at IS NULL OR written_at = 0)",
+                    )
+                    .unwrap();
+                for i in 0..iterations {
+                    let owner = format!("owner_peer_{:03}", i % 100);
+                    let cnt: i64 = stmt.query_row(params![owner], |r| r.get(0)).unwrap();
+                    total_uncached += cnt;
+                }
+            }
+            let owner_us = t1.elapsed().as_micros();
+
+            // 3. last_seen_at peer-count queries
+            let t2 = Instant::now();
+            let mut total_peers = 0i64;
+            {
+                let mut stmt = c
+                    .prepare_cached(
+                        "SELECT COUNT(DISTINCT peer_node_id) FROM file_seeds WHERE peer_node_id != ?1 AND last_seen_at >= ?2",
+                    )
+                    .unwrap();
+                let cutoff = 1_700_009_900i64; // recent 100 rows out of 10,000
+                for _ in 0..iterations {
+                    let cnt: i64 = stmt.query_row(params!["self_node", cutoff], |r| r.get(0)).unwrap();
+                    total_peers += cnt;
+                }
+            }
+            let seed_us = t2.elapsed().as_micros();
+
+            (name_us, owner_us, seed_us, found_names, total_uncached, total_peers)
+        };
+
+        let (base_name_us, base_owner_us, base_seed_us, base_found, base_uncached, base_peers) =
+            run_queries(&conn);
+
+        // Apply Migration 0021
+        apply_migrations_to_conn(&conn).unwrap();
+
+        let (idx_name_us, idx_owner_us, idx_seed_us, idx_found, idx_uncached, idx_peers) =
+            run_queries(&conn);
+
+        eprintln!(
+            "SQLite secondary index benchmark (5,000 local_blobs, 10,000 file_seeds, 100 queries each):\n\
+             - name lookup:      baseline={}us -> indexed={}us ({:.1}x)\n\
+             - owner cap check:  baseline={}us -> indexed={}us ({:.1}x)\n\
+             - last_seen peers:  baseline={}us -> indexed={}us ({:.1}x)",
+            base_name_us,
+            idx_name_us,
+            base_name_us as f64 / idx_name_us.max(1) as f64,
+            base_owner_us,
+            idx_owner_us,
+            base_owner_us as f64 / idx_owner_us.max(1) as f64,
+            base_seed_us,
+            idx_seed_us,
+            base_seed_us as f64 / idx_seed_us.max(1) as f64,
+        );
+
+        // Exact result parity
+        assert_eq!(base_found, idx_found);
+        assert_eq!(base_uncached, idx_uncached);
+        assert_eq!(base_peers, idx_peers);
+
+        // Indexed queries should be strictly faster than full-table scans
+        assert!(
+            idx_name_us < base_name_us,
+            "Expected indexed name lookup ({idx_name_us}us) < baseline ({base_name_us}us)"
+        );
+        assert!(
+            idx_owner_us < base_owner_us,
+            "Expected indexed owner cap check ({idx_owner_us}us) < baseline ({base_owner_us}us)"
+        );
+        assert!(
+            idx_seed_us < base_seed_us,
+            "Expected indexed last_seen peer count ({idx_seed_us}us) < baseline ({base_seed_us}us)"
+        );
     }
 }
