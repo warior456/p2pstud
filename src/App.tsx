@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback, lazy, Suspense } from 'react';
 import { 
   FolderGit2, 
   Settings, 
@@ -18,7 +18,8 @@ import {
   DatabaseBackup,
   Plus,
   Trash2,
-  Filter
+  Filter,
+  Loader2
 } from 'lucide-react';
 import { 
   FileEntry, 
@@ -39,8 +40,7 @@ import { areFileEntriesEqual, areShallowEqual, areStringArraysEqual } from './ut
 import { Breadcrumbs } from './components/Explorer/Breadcrumbs';
 import { FileTree } from './components/Explorer/FileTree';
 import { isDangerousFile } from './components/Explorer/FileRow';
-import { PdfViewer } from './components/Viewers/PdfViewer';
-import { MarkdownEditor } from './components/Viewers/MarkdownEditor';
+import { ViewerErrorBoundary } from './components/Viewers/ViewerErrorBoundary';
 import { CacheSlider } from './components/Settings/CacheSlider';
 import { BandwidthSettings } from './components/Settings/BandwidthSettings';
 import { NetworkSettings } from './components/Settings/NetworkSettings';
@@ -101,6 +101,32 @@ const DEFAULT_QUICK_FILTERS: QuickFilter[] = [
   { id: 'media', name: 'Media', extensions: ['.png', '.jpg', '.jpeg', '.gif', '.svg', '.webp', '.mp4', '.mp3'] },
 ];
 
+const loadPdfViewer = () =>
+  import('./components/Viewers/PdfViewer').then((module) => ({
+    default: module.PdfViewer,
+  }));
+
+const loadMarkdownEditor = () =>
+  import('./components/Viewers/MarkdownEditor').then((module) => ({
+    default: module.MarkdownEditor,
+  }));
+
+let LazyPdfViewer = lazy(loadPdfViewer);
+let LazyMarkdownEditor = lazy(loadMarkdownEditor);
+
+function ViewerLoadingFallback({ label }: { label: string }) {
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      className="flex-1 flex flex-col items-center justify-center gap-2 bg-gray-50 text-gray-500 p-6"
+    >
+      <Loader2 className="w-8 h-8 animate-spin text-blue-500" />
+      <p className="text-sm font-medium">{label}</p>
+    </div>
+  );
+}
+
 export default function App() {
   const [onboardingComplete, setOnboardingComplete] = useState<boolean | null>(null);
   const [showOnboardingModal, setShowOnboardingModal] = useState<boolean>(false);
@@ -130,6 +156,8 @@ export default function App() {
   const [pdfLoading, setPdfLoading] = useState(false);
   const [markdownHash, setMarkdownHash] = useState<string | null>(null);
   const [markdownName, setMarkdownName] = useState<string>('');
+  const [viewerRetryKey, setViewerRetryKey] = useState(0);
+  const pdfLoadRequestIdRef = useRef(0);
   const [networkProfile, setNetworkProfile] = useState<NetworkProfileInfo | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
@@ -1341,15 +1369,39 @@ export default function App() {
     await handleMoveFile(sourceHash, targetPath);
   };
 
+  useEffect(() => {
+    if (currentView !== 'pdf') {
+      pdfLoadRequestIdRef.current += 1;
+      setPdfData(null);
+      setPdfLoading(false);
+    }
+    if (currentView !== 'markdown') {
+      setMarkdownHash(null);
+      setMarkdownName('');
+    }
+  }, [currentView]);
+
+  const handleRetryPdfViewer = useCallback(() => {
+    LazyPdfViewer = lazy(loadPdfViewer);
+    setViewerRetryKey((prev) => prev + 1);
+  }, []);
+
+  const handleRetryMarkdownEditor = useCallback(() => {
+    LazyMarkdownEditor = lazy(loadMarkdownEditor);
+    setViewerRetryKey((prev) => prev + 1);
+  }, []);
+
   const handleSelectFile = async (file: FileEntry) => {
     setSelectedHash(file.hash);
     const lowerName = file.name.toLowerCase();
     if (lowerName.endsWith('.pdf')) {
+      const requestId = ++pdfLoadRequestIdRef.current;
       setCurrentView('pdf');
       setPdfData(null);
       setPdfLoading(true);
       try {
         const bytes = await readFileBytes(file.hash);
+        if (pdfLoadRequestIdRef.current !== requestId) return;
         if (bytes.length > 0) {
           setPdfData(bytes);
         } else {
@@ -1357,11 +1409,14 @@ export default function App() {
           setTimeout(() => setToastMessage(null), 5000);
         }
       } catch (err) {
+        if (pdfLoadRequestIdRef.current !== requestId) return;
         console.error(err);
         setToastMessage(`Could not open "${file.name}". It may not be cached and no peers are online.`);
         setTimeout(() => setToastMessage(null), 5000);
       } finally {
-        setPdfLoading(false);
+        if (pdfLoadRequestIdRef.current === requestId) {
+          setPdfLoading(false);
+        }
       }
     } else if (lowerName.endsWith('.md') || lowerName.endsWith('.txt')) {
       setMarkdownHash(file.hash);
@@ -2043,34 +2098,52 @@ export default function App() {
           )}
 
           {currentView === 'pdf' && (
-            <PdfViewer
-              data={pdfData}
-              isLoading={pdfLoading}
+            <ViewerErrorBoundary
+              viewerName="PDF viewer"
+              resetKey={`pdf-${viewerRetryKey}`}
+              onRetry={handleRetryPdfViewer}
               onClose={() => setCurrentView('explorer')}
-            />
+            >
+              <Suspense fallback={<ViewerLoadingFallback label="Loading PDF viewer..." />}>
+                <LazyPdfViewer
+                  data={pdfData}
+                  isLoading={pdfLoading}
+                  onClose={() => setCurrentView('explorer')}
+                />
+              </Suspense>
+            </ViewerErrorBoundary>
           )}
 
           {currentView === 'markdown' && (
-            <MarkdownEditor
-              hash={markdownHash ?? undefined}
-              fileName={markdownName || undefined}
-              initialContent={markdownHash ? '' : '# Notes & Markdown Preview\n\nEdit notes here or preview documents.'}
-              onSave={async (newContent) => {
-                if (!markdownHash) return;
-                const newHash = await invoke<string>('save_note', {
-                  hash: markdownHash,
-                  name: markdownName,
-                  content: newContent,
-                });
-                if (newHash !== markdownHash) {
-                  setMarkdownHash(newHash);
-                  setSelectedHash(newHash);
-                  await loadWorkspaceFiles();
-                  refetchStats();
-                }
-              }}
+            <ViewerErrorBoundary
+              viewerName="Markdown editor"
+              resetKey={`markdown-${viewerRetryKey}`}
+              onRetry={handleRetryMarkdownEditor}
               onClose={() => setCurrentView('explorer')}
-            />
+            >
+              <Suspense fallback={<ViewerLoadingFallback label="Loading Markdown editor..." />}>
+                <LazyMarkdownEditor
+                  hash={markdownHash ?? undefined}
+                  fileName={markdownName || undefined}
+                  initialContent={markdownHash ? '' : '# Notes & Markdown Preview\n\nEdit notes here or preview documents.'}
+                  onSave={async (newContent) => {
+                    if (!markdownHash) return;
+                    const newHash = await invoke<string>('save_note', {
+                      hash: markdownHash,
+                      name: markdownName,
+                      content: newContent,
+                    });
+                    if (newHash !== markdownHash) {
+                      setMarkdownHash(newHash);
+                      setSelectedHash(newHash);
+                      await loadWorkspaceFiles();
+                      refetchStats();
+                    }
+                  }}
+                  onClose={() => setCurrentView('explorer')}
+                />
+              </Suspense>
+            </ViewerErrorBoundary>
           )}
 
           {currentView === 'settings' && (
