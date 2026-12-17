@@ -1,7 +1,9 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { Zap, X } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import { SoleSeedFile } from '../types';
+import { useInterval } from '../hooks/useInterval';
+import { areArraysEqual, areShallowEqual } from '../utils/equality';
 
 interface SoleSeedBannerProps {
   onShowSoleSeeds?: () => void;
@@ -10,21 +12,26 @@ interface SoleSeedBannerProps {
 export function SoleSeedBanner({ onShowSoleSeeds }: SoleSeedBannerProps) {
   const [soleSeedFiles, setSoleSeedFiles] = useState<SoleSeedFile[]>([]);
   const [isDismissed, setIsDismissed] = useState<boolean>(false);
+  const soleSeedFilesRef = useRef<SoleSeedFile[]>([]);
 
-  const fetchSoleSeeds = async () => {
+  const fetchSoleSeeds = useCallback(async () => {
     try {
       const files = await invoke<SoleSeedFile[]>('get_sole_seed_files');
-      setSoleSeedFiles(files || []);
+      const next = files || [];
+      if (!areArraysEqual(soleSeedFilesRef.current, next, areShallowEqual)) {
+        soleSeedFilesRef.current = next;
+        setSoleSeedFiles(next);
+      }
     } catch (err) {
       console.warn('Failed to fetch sole seed files:', err);
     }
-  };
+  }, []);
 
   useEffect(() => {
     fetchSoleSeeds();
-    const interval = setInterval(fetchSoleSeeds, 60000);
-    return () => clearInterval(interval);
-  }, []);
+  }, [fetchSoleSeeds]);
+
+  useInterval(fetchSoleSeeds, 60000);
 
   if (isDismissed || soleSeedFiles.length === 0) {
     return null;

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useId } from 'react';
 import { marked } from 'marked';
 import DOMPurify from 'dompurify';
 import { Save, CheckCircle2, Loader2 } from 'lucide-react';
@@ -23,6 +23,7 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
   const [saving, setSaving] = useState<boolean>(false);
   const [saved, setSaved] = useState<boolean>(true);
   const [loading, setLoading] = useState<boolean>(false);
+  const editorId = useId();
 
   // Load content if hash provided
   useEffect(() => {
@@ -110,26 +111,29 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
       {/* Top Header */}
       <div className="flex items-center justify-between px-4 py-2 border-b border-gray-200 bg-gray-50">
         <div className="flex items-center gap-2">
-          <span className="text-sm font-semibold text-gray-700">Markdown Editor</span>
-          {loading ? (
-            <span className="flex items-center text-xs text-gray-500 gap-1">
-              <Loader2 className="w-3.5 h-3.5 animate-spin" /> Loading...
-            </span>
-          ) : saving ? (
-            <span className="flex items-center text-xs text-blue-600 gap-1">
-              <Save className="w-3.5 h-3.5 animate-pulse" /> Saving...
-            </span>
-          ) : saved ? (
-            <span className="flex items-center text-xs text-green-600 gap-1">
-              <CheckCircle2 className="w-3.5 h-3.5" /> Saved
-            </span>
-          ) : (
-            <span className="text-xs text-amber-600">Unsaved changes</span>
-          )}
+          <h2 className="text-sm font-semibold text-gray-700">Markdown Editor</h2>
+          <div role="status" aria-live="polite" className="flex items-center">
+            {loading ? (
+              <span className="flex items-center text-xs text-gray-500 gap-1">
+                <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" /> Loading...
+              </span>
+            ) : saving ? (
+              <span className="flex items-center text-xs text-blue-600 gap-1">
+                <Save className="w-3.5 h-3.5 animate-pulse" aria-hidden="true" /> Saving...
+              </span>
+            ) : saved ? (
+              <span className="flex items-center text-xs text-green-600 gap-1">
+                <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" /> Saved
+              </span>
+            ) : (
+              <span className="text-xs text-amber-600">Unsaved changes</span>
+            )}
+          </div>
         </div>
 
         {onClose && (
           <button
+            type="button"
             onClick={onClose}
             className="px-3 py-1 text-xs bg-gray-200 hover:bg-gray-300 rounded font-medium"
           >
@@ -142,17 +146,24 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
       <div className="flex-1 flex overflow-hidden">
         {/* Editor Area */}
         <div className="w-1/2 border-r border-gray-200 flex flex-col">
+          <label htmlFor={editorId} className="sr-only">
+            {isPlainText ? 'Plain text note editor' : 'Markdown note editor'}
+          </label>
           <textarea
+            id={editorId}
             value={content}
             onChange={handleChange}
             placeholder="Type markdown notes here..."
-            className="flex-1 p-4 font-mono text-sm resize-none focus:outline-none focus:ring-0 leading-relaxed text-gray-800"
+            className="flex-1 p-4 font-mono text-sm resize-none focus:outline-none focus:ring-2 focus:ring-inset focus:ring-blue-500 leading-relaxed text-gray-800"
           />
         </div>
 
         {/* Live Preview Area */}
         <div
-          className="w-1/2 p-6 overflow-y-auto bg-gray-50 prose prose-sm max-w-none"
+          tabIndex={0}
+          role="region"
+          aria-label={isPlainText ? 'Plain text preview' : 'Markdown preview'}
+          className="w-1/2 p-6 overflow-y-auto bg-gray-50 prose prose-sm max-w-none focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500"
           onClick={handlePreviewLinkEvent}
           onAuxClick={handlePreviewLinkEvent}
           onContextMenu={handlePreviewLinkEvent}

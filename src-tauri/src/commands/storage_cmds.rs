@@ -526,7 +526,7 @@ pub async fn set_full_mirror(enabled: bool, state: State<'_, AppState>) -> Resul
 /// Purge all unpinned cached blobs from disk to immediately free space.
 /// SECURITY (AUDIT-53): Protects sole-seed files so purging cache never destroys the only copy in the swarm.
 #[tauri::command]
-pub async fn purge_cache(state: State<'_, AppState>) -> Result<u64, String> {
+pub async fn purge_unpinned_cache(state: State<'_, AppState>) -> Result<u64, String> {
     let unpinned = oldest_unpinned(&state.db, 10_000).map_err(|e| e.to_string())?;
     let (store, our_node_id) = {
         let guard = state.engine.read().await;
@@ -564,12 +564,6 @@ pub async fn purge_cache(state: State<'_, AppState>) -> Result<u64, String> {
 
     tracing::info!(freed_bytes, "Purged unpinned cache (preserving sole-seed files)");
     Ok(freed_bytes)
-}
-
-/// Alias for purge_cache
-#[tauri::command]
-pub async fn purge_unpinned_cache(state: State<'_, AppState>) -> Result<u64, String> {
-    purge_cache(state).await
 }
 
 /// Open the local data storage folder in the system file manager.
@@ -621,14 +615,6 @@ const ALLOWED_READ_SETTINGS: &[&str] = &[
     "theme",
 ];
 
-/// Explicit allowlist of non-sensitive UI settings writable from the WebView (AUDIT-03).
-/// Security-sensitive keys (`update_*`, `custom_blob_dir`, `network_secret`, etc.) must only
-/// be modified by dedicated validated Rust commands.
-const ALLOWED_WRITE_SETTINGS: &[&str] = &[
-    "onboarding_complete",
-    "theme",
-];
-
 /// Retrieve an allowlisted application setting by key.
 #[tauri::command]
 pub async fn get_setting(key: String, state: State<'_, AppState>) -> Result<Option<String>, String> {
@@ -636,15 +622,6 @@ pub async fn get_setting(key: String, state: State<'_, AppState>) -> Result<Opti
         return Err(format!("Access denied: setting '{key}' is not readable via generic IPC"));
     }
     state.db.get_setting(&key).map_err(|e| e.to_string())
-}
-
-/// Persist an allowlisted application setting by key.
-#[tauri::command]
-pub async fn set_setting(key: String, value: String, state: State<'_, AppState>) -> Result<(), String> {
-    if !ALLOWED_WRITE_SETTINGS.contains(&key.as_str()) {
-        return Err(format!("Access denied: setting '{key}' is not writable via generic IPC"));
-    }
-    state.db.set_setting(&key, &value).map_err(|e| e.to_string())
 }
 
 /// Check if application is configured to start on PC startup.

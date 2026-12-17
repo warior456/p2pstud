@@ -16,7 +16,6 @@
   },
   "dependencies": {
     "@tauri-apps/api": "^2",
-    "@types/dompurify": "^3.0.5",
     "dompurify": "^3.5.1",
     "lucide-react": "^1.66.0",
     "marked": "^14.1.3",

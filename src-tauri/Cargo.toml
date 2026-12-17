@@ -55,10 +55,6 @@ reqwest        = { version = "0.12", default-features = false, features = ["rust
 
 # Error handling
 anyhow         = "1"
-thiserror      = "2"
-
-# Platform dirs
-dirs           = "7"
 
 # Logging
 tracing             = "0.1"
@@ -67,20 +63,14 @@ tracing-subscriber  = { version = "0.3", features = ["env-filter"] }
 # Utilities
 bytes          = "1"
 rand           = "0.10"
-nonzero_ext    = "0.3"
 unicode-normalization = "0.1"
 tempfile       = "3"
 
 # CLI (anchor binary only)
 clap = { version = "4", features = ["derive"] }
 
-# Rate limiting
-governor = "0.7"
 tauri-plugin-autostart = "2.0.0-rc.1"
 rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
-
-[dev-dependencies]
-tokio-test  = "0.4"
 
 [features]
 # Enables network integration tests (require two running Iroh nodes)

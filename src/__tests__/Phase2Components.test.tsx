@@ -160,7 +160,7 @@ describe('Phase 2 Components Test Suite', () => {
       render(<FileRow file={exeFile} {...dummyProps} />);
 
       // Open context menu
-      const moreBtn = screen.getByRole('button', { name: '' });
+      const moreBtn = screen.getByRole('button', { name: /Actions for install-tools\.exe/i });
       fireEvent.click(moreBtn);
 
       const downloadBtn = screen.getByText('Save to Downloads Folder');

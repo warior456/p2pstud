@@ -129,16 +129,6 @@ export interface SoleSeedFile {
   size_bytes: number;
 }
 
-export interface TransferQueueItem {
-  hash: string;
-  name: string | null;
-  total_bytes: number;
-  received_bytes: number;
-  source_peer: string | null;
-  created_at: number;
-  updated_at: number;
-}
-
 export interface ExportPreflightInfo {
   locally_available: number;
   needs_download: number;

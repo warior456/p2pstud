@@ -1,16 +1,21 @@
-import { useState } from 'react';
-import { Sparkles, Sliders, BookOpen } from 'lucide-react';
+import { useId, useState } from 'react';
+import { Sparkles, Sliders, BookOpen, X } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import { OnboardingSimple } from './OnboardingSimple';
 import { OnboardingAdvanced } from './OnboardingAdvanced';
+import { ModalDialog } from '../Modals/ModalDialog';
 
 interface OnboardingWizardProps {
+  isOpen?: boolean;
   onComplete: () => void;
+  onCancel?: () => void;
 }
 
-export function OnboardingWizard({ onComplete }: OnboardingWizardProps) {
+export function OnboardingWizard({ isOpen = true, onComplete, onCancel }: OnboardingWizardProps) {
   const [mode, setMode] = useState<'select' | 'simple' | 'advanced'>('select');
   const [saveError, setSaveError] = useState<string | null>(null);
+  const titleId = useId();
+  const dismissible = Boolean(onCancel);
 
   const finishWizard = async (settings: {
     passphrase?: string;
@@ -75,8 +80,30 @@ export function OnboardingWizard({ onComplete }: OnboardingWizardProps) {
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-950/95 flex items-center justify-center p-4 backdrop-blur-md">
-      <div className="w-full max-w-lg bg-slate-900 border border-slate-800 rounded-2xl shadow-2xl p-6 space-y-6">
+    <ModalDialog
+      isOpen={isOpen}
+      onClose={onCancel}
+      titleId={titleId}
+      dismissible={dismissible}
+      className="max-w-lg"
+      backdropClassName="backdrop:bg-slate-950/95 backdrop:backdrop-blur-md"
+    >
+      <div className="relative w-full bg-slate-900 border border-slate-800 rounded-2xl shadow-2xl p-6 space-y-6">
+        {onCancel && (
+          <button
+            type="button"
+            onClick={onCancel}
+            aria-label="Close onboarding wizard"
+            className="absolute top-4 right-4 p-1.5 rounded-lg text-slate-400 hover:text-slate-200 hover:bg-slate-800 transition-colors cursor-pointer"
+          >
+            <X className="w-4 h-4" aria-hidden="true" />
+          </button>
+        )}
+        {mode !== 'select' && (
+          <h1 id={titleId} className="sr-only">
+            {mode === 'simple' ? 'Quick Setup' : 'Custom / Advanced Setup'}
+          </h1>
+        )}
         {saveError && (
           <div className="p-3 rounded-lg bg-red-950/60 border border-red-800 text-xs text-red-200">
             {saveError}
@@ -85,11 +112,11 @@ export function OnboardingWizard({ onComplete }: OnboardingWizardProps) {
         {mode === 'select' && (
           <div className="space-y-6 text-center">
             <div className="w-14 h-14 bg-blue-600/10 text-blue-400 rounded-2xl flex items-center justify-center mx-auto border border-blue-500/20 shadow-inner">
-              <BookOpen className="w-7 h-7" />
+              <BookOpen className="w-7 h-7" aria-hidden="true" />
             </div>
 
             <div className="space-y-2">
-              <h1 className="text-xl font-bold text-slate-100 tracking-tight">
+              <h1 id={titleId} className="text-xl font-bold text-slate-100 tracking-tight">
                 Welcome to P2P Campus Workspace
               </h1>
               <p className="text-xs text-slate-400 max-w-md mx-auto leading-relaxed">
@@ -104,7 +131,7 @@ export function OnboardingWizard({ onComplete }: OnboardingWizardProps) {
                 className="bg-slate-800/80 hover:bg-slate-800 border border-slate-700/80 hover:border-blue-500/50 rounded-xl p-4 text-left space-y-2 transition group"
               >
                 <div className="w-8 h-8 rounded-lg bg-blue-500/10 text-blue-400 flex items-center justify-center group-hover:bg-blue-500/20 transition">
-                  <Sparkles className="w-4 h-4" />
+                  <Sparkles className="w-4 h-4" aria-hidden="true" />
                 </div>
                 <div>
                   <h3 className="text-xs font-semibold text-slate-100 group-hover:text-blue-300 transition">
@@ -122,7 +149,7 @@ export function OnboardingWizard({ onComplete }: OnboardingWizardProps) {
                 className="bg-slate-800/80 hover:bg-slate-800 border border-slate-700/80 hover:border-indigo-500/50 rounded-xl p-4 text-left space-y-2 transition group"
               >
                 <div className="w-8 h-8 rounded-lg bg-indigo-500/10 text-indigo-400 flex items-center justify-center group-hover:bg-indigo-500/20 transition">
-                  <Sliders className="w-4 h-4" />
+                  <Sliders className="w-4 h-4" aria-hidden="true" />
                 </div>
                 <div>
                   <h3 className="text-xs font-semibold text-slate-100 group-hover:text-indigo-300 transition">
@@ -164,7 +191,7 @@ export function OnboardingWizard({ onComplete }: OnboardingWizardProps) {
           />
         )}
       </div>
-    </div>
+    </ModalDialog>
   );
 }
 

@@ -244,13 +244,6 @@ pub async fn unblock_file(hash: String, state: State<'_, AppState>) -> Result<()
         .map_err(|e| format!("failed to unblock file: {e}"))
 }
 
-/// List all locally blocked file hashes.
-#[tauri::command]
-pub async fn list_blocked_files(state: State<'_, AppState>) -> Result<Vec<String>, String> {
-    crate::storage::blob_tracker::list_blocked_blobs(&state.db)
-        .map_err(|e| format!("failed to list blocked files: {e}"))
-}
-
 /// List all locally blocked file records with timestamps and reasons.
 #[tauri::command]
 pub async fn list_blocked_files_detailed(
@@ -2599,14 +2592,6 @@ pub async fn delete_folder(
     }
 
     Ok(())
-}
-
-/// Return the active transfer resume queue.
-#[tauri::command]
-pub async fn get_transfer_queue(
-    state: State<'_, AppState>,
-) -> Result<Vec<crate::storage::blob_tracker::TransferQueueItem>, String> {
-    crate::storage::blob_tracker::list_resume_queue(&state.db).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

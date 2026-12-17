@@ -210,18 +210,6 @@ pub struct BlockedBlobRecord {
     pub reason: Option<String>,
 }
 
-/// Retrieve all hashes blocked locally by the user.
-pub fn list_blocked_blobs(db: &Database) -> Result<Vec<String>> {
-    let conn = db.lock();
-    let mut stmt = conn.prepare("SELECT hash FROM blocked_blobs ORDER BY blocked_at DESC")?;
-    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-    let mut hashes = Vec::new();
-    for row in rows {
-        hashes.push(row?);
-    }
-    Ok(hashes)
-}
-
 /// Retrieve detailed records of all blobs blocked locally by the user.
 pub fn list_blocked_blobs_detailed(db: &Database) -> Result<Vec<BlockedBlobRecord>> {
     let conn = db.lock();
@@ -449,17 +437,6 @@ impl Default for BlobRecord {
 pub struct QuarantineStatus {
     pub is_quarantined: bool,
     pub report_count: u32,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TransferQueueItem {
-    pub hash: String,
-    pub name: Option<String>,
-    pub total_bytes: u64,
-    pub received_bytes: u64,
-    pub source_peer: Option<String>,
-    pub created_at: i64,
-    pub updated_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1782,43 +1759,10 @@ pub fn add_or_update_resume_queue(
     Ok(())
 }
 
-pub fn update_resume_progress(db: &Database, hash: &str, received_bytes: u64) -> Result<()> {
-    let conn = db.lock();
-    conn.execute(
-        "UPDATE transfer_resume_queue SET received_bytes = ?1, updated_at = ?2 WHERE hash = ?3",
-        params![received_bytes as i64, now_unix(), hash],
-    )?;
-    Ok(())
-}
-
 pub fn remove_resume_queue(db: &Database, hash: &str) -> Result<()> {
     let conn = db.lock();
     conn.execute("DELETE FROM transfer_resume_queue WHERE hash = ?1", params![hash])?;
     Ok(())
-}
-
-pub fn list_resume_queue(db: &Database) -> Result<Vec<TransferQueueItem>> {
-    let conn = db.lock();
-    let mut stmt = conn.prepare(
-        "SELECT hash, name, total_bytes, received_bytes, source_peer, created_at, updated_at
-         FROM transfer_resume_queue ORDER BY created_at ASC",
-    )?;
-    let rows = stmt.query_map([], |r| {
-        Ok(TransferQueueItem {
-            hash: r.get(0)?,
-            name: r.get(1)?,
-            total_bytes: r.get::<_, i64>(2)? as u64,
-            received_bytes: r.get::<_, i64>(3)? as u64,
-            source_peer: r.get(4)?,
-            created_at: r.get(5)?,
-            updated_at: r.get(6)?,
-        })
-    })?;
-    let mut items = Vec::new();
-    for row in rows {
-        items.push(row?);
-    }
-    Ok(items)
 }
 
 // ---------------------------------------------------------------------------
@@ -2309,16 +2253,35 @@ mod tests {
 
         // Transfer queue
         add_or_update_resume_queue(&db, "resume_hash", Some("large.iso"), 1000, 200, Some("peer_a")).unwrap();
-        let items = list_resume_queue(&db).unwrap();
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].received_bytes, 200);
+        let (name, received_bytes): (Option<String>, i64) = db
+            .lock()
+            .query_row(
+                "SELECT name, received_bytes FROM transfer_resume_queue WHERE hash = ?1",
+                params!["resume_hash"],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(name.as_deref(), Some("large.iso"));
+        assert_eq!(received_bytes, 200);
 
-        update_resume_progress(&db, "resume_hash", 600).unwrap();
-        let items_updated = list_resume_queue(&db).unwrap();
-        assert_eq!(items_updated[0].received_bytes, 600);
+        add_or_update_resume_queue(&db, "resume_hash", None, 1000, 600, None).unwrap();
+        let (name_updated, received_updated): (Option<String>, i64) = db
+            .lock()
+            .query_row(
+                "SELECT name, received_bytes FROM transfer_resume_queue WHERE hash = ?1",
+                params!["resume_hash"],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(name_updated.as_deref(), Some("large.iso"));
+        assert_eq!(received_updated, 600);
 
         remove_resume_queue(&db, "resume_hash").unwrap();
-        assert!(list_resume_queue(&db).unwrap().is_empty());
+        let remaining: i64 = db
+            .lock()
+            .query_row("SELECT COUNT(*) FROM transfer_resume_queue", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining, 0);
 
         // Seeding receipts
         store_seeding_receipt(&db, "receipt_blob", "seeder_1", "recipient_2", 5000, 1000, "sig123").unwrap();
@@ -2413,7 +2376,6 @@ mod tests {
         assert!(is_blob_blocked(&db, hash).unwrap());
         assert!(get_blob(&db, hash).unwrap().is_none());
         assert!(list_all_blobs(&db).unwrap().is_empty());
-        assert_eq!(list_blocked_blobs(&db).unwrap(), vec![hash.to_string()]);
         let detailed = list_blocked_blobs_detailed(&db).unwrap();
         assert_eq!(detailed.len(), 1);
         assert_eq!(detailed[0].hash, hash);
@@ -2427,7 +2389,7 @@ mod tests {
         // 4. Unblock
         unblock_blob(&db, hash).unwrap();
         assert!(!is_blob_blocked(&db, hash).unwrap());
-        assert!(list_blocked_blobs(&db).unwrap().is_empty());
+        assert!(list_blocked_blobs_detailed(&db).unwrap().is_empty());
 
         // 5. Upsert works after unblock
         upsert_blob(&db, hash, Some("reinstated_file.pdf"), 2048, false, Some("node1")).unwrap();

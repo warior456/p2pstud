@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Gauge, BatteryCharging, Wifi, ArrowUpRight, ArrowDownLeft, Shield, CheckCircle2, Leaf, Power } from 'lucide-react';
 import { AppSettings, BatteryMode, StorageStats } from '../../types';
+import { formatSpeed } from '../../utils/formatters';
 
 interface BandwidthSettingsProps {
   stats?: StorageStats | null;
@@ -47,12 +48,6 @@ export const BandwidthSettings: React.FC<BandwidthSettingsProps> = ({ stats }) =
     }
   };
 
-  const formatSpeed = (bytesPerSec?: number) => {
-    if (!bytesPerSec || bytesPerSec === 0) return '0.0 KB/s';
-    if (bytesPerSec < 1024 * 1024) return `${(bytesPerSec / 1024).toFixed(1)} KB/s`;
-    return `${(bytesPerSec / (1024 * 1024)).toFixed(2)} MB/s`;
-  };
-
   return (
     <div className="max-w-3xl mx-auto space-y-6">
       {/* Real-time Transfer Speed Monitor Card */}
@@ -80,7 +75,7 @@ export const BandwidthSettings: React.FC<BandwidthSettingsProps> = ({ stats }) =
               </span>
             </div>
             <div className="text-xl font-bold font-mono text-slate-900">
-              {formatSpeed(stats?.upload_bytes_per_sec)}
+              {formatSpeed(stats?.upload_bytes_per_sec, 2)}
             </div>
             <p className="text-[10px] text-slate-400">Serving course chunks to peers</p>
           </div>
@@ -93,7 +88,7 @@ export const BandwidthSettings: React.FC<BandwidthSettingsProps> = ({ stats }) =
               </span>
             </div>
             <div className="text-xl font-bold font-mono text-slate-900">
-              {formatSpeed(stats?.download_bytes_per_sec)}
+              {formatSpeed(stats?.download_bytes_per_sec, 2)}
             </div>
             <p className="text-[10px] text-slate-400">Receiving course documents</p>
           </div>

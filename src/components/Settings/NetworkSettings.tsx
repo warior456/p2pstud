@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { 
   Plus, 
   Trash2, 
@@ -26,6 +26,8 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { NetworkProfileInfo, SsidRule, PeerInfo, NetworkDatabaseInfo, TransferSummary, AppSettings } from '../../types';
 import { ConnectionDoctor } from '../Onboarding/ConnectionDoctor';
+import { useInterval } from '../../hooks/useInterval';
+import { areArraysEqual, areShallowEqual } from '../../utils/equality';
 
 export function NetworkSettings() {
   // Network Profile & Stealth
@@ -101,33 +103,74 @@ export function NetworkSettings() {
     }
   };
 
-  // Only dynamic connection data is polled every 3s
-  const loadNetworkInfo = async () => {
-    try {
-      const id = await invoke<string>('get_node_id');
-      if (id) setNodeId(id);
-    } catch {}
+  const nodeIdRef = useRef<string>(nodeId);
+  nodeIdRef.current = nodeId;
+  const rendezvousTopicRef = useRef<string>(rendezvousTopic);
+  rendezvousTopicRef.current = rendezvousTopic;
+  const nodeTicketRef = useRef<string>(nodeTicket);
+  nodeTicketRef.current = nodeTicket;
+  const nodeAddrRef = useRef<string>(nodeAddr);
+  nodeAddrRef.current = nodeAddr;
+  const peersRef = useRef<PeerInfo[]>(peers);
+  peersRef.current = peers;
 
-    try {
-      const ticket = await invoke<string>('get_node_ticket');
-      if (ticket) setNodeTicket(ticket);
-    } catch {}
+  // Static identity fields load once on mount or when iroh-node-ready / workspace switch fires
+  const loadStaticIdentity = useCallback(async () => {
+    const [idResult, topicResult] = await Promise.allSettled([
+      invoke<string>('get_node_id'),
+      invoke<string>('get_rendezvous_topic'),
+    ]);
 
-    try {
-      const addr = await invoke<string>('get_node_addr');
-      if (addr) setNodeAddr(addr);
-    } catch {}
+    if (idResult.status === 'fulfilled' && idResult.value && nodeIdRef.current !== idResult.value) {
+      nodeIdRef.current = idResult.value;
+      setNodeId(idResult.value);
+    }
+    if (
+      topicResult.status === 'fulfilled' &&
+      topicResult.value &&
+      rendezvousTopicRef.current !== topicResult.value
+    ) {
+      rendezvousTopicRef.current = topicResult.value;
+      setRendezvousTopic(topicResult.value);
+    }
+  }, []);
 
-    try {
-      const peerList = await invoke<PeerInfo[]>('list_peers');
-      if (peerList) setPeers(peerList);
-    } catch {}
+  // Dynamic connection data is polled concurrently every 3s while visible
+  const loadDynamicNetworkInfo = useCallback(async () => {
+    const [ticketResult, addrResult, peersResult] = await Promise.allSettled([
+      invoke<string>('get_node_ticket'),
+      invoke<string>('get_node_addr'),
+      invoke<PeerInfo[]>('list_peers'),
+    ]);
 
-    try {
-      const topic = await invoke<string>('get_rendezvous_topic');
-      if (topic) setRendezvousTopic(topic);
-    } catch {}
-  };
+    if (
+      ticketResult.status === 'fulfilled' &&
+      ticketResult.value &&
+      nodeTicketRef.current !== ticketResult.value
+    ) {
+      nodeTicketRef.current = ticketResult.value;
+      setNodeTicket(ticketResult.value);
+    }
+    if (
+      addrResult.status === 'fulfilled' &&
+      addrResult.value &&
+      nodeAddrRef.current !== addrResult.value
+    ) {
+      nodeAddrRef.current = addrResult.value;
+      setNodeAddr(addrResult.value);
+    }
+    if (peersResult.status === 'fulfilled' && peersResult.value) {
+      const peerList = peersResult.value;
+      if (!areArraysEqual(peersRef.current, peerList, areShallowEqual)) {
+        peersRef.current = peerList;
+        setPeers(peerList);
+      }
+    }
+  }, []);
+
+  const loadNetworkInfo = useCallback(async () => {
+    await Promise.all([loadStaticIdentity(), loadDynamicNetworkInfo()]);
+  }, [loadStaticIdentity, loadDynamicNetworkInfo]);
 
   const handleTriggerDiscovery = async () => {
     setTriggeringDiscovery(true);
@@ -136,7 +179,7 @@ export function NetworkSettings() {
       await invoke('trigger_swarm_discovery');
       setDiscoveryMsg('Presence announced! Polling for swarm peers...');
       setTimeout(() => {
-        loadNetworkInfo();
+        loadDynamicNetworkInfo();
       }, 1500);
     } catch (err) {
       setDiscoveryMsg(`Discovery trigger failed: ${err}`);
@@ -146,24 +189,32 @@ export function NetworkSettings() {
   };
 
   useEffect(() => {
+    let active = true;
     fetchProfileAndRules();
     loadSettingsOnce();
     fetchDatabases();
     loadNetworkInfo();
-    const interval = setInterval(loadNetworkInfo, 3000);
 
     let unlistenReady: (() => void) | undefined;
     listen('iroh-node-ready', () => {
       loadNetworkInfo();
-    }).then((unlisten) => {
-      unlistenReady = unlisten;
-    }).catch(() => {});
+    })
+      .then((unlisten) => {
+        if (!active) {
+          unlisten();
+        } else {
+          unlistenReady = unlisten;
+        }
+      })
+      .catch(() => {});
 
     return () => {
-      clearInterval(interval);
+      active = false;
       if (unlistenReady) unlistenReady();
     };
-  }, []);
+  }, [loadNetworkInfo]);
+
+  useInterval(loadDynamicNetworkInfo, 3000);
 
   const handleSetOverride = async (mode: string) => {
     try {
@@ -229,6 +280,7 @@ export function NetworkSettings() {
     try {
       await invoke('set_network_secret', { secret: networkSecret.trim() });
       await fetchDatabases();
+      await loadStaticIdentity();
       alert('P2P Network Secret saved! Active workspace database switched.');
     } catch (err) {
       alert(`Failed to save network secret: ${err}`);
@@ -800,7 +852,7 @@ export function NetworkSettings() {
                   <button
                     onClick={() => {
                       setTransferSource(db.network_secret);
-                      setTransferTarget(db.is_active ? '' : db.network_secret);
+                      setTransferTarget('');
                       setTransferSummary(null);
                     }}
                     className="px-2.5 py-1 text-xs bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-lg font-medium transition cursor-pointer flex items-center gap-1"

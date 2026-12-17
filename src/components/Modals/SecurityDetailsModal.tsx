@@ -1,7 +1,8 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useId } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { ShieldAlert, ShieldX, Copy, Check, X, AlertTriangle, AlertOctagon, Info } from 'lucide-react';
 import { FileEntry, QuarantineInfo } from '../../types';
+import { ModalDialog } from './ModalDialog';
 
 interface SecurityDetailsModalProps {
   isOpen: boolean;
@@ -23,6 +24,8 @@ export const SecurityDetailsModal: React.FC<SecurityDetailsModalProps> = ({
   const [copied, setCopied] = useState<boolean>(false);
   const [showReportInput, setShowReportInput] = useState<boolean>(false);
   const [reportReason, setReportReason] = useState<string>('');
+  const titleId = useId();
+  const descriptionId = useId();
 
   useEffect(() => {
     if (isOpen && file) {
@@ -62,8 +65,15 @@ export const SecurityDetailsModal: React.FC<SecurityDetailsModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
-      <div className="bg-white rounded-2xl max-w-lg w-full shadow-2xl border border-gray-100 overflow-hidden animate-in fade-in zoom-in-95 duration-150">
+    <ModalDialog
+      isOpen={isOpen}
+      onClose={onClose}
+      titleId={titleId}
+      descriptionId={descriptionId}
+      className="max-w-lg"
+      backdropClassName="backdrop:bg-black/50 backdrop:backdrop-blur-sm"
+    >
+      <div className="bg-white rounded-2xl w-full shadow-2xl border border-gray-100 overflow-hidden animate-in fade-in zoom-in-95 duration-150">
         {/* Header */}
         <div
           className={`flex items-center justify-between px-6 py-4 border-b ${
@@ -81,23 +91,25 @@ export const SecurityDetailsModal: React.FC<SecurityDetailsModalProps> = ({
               }`}
             >
               {isQuarantined ? (
-                <ShieldAlert className="w-5 h-5 text-red-600" />
+                <ShieldAlert className="w-5 h-5 text-red-600" aria-hidden="true" />
               ) : (
-                <AlertTriangle className="w-5 h-5 text-amber-600" />
+                <AlertTriangle className="w-5 h-5 text-amber-600" aria-hidden="true" />
               )}
             </div>
             <div>
-              <h3 className="text-sm font-bold text-gray-900">
+              <h3 id={titleId} className="text-sm font-bold text-gray-900">
                 {isQuarantined ? 'Swarm Quarantine Active' : 'Community Threat Warning'}
               </h3>
-              <p className="text-[11px] text-gray-500">Security consensus & threat report details</p>
+              <p id={descriptionId} className="text-[11px] text-gray-500">Security consensus & threat report details</p>
             </div>
           </div>
           <button
+            type="button"
             onClick={onClose}
+            aria-label="Close security details"
             className="p-1.5 rounded-lg text-gray-400 hover:text-gray-600 hover:bg-black/5 transition-colors"
           >
-            <X className="w-4 h-4" />
+            <X className="w-4 h-4" aria-hidden="true" />
           </button>
         </div>
 
@@ -109,10 +121,11 @@ export const SecurityDetailsModal: React.FC<SecurityDetailsModalProps> = ({
             <div className="flex items-center justify-between text-[11px] text-gray-500 font-mono">
               <span className="truncate max-w-[280px]">BLAKE3: {file.hash}</span>
               <button
+                type="button"
                 onClick={handleCopyHash}
                 className="inline-flex items-center gap-1 text-xs text-blue-600 hover:text-blue-800 shrink-0 font-sans"
               >
-                {copied ? <Check className="w-3.5 h-3.5 text-green-600" /> : <Copy className="w-3.5 h-3.5" />}
+                {copied ? <Check className="w-3.5 h-3.5 text-green-600" aria-hidden="true" /> : <Copy className="w-3.5 h-3.5" aria-hidden="true" />}
                 {copied ? 'Copied' : 'Copy'}
               </button>
             </div>
@@ -122,7 +135,7 @@ export const SecurityDetailsModal: React.FC<SecurityDetailsModalProps> = ({
           {isQuarantined ? (
             <div className="p-4 bg-red-50 border border-red-200 rounded-xl space-y-2">
               <div className="flex items-center gap-2 text-xs font-bold text-red-900">
-                <AlertOctagon className="w-4 h-4 text-red-600 shrink-0" />
+                <AlertOctagon className="w-4 h-4 text-red-600 shrink-0" aria-hidden="true" />
                 <span>Strict Security Lockout Active</span>
               </div>
               <p className="text-xs text-red-700 leading-relaxed">
@@ -133,7 +146,7 @@ export const SecurityDetailsModal: React.FC<SecurityDetailsModalProps> = ({
           ) : (
             <div className="p-4 bg-amber-50 border border-amber-200 rounded-xl space-y-2">
               <div className="flex items-center gap-2 text-xs font-bold text-amber-900">
-                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" aria-hidden="true" />
                 <span>Early Warning Flag ({reportCount} / 5 reports)</span>
               </div>
               <p className="text-xs text-amber-700 leading-relaxed">
@@ -146,7 +159,7 @@ export const SecurityDetailsModal: React.FC<SecurityDetailsModalProps> = ({
           {/* Community Reported Reasons */}
           <div className="space-y-2">
             <div className="text-xs font-bold text-gray-700 flex items-center gap-1.5">
-              <Info className="w-3.5 h-3.5 text-gray-500" />
+              <Info className="w-3.5 h-3.5 text-gray-500" aria-hidden="true" />
               <span>Reported Security Reasons:</span>
             </div>
             {loading ? (
@@ -218,13 +231,14 @@ export const SecurityDetailsModal: React.FC<SecurityDetailsModalProps> = ({
         <div className="px-6 py-3.5 bg-gray-50 border-t border-gray-100 flex items-center justify-between">
           {onBlockFile ? (
             <button
+              type="button"
               onClick={() => {
                 onClose();
                 onBlockFile(file.hash);
               }}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-red-50 text-red-700 hover:bg-red-100 border border-red-200 transition-colors"
             >
-              <ShieldX className="w-3.5 h-3.5 text-red-600" />
+              <ShieldX className="w-3.5 h-3.5 text-red-600" aria-hidden="true" />
               Block & Purge Locally
             </button>
           ) : (
@@ -232,6 +246,7 @@ export const SecurityDetailsModal: React.FC<SecurityDetailsModalProps> = ({
           )}
 
           <button
+            type="button"
             onClick={onClose}
             className="px-4 py-1.5 rounded-lg text-xs font-semibold bg-gray-800 text-white hover:bg-gray-900 transition-colors"
           >
@@ -239,6 +254,6 @@ export const SecurityDetailsModal: React.FC<SecurityDetailsModalProps> = ({
           </button>
         </div>
       </div>
-    </div>
+    </ModalDialog>
   );
 };
