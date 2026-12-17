@@ -151,6 +151,30 @@ pub fn list_all_tombstones(db: &Database) -> Result<Vec<DeletionTombstone>> {
     Ok(tombstones)
 }
 
+/// Retrieve at most `limit` deletion tombstones directly in SQL for catalog synchronization.
+pub fn list_tombstones_limited(db: &Database, limit: usize) -> Result<Vec<DeletionTombstone>> {
+    let conn = db.lock();
+    let mut stmt = conn.prepare(
+        "SELECT hash, owner_node_id, deleted_at, signature
+         FROM deleted_blobs
+         ORDER BY deleted_at DESC, hash ASC
+         LIMIT ?1",
+    )?;
+    let rows = stmt.query_map(params![limit as i64], |r| {
+        Ok(DeletionTombstone {
+            hash: r.get(0)?,
+            owner_node_id: r.get(1)?,
+            deleted_at: r.get(2)?,
+            signature: r.get(3)?,
+        })
+    })?;
+    let mut tombstones = Vec::new();
+    for row in rows {
+        tombstones.push(row?);
+    }
+    Ok(tombstones)
+}
+
 /// Remove a tombstone (e.g. if the owner deliberately re-uploads the file).
 pub fn remove_deletion_tombstone(db: &Database, hash: &str) -> Result<()> {
     let conn = db.lock();
@@ -430,6 +454,48 @@ impl Default for BlobRecord {
             is_starred: false,
             catalog_first_seen_at: Some(now),
             last_any_seed_seen_at: None,
+        }
+    }
+}
+
+/// Lean catalog entry carrying only the 7 fields consumed by P2P sync receivers.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CompactCatalogEntry {
+    pub hash: String,
+    pub name: Option<String>,
+    pub size_bytes: u64,
+    pub owner_node_id: Option<String>,
+    #[serde(default)]
+    pub is_cached: bool,
+    #[serde(default)]
+    pub voted_delete: bool,
+    #[serde(default)]
+    pub voted_keep: bool,
+}
+
+impl CompactCatalogEntry {
+    /// Convert into a legacy `BlobRecord` for wire compatibility with older peers,
+    /// populating only the 7 fields consumed by sync receivers and leaving others at defaults.
+    pub fn into_legacy_blob_record(self, sender_node_id: &str) -> BlobRecord {
+        let delete_votes = if self.voted_delete {
+            vec![sender_node_id.to_string()]
+        } else {
+            Vec::new()
+        };
+        let keep_votes = if self.voted_keep {
+            vec![sender_node_id.to_string()]
+        } else {
+            Vec::new()
+        };
+        BlobRecord {
+            hash: self.hash,
+            name: self.name,
+            size_bytes: self.size_bytes,
+            owner_node_id: self.owner_node_id,
+            is_cached: self.is_cached,
+            delete_votes,
+            keep_votes,
+            ..Default::default()
         }
     }
 }
@@ -1279,6 +1345,64 @@ pub fn list_all_blobs_filtered_for_node(
 
     hydrate_blob_records(&conn, &mut records, local_node_id, now)?;
     Ok(records)
+}
+
+/// Lean SQL-limited catalog query for P2P peer synchronization.
+/// Loads at most `limit` non-quarantined, non-deleted, non-blocked blobs and only the fields
+/// consumed by sync receivers (`hash`, `name`, `size_bytes`, `owner_node_id`, and whether
+/// `our_node_id` cast a delete or keep vote) in a constant number of SQLite queries.
+pub fn list_sync_catalog_entries(
+    db: &Database,
+    our_node_id: &str,
+    limit: usize,
+) -> Result<Vec<CompactCatalogEntry>> {
+    let now = now_unix();
+    let canon_node_id = crate::storage::db::to_canonical_node_id(our_node_id);
+    let conn = db.lock();
+
+    // Auto-expire any quarantines that have exceeded their duration (7 days)
+    let _ = conn.execute(
+        "UPDATE local_blobs
+         SET is_quarantined = 0, quarantine_expires_at = NULL
+         WHERE is_quarantined = 1 AND quarantine_expires_at IS NOT NULL AND quarantine_expires_at <= ?1",
+        params![now],
+    );
+
+    let mut stmt = conn.prepare(
+        "SELECT b.hash, b.name, b.size_bytes, b.owner_node_id,
+                EXISTS(
+                    SELECT 1 FROM file_delete_votes dv
+                    WHERE dv.hash = b.hash AND dv.voter_node_id = ?1
+                ) AS voted_delete,
+                EXISTS(
+                    SELECT 1 FROM file_keep_votes kv
+                    WHERE kv.hash = b.hash AND kv.voter_node_id = ?1
+                ) AS voted_keep
+         FROM local_blobs b
+         WHERE (b.is_quarantined = 0 OR b.is_quarantined IS NULL)
+           AND NOT EXISTS (SELECT 1 FROM deleted_blobs db WHERE db.hash = b.hash)
+           AND NOT EXISTS (SELECT 1 FROM blocked_blobs bb WHERE bb.hash = b.hash)
+         ORDER BY b.last_accessed_at DESC, b.hash ASC
+         LIMIT ?2",
+    )?;
+
+    let rows = stmt.query_map(params![canon_node_id, limit as i64], |row| {
+        Ok(CompactCatalogEntry {
+            hash: row.get(0)?,
+            name: row.get(1)?,
+            size_bytes: row.get::<_, i64>(2)?.max(0) as u64,
+            owner_node_id: row.get(3)?,
+            is_cached: false,
+            voted_delete: row.get::<_, i64>(4)? != 0,
+            voted_keep: row.get::<_, i64>(5)? != 0,
+        })
+    })?;
+
+    let mut entries = Vec::new();
+    for r in rows {
+        entries.push(r?);
+    }
+    Ok(entries)
 }
 
 // ---------------------------------------------------------------------------
@@ -2561,6 +2685,242 @@ mod tests {
         store_seeding_receipt(&db, hash, &owner_id, &peer_id, 1024, ts, "sig_unique_1").unwrap();
         store_seeding_receipt(&db, hash, &owner_id, &peer_id, 1024, ts, "sig_unique_1").unwrap();
         assert_eq!(count_verified_receipts_for_seeder(&db, &owner_id, ts - 10).unwrap(), 1);
+    }
+
+    /// Helper that attaches `sqlite3_trace_v2(SQLITE_TRACE_STMT)` to `db`'s connection,
+    /// runs `f`, detaches the trace callback, and returns `(result, executed_sql_statements)`.
+    fn trace_sql_statements<T>(db: &Database, f: impl FnOnce() -> T) -> (T, Vec<String>) {
+        use std::ffi::{c_int, c_void, CStr};
+        use std::os::raw::c_char;
+
+        unsafe extern "C" fn trace_cb(
+            mask: u32,
+            ctx: *mut c_void,
+            _p: *mut c_void,
+            x: *mut c_void,
+        ) -> c_int {
+            if mask == rusqlite::ffi::SQLITE_TRACE_STMT as u32 && !ctx.is_null() && !x.is_null() {
+                let log = &mut *(ctx as *mut Vec<String>);
+                let sql = CStr::from_ptr(x as *const c_char)
+                    .to_string_lossy()
+                    .into_owned();
+                log.push(sql);
+            }
+            0
+        }
+
+        let mut log = Box::new(Vec::<String>::new());
+        let log_ptr: *mut Vec<String> = &mut *log;
+
+        {
+            let conn = db.lock();
+            unsafe {
+                rusqlite::ffi::sqlite3_trace_v2(
+                    conn.handle(),
+                    rusqlite::ffi::SQLITE_TRACE_STMT as u32,
+                    Some(trace_cb),
+                    log_ptr as *mut c_void,
+                );
+            }
+        }
+
+        let result = f();
+
+        {
+            let conn = db.lock();
+            unsafe {
+                rusqlite::ffi::sqlite3_trace_v2(conn.handle(), 0, None, std::ptr::null_mut());
+            }
+        }
+
+        (result, *log)
+    }
+
+    fn seed_bulk_blobs(db: &Database, count: usize, our_node_id: &str, other_node_id: &str) {
+        let now = now_unix();
+        let conn = db.lock();
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        {
+            let mut blob_stmt = conn
+                .prepare(
+                    "INSERT INTO local_blobs(hash, name, size_bytes, last_accessed_at, is_pinned, owner_node_id, written_at, catalog_first_seen_at)
+                     VALUES (?1, ?2, ?3, ?4, 0, ?5, ?4, ?4)",
+                )
+                .unwrap();
+            let mut dv_stmt = conn
+                .prepare("INSERT INTO file_delete_votes(hash, voter_node_id, voted_at) VALUES (?1, ?2, ?3)")
+                .unwrap();
+            let mut kv_stmt = conn
+                .prepare("INSERT INTO file_keep_votes(hash, voter_node_id, voted_at) VALUES (?1, ?2, ?3)")
+                .unwrap();
+            let mut rate_stmt = conn
+                .prepare("INSERT INTO file_ratings(hash, voter_node_id, rating, voted_at) VALUES (?1, ?2, 1, ?3)")
+                .unwrap();
+            let mut seed_stmt = conn
+                .prepare("INSERT INTO file_seeds(hash, peer_node_id, last_seen_at) VALUES (?1, ?2, ?3)")
+                .unwrap();
+
+            for i in 0..count {
+                let hash = format!("{i:064x}");
+                let name = format!("Semester1/Course{}/Lecture_{i:04}.pdf", i % 10);
+                let ts = now - (count - i) as i64;
+                blob_stmt
+                    .execute(params![hash, name, (i as i64 + 1) * 1024, ts, our_node_id])
+                    .unwrap();
+                // Other peer votes on every row (should NOT appear in our_node_id's compact flags)
+                dv_stmt.execute(params![hash, other_node_id, ts]).unwrap();
+                kv_stmt.execute(params![hash, other_node_id, ts]).unwrap();
+                rate_stmt.execute(params![hash, other_node_id, ts]).unwrap();
+                seed_stmt.execute(params![hash, other_node_id, ts]).unwrap();
+                // Our own node casts a delete vote on even-indexed rows divisible by 10,
+                // and a keep vote on rows % 10 == 1
+                if i % 10 == 0 {
+                    dv_stmt.execute(params![hash, our_node_id, ts]).unwrap();
+                }
+                if i % 10 == 1 {
+                    kv_stmt.execute(params![hash, our_node_id, ts]).unwrap();
+                }
+            }
+        }
+        conn.execute_batch("COMMIT").unwrap();
+    }
+
+    #[test]
+    fn test_lean_sync_query_2000_rows_constant_queries_and_no_enrichment() {
+        let (_dir, db) = make_db();
+        let our_node = iroh::SecretKey::generate().public().to_string();
+        let other_node = iroh::SecretKey::generate().public().to_string();
+
+        seed_bulk_blobs(&db, 2000, &our_node, &other_node);
+
+        // Also seed 600 tombstones to verify list_tombstones_limited enforces LIMIT 500 in SQL
+        {
+            let now = now_unix();
+            let conn = db.lock();
+            conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+            let mut stmt = conn
+                .prepare(
+                    "INSERT INTO deleted_blobs(hash, owner_node_id, deleted_at, signature)
+                     VALUES (?1, ?2, ?3, ?4)",
+                )
+                .unwrap();
+            for i in 0..600usize {
+                let hash = format!("f{:063x}", i);
+                stmt.execute(params![hash, our_node, now - i as i64, "00".repeat(64)])
+                    .unwrap();
+            }
+            conn.execute_batch("COMMIT").unwrap();
+        }
+
+        let (entries_res, sql_log) =
+            trace_sql_statements(&db, || list_sync_catalog_entries(&db, &our_node, 500));
+        let entries = entries_res.unwrap();
+
+        assert_eq!(entries.len(), 500, "Must cap rows at 500 in SQL");
+        assert!(
+            sql_log.len() <= 2,
+            "Expected constant <= 2 SQL statements on 2,000-row DB, got {}: {:?}",
+            sql_log.len(),
+            sql_log
+        );
+        for sql in &sql_log {
+            let lower = sql.to_ascii_lowercase();
+            assert!(!lower.contains("file_ratings"), "Unexpected file_ratings query: {sql}");
+            assert!(!lower.contains("file_stars"), "Unexpected file_stars query: {sql}");
+            assert!(!lower.contains("file_seeds"), "Unexpected file_seeds query: {sql}");
+            assert!(
+                !lower.contains("quarantine_reports"),
+                "Unexpected quarantine_reports query: {sql}"
+            );
+        }
+
+        // Verify local vote flags match our_node_id only (ignoring other_node's votes)
+        let entry_1990 = entries.iter().find(|e| e.hash == format!("{:064x}", 1990)).unwrap();
+        assert!(entry_1990.voted_delete);
+        assert!(!entry_1990.voted_keep);
+
+        let entry_1991 = entries.iter().find(|e| e.hash == format!("{:064x}", 1991)).unwrap();
+        assert!(!entry_1991.voted_delete);
+        assert!(entry_1991.voted_keep);
+
+        let entry_1992 = entries.iter().find(|e| e.hash == format!("{:064x}", 1992)).unwrap();
+        assert!(!entry_1992.voted_delete);
+        assert!(!entry_1992.voted_keep);
+
+        let (tombstones_res, t_sql_log) =
+            trace_sql_statements(&db, || list_tombstones_limited(&db, 500));
+        let tombstones = tombstones_res.unwrap();
+        assert_eq!(tombstones.len(), 500);
+        assert_eq!(t_sql_log.len(), 1, "Expected 1 SQL query for list_tombstones_limited");
+    }
+
+    #[test]
+    fn test_before_after_1000_rows_query_count_and_payload_bytes() {
+        let (_dir, db) = make_db();
+        let our_node = iroh::SecretKey::generate().public().to_string();
+        let other_node = iroh::SecretKey::generate().public().to_string();
+
+        seed_bulk_blobs(&db, 1000, &our_node, &other_node);
+
+        // BEFORE: list_all_blobs + truncate(500) + full CatalogDump JSON
+        let (legacy_res, legacy_sql_log) = trace_sql_statements(&db, || {
+            let mut rows = list_all_blobs(&db).unwrap();
+            rows.truncate(500);
+            rows
+        });
+        let legacy_query_count = legacy_sql_log.len();
+        let legacy_payload_bytes = serde_json::to_vec(&crate::p2p::sync::SyncMessage::CatalogDump(legacy_res))
+            .unwrap()
+            .len();
+
+        // AFTER: list_sync_catalog_entries(500) + digest check (matching) / CompactCatalogDump (differing)
+        let (lean_res, lean_sql_log) =
+            trace_sql_statements(&db, || list_sync_catalog_entries(&db, &our_node, 500).unwrap());
+        let lean_query_count = lean_sql_log.len();
+        let catalog_digest = crate::p2p::sync::compute_catalog_digest(&lean_res);
+        let tombstone_digest = crate::p2p::sync::compute_tombstone_digest(&[]);
+
+        let digest_req_bytes = serde_json::to_vec(&crate::p2p::sync::SyncMessage::CatalogDigestCheck {
+            catalog_digest,
+            tombstone_digest,
+        })
+        .unwrap()
+        .len();
+        let digest_reply_bytes = serde_json::to_vec(&crate::p2p::sync::SyncMessage::CatalogDigestReply {
+            catalog_matches: true,
+            tombstone_matches: true,
+        })
+        .unwrap()
+        .len();
+        let matching_roundtrip_bytes = digest_req_bytes + digest_reply_bytes;
+
+        let compact_payload_bytes =
+            serde_json::to_vec(&crate::p2p::sync::SyncMessage::CompactCatalogDump(lean_res))
+                .unwrap()
+                .len();
+
+        eprintln!(
+            "[1000-row benchmark] queries: before={legacy_query_count}, after={lean_query_count} | \
+             500-row payload bytes: legacy_dump={legacy_payload_bytes}, \
+             compact_dump={compact_payload_bytes}, matching_digest_roundtrip={matching_roundtrip_bytes}"
+        );
+
+        assert!(
+            lean_query_count < legacy_query_count,
+            "Lean sync query ({lean_query_count}) should execute fewer SQLite queries than list_all_blobs ({legacy_query_count})"
+        );
+        assert!(
+            lean_query_count <= 2,
+            "Lean sync query should execute <= 2 SQLite queries, got {lean_query_count}"
+        );
+        assert!(
+            matching_roundtrip_bytes < 1024,
+            "Matching 500-file digest check + reply must be < 1 KB, got {matching_roundtrip_bytes} bytes"
+        );
+        assert!(
+            compact_payload_bytes < legacy_payload_bytes / 2,
+            "CompactCatalogDump ({compact_payload_bytes} B) should be < 50% of legacy CatalogDump ({legacy_payload_bytes} B)"
+        );
     }
 
     // -----------------------------------------------------------------------
