@@ -14,7 +14,7 @@ use iroh_blobs::BlobsProtocol;
 use iroh_blobs::store::fs::FsStore as BlobStore;
 
 use crate::p2p::identity::load_or_create_secret_key;
-use crate::p2p::sync::{get_sync_alpn, sync_catalog_with_peer, CatalogSyncHandler};
+use crate::p2p::sync::{get_sync_alpn, sync_catalog_with_peer_if_due, CatalogSyncHandler};
 use crate::storage::db::Database;
 
 pub type NodeId = EndpointId;
@@ -261,7 +261,7 @@ impl IrohEngine {
                             );
                             let _ = tokio::time::timeout(
                                 std::time::Duration::from_secs(30),
-                                sync_catalog_with_peer(&bg_endpoint, &bg_db, Some(&bg_store), sanitized),
+                                sync_catalog_with_peer_if_due(&bg_endpoint, &bg_db, Some(&bg_store), sanitized),
                             )
                             .await;
                         }
@@ -283,7 +283,7 @@ impl IrohEngine {
                         )
                     })
                     .collect();
-                crate::p2p::sync::sync_catalog_with_peers(
+                crate::p2p::sync::sync_catalog_with_peers_if_due(
                     &bg_endpoint,
                     &bg_db,
                     Some(&bg_store),

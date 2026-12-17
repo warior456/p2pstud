@@ -79,32 +79,38 @@ struct Args {
     health_check: bool,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let mut args = Args::parse();
-
-    // Wire docker/.env.example environment variables as fallbacks (AUDIT-61).
-    if args.data_dir == PathBuf::from("/var/lib/p2pstud") {
-        if let Ok(env_dir) = std::env::var("P2PSTUD_DATA_DIR") {
+/// Wire docker/.env.example environment variables as fallbacks (AUDIT-61).
+fn apply_env_fallbacks<F>(args: &mut Args, mut get_env: F)
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    if args.data_dir == std::path::Path::new("/var/lib/p2pstud") {
+        if let Some(env_dir) = get_env("P2PSTUD_DATA_DIR") {
             if !env_dir.trim().is_empty() {
                 args.data_dir = PathBuf::from(env_dir.trim());
             }
         }
     }
     if args.workspace_id.is_none() {
-        if let Ok(ws) = std::env::var("P2PSTUD_WORKSPACE_ID") {
+        if let Some(ws) = get_env("P2PSTUD_WORKSPACE_ID") {
             if !ws.trim().is_empty() {
                 args.workspace_id = Some(ws.trim().to_string());
             }
         }
     }
     if !args.no_relay {
-        if let Ok(v) = std::env::var("P2PSTUD_NO_RELAY") {
+        if let Some(v) = get_env("P2PSTUD_NO_RELAY") {
             if matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes") {
                 args.no_relay = true;
             }
         }
     }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let mut args = Args::parse();
+    apply_env_fallbacks(&mut args, |key| std::env::var(key).ok());
 
     if args.health_check {
         println!("OK");
@@ -288,7 +294,7 @@ impl SessionLimiter {
                 }
 
                 drop(agg);
-                let wait_secs = (chunk / self.session_max).min(0.25).max(0.01);
+                let wait_secs = (chunk / self.session_max).clamp(0.01, 0.25);
                 tokio::time::sleep(Duration::from_secs_f64(wait_secs)).await;
             }
             remaining -= chunk;
@@ -329,5 +335,158 @@ mod tests {
         s2.consume(40_000).await;
         let agg_val2 = shared_agg.lock().await.0;
         assert!(agg_val2 <= 1_000.0);
+    }
+
+    #[test]
+    fn args_parse_relay_bind_addr_default_and_override() {
+        let default_args = Args::try_parse_from(["anchor"]).unwrap();
+        assert_eq!(default_args.relay_bind_addr, "127.0.0.1");
+        assert_eq!(default_args.relay_port, 443);
+        assert_eq!(default_args.data_dir, PathBuf::from("/var/lib/p2pstud"));
+        assert!(!default_args.no_relay);
+        assert!(!default_args.allow_insecure_http_relay);
+
+        // Regression test for commit cdc9eec: Docker bridge setups need `--relay-bind-addr 0.0.0.0`.
+        let docker_args = Args::try_parse_from([
+            "anchor",
+            "--relay-bind-addr",
+            "0.0.0.0",
+            "--relay-port",
+            "8443",
+            "--allow-insecure-http-relay",
+            "--workspace-id",
+            "cs-101",
+            "--data-dir",
+            "/data/anchor",
+        ])
+        .unwrap();
+        assert_eq!(docker_args.relay_bind_addr, "0.0.0.0");
+        assert_eq!(docker_args.relay_port, 8443);
+        assert!(docker_args.allow_insecure_http_relay);
+        assert_eq!(docker_args.workspace_id.as_deref(), Some("cs-101"));
+        assert_eq!(docker_args.data_dir, PathBuf::from("/data/anchor"));
+    }
+
+    #[test]
+    fn env_fallbacks_populate_defaults_and_respect_cli_precedence() {
+        // Env vars populate unset / default CLI fields (and trim whitespace).
+        let mut args = Args::try_parse_from(["anchor"]).unwrap();
+        apply_env_fallbacks(&mut args, |key| match key {
+            "P2PSTUD_DATA_DIR" => Some("  /srv/p2pstud  ".to_string()),
+            "P2PSTUD_WORKSPACE_ID" => Some("  math-202  ".to_string()),
+            "P2PSTUD_NO_RELAY" => Some(" YES ".to_string()),
+            _ => None,
+        });
+        assert_eq!(args.data_dir, PathBuf::from("/srv/p2pstud"));
+        assert_eq!(args.workspace_id.as_deref(), Some("math-202"));
+        assert!(args.no_relay);
+
+        // Explicit CLI flags take precedence over environment fallbacks.
+        let mut cli_args = Args::try_parse_from([
+            "anchor",
+            "--data-dir",
+            "/cli/dir",
+            "--workspace-id",
+            "cli-ws",
+        ])
+        .unwrap();
+        apply_env_fallbacks(&mut cli_args, |key| match key {
+            "P2PSTUD_DATA_DIR" => Some("/env/dir".to_string()),
+            "P2PSTUD_WORKSPACE_ID" => Some("env-ws".to_string()),
+            "P2PSTUD_NO_RELAY" => Some("false".to_string()),
+            _ => None,
+        });
+        assert_eq!(cli_args.data_dir, PathBuf::from("/cli/dir"));
+        assert_eq!(cli_args.workspace_id.as_deref(), Some("cli-ws"));
+        assert!(!cli_args.no_relay);
+
+        // Blank values and non-truthy P2PSTUD_NO_RELAY leave defaults intact.
+        let mut blank_args = Args::try_parse_from(["anchor"]).unwrap();
+        apply_env_fallbacks(&mut blank_args, |key| match key {
+            "P2PSTUD_DATA_DIR" => Some("   ".to_string()),
+            "P2PSTUD_WORKSPACE_ID" => Some("".to_string()),
+            "P2PSTUD_NO_RELAY" => Some("0".to_string()),
+            _ => None,
+        });
+        assert_eq!(blank_args.data_dir, PathBuf::from("/var/lib/p2pstud"));
+        assert_eq!(blank_args.workspace_id, None);
+        assert!(!blank_args.no_relay);
+
+        // Numeric "1" and "true" also enable no_relay.
+        for truthy in ["1", "true", "TRUE"] {
+            let mut truthy_args = Args::try_parse_from(["anchor"]).unwrap();
+            apply_env_fallbacks(&mut truthy_args, |key| {
+                (key == "P2PSTUD_NO_RELAY").then(|| truthy.to_string())
+            });
+            assert!(truthy_args.no_relay, "expected '{truthy}' to enable no_relay");
+        }
+    }
+
+    #[tokio::test]
+    async fn start_relay_server_rejects_missing_tls_opt_in_and_invalid_bind_addr() {
+        // TLS guard rejects startup without `--allow-insecure-http-relay` before binding any port.
+        let tls_guarded = Args::try_parse_from(["anchor", "--relay-port", "443"]).unwrap();
+        let err = start_relay_server(&tls_guarded).await.unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("--allow-insecure-http-relay"), "unexpected error: {msg}");
+        assert!(msg.contains("443"), "expected port in error: {msg}");
+
+        // Invalid bind address fails SocketAddr parsing before binding any socket.
+        let bad_bind = Args::try_parse_from([
+            "anchor",
+            "--allow-insecure-http-relay",
+            "--relay-bind-addr",
+            "not-a-valid-ip",
+            "--relay-port",
+            "0",
+        ])
+        .unwrap();
+        assert!(start_relay_server(&bad_bind).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn concurrent_session_limiters_share_aggregate_refill_and_chunk_large_writes() {
+        // 1. Concurrent aggregate refill fairness: 4 sessions share an empty 100 KB/s aggregate
+        //    bucket and each consumes 10 KB (40 KB total). With a shared refill clock this must
+        //    take ~400 ms rather than ~100 ms (which would indicate 4x over-refill).
+        let start = Instant::now();
+        let shared_agg = Arc::new(tokio::sync::Mutex::new((0.0, start)));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let agg = Arc::clone(&shared_agg);
+            handles.push(tokio::spawn(async move {
+                let mut limiter = SessionLimiter::new(50_000, 100_000, agg);
+                limiter.consume(10_000).await;
+            }));
+        }
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for handle in handles {
+                handle.await.unwrap();
+            }
+        })
+        .await
+        .expect("concurrent SessionLimiter tasks should complete without starvation");
+
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(300),
+            "expected shared aggregate refill to throttle 40 KB at 100 KB/s (~400ms), got {elapsed:?}"
+        );
+
+        // 2. Large-write chunking: requesting more than `session_max` (125 KB > 100 KB) must
+        //    chunk across refills instead of spinning forever.
+        let chunk_start = Instant::now();
+        let chunk_agg = Arc::new(tokio::sync::Mutex::new((200_000.0, chunk_start)));
+        let mut limiter = SessionLimiter::new(100_000, 200_000, chunk_agg);
+
+        tokio::time::timeout(Duration::from_secs(5), limiter.consume(125_000))
+            .await
+            .expect("large write exceeding session_max should chunk and complete");
+
+        assert!(
+            chunk_start.elapsed() >= Duration::from_millis(180),
+            "expected chunked refill delay for excess 25 KB at 100 KB/s"
+        );
     }
 }

@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useCallback } from 'react';
 import { 
   UploadCloud, 
   Plus, 
@@ -27,6 +27,7 @@ interface FileTreeProps {
   selectedHash?: string | null;
   selectedHashes?: string[];
   onToggleSelectHash?: (hash: string) => void;
+  onSetSelectedHashes?: (hashes: string[]) => void;
   onClearSelection?: () => void;
   onBatchDelete?: (hashes: string[]) => void;
   onBatchDownload?: (hashes: string[]) => void;
@@ -67,10 +68,11 @@ interface FileTreeProps {
   onInspectSecurity?: (file: FileEntry) => void;
 }
 
-export const FileTree: React.FC<FileTreeProps> = ({
+export const FileTree: React.FC<FileTreeProps> = React.memo(({
   files,
   selectedHashes,
   onToggleSelectHash,
+  onSetSelectedHashes,
   onClearSelection,
   onBatchDelete,
   onBatchDownload,
@@ -137,14 +139,20 @@ export const FileTree: React.FC<FileTreeProps> = ({
     }
   };
 
-  const activeUploads = uploadQueue.filter(
-    (item) => item.status === 'reading' || item.status === 'uploading'
+  const activeUploads = useMemo(
+    () =>
+      uploadQueue.filter(
+        (item) => item.status === 'reading' || item.status === 'uploading'
+      ),
+    [uploadQueue]
   );
 
-  const nowSecs = Math.floor(Date.now() / 1000);
-  const pendingDeletionFiles = files.filter(
-    (f) => !f.is_dir && f.deletion_scheduled_at && f.deletion_scheduled_at > nowSecs
-  );
+  const pendingDeletionFiles = useMemo(() => {
+    const nowSecs = Math.floor(Date.now() / 1000);
+    return files.filter(
+      (f) => !f.is_dir && f.deletion_scheduled_at && f.deletion_scheduled_at > nowSecs
+    );
+  }, [files]);
 
   const filteredFiles = useMemo(() => {
     return files.filter((f) => {
@@ -161,46 +169,85 @@ export const FileTree: React.FC<FileTreeProps> = ({
 
   const selectableFiles = useMemo(() => filteredFiles.filter((f) => !f.is_dir), [filteredFiles]);
 
-  const allFilteredSelected =
-    selectableFiles.length > 0 &&
-    selectableFiles.every((f) => activeSelected.includes(f.hash));
+  const selectedSet = useMemo(() => new Set(activeSelected), [activeSelected]);
 
-  const handleToggleSelect = (hash: string) => {
-    if (onToggleSelectHash) {
-      onToggleSelectHash(hash);
-    } else {
-      setInternalSelectedHashes((prev) =>
-        prev.includes(hash) ? prev.filter((h) => h !== hash) : [...prev, hash]
-      );
-    }
-  };
+  const allFilteredSelected = useMemo(
+    () =>
+      selectableFiles.length > 0 &&
+      selectableFiles.every((f) => selectedSet.has(f.hash)),
+    [selectableFiles, selectedSet]
+  );
 
-  const handleClear = () => {
+  const handleToggleSelect = useCallback(
+    (hash: string) => {
+      if (onToggleSelectHash) {
+        onToggleSelectHash(hash);
+      } else {
+        setInternalSelectedHashes((prev) => {
+          const next = new Set(prev);
+          if (next.has(hash)) {
+            next.delete(hash);
+          } else {
+            next.add(hash);
+          }
+          return Array.from(next);
+        });
+      }
+    },
+    [onToggleSelectHash]
+  );
+
+  const handleClear = useCallback(() => {
     if (onClearSelection) {
       onClearSelection();
     } else {
       setInternalSelectedHashes([]);
     }
-  };
+  }, [onClearSelection]);
 
-  const handleToggleSelectAll = () => {
+  const handleToggleSelectAll = useCallback(() => {
     if (allFilteredSelected) {
-      handleClear();
+      if (onSetSelectedHashes) {
+        onSetSelectedHashes([]);
+      } else {
+        handleClear();
+      }
     } else {
       const allHashes = selectableFiles.map((f) => f.hash);
-      if (onToggleSelectHash) {
+      if (onSetSelectedHashes) {
+        onSetSelectedHashes(allHashes);
+      } else if (onToggleSelectHash) {
         allHashes.forEach((h) => {
-          if (!activeSelected.includes(h)) onToggleSelectHash(h);
+          if (!selectedSet.has(h)) onToggleSelectHash(h);
         });
       } else {
         setInternalSelectedHashes(allHashes);
       }
     }
-  };
+  }, [
+    allFilteredSelected,
+    onSetSelectedHashes,
+    handleClear,
+    selectableFiles,
+    onToggleSelectHash,
+    selectedSet,
+  ]);
+
+  const handleRowClick = useCallback(
+    (file: FileEntry) => {
+      if (file.is_dir) {
+        onNavigateFolder(file.name);
+      } else {
+        onSelectFile(file);
+      }
+    },
+    [onNavigateFolder, onSelectFile]
+  );
 
   const selectedFilesList = useMemo(() => {
-    return files.filter((f) => activeSelected.includes(f.hash));
-  }, [files, activeSelected]);
+    if (selectedSet.size === 0) return [];
+    return files.filter((f) => selectedSet.has(f.hash));
+  }, [files, selectedSet]);
 
   const selectedFilesTotalBytes = useMemo(() => {
     return selectedFilesList.reduce((acc, f) => acc + (f.size_bytes || 0), 0);
@@ -428,16 +475,10 @@ export const FileTree: React.FC<FileTreeProps> = ({
             <FileRow
               key={file.hash || file.name}
               file={file}
-              isSelected={activeSelected.includes(file.hash)}
-              onToggleSelect={() => handleToggleSelect(file.hash)}
+              isSelected={selectedSet.has(file.hash)}
+              onToggleSelect={handleToggleSelect}
               currentUserId={currentUserId}
-              onClick={() => {
-                if (file.is_dir) {
-                  onNavigateFolder(file.name);
-                } else {
-                  onSelectFile(file);
-                }
-              }}
+              onClick={handleRowClick}
               onPin={onPin}
               onUnpin={onUnpin}
               onDownload={onDownload}
@@ -527,4 +568,6 @@ export const FileTree: React.FC<FileTreeProps> = ({
       )}
     </div>
   );
-};
+});
+
+FileTree.displayName = 'FileTree';
