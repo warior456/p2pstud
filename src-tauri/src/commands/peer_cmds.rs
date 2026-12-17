@@ -504,11 +504,15 @@ pub async fn refresh_swarm_catalog(state: State<'_, AppState>) -> Result<(), Str
     let db1 = db.clone();
     let st1 = store.clone();
     tokio::spawn(async move {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(std::time::Duration::from_secs(6))
-            .build()
-            .unwrap_or_default();
+        let client = match crate::p2p::rendezvous::build_rendezvous_http_client(
+            std::time::Duration::from_secs(6),
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!("Failed to initialize rendezvous HTTP client: {e}");
+                return;
+            }
+        };
         let _ = crate::p2p::rendezvous::run_rendezvous_cycle(&client, &ep1, &sk1, &db1, &st1).await;
     });
 
@@ -624,10 +628,15 @@ pub async fn trigger_swarm_discovery(state: State<'_, AppState>) -> Result<Strin
     let secret_key = engine.secret_key.clone();
 
     tokio::spawn(async move {
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(8))
-            .build()
-            .unwrap_or_default();
+        let client = match crate::p2p::rendezvous::build_rendezvous_http_client(
+            std::time::Duration::from_secs(8),
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!("Failed to initialize rendezvous HTTP client: {e}");
+                return;
+            }
+        };
         let _ = crate::p2p::rendezvous::run_rendezvous_cycle(&client, &endpoint, &secret_key, &db, &store).await;
     });
 
