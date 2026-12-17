@@ -1063,9 +1063,9 @@ mod tests {
         let db_path = dir.path().join("p2pstud.db");
         let db = Database::open(&db_path).unwrap();
 
-        for secret in ["", "course-index-test"] {
-            if !secret.is_empty() {
-                db.switch_network(secret).unwrap();
+        for (network_label, network_id) in [("default", ""), ("secondary", "course-index-test")] {
+            if !network_id.is_empty() {
+                db.switch_network(network_id).unwrap();
             }
             let conn = db.lock();
             let user_version: i64 = conn
@@ -1081,7 +1081,7 @@ mod tests {
                         |r| r.get(0),
                     )
                     .unwrap();
-                assert_eq!(exists, 1, "index {idx} missing in network '{secret}'");
+                assert_eq!(exists, 1, "index {idx} missing in {network_label} network");
             }
         }
 
