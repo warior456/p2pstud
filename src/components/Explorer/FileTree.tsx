@@ -278,15 +278,15 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
     >
       {/* Pending Community Deletion Swarm Warning Banner */}
       {pendingDeletionFiles.length > 0 && (
-        <div className="bg-red-50 border-b border-red-200 px-4 py-2.5 flex items-center justify-between text-xs text-red-900 shadow-2xs">
-          <div className="flex items-center gap-2">
-            <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 animate-bounce" />
+        <div className="bg-red-50 border-b border-red-200 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-red-900 shadow-2xs">
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 animate-bounce motion-reduce:animate-none" />
             <span>
               <strong>Pending Community Deletion:</strong> {pendingDeletionFiles.length}{' '}
               {pendingDeletionFiles.length === 1 ? 'file has' : 'files have'} reached the 86% delete consensus and will be permanently deleted after the 24h grace period. Review and click <strong>Defend</strong> to keep files you need!
             </span>
           </div>
-          <div className="flex items-center gap-1 font-semibold text-red-700 bg-red-100/80 px-2 py-0.5 rounded border border-red-300 shrink-0 ml-2">
+          <div className="flex items-center gap-1 font-semibold text-red-700 bg-red-100/80 px-2 py-0.5 rounded border border-red-300 shrink-0">
             <Shield className="w-3.5 h-3.5 text-red-600" />
             <span>Grace Period Active</span>
           </div>
@@ -295,7 +295,7 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
 
       {/* Action Toolbar */}
       <div className="flex items-center justify-between px-4 py-2 bg-gray-50/70 border-b border-gray-100 text-xs gap-2 flex-wrap">
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
           {!isRoot && onNavigateUp && (
             <button
               onClick={onNavigateUp}
@@ -324,7 +324,7 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
           </span>
 
           {/* Quick Filters */}
-          <div className="flex items-center gap-1 border-l border-gray-200 pl-2 ml-1">
+          <div className="flex flex-wrap items-center gap-1 border-l border-gray-200 pl-2 ml-1">
             <button
               type="button"
               onClick={() => setOfflineOnly(!offlineOnly)}
@@ -357,7 +357,7 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
 
         {/* Action buttons: only show in toolbar when files exist to prevent duplication with empty state buttons */}
         {filteredFiles.length > 0 && (
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {!isRoot && currentFolderName && onExportFolderZip && (
               <button
                 onClick={() => onExportFolderZip(currentFolderName)}
@@ -439,7 +439,7 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
               ? 'Click the star icon on important study documents to collect them here from every folder.'
               : 'Drag and drop study files, notes, or PDFs here to share them directly across the peer swarm.'}
           </p>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center justify-center gap-2">
             {!isRoot && files.length === 0 && onDeleteFolder && currentFolderName && (
               <button
                 onClick={() => onDeleteFolder(currentFolderName)}
@@ -507,7 +507,7 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
 
       {/* Floating Sticky Batch Actions Toolbar */}
       {activeSelected.length > 0 && (
-        <div className="sticky bottom-0 inset-x-0 bg-gray-900 text-white px-4 py-2.5 flex items-center justify-between shadow-2xl border-t border-gray-800 z-30 animate-in slide-in-from-bottom duration-200">
+        <div className="sticky bottom-0 inset-x-0 bg-gray-900 text-white px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 shadow-2xl border-t border-gray-800 z-30 animate-in slide-in-from-bottom duration-200">
           <div className="flex items-center gap-2.5 text-xs">
             <span className="font-bold bg-blue-600 px-2 py-0.5 rounded-full text-[11px] tracking-wide">
               {activeSelected.length} selected
@@ -516,7 +516,7 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
               Total: {formatBytes(selectedFilesTotalBytes)}
             </span>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               onClick={() => onBatchDownload && onBatchDownload(activeSelected)}
               className="px-3 py-1 bg-gray-800 hover:bg-gray-700 text-gray-100 rounded-md text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer border border-gray-700 shadow-2xs"

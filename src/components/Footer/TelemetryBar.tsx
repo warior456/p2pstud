@@ -36,13 +36,13 @@ export const TelemetryBar: React.FC<TelemetryBarProps> = ({
   const ssidName = networkProfile?.ssid || 'Unknown SSID';
 
   return (
-    <footer className="h-9 bg-gray-900 text-gray-300 text-xs px-4 flex items-center justify-between border-t border-gray-800 select-none">
+    <footer className="min-h-9 py-1.5 bg-gray-900 text-gray-300 text-xs px-4 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-t border-gray-800">
       {/* Left: Peer Connection status & Network Profile Badge */}
-      <div className="flex items-center gap-3">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 min-w-0">
         <div className="flex items-center gap-1.5 font-medium">
           <span
             className={`w-2 h-2 rounded-full ${
-              isConnected ? 'bg-emerald-400 animate-pulse' : 'bg-gray-500'
+              isConnected ? 'bg-emerald-400 animate-pulse motion-reduce:animate-none' : 'bg-gray-500'
             }`}
           />
           <span className={isConnected ? 'text-gray-200' : 'text-gray-400'}>
@@ -50,9 +50,9 @@ export const TelemetryBar: React.FC<TelemetryBarProps> = ({
           </span>
         </div>
 
-        <div className="h-3 w-px bg-gray-700" />
+        <div className="h-3 w-px bg-gray-700 hidden sm:block" />
 
-        <div className="flex items-center gap-1.5 text-gray-400">
+        <div className="flex flex-wrap items-center gap-1.5 text-gray-400">
           <Users className="w-3.5 h-3.5" />
           <span>Peers: {peerCount}</span>
           <span
@@ -74,11 +74,11 @@ export const TelemetryBar: React.FC<TelemetryBarProps> = ({
         {/* Network Stealth / Campus Profile Badge */}
         {networkProfile && (
           <>
-            <div className="h-3 w-px bg-gray-700" />
+            <div className="h-3 w-px bg-gray-700 hidden sm:block" />
             <button
               type="button"
               onClick={onOpenNetworkSettings}
-              className={`target-min gap-1.5 px-2 py-0.5 rounded text-[11px] font-medium transition-colors cursor-pointer border ${
+              className={`target-min gap-1.5 px-2 py-0.5 rounded text-[11px] font-medium transition-colors cursor-pointer select-none border ${
                 isCampus
                   ? 'bg-amber-950/60 text-amber-300 border-amber-800/80 hover:bg-amber-900/60'
                   : 'bg-emerald-950/60 text-emerald-300 border-emerald-800/80 hover:bg-emerald-900/60'
@@ -105,11 +105,11 @@ export const TelemetryBar: React.FC<TelemetryBarProps> = ({
       </div>
 
       {/* Center: Live dynamic network speeds & active importing badge */}
-      <div className="flex items-center gap-4 font-mono text-xs">
+      <div className="flex flex-wrap items-center gap-2 sm:gap-4 font-mono text-xs min-w-0">
         <button
           type="button"
           onClick={onOpenBandwidthSettings}
-          className="target-min gap-4 bg-gray-950/70 hover:bg-gray-800/80 px-2.5 py-1 rounded border border-gray-800/80 transition-colors cursor-pointer"
+          className="target-min gap-3 sm:gap-4 bg-gray-950/70 hover:bg-gray-800/80 px-2.5 py-1 rounded border border-gray-800/80 transition-colors cursor-pointer select-none"
           title="Live P2P Network Speeds. Click to configure Bandwidth & Battery Defense limits."
         >
           <div className="flex items-center gap-1.5 text-blue-400 font-medium">
@@ -124,7 +124,7 @@ export const TelemetryBar: React.FC<TelemetryBarProps> = ({
 
         {importProgress && importProgress.status === 'importing' && (
           <div
-            className="flex items-center gap-2 px-2.5 py-1 bg-indigo-950/90 border border-indigo-700/70 rounded text-indigo-300 text-[11px] animate-pulse"
+            className="flex flex-wrap items-center gap-2 px-2.5 py-1 bg-indigo-950/90 border border-indigo-700/70 rounded text-indigo-300 text-[11px] animate-pulse motion-reduce:animate-none"
             title={`Importing: ${importProgress.archive_name} (${formatSpeed(importProgress.bytes_per_sec)})`}
           >
             <PackageOpen className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
@@ -144,7 +144,7 @@ export const TelemetryBar: React.FC<TelemetryBarProps> = ({
         <button
           type="button"
           onClick={onOpenSettings}
-          className="target-min gap-1.5 px-1 text-gray-400 hover:text-gray-200 rounded transition-colors cursor-pointer"
+          className="target-min gap-1.5 px-1 text-gray-400 hover:text-gray-200 rounded transition-colors cursor-pointer select-none"
           title="Click to view host cache settings"
         >
           <Database className="w-3.5 h-3.5 text-blue-400" />
