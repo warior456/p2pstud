@@ -84,6 +84,34 @@ impl AppState {
             false
         }
     }
+
+    /// Construct an isolated `AppState` backed by a real temporary SQLite `Database`
+    /// and initialized `FsStore` for unit and integration tests.
+    #[cfg(test)]
+    pub async fn new_for_test() -> (Self, tempfile::TempDir) {
+        let temp_dir = tempfile::TempDir::new().expect("failed to create test temp dir");
+        let data_dir = temp_dir.path().to_path_buf();
+        let db = Arc::new(
+            Database::open(&data_dir.join("p2pstud.db")).expect("failed to open test database"),
+        );
+        let blob_dir = data_dir.join("blobs");
+        std::fs::create_dir_all(&blob_dir).expect("failed to create test blob dir");
+        let fs_store = crate::p2p::engine::IrohEngine::load_store(&blob_dir)
+            .await
+            .expect("failed to load test FsStore");
+
+        let state = Self {
+            engine: Arc::new(RwLock::new(None)),
+            store: Arc::new(RwLock::new(Some(fs_store))),
+            db,
+            bandwidth: Arc::new(BandwidthTracker::new()),
+            data_dir,
+            disk_size_cache: Arc::new(DiskSizeCache::new()),
+            approved_read_paths: std::sync::Mutex::new(std::collections::HashSet::new()),
+            approved_write_paths: std::sync::Mutex::new(std::collections::HashSet::new()),
+        };
+        (state, temp_dir)
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -179,10 +207,7 @@ pub fn run() {
             let disk_size_cache = Arc::new(DiskSizeCache::new());
             crate::p2p::bandwidth::set_global_bandwidth(bandwidth.clone());
 
-            let blob_dir = match db.get_setting("custom_blob_dir") {
-                Ok(Some(custom)) if !custom.trim().is_empty() => std::path::PathBuf::from(custom.trim()),
-                _ => data_dir.join("blobs"),
-            };
+            let blob_dir = db.resolve_blob_dir();
             let _ = std::fs::create_dir_all(&blob_dir);
 
             let state = AppState::new(

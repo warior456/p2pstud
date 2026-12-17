@@ -1629,7 +1629,7 @@ export default function App() {
                   setToastMessage(`Copied Node ID to clipboard: ${nodeId.slice(0, 16)}...`);
                 }
               }}
-              className="text-[10px] font-mono text-gray-400 hover:text-blue-600 truncate max-w-[200px] text-left cursor-pointer transition-colors block"
+              className="text-[10px] font-mono text-fg-muted hover:text-blue-600 truncate max-w-[200px] text-left cursor-pointer transition-colors block"
               title={nodeId ? `Click to copy full Node ID: ${nodeId}` : 'Connecting to Iroh Swarm...'}
             >
               {nodeId ? `Node: ${nodeId.slice(0, 16)}...` : 'Connecting to Iroh Swarm...'}
@@ -1645,7 +1645,7 @@ export default function App() {
         >
           {(controlProps) => (
             <div className="relative">
-              <Search className="w-4 h-4 absolute left-3 top-2.5 text-gray-400" aria-hidden="true" />
+              <Search className="w-4 h-4 absolute left-3 top-2.5 text-fg-icon" aria-hidden="true" />
               <input
                 {...controlProps}
                 type="text"
@@ -1743,7 +1743,7 @@ export default function App() {
         <aside className="w-60 bg-gray-50 border-r border-gray-200 flex flex-col justify-between py-4 select-none shrink-0 overflow-y-auto">
           <div className="space-y-6">
             <div>
-              <span className="px-3 text-[11px] font-semibold tracking-wider text-gray-400 uppercase">
+              <span className="px-3 text-[11px] font-semibold tracking-wider text-fg-muted uppercase">
                 Workspaces
               </span>
               <div className="mt-1.5 space-y-0.5">
@@ -1766,7 +1766,7 @@ export default function App() {
 
             <div>
               <div className="flex items-center justify-between px-3">
-                <span className="text-[11px] font-semibold tracking-wider text-gray-400 uppercase">
+                <span className="text-[11px] font-semibold tracking-wider text-fg-muted uppercase">
                   Quick Filters
                 </span>
                 <button
@@ -1803,7 +1803,7 @@ export default function App() {
                             : `Filter by ${filter.extensions.join(', ')}`
                         }
                       >
-                        <Filter className={`w-3.5 h-3.5 shrink-0 ${isActive ? 'text-blue-600' : 'text-gray-400'}`} />
+                        <Filter className={`w-3.5 h-3.5 shrink-0 ${isActive ? 'text-blue-600' : 'text-fg-icon'}`} />
                         <span className="truncate">{filter.name}</span>
                         {isActive && (
                           <span className="ml-auto text-[10px] bg-blue-100 text-blue-700 px-1.5 py-0.2 rounded font-mono">
@@ -1816,7 +1816,7 @@ export default function App() {
                           label={`Delete custom filter ${filter.name}`}
                           title={`Delete custom filter "${filter.name}"`}
                           onClick={(e) => handleDeleteCustomFilter(filter.id, filter.name, e)}
-                          className="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 p-1 text-gray-400 hover:text-rose-600 focus-visible:text-rose-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 focus-visible:ring-offset-1 rounded transition-opacity cursor-pointer mr-1"
+                          className="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 text-fg-icon hover:text-rose-600 focus-visible:text-rose-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 focus-visible:ring-offset-1 rounded transition-opacity cursor-pointer mr-1"
                         >
                           <Trash2 className="w-3 h-3" />
                         </IconButton>
@@ -1828,7 +1828,7 @@ export default function App() {
             </div>
 
             <div>
-              <span className="px-3 text-[11px] font-semibold tracking-wider text-gray-400 uppercase">
+              <span className="px-3 text-[11px] font-semibold tracking-wider text-fg-muted uppercase">
                 Configuration
               </span>
               <div className="mt-1.5 space-y-0.5">
@@ -1848,7 +1848,7 @@ export default function App() {
                     <HardDrive className="w-3.5 h-3.5 text-blue-500 shrink-0" />
                     <span className="truncate">Cache & Quota</span>
                   </span>
-                  <span className="text-[10px] font-bold text-blue-600 bg-blue-100/70 px-1.5 py-0.2 rounded ml-1 shrink-0">
+                  <span className="text-[10px] font-bold text-status-info bg-blue-100/70 px-1.5 py-0.2 rounded ml-1 shrink-0">
                     {stats ? `${Math.round(stats.quota_bytes / (1024 * 1024 * 1024))}GB` : '5GB'}
                   </span>
                 </button>
@@ -1956,13 +1956,14 @@ export default function App() {
                 >
                   Trusted Network
                 </button>
-                <button
+                <IconButton
+                  label="Dismiss prompt for this session"
+                  title
                   onClick={() => setDismissedNetworkPrompt(true)}
-                  className="text-gray-400 hover:text-white text-xs px-1 cursor-pointer"
-                  title="Dismiss prompt for this session"
+                  className="text-gray-400 hover:text-white text-xs rounded cursor-pointer"
                 >
                   ✕
-                </button>
+                </IconButton>
               </div>
             </div>
           )}
@@ -2145,10 +2146,10 @@ export default function App() {
                         }`}
                       >
                         <span className={`flex items-center gap-1.5 text-xs font-bold ${active ? 'text-blue-700' : 'text-gray-800'}`}>
-                          <Icon className={`w-4 h-4 ${active ? 'text-blue-600' : 'text-gray-400'}`} />
+                          <Icon className={`w-4 h-4 ${active ? 'text-blue-600' : 'text-fg-icon'}`} />
                           {tab.title}
                         </span>
-                        <span className="block mt-0.5 text-[10px] leading-snug text-gray-500">
+                        <span className="block mt-0.5 text-[10px] leading-snug text-fg-muted">
                           {tab.desc}
                         </span>
                       </button>
@@ -2273,7 +2274,7 @@ export default function App() {
               label="Dismiss update notification"
               title="Dismiss"
               onClick={handleDismissUpdateToast}
-              className="text-slate-400 hover:text-white cursor-pointer"
+              className="text-slate-400 hover:text-white rounded cursor-pointer"
             >
               <X className="w-4 h-4" />
             </IconButton>
@@ -2381,7 +2382,7 @@ export default function App() {
               label="Close custom filter dialog"
               title="Close"
               onClick={() => setShowAddFilterModal(false)}
-              className="text-gray-400 hover:text-gray-600 p-1 cursor-pointer"
+              className="text-fg-icon hover:text-gray-600 p-1 cursor-pointer"
             >
               ✕
             </IconButton>
@@ -2409,7 +2410,7 @@ export default function App() {
               label="File Extensions or Keywords (comma-separated)"
               labelClassName="block text-[11px] font-semibold text-gray-700 mb-1"
               description="Files matching any of these extensions will be displayed when this filter is clicked."
-              descriptionClassName="text-[10px] text-gray-400 mt-1"
+              descriptionClassName="text-[10px] text-fg-muted mt-1"
             >
               {(controlProps) => (
                 <input

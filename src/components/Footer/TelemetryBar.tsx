@@ -76,8 +76,9 @@ export const TelemetryBar: React.FC<TelemetryBarProps> = ({
           <>
             <div className="h-3 w-px bg-gray-700" />
             <button
+              type="button"
               onClick={onOpenNetworkSettings}
-              className={`flex items-center gap-1.5 px-2 py-0.5 rounded text-[11px] font-medium transition-colors cursor-pointer border ${
+              className={`target-min gap-1.5 px-2 py-0.5 rounded text-[11px] font-medium transition-colors cursor-pointer border ${
                 isCampus
                   ? 'bg-amber-950/60 text-amber-300 border-amber-800/80 hover:bg-amber-900/60'
                   : 'bg-emerald-950/60 text-emerald-300 border-emerald-800/80 hover:bg-emerald-900/60'
@@ -106,8 +107,9 @@ export const TelemetryBar: React.FC<TelemetryBarProps> = ({
       {/* Center: Live dynamic network speeds & active importing badge */}
       <div className="flex items-center gap-4 font-mono text-xs">
         <button
+          type="button"
           onClick={onOpenBandwidthSettings}
-          className="flex items-center gap-4 bg-gray-950/70 hover:bg-gray-800/80 px-2.5 py-1 rounded border border-gray-800/80 transition-colors cursor-pointer"
+          className="target-min gap-4 bg-gray-950/70 hover:bg-gray-800/80 px-2.5 py-1 rounded border border-gray-800/80 transition-colors cursor-pointer"
           title="Live P2P Network Speeds. Click to configure Bandwidth & Battery Defense limits."
         >
           <div className="flex items-center gap-1.5 text-blue-400 font-medium">
@@ -140,8 +142,9 @@ export const TelemetryBar: React.FC<TelemetryBarProps> = ({
       {/* Right: Cache footprint & settings shortcut */}
       <div className="flex items-center gap-3">
         <button
+          type="button"
           onClick={onOpenSettings}
-          className="flex items-center gap-1.5 text-gray-400 hover:text-gray-200 transition-colors cursor-pointer"
+          className="target-min gap-1.5 px-1 text-gray-400 hover:text-gray-200 rounded transition-colors cursor-pointer"
           title="Click to view host cache settings"
         >
           <Database className="w-3.5 h-3.5 text-blue-400" />

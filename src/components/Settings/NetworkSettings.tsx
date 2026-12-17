@@ -384,7 +384,7 @@ export function NetworkSettings() {
       <div className="bg-white border border-gray-200 rounded-xl p-4 flex items-center justify-between shadow-xs">
         <div className="space-y-1.5">
           <div className="flex items-center gap-2">
-            <span className="text-xs font-semibold text-gray-400 uppercase tracking-wider">Current Wi-Fi Profile</span>
+            <span className="text-xs font-semibold text-fg-muted uppercase tracking-wider">Current Wi-Fi Profile</span>
             {profileInfo?.profile === 'campus' && (
               <span className="px-2 py-0.5 bg-indigo-50 text-indigo-700 text-xs font-bold rounded-full flex items-center gap-1 border border-indigo-200">
                 <Shield className="w-3 h-3 text-indigo-600" />
@@ -498,7 +498,7 @@ export function NetworkSettings() {
             label="Complete Node Ticket (Recommended)"
             labelClassName="text-xs font-semibold text-gray-700"
             description="This ticket encodes your Node ID, direct IPs, and relay addresses. Friends can paste this directly to link."
-            descriptionClassName="text-[11px] text-gray-400 mt-1"
+            descriptionClassName="text-[11px] text-fg-muted mt-1"
           >
             {(controlProps) => (
               <div className="flex gap-2 mt-1">
@@ -521,7 +521,7 @@ export function NetworkSettings() {
             )}
           </FormField>
           {nodeAddr && (
-            <p className="text-[10px] font-mono text-gray-400 truncate">
+            <p className="text-[10px] font-mono text-fg-muted truncate">
               Direct Socket Address: {nodeAddr}
             </p>
           )}
@@ -656,9 +656,9 @@ export function NetworkSettings() {
 
         {peers.length === 0 ? (
           <div className="text-center py-6 border border-dashed border-gray-200 rounded-lg">
-            <Radio className="w-8 h-8 text-gray-300 mx-auto mb-2" />
+            <Radio className="w-8 h-8 text-fg-icon mx-auto mb-2" />
             <p className="text-xs font-medium text-gray-500">No peers currently connected</p>
-            <p className="text-[11px] text-gray-400 mt-0.5">Share your Node Ticket above or join the same Wi-Fi to auto-discover peers.</p>
+            <p className="text-[11px] text-fg-muted mt-0.5">Share your Node Ticket above or join the same Wi-Fi to auto-discover peers.</p>
           </div>
         ) : (
           <div className="divide-y divide-gray-100">
@@ -666,7 +666,7 @@ export function NetworkSettings() {
               <div key={idx} className="py-2.5 flex items-center justify-between text-xs">
                 <div>
                   <span className="font-mono font-medium text-gray-900">{p.node_id.slice(0, 16)}...{p.node_id.slice(-8)}</span>
-                  {p.relay_url && <p className="text-[10px] text-gray-400 truncate max-w-sm">{p.relay_url}</p>}
+                  {p.relay_url && <p className="text-[10px] text-fg-muted truncate max-w-sm">{p.relay_url}</p>}
                 </div>
                 <div className="flex items-center gap-2">
                   <span className="inline-flex items-center gap-1 px-2 py-0.5 bg-emerald-50 text-emerald-700 text-[10px] font-bold rounded-full">
@@ -754,7 +754,7 @@ export function NetworkSettings() {
             {ssidRules.map((rule) => (
               <div key={rule.ssid} className="p-3 flex items-center justify-between bg-white text-xs">
                 <div className="flex items-center gap-2">
-                  <Wifi className="w-3.5 h-3.5 text-gray-400" />
+                  <Wifi className="w-3.5 h-3.5 text-fg-icon" />
                   <span className="font-mono font-medium text-gray-900">{rule.ssid}</span>
                 </div>
                 <div className="flex items-center gap-3">
@@ -771,7 +771,7 @@ export function NetworkSettings() {
                     label={`Delete rule for ${rule.ssid}`}
                     title="Delete rule"
                     onClick={() => handleDeleteRule(rule.ssid)}
-                    className="text-gray-400 hover:text-red-600 transition cursor-pointer p-0.5"
+                    className="text-fg-icon hover:text-red-600 rounded transition cursor-pointer"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                   </IconButton>
@@ -874,7 +874,7 @@ export function NetworkSettings() {
                       </span>
                     )}
                   </div>
-                  <p className="text-[11px] font-mono text-gray-400 mt-0.5">
+                  <p className="text-[11px] font-mono text-fg-muted mt-0.5">
                     File: {db.db_file} • {db.file_count} total file(s) • <strong className="text-emerald-700">{db.seedable_file_count} seedable</strong>
                   </p>
                 </div>
@@ -936,7 +936,7 @@ export function NetworkSettings() {
               </span>
               <button
                 onClick={() => setTransferSource(null)}
-                className="text-gray-400 hover:text-gray-600 text-xs cursor-pointer"
+                className="text-fg-muted hover:text-gray-600 text-xs cursor-pointer"
               >
                 ✕ Cancel
               </button>
@@ -959,12 +959,12 @@ export function NetworkSettings() {
                     placeholder="Enter target network secret (or leave blank for Default Open Network)"
                     value={transferTarget}
                     onChange={(e) => setTransferTarget(e.target.value)}
-                    className="w-full text-xs font-mono bg-white border border-gray-200 rounded-lg px-3 py-2 pr-14 focus:border-indigo-500 focus:outline-none"
+                    className="w-full text-xs font-mono bg-white border border-gray-200 rounded-lg px-3 py-2 pr-16 focus:border-indigo-500 focus:outline-none"
                   />
                   <button
                     type="button"
                     onClick={() => setShowSecret((v) => !v)}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] text-gray-500 hover:text-gray-700 cursor-pointer"
+                    className="target-min absolute right-2 top-1/2 -translate-y-1/2 px-1.5 text-[11px] text-gray-500 hover:text-gray-700 rounded cursor-pointer"
                   >
                     {showSecret ? 'Hide' : 'Show'}
                   </button>
@@ -1020,7 +1020,7 @@ export function NetworkSettings() {
             label="Network Secret Passphrase"
             labelClassName="text-xs font-semibold text-gray-700"
             description="Leave blank to use the default open network. Changing this secret isolates your workspace from other student groups."
-            descriptionClassName="text-[11px] text-gray-400 mt-1"
+            descriptionClassName="text-[11px] text-fg-muted mt-1"
           >
             {(controlProps) => (
               <div className="relative mt-1">
@@ -1030,13 +1030,13 @@ export function NetworkSettings() {
                   placeholder="Enter secret passphrase (e.g. course-group-2026)"
                   value={networkSecret}
                   onChange={(e) => setNetworkSecret(e.target.value)}
-                  className="w-full text-xs font-mono bg-gray-50 border border-gray-200 rounded-lg pl-3 pr-10 py-2 focus:bg-white focus:border-indigo-500 focus:outline-none transition-all"
+                  className="w-full text-xs font-mono bg-gray-50 border border-gray-200 rounded-lg pl-3 pr-12 py-2 focus:bg-white focus:border-indigo-500 focus:outline-none transition-all"
                 />
                 <IconButton
                   label={showSecret ? "Hide passphrase" : "Show passphrase"}
                   title
                   onClick={() => setShowSecret(!showSecret)}
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 cursor-pointer"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-fg-icon hover:text-gray-600 rounded cursor-pointer"
                 >
                   {showSecret ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                 </IconButton>
