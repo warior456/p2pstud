@@ -17,6 +17,7 @@ use crate::storage::blob_tracker::{
     delete_blob, get_seed_count, oldest_unpinned, total_unpinned_bytes, BlobRecord,
 };
 use crate::storage::db::Database;
+use crate::storage::path_utils::DiskSizeCache;
 
 const EVICTION_INTERVAL_SECS: u64 = 60;
 
@@ -100,6 +101,15 @@ fn quota_bytes(db: &Database) -> Result<Option<u64>> {
 ///
 /// This is `pub` so tests can call it directly.
 pub async fn run_eviction_pass(db: &Arc<Database>, engine: &IrohEngine) -> Result<usize> {
+    run_eviction_pass_with_cache(db, engine, None).await
+}
+
+/// Run one eviction pass and update the shared `DiskSizeCache` when provided.
+pub async fn run_eviction_pass_with_cache(
+    db: &Arc<Database>,
+    engine: &IrohEngine,
+    disk_size_cache: Option<&Arc<DiskSizeCache>>,
+) -> Result<usize> {
     let Some(quota) = quota_bytes(db)? else {
         tracing::debug!("Full-mirror mode — skipping eviction");
         return Ok(0);
@@ -109,13 +119,29 @@ pub async fn run_eviction_pass(db: &Arc<Database>, engine: &IrohEngine) -> Resul
     let low_mark = (quota as f64 * EVICTION_LOW_WATERMARK) as u64;
 
     let blob_dir = db.resolve_blob_dir();
-    let disk_bytes = crate::storage::path_utils::calculate_dir_size(&blob_dir);
+    let scan_dir = blob_dir.clone();
+    let disk_bytes = tokio::task::spawn_blocking(move || {
+        crate::storage::path_utils::calculate_dir_size(&scan_dir)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("calculate_dir_size blocking task failed: {e}"))?;
     let db_bytes = total_unpinned_bytes(db)?;
 
     // If total disk usage exceeds high watermark, prune orphaned files on disk first.
+    let mut orphans_freed = 0u64;
     if disk_bytes > high_mark {
-        if let Ok(freed) = crate::storage::path_utils::cleanup_orphaned_disk_blobs(&blob_dir, db) {
+        let cleanup_dir = blob_dir.clone();
+        let cleanup_db = db.clone();
+        if let Ok(Ok(freed)) = tokio::task::spawn_blocking(move || {
+            crate::storage::path_utils::cleanup_orphaned_disk_blobs(&cleanup_dir, &cleanup_db)
+        })
+        .await
+        {
             if freed > 0 {
+                orphans_freed = freed;
+                if let Some(cache) = disk_size_cache {
+                    cache.mark_dirty();
+                }
                 tracing::info!(freed, "Cleaned up orphaned blobs from disk during eviction");
             }
         }
@@ -126,6 +152,13 @@ pub async fn run_eviction_pass(db: &Arc<Database>, engine: &IrohEngine) -> Resul
     let mut used = db_bytes;
 
     if used <= high_mark {
+        if let Some(cache) = disk_size_cache {
+            if orphans_freed > 0 {
+                cache.refresh_now(blob_dir).await;
+            } else {
+                cache.update(blob_dir, disk_bytes);
+            }
+        }
         return Ok(0);
     }
 
@@ -180,7 +213,15 @@ pub async fn run_eviction_pass(db: &Arc<Database>, engine: &IrohEngine) -> Resul
 
             // Remove from our SQLite tracker.
             delete_blob(db, hash_str)?;
-            crate::storage::path_utils::delete_blob_files_from_disk(&blob_dir, hash_str);
+            let del_dir = blob_dir.clone();
+            let del_hash = hash_str.to_string();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::storage::path_utils::delete_blob_files_from_disk(&del_dir, &del_hash);
+            })
+            .await;
+            if let Some(cache) = disk_size_cache {
+                cache.mark_dirty();
+            }
             used = used.saturating_sub(blob.size_bytes);
             deleted += 1;
             progress = true;
@@ -194,6 +235,14 @@ pub async fn run_eviction_pass(db: &Arc<Database>, engine: &IrohEngine) -> Resul
         }
     }
 
+    if let Some(cache) = disk_size_cache {
+        if deleted > 0 || orphans_freed > 0 {
+            cache.refresh_now(blob_dir).await;
+        } else {
+            cache.update(blob_dir, disk_bytes);
+        }
+    }
+
     tracing::info!(deleted, remaining_bytes = used, "Eviction pass complete");
     Ok(deleted)
 }
@@ -203,6 +252,7 @@ pub async fn run_eviction_pass(db: &Arc<Database>, engine: &IrohEngine) -> Resul
 pub fn spawn_eviction_worker(
     db: Arc<Database>,
     engine_lock: Arc<tokio::sync::RwLock<Option<IrohEngine>>>,
+    disk_size_cache: Arc<DiskSizeCache>,
 ) -> tokio::sync::mpsc::Sender<()> {
     let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(4);
 
@@ -227,7 +277,7 @@ pub fn spawn_eviction_worker(
                 continue; // Iroh not yet started
             };
 
-            if let Err(e) = run_eviction_pass(&db, engine).await {
+            if let Err(e) = run_eviction_pass_with_cache(&db, engine, Some(&disk_size_cache)).await {
                 tracing::error!("Eviction worker error: {e:#}");
             }
         }

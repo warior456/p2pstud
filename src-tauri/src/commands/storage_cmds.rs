@@ -97,12 +97,11 @@ impl std::fmt::Debug for AppSettings {
     }
 }
 
-/// Return current storage statistics to the frontend.
-#[tauri::command]
-pub async fn get_storage_stats(state: State<'_, AppState>) -> Result<StorageStats, String> {
+/// Core implementation of `get_storage_stats` (testable without `tauri::State`).
+pub async fn get_storage_stats_inner(state: &AppState) -> Result<StorageStats, String> {
     let db_bytes = total_bytes(&state.db).map_err(|e| e.to_string())?;
     let blob_dir = state.db.resolve_blob_dir();
-    let disk_bytes = crate::storage::path_utils::calculate_dir_size(&blob_dir);
+    let disk_bytes = state.disk_size_cache.get_or_trigger_refresh(blob_dir);
     // Reflect actual disk consumption so displayed cache matches Windows Explorer
     let used_bytes = disk_bytes.max(db_bytes);
     let pinned_bytes = total_pinned_bytes(&state.db).map_err(|e| e.to_string())?;
@@ -175,13 +174,30 @@ pub async fn get_storage_stats(state: State<'_, AppState>) -> Result<StorageStat
     })
 }
 
+/// Return current storage statistics to the frontend.
+#[tauri::command]
+pub async fn get_storage_stats(state: State<'_, AppState>) -> Result<StorageStats, String> {
+    get_storage_stats_inner(&state).await
+}
+
+/// Core implementation of `optimize_database` (testable without `tauri::State`).
+pub async fn optimize_database_inner(
+    db: std::sync::Arc<crate::storage::db::Database>,
+) -> Result<u64, String> {
+    tokio::task::spawn_blocking(move || {
+        db.checkpoint_wal().map_err(|e| e.to_string())?;
+        let _ = db.vacuum_db();
+        let (db_bytes, wal_bytes) = db.get_database_sizes();
+        Ok(db_bytes + wal_bytes)
+    })
+    .await
+    .map_err(|e| format!("database optimization task failed: {e}"))?
+}
+
 /// Checkpoint WAL, truncate temporary journals, and reclaim unused database storage.
 #[tauri::command]
 pub async fn optimize_database(state: State<'_, AppState>) -> Result<u64, String> {
-    state.db.checkpoint_wal().map_err(|e| e.to_string())?;
-    let _ = state.db.vacuum_db();
-    let (db_bytes, wal_bytes) = state.db.get_database_sizes();
-    Ok(db_bytes + wal_bytes)
+    optimize_database_inner(state.db.clone()).await
 }
 
 /// Return all application configuration settings.
@@ -558,9 +574,17 @@ pub async fn purge_cache(state: State<'_, AppState>) -> Result<u64, String> {
     }
 
     // Also clean up any orphaned .data or .obao4 files not in local_blobs
-    if let Ok(orphaned_freed) = crate::storage::path_utils::cleanup_orphaned_disk_blobs(&blob_dir, &state.db) {
+    let cleanup_dir = blob_dir.clone();
+    let cleanup_db = state.db.clone();
+    if let Ok(Ok(orphaned_freed)) = tokio::task::spawn_blocking(move || {
+        crate::storage::path_utils::cleanup_orphaned_disk_blobs(&cleanup_dir, &cleanup_db)
+    })
+    .await
+    {
         freed_bytes += orphaned_freed;
     }
+
+    state.disk_size_cache.mark_dirty();
 
     tracing::info!(freed_bytes, "Purged unpinned cache (preserving sole-seed files)");
     Ok(freed_bytes)
@@ -718,6 +742,7 @@ pub async fn set_cache_directory(
     let trimmed = path.trim();
     if trimmed.is_empty() {
         state.db.set_setting("custom_blob_dir", "").map_err(|e| e.to_string())?;
+        state.disk_size_cache.mark_dirty();
         tracing::info!("Reset cache storage directory to default");
         return Ok("default".to_string());
     }
@@ -780,6 +805,7 @@ pub async fn set_cache_directory(
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("Cannot create or access directory {}: {}", dir.display(), e))?;
     state.db.set_setting("custom_blob_dir", trimmed).map_err(|e| e.to_string())?;
+    state.disk_size_cache.mark_dirty();
     tracing::info!(path = %trimmed, "Saved custom cache storage directory (will be used on next start)");
     Ok(trimmed.to_string())
 }
@@ -858,7 +884,12 @@ pub async fn get_connection_status(state: State<'_, AppState>) -> Result<Connect
 /// Clear all file records from the currently active database.
 #[tauri::command]
 pub async fn clear_active_database(state: State<'_, AppState>, app: AppHandle) -> Result<(), String> {
-    state.db.clear_active_database().map_err(|e| e.to_string())?;
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || db.clear_active_database())
+        .await
+        .map_err(|e| format!("clear_active_database task failed: {e}"))?
+        .map_err(|e| e.to_string())?;
+    state.disk_size_cache.mark_dirty();
     let _ = app.emit("network-database-switched", ());
     Ok(())
 }

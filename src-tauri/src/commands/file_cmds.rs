@@ -234,6 +234,8 @@ pub async fn block_file(
         let _ = store.tags().delete(hash.as_bytes()).await;
     }
 
+    state.disk_size_cache.mark_dirty();
+
     Ok(())
 }
 
@@ -424,6 +426,8 @@ pub async fn read_file_bytes(
                 .get_bytes(parsed_hash)
                 .await
                 .map_err(|e| format!("blob read failed after swarm download: {e}"))?;
+
+            state.disk_size_cache.mark_dirty();
 
             // The blob now exists locally, so mark it present in the catalog.
             let _ = crate::storage::blob_tracker::mark_blob_local(&state.db, &hash);
@@ -642,6 +646,7 @@ pub async fn save_note(
         ..Default::default()
     };
     broadcast_catalog_event_opt(&engine, SyncMessage::FileAdded(record)).await;
+    state.disk_size_cache.mark_dirty();
 
     tracing::info!(old_hash = %hash, new_hash = %new_hash, name = %clean_name, "Saved note revision");
     Ok(new_hash)
@@ -747,6 +752,7 @@ pub async fn upload_file_bytes(
 
     // Record upload bandwidth (once per successful upload)
     state.bandwidth.record_upload(size_bytes);
+    state.disk_size_cache.mark_dirty();
 
     // Broadcast file addition to the swarm
     let record = BlobRecord {
@@ -843,6 +849,7 @@ pub async fn delete_file(
 
     // 4. Broadcast cryptographically signed tombstone deletion event to the entire swarm
     broadcast_catalog_event_opt(&engine, SyncMessage::FileDeletedTombstone(tombstone)).await;
+    state.disk_size_cache.mark_dirty();
 
     tracing::info!(hash = %hash, "Deleted file from workspace (owner signed tombstone)");
     Ok(())
@@ -981,6 +988,7 @@ pub async fn evict_local_file(hash: String, state: State<'_, AppState>) -> Resul
         },
     )
     .await;
+    state.disk_size_cache.mark_dirty();
 
     Ok(())
 }
@@ -1224,6 +1232,7 @@ async fn fetch_blob_from_peers(
                             return Err("Data integrity failure: downloaded payload does not match expected BLAKE3 hash.".to_string());
                         }
                         let _ = crate::storage::blob_tracker::mark_blob_local(&state.db, hash);
+                        state.disk_size_cache.mark_dirty();
                         return Ok(bytes.to_vec());
                     }
                 }
@@ -1262,6 +1271,7 @@ async fn fetch_blob_from_peers(
                         continue;
                     }
                     let _ = crate::storage::blob_tracker::mark_blob_local(&state.db, hash);
+                    state.disk_size_cache.mark_dirty();
                     return Ok(bytes.to_vec());
                 }
             }
@@ -1789,9 +1799,22 @@ fn validate_zip_entry_bounds(
     Ok(next_total)
 }
 
+enum ZipEntryExtractOutcome {
+    Directory(Option<String>),
+    Error(String),
+    Abort(String),
+    Extracted {
+        entry_name: String,
+        sanitized_path: String,
+        stripped_bytes: Vec<u8>,
+        actual_entry_len: u64,
+        entry_compressed_size: u64,
+    },
+}
+
 /// Generic helper to unpack and import any seekable ZIP archive into Iroh store & SQLite.
-async fn import_zip_archive_internal<R: std::io::Read + std::io::Seek>(
-    mut archive: zip::ZipArchive<R>,
+pub async fn import_zip_archive_internal<R: std::io::Read + std::io::Seek + Send + 'static>(
+    archive: zip::ZipArchive<R>,
     archive_name: &str,
     target_folder: Option<String>,
     state: &AppState,
@@ -1817,32 +1840,55 @@ async fn import_zip_archive_internal<R: std::io::Read + std::io::Seek>(
         None => None,
     };
 
-    let total_entries = archive.len();
-    if total_entries > MAX_ZIP_ENTRIES {
-        summary.errors.push(format!(
-            "ZIP archive exceeds maximum entry count ({total_entries} > {MAX_ZIP_ENTRIES})"
-        ));
-        return Ok(summary);
-    }
-
-    let mut total_uncompressed_bytes: u64 = 0;
-    for idx in 0..total_entries {
-        if let Ok(entry) = archive.by_index(idx) {
-            if !entry.is_dir() {
-                match validate_zip_entry_bounds(
+    // Offload central-directory scan & AUDIT-15 bounds validation to blocking pool.
+    let (mut archive, total_entries, total_uncompressed_bytes, prescan_err) =
+        tokio::task::spawn_blocking(move || {
+            let mut archive = archive;
+            let total_entries = archive.len();
+            if total_entries > MAX_ZIP_ENTRIES {
+                return (
+                    archive,
                     total_entries,
-                    entry.size(),
-                    entry.compressed_size(),
-                    total_uncompressed_bytes,
-                ) {
-                    Ok(next_total) => total_uncompressed_bytes = next_total,
-                    Err(msg) => {
-                        summary.errors.push(msg);
-                        return Ok(summary);
+                    0u64,
+                    Some(format!(
+                        "ZIP archive exceeds maximum entry count ({total_entries} > {MAX_ZIP_ENTRIES})"
+                    )),
+                );
+            }
+
+            let mut total_uncompressed_bytes: u64 = 0;
+            let mut prescan_err: Option<String> = None;
+            for idx in 0..total_entries {
+                let entry_meta = archive.by_index(idx).ok().and_then(|entry| {
+                    if entry.is_dir() {
+                        None
+                    } else {
+                        Some((entry.size(), entry.compressed_size()))
+                    }
+                });
+                if let Some((size, compressed_size)) = entry_meta {
+                    match validate_zip_entry_bounds(
+                        total_entries,
+                        size,
+                        compressed_size,
+                        total_uncompressed_bytes,
+                    ) {
+                        Ok(next_total) => total_uncompressed_bytes = next_total,
+                        Err(msg) => {
+                            prescan_err = Some(msg);
+                            break;
+                        }
                     }
                 }
             }
-        }
+            (archive, total_entries, total_uncompressed_bytes, prescan_err)
+        })
+        .await
+        .map_err(|e| format!("ZIP pre-scan task failed: {e}"))?;
+
+    if let Some(msg) = prescan_err {
+        summary.errors.push(msg);
+        return Ok(summary);
     }
 
     let import_id = format!(
@@ -1876,108 +1922,167 @@ async fn import_zip_archive_internal<R: std::io::Read + std::io::Seek>(
     let mut actual_total_compressed: u64 = 0;
 
     for i in 0..total_entries {
-        let mut file = match archive.by_index(i) {
-            Ok(f) => f,
-            Err(e) => {
-                summary.errors.push(format!("entry {i} read error: {e}"));
-                continue;
-            }
-        };
+        let prefix_clone = target_prefix.clone();
+        let cur_total_extracted = actual_total_extracted;
+        let cur_total_compressed = actual_total_compressed;
 
-        let entry_name = match file.name() {
-            Ok(n) => n.to_string(),
-            Err(e) => {
-                summary.errors.push(format!("entry {i} has invalid name/header: {e}"));
-                continue;
-            }
-        };
+        let (returned_archive, outcome) = tokio::task::spawn_blocking(move || {
+            let outcome = {
+                use std::io::Read;
+                match archive.by_index(i) {
+                    Err(e) => ZipEntryExtractOutcome::Error(format!("entry {i} read error: {e}")),
+                    Ok(mut file) => match file.name() {
+                        Err(e) => ZipEntryExtractOutcome::Error(format!(
+                            "entry {i} has invalid name/header: {e}"
+                        )),
+                        Ok(n) => {
+                            let entry_name = n.to_string();
+                            // SECURITY (AUDIT-53): Reject symlink entries inside ZIP archives
+                            if file.is_symlink() {
+                                ZipEntryExtractOutcome::Error(format!(
+                                    "Skipped symlink entry '{entry_name}' in ZIP archive"
+                                ))
+                            } else if file.is_dir() {
+                                let enclosed = entry_name.trim_end_matches('/');
+                                let raw = if let Some(ref prefix) = prefix_clone {
+                                    format!("{prefix}/{enclosed}")
+                                } else {
+                                    enclosed.to_string()
+                                };
+                                let clean =
+                                    crate::storage::path_utils::sanitize_virtual_path(&raw).ok();
+                                ZipEntryExtractOutcome::Directory(clean)
+                            } else if let Some(enclosed) = file
+                                .enclosed_name()
+                                .map(|path| path.to_string_lossy().replace('\\', "/"))
+                            {
+                                let raw_virtual_path = if let Some(ref prefix) = prefix_clone {
+                                    format!("{prefix}/{enclosed}")
+                                } else {
+                                    enclosed
+                                };
 
-        // SECURITY (AUDIT-53): Reject symlink entries inside ZIP archives
-        if file.is_symlink() {
-            summary.errors.push(format!("Skipped symlink entry '{entry_name}' in ZIP archive"));
-            continue;
-        }
-
-        if file.is_dir() {
-            let enclosed = entry_name.trim_end_matches('/');
-            let raw = if let Some(ref prefix) = target_prefix {
-                format!("{prefix}/{enclosed}")
-            } else {
-                enclosed.to_string()
+                                match crate::storage::path_utils::sanitize_virtual_path(
+                                    &raw_virtual_path,
+                                ) {
+                                    Err(e) => ZipEntryExtractOutcome::Error(format!(
+                                        "Invalid path for entry '{entry_name}': {e}"
+                                    )),
+                                    Ok(sanitized_path) => {
+                                        // Bounded read using std::io::Read::take(+1) capped by both entry limit and remaining global budget (AUDIT-15)
+                                        let remaining_budget = MAX_TOTAL_UNCOMPRESSED
+                                            .saturating_sub(cur_total_extracted);
+                                        let read_cap = MAX_ZIP_ENTRY_SIZE.min(remaining_budget);
+                                        let entry_compressed_size = file.compressed_size();
+                                        let mut file_bytes = Vec::with_capacity(
+                                            (file.size().min(16 * 1024 * 1024)) as usize,
+                                        );
+                                        if let Err(e) = (&mut file)
+                                            .take(read_cap.saturating_add(1))
+                                            .read_to_end(&mut file_bytes)
+                                        {
+                                            ZipEntryExtractOutcome::Error(format!(
+                                                "Failed reading bytes for entry '{sanitized_path}': {e}"
+                                            ))
+                                        } else {
+                                            let actual_entry_len = file_bytes.len() as u64;
+                                            if actual_entry_len > MAX_ZIP_ENTRY_SIZE {
+                                                ZipEntryExtractOutcome::Abort(format!(
+                                                    "Entry '{sanitized_path}' exceeded {MAX_ZIP_ENTRY_SIZE} byte limit during decompression (zip bomb protection)"
+                                                ))
+                                            } else if let Err(msg) = validate_actual_zip_ratio(
+                                                actual_entry_len,
+                                                entry_compressed_size,
+                                            ) {
+                                                ZipEntryExtractOutcome::Abort(format!(
+                                                    "Entry '{sanitized_path}': {msg}"
+                                                ))
+                                            } else {
+                                                let next_total_extracted = cur_total_extracted
+                                                    .saturating_add(actual_entry_len);
+                                                let next_total_compressed = cur_total_compressed
+                                                    .saturating_add(entry_compressed_size);
+                                                if next_total_extracted > MAX_TOTAL_UNCOMPRESSED {
+                                                    ZipEntryExtractOutcome::Abort(
+                                                        "ZIP archive exceeded total decompression ceiling during extraction"
+                                                            .to_string(),
+                                                    )
+                                                } else if next_total_extracted > 10 * 1024 * 1024
+                                                    && (next_total_compressed == 0
+                                                        || next_total_extracted
+                                                            / next_total_compressed
+                                                            > MAX_ZIP_RATIO)
+                                                {
+                                                    ZipEntryExtractOutcome::Abort(
+                                                        "ZIP archive cumulative compression ratio exceeds safe limit (zip bomb protection)"
+                                                            .to_string(),
+                                                    )
+                                                } else {
+                                                    // Privacy guard (AUDIT-17): strictly strip EXIF/GPS/text metadata from extracted JPEG/PNG images by magic bytes
+                                                    match crate::storage::metadata_stripper::strip_metadata_strict(&file_bytes) {
+                                                        Ok(stripped_bytes) => {
+                                                            ZipEntryExtractOutcome::Extracted {
+                                                                entry_name,
+                                                                sanitized_path,
+                                                                stripped_bytes,
+                                                                actual_entry_len,
+                                                                entry_compressed_size,
+                                                            }
+                                                        }
+                                                        Err(e) => ZipEntryExtractOutcome::Error(
+                                                            format!("Skipped '{sanitized_path}': {e}"),
+                                                        ),
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                // Security check: Zip Slip prevention
+                                ZipEntryExtractOutcome::Error(format!(
+                                    "Zip Slip directory traversal detected for entry {entry_name}"
+                                ))
+                            }
+                        }
+                    },
+                }
             };
-            if let Ok(clean) = crate::storage::path_utils::sanitize_virtual_path(&raw) {
-                let _ = crate::storage::blob_tracker::create_virtual_folder(&state.db, &clean);
-            }
-            continue;
-        }
+            (archive, outcome)
+        })
+        .await
+        .map_err(|e| format!("ZIP extraction task failed: {e}"))?;
+        archive = returned_archive;
 
-        // Security check: Zip Slip prevention
-        let enclosed = match file.enclosed_name() {
-            Some(path) => path.to_string_lossy().replace('\\', "/"),
-            None => {
-                summary.errors.push(format!("Zip Slip directory traversal detected for entry {entry_name}"));
+        let (entry_name, sanitized_path, file_bytes) = match outcome {
+            ZipEntryExtractOutcome::Directory(Some(clean)) => {
+                let db = state.db.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::storage::blob_tracker::create_virtual_folder(&db, &clean)
+                })
+                .await;
                 continue;
             }
-        };
-
-        let raw_virtual_path = if let Some(ref prefix) = target_prefix {
-            format!("{}/{}", prefix, enclosed)
-        } else {
-            enclosed
-        };
-
-        let sanitized_path = match crate::storage::path_utils::sanitize_virtual_path(&raw_virtual_path) {
-            Ok(p) => p,
-            Err(e) => {
-                summary.errors.push(format!("Invalid path for entry '{entry_name}': {e}"));
+            ZipEntryExtractOutcome::Directory(None) => continue,
+            ZipEntryExtractOutcome::Error(msg) => {
+                summary.errors.push(msg);
                 continue;
             }
-        };
-
-        // Auto-create parent folders in SQLite
-        if let Some((parent, _)) = sanitized_path.rsplit_once('/') {
-            let _ = crate::storage::blob_tracker::create_virtual_folder(&state.db, parent);
-        }
-
-        // Bounded read using std::io::Read::take(+1) capped by both entry limit and remaining global budget (AUDIT-15)
-        use std::io::Read;
-        let remaining_budget = MAX_TOTAL_UNCOMPRESSED.saturating_sub(actual_total_extracted);
-        let read_cap = MAX_ZIP_ENTRY_SIZE.min(remaining_budget);
-        let entry_compressed_size = file.compressed_size();
-        let mut file_bytes = Vec::with_capacity((file.size().min(16 * 1024 * 1024)) as usize);
-        if let Err(e) = (&mut file).take(read_cap.saturating_add(1)).read_to_end(&mut file_bytes) {
-            summary.errors.push(format!("Failed reading bytes for entry '{sanitized_path}': {e}"));
-            continue;
-        }
-        let actual_entry_len = file_bytes.len() as u64;
-        if actual_entry_len > MAX_ZIP_ENTRY_SIZE {
-            summary.errors.push(format!("Entry '{sanitized_path}' exceeded {MAX_ZIP_ENTRY_SIZE} byte limit during decompression (zip bomb protection)"));
-            break;
-        }
-        if let Err(msg) = validate_actual_zip_ratio(actual_entry_len, entry_compressed_size) {
-            summary.errors.push(format!("Entry '{sanitized_path}': {msg}"));
-            break;
-        }
-        actual_total_extracted = actual_total_extracted.saturating_add(actual_entry_len);
-        actual_total_compressed = actual_total_compressed.saturating_add(entry_compressed_size);
-        if actual_total_extracted > MAX_TOTAL_UNCOMPRESSED {
-            summary.errors.push("ZIP archive exceeded total decompression ceiling during extraction".to_string());
-            break;
-        }
-        if actual_total_extracted > 10 * 1024 * 1024
-            && (actual_total_compressed == 0
-                || actual_total_extracted / actual_total_compressed > MAX_ZIP_RATIO)
-        {
-            summary.errors.push("ZIP archive cumulative compression ratio exceeds safe limit (zip bomb protection)".to_string());
-            break;
-        }
-
-        // Privacy guard (AUDIT-17): strictly strip EXIF/GPS/text metadata from extracted JPEG/PNG images by magic bytes
-        let file_bytes = match crate::storage::metadata_stripper::strip_metadata_strict(&file_bytes) {
-            Ok(stripped) => stripped,
-            Err(e) => {
-                summary.errors.push(format!("Skipped '{sanitized_path}': {e}"));
-                continue;
+            ZipEntryExtractOutcome::Abort(msg) => {
+                summary.errors.push(msg);
+                break;
+            }
+            ZipEntryExtractOutcome::Extracted {
+                entry_name,
+                sanitized_path,
+                stripped_bytes,
+                actual_entry_len,
+                entry_compressed_size,
+            } => {
+                actual_total_extracted = actual_total_extracted.saturating_add(actual_entry_len);
+                actual_total_compressed =
+                    actual_total_compressed.saturating_add(entry_compressed_size);
+                (entry_name, sanitized_path, stripped_bytes)
             }
         };
 
@@ -2002,21 +2107,45 @@ async fn import_zip_archive_internal<R: std::io::Read + std::io::Seek>(
             .set(sanitized_path.as_bytes(), tag_info)
             .await;
 
-        let _ = crate::storage::blob_tracker::remove_deletion_tombstone(&state.db, &hash);
+        let db_for_entry = state.db.clone();
+        let hash_for_db = hash.clone();
+        let path_for_db = sanitized_path.clone();
+        let owner_for_db = owner_node_id.clone();
+        let db_res = tokio::task::spawn_blocking(move || {
+            // Auto-create parent folders in SQLite
+            if let Some((parent, _)) = path_for_db.rsplit_once('/') {
+                let _ = crate::storage::blob_tracker::create_virtual_folder(&db_for_entry, parent);
+            }
+            let _ =
+                crate::storage::blob_tracker::remove_deletion_tombstone(&db_for_entry, &hash_for_db);
+            upsert_blob(
+                &db_for_entry,
+                &hash_for_db,
+                Some(&path_for_db),
+                size_bytes,
+                false,
+                Some(&owner_for_db),
+            )?;
+            let _ = record_peer_seed(&db_for_entry, &hash_for_db, &owner_for_db);
+            Ok::<(), anyhow::Error>(())
+        })
+        .await;
 
-        if let Err(e) = upsert_blob(
-            &state.db,
-            &hash,
-            Some(&sanitized_path),
-            size_bytes,
-            false,
-            Some(&owner_node_id),
-        ) {
-            summary.errors.push(format!("Database insert failed for '{sanitized_path}': {e}"));
-            continue;
+        match db_res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                summary
+                    .errors
+                    .push(format!("Database insert failed for '{sanitized_path}': {e}"));
+                continue;
+            }
+            Err(e) => {
+                summary
+                    .errors
+                    .push(format!("Database insert task failed for '{sanitized_path}': {e}"));
+                continue;
+            }
         }
-
-        let _ = record_peer_seed(&state.db, &hash, &owner_node_id);
 
         let record = BlobRecord {
             hash: hash.clone(),
@@ -2091,6 +2220,10 @@ async fn import_zip_archive_internal<R: std::io::Read + std::io::Seek>(
         },
     );
 
+    if summary.files_imported > 0 {
+        state.disk_size_cache.mark_dirty();
+    }
+
     tracing::info!(
         imported = summary.files_imported,
         bytes = summary.total_bytes,
@@ -2108,8 +2241,12 @@ pub async fn import_zip_bytes(
     target_folder: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<ZipImportSummary, String> {
-    let cursor = std::io::Cursor::new(data);
-    let archive = zip::ZipArchive::new(cursor).map_err(|e| format!("invalid zip archive: {e}"))?;
+    let archive = tokio::task::spawn_blocking(move || {
+        let cursor = std::io::Cursor::new(data);
+        zip::ZipArchive::new(cursor).map_err(|e| format!("invalid zip archive: {e}"))
+    })
+    .await
+    .map_err(|e| format!("ZIP open task failed: {e}"))??;
     import_zip_archive_internal(archive, "Archive.zip", target_folder, &state, Some(&app)).await
 }
 
@@ -2125,14 +2262,18 @@ pub async fn import_zip_file(
     if !state.consume_approved_read_path(&file_path) {
         return Err("Security restriction: ZIP archive path must be selected via the native file picker.".to_string());
     }
-    let path = std::path::Path::new(&file_path);
-    let archive_name = path
+    let archive_name = std::path::Path::new(&file_path)
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "Archive.zip".to_string());
-    let file = std::fs::File::open(path).map_err(|e| format!("cannot open zip file '{file_path}': {e}"))?;
-    let reader = std::io::BufReader::new(file);
-    let archive = zip::ZipArchive::new(reader).map_err(|e| format!("invalid zip archive: {e}"))?;
+    let archive = tokio::task::spawn_blocking(move || {
+        let file = std::fs::File::open(&file_path)
+            .map_err(|e| format!("cannot open zip file '{file_path}': {e}"))?;
+        let reader = std::io::BufReader::new(file);
+        zip::ZipArchive::new(reader).map_err(|e| format!("invalid zip archive: {e}"))
+    })
+    .await
+    .map_err(|e| format!("ZIP file open task failed: {e}"))??;
     import_zip_archive_internal(archive, &archive_name, target_folder, &state, Some(&app)).await
 }
 
@@ -2266,6 +2407,7 @@ pub async fn upload_file_path(
 
     // Record upload bandwidth
     state.bandwidth.record_upload(size_bytes);
+    state.disk_size_cache.mark_dirty();
 
     let record = BlobRecord {
         hash: hash.clone(),
@@ -2364,6 +2506,9 @@ pub async fn batch_delete_files(
                 deleted.push(hash);
             }
         }
+    }
+    if !deleted.is_empty() {
+        state.disk_size_cache.mark_dirty();
     }
     Ok(deleted)
 }
@@ -2583,7 +2728,12 @@ pub async fn delete_folder(
 
         // Clean up orphaned disk blobs to keep disk and database in lockstep
         let blob_dir = state.db.resolve_blob_dir();
-        let _ = crate::storage::path_utils::cleanup_orphaned_disk_blobs(&blob_dir, &state.db);
+        let cleanup_db = state.db.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::storage::path_utils::cleanup_orphaned_disk_blobs(&blob_dir, &cleanup_db)
+        })
+        .await;
+        state.disk_size_cache.mark_dirty();
     } else {
         crate::storage::blob_tracker::delete_virtual_folder(&state.db, &path)
             .map_err(|e| e.to_string())?;
