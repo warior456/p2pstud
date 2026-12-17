@@ -12,7 +12,7 @@ use tokio::sync::RwLock;
 use crate::p2p::bandwidth::BandwidthTracker;
 use crate::p2p::engine::IrohEngine;
 use crate::p2p::sync::{broadcast_catalog_event, SyncMessage};
-use crate::storage::blob_tracker::{list_all_blobs_for_node, touch_blob};
+use crate::storage::blob_tracker::{list_all_blobs_for_node, touch_blob, BlobRecord};
 use crate::storage::db::Database;
 
 /// Interval between cache fill evaluations.
@@ -83,6 +83,44 @@ pub fn is_auto_hosting_allowed(db: &Database) -> bool {
         .unwrap_or(false)
 }
 
+/// Enforce post-download cache quota for an auto-hosted blob (AUDIT-13 & AUDIT-38).
+/// If `actual_size` would push `current_cached_bytes` above `target_bytes` (e.g. a peer advertised
+/// `size_bytes = 0`), persists the verified `actual_size` in SQLite, deletes store tags and physical
+/// files from disk, and returns `false` (evicted). Returns `true` when the blob fits within quota.
+async fn enforce_post_download_quota(
+    db: &Database,
+    store: &iroh_blobs::store::fs::FsStore,
+    missing: &BlobRecord,
+    current_cached_bytes: u64,
+    actual_size: u64,
+    target_bytes: u64,
+) -> bool {
+    if target_bytes < u64::MAX && current_cached_bytes.saturating_add(actual_size) > target_bytes {
+        tracing::warn!(
+            hash = %missing.hash,
+            reported_size = missing.size_bytes,
+            actual_size,
+            target_bytes,
+            "Auto-hosted blob actual size exceeds target quota — evicting"
+        );
+        {
+            let conn = db.lock();
+            let _ = conn.execute(
+                "UPDATE local_blobs SET size_bytes = ?1 WHERE hash = ?2",
+                rusqlite::params![actual_size as i64, &missing.hash],
+            );
+        }
+        let _ = store.tags().delete(missing.hash.as_bytes()).await;
+        if let Some(name) = &missing.name {
+            let _ = store.tags().delete(name.as_bytes()).await;
+        }
+        let blob_dir = db.resolve_blob_dir();
+        crate::storage::path_utils::delete_blob_files_from_disk(&blob_dir, &missing.hash);
+        return false;
+    }
+    true
+}
+
 /// Perform one auto-fill pass. Downloads un-cached workspace files from connected peers
 /// until the local cache reaches ~80% of quota.
 pub async fn run_hosting_fill_pass(
@@ -90,25 +128,105 @@ pub async fn run_hosting_fill_pass(
     engine: &IrohEngine,
     bandwidth: Option<&Arc<BandwidthTracker>>,
 ) -> Result<usize> {
+    let paused_on_battery = crate::p2p::network_profile::should_pause_on_battery(db);
+    let eco_mode = crate::p2p::network_profile::is_battery_eco_mode(db);
+    let my_node_id = engine.node_id().to_string();
+
+    run_hosting_fill_pass_with_store(
+        db,
+        &engine.store,
+        &my_node_id,
+        paused_on_battery,
+        eco_mode,
+        bandwidth,
+        |parsed_hash, candidate_seeders| {
+            let db = Arc::clone(db);
+            let engine = engine.clone();
+            async move {
+                for seeder in candidate_seeders {
+                    if let Ok(seeder_id) = seeder.parse::<iroh::EndpointId>() {
+                        crate::p2p::sync::ensure_private_swarm_auth(
+                            &engine.endpoint,
+                            &db,
+                            seeder_id,
+                        )
+                        .await;
+                        let downloader = engine.store.downloader(&engine.endpoint);
+                        if matches!(
+                            tokio::time::timeout(
+                                Duration::from_secs(120),
+                                downloader.download(parsed_hash, vec![seeder_id]),
+                            )
+                            .await,
+                            Ok(Ok(_))
+                        ) {
+                            if let Some(actual_size) =
+                                get_cached_blob_size(&engine.store, &parsed_hash).await
+                            {
+                                return Some(actual_size);
+                            }
+                        }
+                    }
+                }
+                None
+            }
+        },
+        |hash| {
+            let engine = engine.clone();
+            let my_node_id = my_node_id.clone();
+            async move {
+                broadcast_catalog_event(
+                    &engine.endpoint,
+                    &engine.sync_alpn,
+                    SyncMessage::FileSeeded {
+                        hash,
+                        seeder_node_id: my_node_id,
+                    },
+                )
+                .await;
+            }
+        },
+    )
+    .await
+}
+
+/// Internal deterministic implementation of `run_hosting_fill_pass` parameterized over
+/// `FsStore`, battery/eco flags, and download/broadcast callbacks.
+#[allow(clippy::too_many_arguments)]
+async fn run_hosting_fill_pass_with_store<D, DFut, B, BFut>(
+    db: &Arc<Database>,
+    store: &iroh_blobs::store::fs::FsStore,
+    my_node_id: &str,
+    paused_on_battery: bool,
+    eco_mode: bool,
+    bandwidth: Option<&Arc<BandwidthTracker>>,
+    mut download_blob: D,
+    mut on_seeded: B,
+) -> Result<usize>
+where
+    D: FnMut(iroh_blobs::Hash, Vec<String>) -> DFut,
+    DFut: std::future::Future<Output = Option<u64>>,
+    B: FnMut(String) -> BFut,
+    BFut: std::future::Future<Output = ()>,
+{
     if !is_auto_hosting_allowed(db) {
         tracing::debug!("Auto-fill hosting pass skipped: auto-hosting public files is disabled");
         return Ok(0);
     }
 
-    if crate::p2p::network_profile::should_pause_on_battery(db) {
+    if paused_on_battery {
         tracing::debug!("Auto-fill hosting pass skipped: running on battery power");
         return Ok(0);
     }
 
     // Eco mode only allows narrow scarcity replication, never general auto-fill.
-    if crate::p2p::network_profile::is_battery_eco_mode(db) {
+    if eco_mode {
         tracing::debug!("Auto-fill hosting pass skipped: battery eco mode");
         return Ok(0);
     }
 
     let target_bytes = get_target_hosting_bytes(db)?;
-    let my_node_id = engine.node_id().to_string();
-    let all_records = list_all_blobs_for_node(db, Some(&my_node_id))?;
+    let all_records = list_all_blobs_for_node(db, Some(my_node_id))?;
 
     // Calculate current locally cached bytes
     let mut current_cached_bytes = 0u64;
@@ -116,7 +234,7 @@ pub async fn run_hosting_fill_pass(
 
     for record in &all_records {
         if let Ok(parsed_hash) = record.hash.parse::<iroh_blobs::Hash>() {
-            if let Some(actual_size) = get_cached_blob_size(&engine.store, &parsed_hash).await {
+            if let Some(actual_size) = get_cached_blob_size(store, &parsed_hash).await {
                 // AUDIT-13: Account quota using actual stored bytes rather than untrusted catalog size_bytes
                 current_cached_bytes = current_cached_bytes.saturating_add(actual_size);
             } else {
@@ -154,7 +272,7 @@ pub async fn run_hosting_fill_pass(
 
         let mut candidate_seeders = Vec::new();
         if let Some(owner) = &missing.owner_node_id {
-            if owner != &my_node_id {
+            if owner != my_node_id {
                 candidate_seeders.push(owner.clone());
             }
         }
@@ -164,7 +282,8 @@ pub async fn run_hosting_fill_pass(
                 let mut stmt = conn.prepare(
                     "SELECT peer_node_id FROM file_seeds WHERE hash = ?1 AND peer_node_id != ?2 ORDER BY last_seen_at DESC",
                 )?;
-                let rows = stmt.query_map(rusqlite::params![&missing.hash, &my_node_id], |r| r.get(0))?;
+                let rows =
+                    stmt.query_map(rusqlite::params![&missing.hash, my_node_id], |r| r.get(0))?;
                 let mut list = Vec::new();
                 for r in rows.flatten() {
                     list.push(r);
@@ -180,53 +299,19 @@ pub async fn run_hosting_fill_pass(
             }
         }
 
-        let mut actual_downloaded_size: Option<u64> = None;
-
-        for seeder in candidate_seeders {
-            if let Ok(seeder_id) = seeder.parse::<iroh::EndpointId>() {
-                crate::p2p::sync::ensure_private_swarm_auth(&engine.endpoint, db, seeder_id).await;
-                let downloader = engine.store.downloader(&engine.endpoint);
-                if matches!(
-                    tokio::time::timeout(
-                        Duration::from_secs(120),
-                        downloader.download(parsed_hash, vec![seeder_id]),
-                    )
-                    .await,
-                    Ok(Ok(_))
-                ) {
-                    if let Some(actual_size) = get_cached_blob_size(&engine.store, &parsed_hash).await {
-                        actual_downloaded_size = Some(actual_size);
-                        break;
-                    }
-                }
-            }
-        }
+        let actual_downloaded_size = download_blob(parsed_hash, candidate_seeders).await;
 
         if let Some(actual_size) = actual_downloaded_size {
-            // AUDIT-13 & AUDIT-38: If actual downloaded size exceeds remaining target quota (e.g. peer
-            // advertised size_bytes = 0), persist true size_bytes and evict immediately so quota
-            // cannot be bypassed and the worker never re-downloads it in an infinite SSD wear loop.
-            if target_bytes < u64::MAX && current_cached_bytes.saturating_add(actual_size) > target_bytes {
-                tracing::warn!(
-                    hash = %missing.hash,
-                    reported_size = missing.size_bytes,
-                    actual_size,
-                    target_bytes,
-                    "Auto-hosted blob actual size exceeds target quota — evicting"
-                );
-                {
-                    let conn = db.lock();
-                    let _ = conn.execute(
-                        "UPDATE local_blobs SET size_bytes = ?1 WHERE hash = ?2",
-                        rusqlite::params![actual_size as i64, &missing.hash],
-                    );
-                }
-                let _ = engine.store.tags().delete(missing.hash.as_bytes()).await;
-                if let Some(name) = &missing.name {
-                    let _ = engine.store.tags().delete(name.as_bytes()).await;
-                }
-                let blob_dir = db.resolve_blob_dir();
-                crate::storage::path_utils::delete_blob_files_from_disk(&blob_dir, &missing.hash);
+            if !enforce_post_download_quota(
+                db,
+                store,
+                &missing,
+                current_cached_bytes,
+                actual_size,
+                target_bytes,
+            )
+            .await
+            {
                 continue;
             }
 
@@ -238,15 +323,7 @@ pub async fn run_hosting_fill_pass(
             }
 
             // Broadcast to the swarm that this node is now actively seeding this blob!
-            broadcast_catalog_event(
-                &engine.endpoint,
-                &engine.sync_alpn,
-                SyncMessage::FileSeeded {
-                    hash: missing.hash.clone(),
-                    seeder_node_id: my_node_id.clone(),
-                },
-            )
-            .await;
+            on_seeded(missing.hash.clone()).await;
 
             tracing::info!(
                 hash = %missing.hash,
@@ -308,5 +385,333 @@ mod tests {
         assert!(!is_auto_hosting_allowed(&db));
         db.set_setting("network_secret", "math-101-cohort").unwrap();
         assert!(is_auto_hosting_allowed(&db));
+    }
+
+    #[test]
+    fn test_get_target_hosting_bytes_defaults_custom_invalid_and_full_mirror() {
+        let dir = TempDir::new().unwrap();
+        let db = Database::open(&dir.path().join("test_quota.db")).unwrap();
+
+        // Default 5 GB cache limit -> 80% target fill (4 GiB)
+        let expected_default = (5_368_709_120_f64 * TARGET_FILL_RATIO) as u64;
+        assert_eq!(get_target_hosting_bytes(&db).unwrap(), expected_default);
+
+        // Custom cache limit -> 80% of custom limit
+        db.set_setting("cache_limit_bytes", "10000000").unwrap();
+        assert_eq!(get_target_hosting_bytes(&db).unwrap(), 8_000_000);
+
+        // Invalid cache limit setting falls back to default 5 GB * 80%
+        db.set_setting("cache_limit_bytes", "invalid_bytes").unwrap();
+        assert_eq!(get_target_hosting_bytes(&db).unwrap(), expected_default);
+
+        // Full mirror mode returns u64::MAX regardless of cache_limit_bytes
+        db.set_setting("cache_limit_bytes", "1000").unwrap();
+        db.set_setting("full_mirror", "true").unwrap();
+        assert_eq!(get_target_hosting_bytes(&db).unwrap(), u64::MAX);
+
+        // Case-insensitive full_mirror
+        db.set_setting("full_mirror", "TRUE").unwrap();
+        assert_eq!(get_target_hosting_bytes(&db).unwrap(), u64::MAX);
+
+        db.set_setting("full_mirror", "false").unwrap();
+        assert_eq!(get_target_hosting_bytes(&db).unwrap(), 800);
+    }
+
+    #[tokio::test]
+    async fn test_run_hosting_fill_pass_guards_and_cached_accounting() {
+        let dir = TempDir::new().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("test_fill_guards.db")).unwrap());
+        let store = iroh_blobs::store::fs::FsStore::load(dir.path().join("blobs"))
+            .await
+            .unwrap();
+
+        let missing_hash = iroh_blobs::Hash::new(b"missing-blob").to_hex().to_string();
+        crate::storage::blob_tracker::upsert_blob(
+            &db,
+            &missing_hash,
+            Some("missing.pdf"),
+            100,
+            false,
+            Some("owner_peer"),
+        )
+        .unwrap();
+
+        // 1. Auto-hosting disabled in public swarm -> returns 0 without attempting downloads
+        let mut attempted = 0usize;
+        let count = run_hosting_fill_pass_with_store(
+            &db,
+            &store,
+            "local_node",
+            false,
+            false,
+            None,
+            |_, _| {
+                attempted += 1;
+                async { Some(100) }
+            },
+            |_| async {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(count, 0);
+        assert_eq!(attempted, 0);
+
+        // Enable auto-hosting
+        db.set_setting("network_secret", "cohort-1").unwrap();
+
+        // 2. Battery pause guard -> returns 0
+        let count_paused = run_hosting_fill_pass_with_store(
+            &db,
+            &store,
+            "local_node",
+            true,
+            false,
+            None,
+            |_, _| {
+                attempted += 1;
+                async { Some(100) }
+            },
+            |_| async {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(count_paused, 0);
+        assert_eq!(attempted, 0);
+
+        // 3. Eco mode guard -> returns 0
+        let count_eco = run_hosting_fill_pass_with_store(
+            &db,
+            &store,
+            "local_node",
+            false,
+            true,
+            None,
+            |_, _| {
+                attempted += 1;
+                async { Some(100) }
+            },
+            |_| async {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(count_eco, 0);
+        assert_eq!(attempted, 0);
+
+        // 4. Cached-byte accounting against temporary FsStore:
+        // Set cache_limit_bytes = 1000 -> target = 800 bytes.
+        // Store an 800-byte blob in FsStore whose DB record claims size_bytes = 10 (verifying actual store bytes are used).
+        db.set_setting("cache_limit_bytes", "1000").unwrap();
+        let cached_tag = store
+            .blobs()
+            .add_bytes(bytes::Bytes::from(vec![0x5Au8; 800]))
+            .await
+            .unwrap();
+        let cached_hash = cached_tag.hash.to_hex().to_string();
+        crate::storage::blob_tracker::upsert_blob(
+            &db,
+            &cached_hash,
+            Some("already_cached.pdf"),
+            10,
+            false,
+            Some("local_node"),
+        )
+        .unwrap();
+
+        let count_full = run_hosting_fill_pass_with_store(
+            &db,
+            &store,
+            "local_node",
+            false,
+            false,
+            None,
+            |_, _| {
+                attempted += 1;
+                async { Some(100) }
+            },
+            |_| async {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(count_full, 0, "Cache already at 80% target must not download");
+        assert_eq!(attempted, 0);
+    }
+
+    #[tokio::test]
+    async fn test_run_hosting_fill_pass_least_seeds_order_and_quota_stop() {
+        let dir = TempDir::new().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("test_fill_order.db")).unwrap());
+        let store = iroh_blobs::store::fs::FsStore::load(dir.path().join("blobs"))
+            .await
+            .unwrap();
+
+        db.set_setting("auto_host_public_files", "true").unwrap();
+        // Cache limit 1000 -> 80% target = 800 bytes
+        db.set_setting("cache_limit_bytes", "1000").unwrap();
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+
+        let hash_rare = iroh_blobs::Hash::new(b"rare-1-seed").to_hex().to_string();
+        let hash_medium = iroh_blobs::Hash::new(b"medium-2-seeds").to_hex().to_string();
+        let hash_common = iroh_blobs::Hash::new(b"common-3-seeds").to_hex().to_string();
+
+        crate::storage::blob_tracker::upsert_blob(
+            &db,
+            &hash_rare,
+            Some("rare.pdf"),
+            500,
+            false,
+            Some("peer_a"),
+        )
+        .unwrap();
+        crate::storage::blob_tracker::upsert_blob(
+            &db,
+            &hash_medium,
+            Some("medium.pdf"),
+            300,
+            false,
+            Some("peer_a"),
+        )
+        .unwrap();
+        crate::storage::blob_tracker::upsert_blob(
+            &db,
+            &hash_common,
+            Some("common.pdf"),
+            100,
+            false,
+            Some("peer_a"),
+        )
+        .unwrap();
+
+        {
+            let conn = db.lock();
+            // rare: 1 remote seed
+            conn.execute(
+                "INSERT INTO file_seeds (hash, peer_node_id, last_seen_at) VALUES (?1, 'peer_1', ?2)",
+                rusqlite::params![&hash_rare, now - 10],
+            )
+            .unwrap();
+            // medium: 2 remote seeds
+            for p in ["peer_1", "peer_2"] {
+                conn.execute(
+                    "INSERT INTO file_seeds (hash, peer_node_id, last_seen_at) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![&hash_medium, p, now - 10],
+                )
+                .unwrap();
+            }
+            // common: 3 remote seeds
+            for p in ["peer_1", "peer_2", "peer_3"] {
+                conn.execute(
+                    "INSERT INTO file_seeds (hash, peer_node_id, last_seen_at) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![&hash_common, p, now - 10],
+                )
+                .unwrap();
+            }
+        }
+
+        let mut download_order: Vec<String> = Vec::new();
+        let mut seeded_broadcasts: Vec<String> = Vec::new();
+        let bw = Arc::new(BandwidthTracker::new());
+
+        let rare_clone = hash_rare.clone();
+        let medium_clone = hash_medium.clone();
+        let downloaded = run_hosting_fill_pass_with_store(
+            &db,
+            &store,
+            "local_node",
+            false,
+            false,
+            Some(&bw),
+            |parsed_hash, _seeders| {
+                let h = parsed_hash.to_hex().to_string();
+                download_order.push(h.clone());
+                let size = if h == rare_clone {
+                    500
+                } else if h == medium_clone {
+                    300
+                } else {
+                    100
+                };
+                async move { Some(size) }
+            },
+            |h| {
+                seeded_broadcasts.push(h);
+                async {}
+            },
+        )
+        .await
+        .unwrap();
+
+        // rare (500) + medium (300) = 800 == target_bytes -> stops before downloading common
+        assert_eq!(downloaded, 2);
+        assert_eq!(download_order, vec![hash_rare.clone(), hash_medium.clone()]);
+        assert_eq!(seeded_broadcasts, vec![hash_rare, hash_medium]);
+    }
+
+    #[tokio::test]
+    async fn test_run_hosting_fill_pass_evicts_spoofed_zero_size_blob() {
+        let dir = TempDir::new().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("test_fill_spoof.db")).unwrap());
+        let store = iroh_blobs::store::fs::FsStore::load(dir.path().join("blobs"))
+            .await
+            .unwrap();
+
+        db.set_setting("network_secret", "private-swarm").unwrap();
+        // Cache limit 1000 -> 80% target = 800 bytes
+        db.set_setting("cache_limit_bytes", "1000").unwrap();
+
+        let spoofed_hash = iroh_blobs::Hash::new(b"spoofed-hosting-blob")
+            .to_hex()
+            .to_string();
+        crate::storage::blob_tracker::upsert_blob(
+            &db,
+            &spoofed_hash,
+            Some("spoofed_big.pdf"),
+            0, // Peer advertises 0 bytes
+            false,
+            Some("evil_peer"),
+        )
+        .unwrap();
+
+        // Create physical files in db.resolve_blob_dir() to verify disk eviction
+        let blob_data_dir = db.resolve_blob_dir().join("data");
+        std::fs::create_dir_all(&blob_data_dir).unwrap();
+        let disk_data = blob_data_dir.join(format!("{spoofed_hash}.data"));
+        let disk_obao = blob_data_dir.join(format!("{spoofed_hash}.obao4"));
+        std::fs::write(&disk_data, vec![1u8; 2000]).unwrap();
+        std::fs::write(&disk_obao, b"outboard").unwrap();
+
+        let mut seeded_broadcasts: Vec<String> = Vec::new();
+        let downloaded = run_hosting_fill_pass_with_store(
+            &db,
+            &store,
+            "local_node",
+            false,
+            false,
+            None,
+            |_parsed_hash, _seeders| async { Some(2000) }, // Actual size 2000 > target 800
+            |h| {
+                seeded_broadcasts.push(h);
+                async {}
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(downloaded, 0, "Evicted spoofed blob must not increment downloaded_count");
+        assert!(
+            seeded_broadcasts.is_empty(),
+            "Evicted blob must not broadcast FileSeeded"
+        );
+        assert!(!disk_data.exists(), ".data file must be removed from disk");
+        assert!(!disk_obao.exists(), ".obao4 file must be removed from disk");
+
+        // Verified actual size must be persisted in local_blobs
+        let rec = crate::storage::blob_tracker::get_blob(&db, &spoofed_hash)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec.size_bytes, 2000);
     }
 }

@@ -491,6 +491,9 @@ impl CatalogSyncHandler {
                     .into_iter()
                     .map(|e| e.into_legacy_blob_record(&self.our_node_id))
                     .collect();
+                if let Some(peer_id) = sender_peer_id.and_then(|s| s.parse::<iroh::EndpointId>().ok()) {
+                    record_peer_synced(peer_id);
+                }
                 Ok(Some(SyncMessage::CatalogDump(my_records)))
             }
             SyncMessage::CatalogDigestCheck {
@@ -503,9 +506,16 @@ impl CatalogSyncHandler {
                 let my_tombstones = list_tombstones_limited(&self.db, SYNC_BATCH_LIMIT).unwrap_or_default();
                 let my_catalog_digest = compute_catalog_digest(&my_entries);
                 let my_tombstone_digest = compute_tombstone_digest(&my_tombstones);
+                let catalog_matches = my_catalog_digest == catalog_digest;
+                let tombstone_matches = my_tombstone_digest == tombstone_digest;
+                if catalog_matches && tombstone_matches {
+                    if let Some(peer_id) = sender_peer_id.and_then(|s| s.parse::<iroh::EndpointId>().ok()) {
+                        record_peer_synced(peer_id);
+                    }
+                }
                 Ok(Some(SyncMessage::CatalogDigestReply {
-                    catalog_matches: my_catalog_digest == catalog_digest,
-                    tombstone_matches: my_tombstone_digest == tombstone_digest,
+                    catalog_matches,
+                    tombstone_matches,
                 }))
             }
             SyncMessage::CatalogDigestReply { .. } => Ok(None),
@@ -514,6 +524,9 @@ impl CatalogSyncHandler {
                 let my_entries = load_sync_catalog_entries(&self.db, self.store.as_ref(), &self.our_node_id)
                     .await
                     .unwrap_or_default();
+                if let Some(peer_id) = sender_peer_id.and_then(|s| s.parse::<iroh::EndpointId>().ok()) {
+                    record_peer_synced(peer_id);
+                }
                 Ok(Some(SyncMessage::CompactCatalogDump(my_entries)))
             }
             SyncMessage::FileAdded(r) => {
@@ -1171,12 +1184,199 @@ pub fn unregister_active_peer(peer_id: iroh::EndpointId) {
     }
 }
 
+/// Default shared cooldown window between background catalog syncs for the same peer.
+pub const DEFAULT_PEER_SYNC_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(55);
+
+/// Maximum number of peers tracked in the in-memory sync cooldown registry.
+const MAX_PEER_SYNC_STATES: usize = 2048;
+
+/// Outcome of a guarded background catalog sync attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerSyncOutcome {
+    /// A catalog sync was executed and completed successfully.
+    Synced,
+    /// Skipped because the peer was synced within the shared cooldown window.
+    SkippedCooldown,
+    /// Skipped because another background sync for this peer is already in flight.
+    SkippedInFlight,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PeerSyncState {
+    last_synced_at: Option<std::time::Instant>,
+    in_flight: bool,
+    in_flight_token: Option<u64>,
+    updated_at: std::time::Instant,
+}
+
+#[derive(Debug, Default)]
+struct PeerSyncRegistry {
+    entries: std::collections::HashMap<iroh::EndpointId, PeerSyncState>,
+    next_token: u64,
+}
+
+impl PeerSyncRegistry {
+    fn evict_oldest_if_needed(&mut self, peer_id: &iroh::EndpointId) {
+        if self.entries.contains_key(peer_id) || self.entries.len() < MAX_PEER_SYNC_STATES {
+            return;
+        }
+        // Prefer evicting the oldest non-in-flight entry so active sync guards are preserved.
+        let oldest = self
+            .entries
+            .iter()
+            .filter(|(_, st)| !st.in_flight)
+            .min_by_key(|(_, st)| st.updated_at)
+            .or_else(|| self.entries.iter().min_by_key(|(_, st)| st.updated_at))
+            .map(|(k, _)| *k);
+        if let Some(key) = oldest {
+            self.entries.remove(&key);
+        }
+    }
+
+    fn is_due_at(
+        &self,
+        peer_id: &iroh::EndpointId,
+        cooldown: std::time::Duration,
+        now: std::time::Instant,
+    ) -> bool {
+        match self.entries.get(peer_id) {
+            Some(st) if st.in_flight => false,
+            Some(st) => match st.last_synced_at {
+                Some(last) => now.saturating_duration_since(last) >= cooldown,
+                None => true,
+            },
+            None => true,
+        }
+    }
+
+    fn try_acquire_at(
+        &mut self,
+        peer_id: iroh::EndpointId,
+        cooldown: std::time::Duration,
+        now: std::time::Instant,
+    ) -> std::result::Result<u64, PeerSyncOutcome> {
+        if let Some(st) = self.entries.get(&peer_id) {
+            if st.in_flight {
+                return Err(PeerSyncOutcome::SkippedInFlight);
+            }
+            if let Some(last) = st.last_synced_at {
+                if now.saturating_duration_since(last) < cooldown {
+                    return Err(PeerSyncOutcome::SkippedCooldown);
+                }
+            }
+        }
+
+        self.evict_oldest_if_needed(&peer_id);
+        self.next_token = self.next_token.wrapping_add(1).max(1);
+        let token = self.next_token;
+
+        let entry = self.entries.entry(peer_id).or_insert(PeerSyncState {
+            last_synced_at: None,
+            in_flight: false,
+            in_flight_token: None,
+            updated_at: now,
+        });
+        entry.in_flight = true;
+        entry.in_flight_token = Some(token);
+        entry.updated_at = now;
+        Ok(token)
+    }
+
+    fn record_synced_at(&mut self, peer_id: iroh::EndpointId, now: std::time::Instant) {
+        self.evict_oldest_if_needed(&peer_id);
+        let entry = self.entries.entry(peer_id).or_insert(PeerSyncState {
+            last_synced_at: None,
+            in_flight: false,
+            in_flight_token: None,
+            updated_at: now,
+        });
+        entry.last_synced_at = Some(now);
+        entry.updated_at = now;
+    }
+
+    fn release(&mut self, peer_id: &iroh::EndpointId, token: u64) {
+        let should_remove = if let Some(st) = self.entries.get_mut(peer_id) {
+            if st.in_flight_token == Some(token) {
+                st.in_flight = false;
+                st.in_flight_token = None;
+                st.last_synced_at.is_none()
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if should_remove {
+            self.entries.remove(peer_id);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+fn peer_sync_states() -> &'static std::sync::Mutex<PeerSyncRegistry> {
+    static SYNC_STATES: std::sync::OnceLock<std::sync::Mutex<PeerSyncRegistry>> =
+        std::sync::OnceLock::new();
+    SYNC_STATES.get_or_init(|| std::sync::Mutex::new(PeerSyncRegistry::default()))
+}
+
+/// RAII guard that clears the per-peer `in_flight` flag when dropped (including on error,
+/// timeout cancellation, task abort, or panic).
+#[derive(Debug)]
+struct PeerSyncGuard {
+    peer_id: iroh::EndpointId,
+    token: u64,
+}
+
+impl Drop for PeerSyncGuard {
+    fn drop(&mut self) {
+        if let Ok(mut lock) = peer_sync_states().lock() {
+            lock.release(&self.peer_id, self.token);
+        }
+    }
+}
+
+fn try_acquire_peer_sync_guard(
+    peer_id: iroh::EndpointId,
+    cooldown: std::time::Duration,
+) -> std::result::Result<PeerSyncGuard, PeerSyncOutcome> {
+    let now = std::time::Instant::now();
+    let mut lock = match peer_sync_states().lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let token = lock.try_acquire_at(peer_id, cooldown, now)?;
+    Ok(PeerSyncGuard { peer_id, token })
+}
+
+/// Record that a catalog sync with `peer_id` completed successfully right now.
+pub fn record_peer_synced(peer_id: iroh::EndpointId) {
+    let now = std::time::Instant::now();
+    if let Ok(mut lock) = peer_sync_states().lock() {
+        lock.record_synced_at(peer_id, now);
+    }
+}
+
+/// Fast non-mutating check whether a peer is currently eligible for a background sync.
+pub fn is_peer_sync_due(peer_id: iroh::EndpointId, cooldown: std::time::Duration) -> bool {
+    let now = std::time::Instant::now();
+    match peer_sync_states().lock() {
+        Ok(lock) => lock.is_due_at(&peer_id, cooldown, now),
+        Err(poisoned) => poisoned.into_inner().is_due_at(&peer_id, cooldown, now),
+    }
+}
+
 /// Clear all registered active & authenticated swarm peers (called on network switch, AUDIT-27).
 pub fn clear_active_peers() {
     if let Ok(mut lock) = ACTIVE_SWARM_PEERS.write() {
         lock.clear();
     }
     if let Ok(mut lock) = authenticated_swarm_peers().write() {
+        lock.clear();
+    }
+    if let Ok(mut lock) = peer_sync_states().lock() {
         lock.clear();
     }
 }
@@ -1421,6 +1621,7 @@ pub async fn sync_catalog_with_peer(
     };
 
     if !need_tombstones && !need_catalog {
+        record_peer_synced(peer_addr.id);
         return Ok(());
     }
 
@@ -1451,6 +1652,7 @@ pub async fn sync_catalog_with_peer(
     }
 
     if !need_catalog {
+        record_peer_synced(peer_addr.id);
         return Ok(());
     }
 
@@ -1539,7 +1741,53 @@ pub async fn sync_catalog_with_peer(
         }
     }
 
+    record_peer_synced(peer_addr.id);
     Ok(())
+}
+
+/// Guarded background entry point for catalog synchronization with a shared per-peer cooldown
+/// (`DEFAULT_PEER_SYNC_COOLDOWN`) and `in_flight` deduplication.
+///
+/// Use `sync_catalog_with_peer` directly for explicit user-triggered refreshes.
+pub async fn sync_catalog_with_peer_if_due(
+    endpoint: &Endpoint,
+    db: &Arc<Database>,
+    store: Option<&iroh_blobs::store::fs::FsStore>,
+    peer_addr: EndpointAddr,
+) -> Result<PeerSyncOutcome> {
+    sync_catalog_with_peer_if_due_with_cooldown(
+        endpoint,
+        db,
+        store,
+        peer_addr,
+        DEFAULT_PEER_SYNC_COOLDOWN,
+    )
+    .await
+}
+
+/// Guarded background catalog sync with an explicit cooldown window.
+pub async fn sync_catalog_with_peer_if_due_with_cooldown(
+    endpoint: &Endpoint,
+    db: &Arc<Database>,
+    store: Option<&iroh_blobs::store::fs::FsStore>,
+    peer_addr: EndpointAddr,
+    cooldown: std::time::Duration,
+) -> Result<PeerSyncOutcome> {
+    let _guard = match try_acquire_peer_sync_guard(peer_addr.id, cooldown) {
+        Ok(guard) => guard,
+        Err(skipped) => {
+            tracing::debug!(
+                peer = %peer_addr.id,
+                outcome = ?skipped,
+                "Skipping background catalog sync due to shared cooldown/in-flight guard"
+            );
+            return Ok(skipped);
+        }
+    };
+
+    // Mutex is NOT held across `.await`; `_guard` releases `in_flight` on drop (including error/timeout/panic).
+    sync_catalog_with_peer(endpoint, db, store, peer_addr).await?;
+    Ok(PeerSyncOutcome::Synced)
 }
 
 /// Broadcast a catalog mutation event to all actively connected swarm peers.
@@ -2215,6 +2463,243 @@ mod tests {
         let _ = router_a.shutdown().await;
     }
 
+    fn global_sync_state_test_lock() -> &'static tokio::sync::Mutex<()> {
+        static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
+
+    #[tokio::test]
+    async fn test_peer_sync_cooldown_suppresses_within_window_and_allows_after() {
+        let _test_guard = global_sync_state_test_lock().lock().await;
+        let peer = SecretKey::generate().public();
+        let cooldown = std::time::Duration::from_millis(60);
+
+        // Brand-new peer is immediately eligible
+        assert!(is_peer_sync_due(peer, cooldown));
+        {
+            let _guard = try_acquire_peer_sync_guard(peer, cooldown)
+                .expect("first sync for new peer must acquire guard");
+            record_peer_synced(peer);
+        }
+
+        // Immediately after completion, peer is suppressed within cooldown
+        assert!(!is_peer_sync_due(peer, cooldown));
+        assert_eq!(
+            try_acquire_peer_sync_guard(peer, cooldown).unwrap_err(),
+            PeerSyncOutcome::SkippedCooldown
+        );
+
+        // After cooldown elapses, peer becomes eligible again
+        tokio::time::sleep(std::time::Duration::from_millis(75)).await;
+        assert!(is_peer_sync_due(peer, cooldown));
+        let _guard2 = try_acquire_peer_sync_guard(peer, cooldown)
+            .expect("peer must be eligible after cooldown expires");
+    }
+
+    #[tokio::test]
+    async fn test_peer_sync_in_flight_deduplicates_concurrent_triggers() {
+        let _test_guard = global_sync_state_test_lock().lock().await;
+        let peer = SecretKey::generate().public();
+        let cooldown = DEFAULT_PEER_SYNC_COOLDOWN;
+
+        let guard = try_acquire_peer_sync_guard(peer, cooldown)
+            .expect("first trigger must acquire in-flight guard");
+        assert!(!is_peer_sync_due(peer, cooldown));
+
+        // Simultaneous second trigger for the same peer is deduplicated
+        assert_eq!(
+            try_acquire_peer_sync_guard(peer, cooldown).unwrap_err(),
+            PeerSyncOutcome::SkippedInFlight
+        );
+
+        // Independent peer is unaffected
+        let other_peer = SecretKey::generate().public();
+        let _other_guard = try_acquire_peer_sync_guard(other_peer, cooldown)
+            .expect("independent peer must not be blocked");
+
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn test_peer_sync_guard_releases_on_error_and_drop() {
+        let _test_guard = global_sync_state_test_lock().lock().await;
+        let peer = SecretKey::generate().public();
+        let cooldown = DEFAULT_PEER_SYNC_COOLDOWN;
+
+        // Simulate a failed/timed-out sync: guard is acquired and dropped without calling record_peer_synced
+        {
+            let _guard = try_acquire_peer_sync_guard(peer, cooldown)
+                .expect("must acquire guard before simulated failure");
+            assert_eq!(
+                try_acquire_peer_sync_guard(peer, cooldown).unwrap_err(),
+                PeerSyncOutcome::SkippedInFlight
+            );
+        }
+
+        // Guard drop released in_flight without recording last_synced_at, so retry is immediate
+        assert!(is_peer_sync_due(peer, cooldown));
+        let _retry_guard = try_acquire_peer_sync_guard(peer, cooldown)
+            .expect("retry after failed sync must acquire guard immediately");
+    }
+
+    #[tokio::test]
+    async fn test_clear_active_peers_resets_sync_cooldown_state() {
+        let _test_guard = global_sync_state_test_lock().lock().await;
+        let peer = SecretKey::generate().public();
+        let cooldown = DEFAULT_PEER_SYNC_COOLDOWN;
+
+        record_peer_synced(peer);
+        assert_eq!(
+            try_acquire_peer_sync_guard(peer, cooldown).unwrap_err(),
+            PeerSyncOutcome::SkippedCooldown
+        );
+
+        // Switching networks calls clear_active_peers(), which must clear cooldown suppression
+        clear_active_peers();
+        assert!(is_peer_sync_due(peer, cooldown));
+
+        // Also verify stale guard from before clear_active_peers() cannot clear a new guard
+        let stale_guard = try_acquire_peer_sync_guard(peer, cooldown).unwrap();
+        clear_active_peers();
+        let fresh_guard = try_acquire_peer_sync_guard(peer, cooldown)
+            .expect("new swarm must acquire guard even if old guard is still alive");
+        drop(stale_guard);
+        assert_eq!(
+            try_acquire_peer_sync_guard(peer, cooldown).unwrap_err(),
+            PeerSyncOutcome::SkippedInFlight,
+            "dropping stale guard from previous swarm must not release fresh guard"
+        );
+        drop(fresh_guard);
+    }
+
+    #[tokio::test]
+    async fn test_incoming_catalog_dump_records_peer_synced() {
+        let _test_guard = global_sync_state_test_lock().lock().await;
+        let dir = TempDir::new().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("test.db")).unwrap());
+        let handler = CatalogSyncHandler::new(db.clone(), None, "local_node".to_string());
+
+        let peer = SecretKey::generate().public();
+        let peer_str = peer.to_string();
+        assert!(is_peer_sync_due(peer, DEFAULT_PEER_SYNC_COOLDOWN));
+
+        let reply = handler
+            .handle_message(SyncMessage::CatalogDump(vec![]), Some(&peer_str))
+            .await
+            .unwrap();
+        assert!(matches!(reply, Some(SyncMessage::CatalogDump(_))));
+
+        // Incoming CatalogDump updates last_synced_at, preventing immediate reciprocal sync storm
+        assert_eq!(
+            try_acquire_peer_sync_guard(peer, DEFAULT_PEER_SYNC_COOLDOWN).unwrap_err(),
+            PeerSyncOutcome::SkippedCooldown
+        );
+    }
+
+    #[test]
+    fn test_peer_sync_registry_bounded_to_2048_entries() {
+        let mut reg = PeerSyncRegistry::default();
+        let base = std::time::Instant::now();
+
+        let oldest_peer = SecretKey::generate().public();
+        reg.record_synced_at(oldest_peer, base);
+
+        let in_flight_peer = SecretKey::generate().public();
+        let _tok = reg
+            .try_acquire_at(
+                in_flight_peer,
+                DEFAULT_PEER_SYNC_COOLDOWN,
+                base + std::time::Duration::from_secs(1),
+            )
+            .unwrap();
+
+        for i in 2..MAX_PEER_SYNC_STATES {
+            let p = SecretKey::generate().public();
+            reg.record_synced_at(p, base + std::time::Duration::from_secs(i as u64));
+        }
+        assert_eq!(reg.entries.len(), MAX_PEER_SYNC_STATES);
+
+        // Inserting one more peer evicts oldest_peer (not in_flight_peer) and keeps cap at 2048
+        let extra_peer = SecretKey::generate().public();
+        reg.record_synced_at(
+            extra_peer,
+            base + std::time::Duration::from_secs(MAX_PEER_SYNC_STATES as u64 + 1),
+        );
+        assert_eq!(reg.entries.len(), MAX_PEER_SYNC_STATES);
+        assert!(!reg.entries.contains_key(&oldest_peer));
+        assert!(reg.entries.contains_key(&in_flight_peer));
+        assert!(reg.entries.contains_key(&extra_peer));
+    }
+
+    #[test]
+    fn test_overlapping_background_loops_5min_simulation() {
+        // Simulate 5 minutes (0..=300s) of overlapping background triggers for one connected peer:
+        // - Anti-entropy: every 60s (t = 0, 60, 120, 180, 240, 300)
+        // - Rendezvous:   every 60s (t = 10, 70, 130, 190, 250)
+        // - LAN discovery: every 30s (t = 5, 35, 65, 95, 125, 155, 185, 215, 245, 275)
+        let peer = SecretKey::generate().public();
+        let base = std::time::Instant::now();
+        let cooldown = DEFAULT_PEER_SYNC_COOLDOWN; // 55s
+
+        let mut events: Vec<(u64, &str)> = Vec::new();
+        for t in (0..=300).step_by(60) {
+            events.push((t, "anti_entropy"));
+        }
+        for t in (10..=300).step_by(60) {
+            events.push((t, "rendezvous"));
+        }
+        for t in (5..=300).step_by(30) {
+            events.push((t, "lan_discovery"));
+        }
+        events.sort_by_key(|(t, _)| *t);
+
+        let baseline_unthrottled_calls = events.len();
+        assert!(
+            baseline_unthrottled_calls >= 20,
+            "Expected ~21 unthrottled background sync triggers in 5 minutes (~4/min)"
+        );
+
+        let mut reg = PeerSyncRegistry::default();
+        let mut guarded_syncs = 0usize;
+        let mut last_sync_t: Option<u64> = None;
+
+        for (t, _source) in events {
+            let now = base + std::time::Duration::from_secs(t);
+            if let Ok(tok) = reg.try_acquire_at(peer, cooldown, now) {
+                if let Some(prev) = last_sync_t {
+                    assert!(
+                        t - prev >= cooldown.as_secs(),
+                        "Sync at t={t}s violated cooldown after prev={prev}s"
+                    );
+                }
+                reg.record_synced_at(peer, now);
+                reg.release(&peer, tok);
+                guarded_syncs += 1;
+                last_sync_t = Some(t);
+            }
+        }
+
+        // At most 1 sync per 55s cooldown window across 300s (<= 6 syncs vs 21 unthrottled)
+        assert!(
+            guarded_syncs <= 6,
+            "Expected <= 6 guarded syncs in 5 minutes, got {guarded_syncs}"
+        );
+
+        // Manual refresh bypasses cooldown and updates last_synced_at
+        let manual_t = base + std::time::Duration::from_secs(305);
+        assert_eq!(
+            reg.try_acquire_at(peer, cooldown, manual_t).unwrap_err(),
+            PeerSyncOutcome::SkippedCooldown
+        );
+        // Direct manual sync succeeds and refreshes last_synced_at
+        reg.record_synced_at(peer, manual_t);
+        assert_eq!(
+            reg.try_acquire_at(peer, cooldown, base + std::time::Duration::from_secs(330))
+                .unwrap_err(),
+            PeerSyncOutcome::SkippedCooldown
+        );
+    }
+
     #[tokio::test]
     async fn private_swarm_auth_challenge_verifies_secret_and_endpoint_binding() {
         let dir = TempDir::new().unwrap();
@@ -2314,14 +2799,9 @@ mod tests {
             .is_err());
     }
 
-    fn auth_test_lock() -> &'static std::sync::Mutex<()> {
-        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-        LOCK.get_or_init(|| std::sync::Mutex::new(()))
-    }
-
     #[test]
     fn test_authenticated_swarm_peers_record_check_and_clear() {
-        let _guard = auth_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = global_sync_state_test_lock().blocking_lock();
         clear_active_peers();
 
         let peer_auth = SecretKey::generate().public();
@@ -2351,7 +2831,7 @@ mod tests {
 
     #[test]
     fn test_authenticated_swarm_peers_2048_lru_eviction() {
-        let _guard = auth_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = global_sync_state_test_lock().blocking_lock();
         clear_active_peers();
 
         let oldest_peer = SecretKey::generate().public();
