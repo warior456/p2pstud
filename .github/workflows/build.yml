@@ -67,8 +67,8 @@ jobs:
       - name: Run frontend tests
         run: npm run test -- --run
 
-      - name: Run Rust unit tests
-        run: cargo test --workspace
+      - name: Run Rust unit and loopback integration tests
+        run: cargo test --workspace --features integration
 
       - name: Build frontend
         run: npm run build

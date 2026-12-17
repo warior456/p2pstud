@@ -1,20 +1,14 @@
 import React, { useId, useState } from 'react';
 import { UploadCloud, CheckCircle2, AlertCircle, Loader2, X } from 'lucide-react';
 import { UploadItem } from '../../types';
+import { formatBytes } from '../../utils/formatters';
 import { DisclosureHeader } from '../ui/DisclosureHeader';
+import { IconButton } from '../ui';
 
 interface UploadQueueDrawerProps {
   queue: UploadItem[];
   onDismiss: (id: string) => void;
   onClearAll: () => void;
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes === 0) return '0 B';
-  const k = 1024;
-  const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
 }
 
 export const UploadQueueDrawer: React.FC<UploadQueueDrawerProps> = ({
@@ -40,15 +34,14 @@ export const UploadQueueDrawer: React.FC<UploadQueueDrawerProps> = ({
         onToggle={() => setIsCollapsed((prev) => !prev)}
         toggleTitle={isCollapsed ? 'Expand upload queue' : 'Collapse upload queue'}
         actions={
-          <button
-            type="button"
+          <IconButton
+            label="Dismiss all uploads"
+            title="Dismiss all"
             onClick={onClearAll}
             className="p-1 text-gray-400 hover:text-white rounded hover:bg-gray-800 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 focus-visible:ring-offset-1 focus-visible:ring-offset-gray-900"
-            aria-label="Dismiss all uploads"
-            title="Dismiss all"
           >
             <X className="w-4 h-4" />
-          </button>
+          </IconButton>
         }
       >
         <span className="relative shrink-0">
@@ -100,18 +93,17 @@ export const UploadQueueDrawer: React.FC<UploadQueueDrawerProps> = ({
                 </div>
 
                 <div className="flex items-center gap-2 shrink-0">
-                  <span className="text-[10px] text-gray-400 font-mono">
+                  <span className="text-[10px] text-fg-muted font-mono">
                     {formatBytes(item.size_bytes)}
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => onDismiss(item.id)}
-                    className="text-gray-300 hover:text-gray-600 p-0.5 rounded transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
-                    aria-label={`Dismiss ${item.name}`}
+                  <IconButton
+                    label={`Dismiss ${item.name}`}
                     title="Dismiss"
+                    onClick={() => onDismiss(item.id)}
+                    className="text-fg-icon hover:text-gray-600 rounded transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
                   >
                     <X className="w-3.5 h-3.5" />
-                  </button>
+                  </IconButton>
                 </div>
               </div>
 
@@ -139,7 +131,7 @@ export const UploadQueueDrawer: React.FC<UploadQueueDrawerProps> = ({
                       ? 'text-emerald-600 font-medium'
                       : item.status === 'error'
                       ? 'text-red-500 font-medium truncate max-w-[200px]'
-                      : 'text-gray-400'
+                      : 'text-fg-muted'
                   }
                 >
                   {item.status === 'reading'
@@ -150,7 +142,7 @@ export const UploadQueueDrawer: React.FC<UploadQueueDrawerProps> = ({
                     ? 'Uploaded successfully'
                     : item.error || 'Upload failed'}
                 </span>
-                <span className="text-gray-400 font-mono">{item.progress}%</span>
+                <span className="text-fg-muted font-mono">{item.progress}%</span>
               </div>
             </div>
           ))}

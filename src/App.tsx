@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback, lazy, Suspense } from 'react';
 import { 
   FolderGit2, 
   Settings, 
@@ -18,7 +18,8 @@ import {
   DatabaseBackup,
   Plus,
   Trash2,
-  Filter
+  Filter,
+  Loader2
 } from 'lucide-react';
 import { 
   FileEntry, 
@@ -39,8 +40,7 @@ import { areFileEntriesEqual, areShallowEqual, areStringArraysEqual } from './ut
 import { Breadcrumbs } from './components/Explorer/Breadcrumbs';
 import { FileTree } from './components/Explorer/FileTree';
 import { isDangerousFile } from './components/Explorer/FileRow';
-import { PdfViewer } from './components/Viewers/PdfViewer';
-import { MarkdownEditor } from './components/Viewers/MarkdownEditor';
+import { ViewerErrorBoundary } from './components/Viewers/ViewerErrorBoundary';
 import { CacheSlider } from './components/Settings/CacheSlider';
 import { BandwidthSettings } from './components/Settings/BandwidthSettings';
 import { NetworkSettings } from './components/Settings/NetworkSettings';
@@ -50,6 +50,7 @@ import { TelemetryBar } from './components/Footer/TelemetryBar';
 import { readFileBytes } from './utils/readFileBytes';
 import { OfflineBanner } from './components/OfflineBanner';
 import { SoleSeedBanner } from './components/SoleSeedBanner';
+import { FormField, IconButton } from './components/ui';
 import { ImportingBanner } from './components/ImportingBanner';
 import { OnboardingWizard } from './components/Onboarding/OnboardingWizard';
 import { ZipImportModal, ZipFileItem } from './components/Explorer/ZipImportModal';
@@ -101,6 +102,32 @@ const DEFAULT_QUICK_FILTERS: QuickFilter[] = [
   { id: 'media', name: 'Media', extensions: ['.png', '.jpg', '.jpeg', '.gif', '.svg', '.webp', '.mp4', '.mp3'] },
 ];
 
+const loadPdfViewer = () =>
+  import('./components/Viewers/PdfViewer').then((module) => ({
+    default: module.PdfViewer,
+  }));
+
+const loadMarkdownEditor = () =>
+  import('./components/Viewers/MarkdownEditor').then((module) => ({
+    default: module.MarkdownEditor,
+  }));
+
+let LazyPdfViewer = lazy(loadPdfViewer);
+let LazyMarkdownEditor = lazy(loadMarkdownEditor);
+
+function ViewerLoadingFallback({ label }: { label: string }) {
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      className="flex-1 flex flex-col items-center justify-center gap-2 bg-gray-50 text-gray-500 p-6"
+    >
+      <Loader2 className="w-8 h-8 animate-spin text-blue-500" />
+      <p className="text-sm font-medium">{label}</p>
+    </div>
+  );
+}
+
 export default function App() {
   const [onboardingComplete, setOnboardingComplete] = useState<boolean | null>(null);
   const [showOnboardingModal, setShowOnboardingModal] = useState<boolean>(false);
@@ -130,6 +157,8 @@ export default function App() {
   const [pdfLoading, setPdfLoading] = useState(false);
   const [markdownHash, setMarkdownHash] = useState<string | null>(null);
   const [markdownName, setMarkdownName] = useState<string>('');
+  const [viewerRetryKey, setViewerRetryKey] = useState(0);
+  const pdfLoadRequestIdRef = useRef(0);
   const [networkProfile, setNetworkProfile] = useState<NetworkProfileInfo | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
@@ -159,6 +188,15 @@ export default function App() {
 
   const filesRef = useRef<FileEntry[]>(files);
   filesRef.current = files;
+  const filesByHash = useMemo(() => {
+    const map = new Map<string, FileEntry>();
+    for (const f of files) {
+      map.set(f.hash, f);
+    }
+    return map;
+  }, [files]);
+  const filesByHashRef = useRef<Map<string, FileEntry>>(filesByHash);
+  filesByHashRef.current = filesByHash;
   const customFoldersRef = useRef<string[]>(customFolders);
   customFoldersRef.current = customFolders;
   const selectedHashesRef = useRef<string[]>(selectedHashes);
@@ -311,12 +349,11 @@ export default function App() {
   // Low-frequency safety poll (60s), paused when hidden
   useInterval(refreshNetworkProfile, 60000);
 
-  // Listen to background Tauri events (network profile change events, new SSIDs, scarcity replication, quarantine)
+  // Listen to background Tauri events (network profile change events, new SSIDs, scarcity replication)
   useEffect(() => {
     let unlistenProfile: (() => void) | undefined;
     let unlistenSsid: (() => void) | undefined;
     let unlistenScarcity: (() => void) | undefined;
-    let unlistenQuarantine: (() => void) | undefined;
 
     listen<NetworkProfileInfo>('network-profile-changed', (e) => {
       setNetworkProfile(e.payload);
@@ -339,29 +376,6 @@ export default function App() {
       refetchStats();
     }).then((un) => {
       unlistenScarcity = un;
-    });
-
-    listen<{ hash: string; reason: string }>('file-quarantined', (e) => {
-      setToastMessage(`Security notice: File ${e.payload.hash.slice(0, 8)}... was placed on community quarantine hold.`);
-      setTimeout(() => setToastMessage(null), 7000);
-      loadWorkspaceFiles();
-    }).then((un) => {
-      unlistenQuarantine = un;
-    });
-
-    let unlistenFolderCreated: (() => void) | undefined;
-    let unlistenFolderDeleted: (() => void) | undefined;
-
-    listen<string>('folder-created', (e) => {
-      setCustomFolders((prev) => (prev.includes(e.payload) ? prev : [...prev, e.payload]));
-    }).then((un) => {
-      unlistenFolderCreated = un;
-    });
-
-    listen<string>('folder-deleted', (e) => {
-      setCustomFolders((prev) => prev.filter((f) => f !== e.payload && !f.startsWith(`${e.payload}/`)));
-    }).then((un) => {
-      unlistenFolderDeleted = un;
     });
 
     let unlistenUpdate: (() => void) | undefined;
@@ -426,9 +440,6 @@ export default function App() {
       if (unlistenProfile) unlistenProfile();
       if (unlistenSsid) unlistenSsid();
       if (unlistenScarcity) unlistenScarcity();
-      if (unlistenQuarantine) unlistenQuarantine();
-      if (unlistenFolderCreated) unlistenFolderCreated();
-      if (unlistenFolderDeleted) unlistenFolderDeleted();
       if (unlistenUpdate) unlistenUpdate();
       if (unlistenUpdateDownloaded) unlistenUpdateDownloaded();
       if (unlistenDownloadProgress) unlistenDownloadProgress();
@@ -505,20 +516,9 @@ export default function App() {
 
   useInterval(refreshWorkspace, currentView === 'explorer' ? 2000 : null);
 
-  const handleTriggerUpload = async () => {
-    try {
-      const selected = await invoke<SelectedFileInfo[] | null>('pick_files_dialog');
-      if (selected && selected.length > 0) {
-        await handleUploadSelectedFiles(selected);
-        return;
-      }
-    } catch (err) {
-      console.warn('Native file picker dialog error, falling back to input:', err);
-    }
-    fileInputRef.current?.click();
-  };
+  const currentPrefix = paths.length > 1 ? paths.slice(1).join('/') + '/' : '';
 
-  const handleUploadSelectedFiles = async (selected: SelectedFileInfo[]) => {
+  const handleUploadSelectedFiles = useCallback(async (selected: SelectedFileInfo[]) => {
     if (!selected || selected.length === 0) return;
 
     const newItems: UploadItem[] = selected.map((f) => ({
@@ -566,11 +566,22 @@ export default function App() {
 
     await loadWorkspaceFiles();
     refetchStats();
-  };
+  }, [currentPrefix, loadWorkspaceFiles, refetchStats]);
 
-  const currentPrefix = paths.length > 1 ? paths.slice(1).join('/') + '/' : '';
+  const handleTriggerUpload = useCallback(async () => {
+    try {
+      const selected = await invoke<SelectedFileInfo[] | null>('pick_files_dialog');
+      if (selected && selected.length > 0) {
+        await handleUploadSelectedFiles(selected);
+        return;
+      }
+    } catch (err) {
+      console.warn('Native file picker dialog error, falling back to input:', err);
+    }
+    fileInputRef.current?.click();
+  }, [handleUploadSelectedFiles]);
 
-  const handleUploadFiles = async (selectedFiles: FileList | File[]) => {
+  const handleUploadFiles = useCallback(async (selectedFiles: FileList | File[]) => {
     if (!selectedFiles || selectedFiles.length === 0) return;
 
     const fileList = Array.from(selectedFiles);
@@ -650,7 +661,7 @@ export default function App() {
 
     await loadWorkspaceFiles();
     refetchStats();
-  };
+  }, [currentPrefix, loadWorkspaceFiles, refetchStats]);
 
   const handleFileInputChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files.length > 0) {
@@ -840,7 +851,7 @@ export default function App() {
     }
   };
 
-  const handleExportFolderZip = async (folderNameOrPath: string) => {
+  const handleExportFolderZip = useCallback(async (folderNameOrPath: string) => {
     try {
       const virtualPath = currentPrefix ? `${currentPrefix}${folderNameOrPath}` : folderNameOrPath;
       const preflight = await invoke<ExportPreflightInfo>('export_folder_zip_preflight', {
@@ -870,17 +881,29 @@ export default function App() {
 
       if (!savePath) return;
 
-      setToastMessage(`Exporting "${folderNameOrPath}" to ZIP archive...`);
-      await invoke('export_folder_zip', {
-        virtualPath,
-        destPath: savePath,
-      });
-      setToastMessage(`Successfully exported folder to:\n${savePath}`);
+      const unlistenExportProgress = await listen<{ done: number; total: number }>(
+        'export-progress',
+        (event) => {
+          setToastMessage(
+            `Exporting "${folderNameOrPath}" to ZIP archive... (${event.payload.done}/${event.payload.total})`
+          );
+        }
+      );
+      try {
+        setToastMessage(`Exporting "${folderNameOrPath}" to ZIP archive...`);
+        await invoke('export_folder_zip', {
+          virtualPath,
+          destPath: savePath,
+        });
+        setToastMessage(`Successfully exported folder to:\n${savePath}`);
+      } finally {
+        unlistenExportProgress();
+      }
     } catch (err) {
       console.error('Failed to export folder ZIP:', err);
       alert(`Folder export failed: ${err}`);
     }
-  };
+  }, [currentPrefix]);
 
   const handleClassifyNetwork = async (ssid: string, profile: 'campus' | 'trusted') => {
     try {
@@ -978,7 +1001,7 @@ export default function App() {
     }
   };
 
-  const handleCreateFolder = async () => {
+  const handleCreateFolder = useCallback(async () => {
     const folderName = prompt('Enter folder name:');
     if (!folderName || !folderName.trim()) return;
     const cleanName = folderName.trim().replace(/[\/\\]/g, '-');
@@ -992,12 +1015,14 @@ export default function App() {
       console.error('Failed to create folder:', err);
       alert(`Failed to create folder: ${err}`);
     }
-  };
+  }, [currentPrefix, loadWorkspaceFiles]);
 
-  const handleDeleteFolder = async (folderName: string) => {
+  const handleDeleteFolder = useCallback(async (folderName: string) => {
     const targetFolder = currentPrefix ? `${currentPrefix}${folderName}` : folderName;
     const targetPrefix = `${targetFolder}/`;
-    const containedFiles = files.filter((f) => f.name === targetFolder || f.name.startsWith(targetPrefix));
+    const containedFiles = filesRef.current.filter(
+      (f) => f.name === targetFolder || f.name.startsWith(targetPrefix)
+    );
 
     // Deleting a folder must never remove other students' uploads.
     const foreignFiles = containedFiles.filter(
@@ -1023,9 +1048,9 @@ export default function App() {
       await invoke('delete_folder', { folderPath: targetFolder, recursive: true });
       setCustomFolders((prev) => prev.filter((f) => f !== targetFolder && !f.startsWith(targetPrefix)));
       setFiles((prev) => prev.filter((f) => f.name !== targetFolder && !f.name.startsWith(targetPrefix)));
-      if (paths.length > 1 && paths[paths.length - 1] === folderName) {
-        setPaths((prev) => prev.slice(0, -1));
-      }
+      setPaths((prev) =>
+        prev.length > 1 && prev[prev.length - 1] === folderName ? prev.slice(0, -1) : prev
+      );
       await loadWorkspaceFiles();
       await loadWorkspaceFolders();
       refetchStats();
@@ -1033,13 +1058,13 @@ export default function App() {
       setToastMessage(`Failed to delete folder: ${err}`);
       setTimeout(() => setToastMessage(null), 8000);
     }
-  };
+  }, [currentPrefix, nodeId, loadWorkspaceFiles, loadWorkspaceFolders, refetchStats]);
 
-  const handleNavigateFolder = (folderName: string) => {
+  const handleNavigateFolder = useCallback((folderName: string) => {
     setPaths((prev) => [...prev, folderName]);
     setSelectedHash(null);
     setSelectedHashes([]);
-  };
+  }, []);
 
   const handleNavigateBreadcrumbs = (index: number) => {
     if (index === -1) {
@@ -1052,13 +1077,11 @@ export default function App() {
     setCurrentView('explorer');
   };
 
-  const handleNavigateUp = () => {
-    if (paths.length > 1) {
-      setPaths((prev) => prev.slice(0, -1));
-      setSelectedHash(null);
-      setSelectedHashes([]);
-    }
-  };
+  const handleNavigateUp = useCallback(() => {
+    setPaths((prev) => (prev.length > 1 ? prev.slice(0, -1) : prev));
+    setSelectedHash(null);
+    setSelectedHashes([]);
+  }, []);
 
   const handleDismissUpload = (id: string) => {
     setUploadQueue((prev) => prev.filter((item) => item.id !== id));
@@ -1068,337 +1091,28 @@ export default function App() {
     setUploadQueue([]);
   };
 
-  const handleToggleSelectHash = (hash: string) => {
-    setSelectedHashes((prev) =>
-      prev.includes(hash) ? prev.filter((h) => h !== hash) : [...prev, hash]
-    );
-  };
-
-  const handleClearSelection = () => {
-    setSelectedHashes([]);
-  };
-
-  const handleBatchDelete = async (hashes: string[]) => {
-    if (!hashes || hashes.length === 0) return;
-    const selectedList = files.filter((f) => hashes.includes(f.hash));
-    const owned = selectedList.filter((f) => isSameNodeId(f.owner_node_id, nodeId));
-    const community = selectedList.filter((f) => !isSameNodeId(f.owner_node_id, nodeId));
-
-    let confirmMsg = '';
-    if (owned.length > 0 && community.length > 0) {
-      confirmMsg = `You selected ${hashes.length} file(s):\n- ${owned.length} owned file(s) will be PERMANENTLY DELETED.\n- ${community.length} community file(s) will receive your DELETE VOTE.\n\nProceed?`;
-    } else if (owned.length > 0) {
-      confirmMsg = `Are you sure you want to delete ${owned.length} file(s) owned by you?\n\nThis will remove them from the workspace.`;
-    } else {
-      confirmMsg = `Vote to mark ${community.length} file(s) for deletion?\n\nThis records your vote for community consensus.`;
-    }
-
-    if (!confirm(confirmMsg)) return;
-
-    try {
-      const deleted = await invoke<string[]>('batch_delete_files', { hashes });
-      setToastMessage(`Processed deletion/votes for ${deleted.length} file(s).`);
-      setSelectedHashes([]);
-      await loadWorkspaceFiles();
-      refetchStats();
-    } catch (err) {
-      alert(`Batch delete error: ${err}`);
-    }
-  };
-
-  const handleBatchMove = async (hashes: string[]) => {
-    if (!hashes || hashes.length === 0) return;
-    const knownFolders = new Set<string>();
-    for (const f of files) {
-      if (f.name.includes('/')) {
-        const parts = f.name.split('/');
-        parts.pop();
-        let acc = '';
-        for (const p of parts) {
-          acc = acc ? `${acc}/${p}` : p;
-          knownFolders.add(acc);
-        }
+  const handleToggleSelectHash = useCallback((hash: string) => {
+    setSelectedHashes((prev) => {
+      const next = new Set(prev);
+      if (next.has(hash)) {
+        next.delete(hash);
+      } else {
+        next.add(hash);
       }
-    }
-    for (const cf of customFolders) {
-      knownFolders.add(cf);
-    }
+      return Array.from(next);
+    });
+  }, []);
 
-    const folderList = Array.from(knownFolders).sort();
-    const folderHelp = folderList.length > 0 
-      ? `\n\nAvailable folders:\n- (leave empty for Root)\n` + folderList.map((f) => `- ${f}`).join('\n')
-      : '\n\nEnter destination folder name (or leave empty for Root)';
+  const handleSetSelectedHashes = useCallback((hashes: string[]) => {
+    setSelectedHashes(hashes);
+  }, []);
 
-    const destination = prompt(
-      `Move ${hashes.length} selected file(s) to folder:${folderHelp}`,
-      currentPrefix.replace(/\/$/, '')
-    );
+  const handleClearSelection = useCallback(() => {
+    setSelectedHashes((prev) => (prev.length === 0 ? prev : []));
+  }, []);
 
-    if (destination === null) return;
-
-    try {
-      const moved = await invoke<string[]>('batch_move_files', {
-        hashes,
-        targetFolder: destination.trim(),
-      });
-      setToastMessage(`Moved ${moved.length} file(s) to "${destination.trim() || 'Root'}".`);
-      setSelectedHashes([]);
-      await loadWorkspaceFiles();
-      await loadWorkspaceFolders();
-    } catch (err) {
-      alert(`Batch move error: ${err}`);
-    }
-  };
-
-  const handleBatchDownload = async (hashes: string[]) => {
-    if (!hashes || hashes.length === 0) return;
-
-    // SECURITY (AUDIT-50): Enforce quarantine skipping and dangerous-extension confirmation
-    // on batch downloads just like single-file actions.
-    const selectedFiles = hashes
-      .map((h) => files.find((f) => f.hash === h))
-      .filter((f): f is FileEntry => Boolean(f));
-
-    const quarantined = selectedFiles.filter((f) => Boolean(f.is_quarantined));
-    const safeCandidates = selectedFiles.filter((f) => !f.is_quarantined);
-    if (safeCandidates.length === 0) {
-      if (quarantined.length > 0) {
-        setToastMessage(
-          `Skipped ${quarantined.length} quarantined file(s) during batch download for safety.`
-        );
-        setTimeout(() => setToastMessage(null), 5000);
-      }
-      return;
-    }
-
-    const dangerous = safeCandidates.filter((f) => isDangerousFile(f.name || ''));
-    if (dangerous.length > 0) {
-      const sample = dangerous
-        .slice(0, 3)
-        .map((f) => f.name || f.hash.slice(0, 8))
-        .join(', ');
-      const ok = window.confirm(
-        `Security Warning: ${dangerous.length} selected file(s) have executable, script, or macro-capable extensions (${sample}).\n\n` +
-          `Only download files from classmates you trust. Continue downloading all ${safeCandidates.length} file(s)?`
-      );
-      if (!ok) return;
-    }
-
-    const skipSuffix =
-      quarantined.length > 0 ? ` (skipped ${quarantined.length} quarantined)` : '';
-    setToastMessage(`Starting download of ${safeCandidates.length} file(s)${skipSuffix}...`);
-    for (const file of safeCandidates) {
-      await handleDownload(file.hash);
-    }
-  };
-
-  const handleDelete = async (hash: string) => {
-    const file = files.find((f) => f.hash === hash);
-    const fileName = file?.name || hash.slice(0, 8);
-    if (!confirm(`Are you sure you want to delete your file "${fileName}"?\n\nThis will remove it from the workspace.`)) {
-      return;
-    }
-
-    try {
-      await invoke('delete_file', { hash });
-      setFiles((prev) => prev.filter((f) => f.hash !== hash));
-      refetchStats();
-    } catch (err) {
-      console.error('Delete error:', err);
-      alert(`Delete failed: ${err}`);
-    }
-  };
-
-  const handleVoteDelete = async (hash: string) => {
-    const file = files.find((f) => f.hash === hash);
-    const fileName = file?.name || hash.slice(0, 8);
-    if (
-      !confirm(
-        `Vote to mark "${fileName}" for deletion?\n\nThis records your vote. Deletion requires at least 3 delete votes and an 86% community consensus ratio. Once reached, a 24-hour grace period allows peers to defend/keep the file before permanent removal.`
-      )
-    ) {
-      return;
-    }
-
-    try {
-      await invoke<number>('vote_delete_file', { hash });
-      await loadWorkspaceFiles();
-      refetchStats();
-    } catch (err) {
-      console.error('Vote delete error:', err);
-      alert(`Vote failed: ${err}`);
-    }
-  };
-
-  const handleUnvoteDelete = async (hash: string) => {
-    try {
-      await invoke<number>('unvote_delete_file', { hash });
-      await loadWorkspaceFiles();
-      refetchStats();
-    } catch (err) {
-      console.error('Unvote error:', err);
-      alert(`Unvote failed: ${err}`);
-    }
-  };
-
-  const handleVoteKeep = async (hash: string) => {
-    try {
-      await invoke<number>('vote_keep_file', { hash });
-      await loadWorkspaceFiles();
-      refetchStats();
-    } catch (err) {
-      console.error('Vote keep error:', err);
-      alert(`Vote to keep failed: ${err}`);
-    }
-  };
-
-  const handleUnvoteKeep = async (hash: string) => {
-    try {
-      await invoke<number>('unvote_keep_file', { hash });
-      await loadWorkspaceFiles();
-      refetchStats();
-    } catch (err) {
-      console.error('Unvote keep error:', err);
-      alert(`Unvote keep failed: ${err}`);
-    }
-  };
-
-  const handleEvictLocal = async (hash: string) => {
-    const file = files.find((f) => f.hash === hash);
-    if (file && (file.seeds_count ?? 1) <= 1) {
-      alert(
-        `Cannot remove "${file.name}" from local disk: You are currently the ONLY active seed in the swarm!\n\nIf you delete your copy, this file will be permanently lost for all students. Wait until at least one other peer caches it, or vote to delete the file if it is no longer needed.`
-      );
-      return;
-    }
-
-    try {
-      await invoke('evict_local_file', { hash });
-      setFiles((prev) =>
-        prev.map((f) => (f.hash === hash ? { ...f, sync_state: 'cloud_only' } : f))
-      );
-      refetchStats();
-    } catch (err) {
-      alert(`Failed to free local space: ${err}`);
-    }
-  };
-
-  const handleMoveFile = async (hash: string, targetFolderPath: string) => {
-    const file = files.find((f) => f.hash === hash);
-    if (!file) return;
-
-    const basename = file.name.split('/').pop() || file.name;
-    const cleanFolder = targetFolderPath.trim().replace(/^\/+|\/+$/g, '');
-    const newPath = cleanFolder ? `${cleanFolder}/${basename}` : basename;
-
-    if (newPath === file.name) return;
-
-    try {
-      await invoke('move_file', { hash, newPath });
-      await loadWorkspaceFiles();
-    } catch (err) {
-      console.error('Move file error:', err);
-      alert(`Failed to move file: ${err}`);
-    }
-  };
-
-  const handlePromptMove = async (hash: string) => {
-    const file = files.find((f) => f.hash === hash);
-    if (!file) return;
-
-    const knownFolders = new Set<string>();
-    for (const f of files) {
-      if (f.name.includes('/')) {
-        const parts = f.name.split('/');
-        parts.pop();
-        let acc = '';
-        for (const p of parts) {
-          acc = acc ? `${acc}/${p}` : p;
-          knownFolders.add(acc);
-        }
-      }
-    }
-    for (const cf of customFolders) {
-      knownFolders.add(cf);
-    }
-
-    const folderList = Array.from(knownFolders).sort();
-    const folderHelp = folderList.length > 0 
-      ? `\n\nAvailable folders:\n- (leave empty for Root)\n` + folderList.map((f) => `- ${f}`).join('\n')
-      : '\n\nEnter folder name (or leave empty for Root)';
-
-    const destination = prompt(
-      `Move "${file.name}" to folder:${folderHelp}`,
-      currentPrefix.replace(/\/$/, '')
-    );
-
-    if (destination === null) return;
-    await handleMoveFile(hash, destination.trim());
-  };
-
-  const handleMoveToFolder = async (sourceHash: string, targetFolderName: string) => {
-    const targetPath = currentPrefix ? `${currentPrefix}${targetFolderName}` : targetFolderName;
-    await handleMoveFile(sourceHash, targetPath);
-  };
-
-  const handleSelectFile = async (file: FileEntry) => {
-    setSelectedHash(file.hash);
-    const lowerName = file.name.toLowerCase();
-    if (lowerName.endsWith('.pdf')) {
-      setCurrentView('pdf');
-      setPdfData(null);
-      setPdfLoading(true);
-      try {
-        const bytes = await readFileBytes(file.hash);
-        if (bytes.length > 0) {
-          setPdfData(bytes);
-        } else {
-          setToastMessage(`"${file.name}" is empty or could not be read.`);
-          setTimeout(() => setToastMessage(null), 5000);
-        }
-      } catch (err) {
-        console.error(err);
-        setToastMessage(`Could not open "${file.name}". It may not be cached and no peers are online.`);
-        setTimeout(() => setToastMessage(null), 5000);
-      } finally {
-        setPdfLoading(false);
-      }
-    } else if (lowerName.endsWith('.md') || lowerName.endsWith('.txt')) {
-      setMarkdownHash(file.hash);
-      setMarkdownName(file.name);
-      setCurrentView('markdown');
-    } else {
-      setToastMessage(`Preview is not available for "${file.name}". Use Download to save it.`);
-      setTimeout(() => setToastMessage(null), 5000);
-    }
-  };
-
-  const handlePin = async (hash: string) => {
-    try {
-      await invoke('pin_file', { hash });
-      setFiles((prev) =>
-        prev.map((f) => (f.hash === hash ? { ...f, sync_state: 'pinned' } : f))
-      );
-      refetchStats();
-    } catch (err) {
-      console.error(err);
-    }
-  };
-
-  const handleUnpin = async (hash: string) => {
-    try {
-      await invoke('unpin_file', { hash });
-      setFiles((prev) =>
-        prev.map((f) => (f.hash === hash ? { ...f, sync_state: 'cached' } : f))
-      );
-      refetchStats();
-    } catch (err) {
-      console.error(err);
-    }
-  };
-
-  const handleDownload = async (hash: string) => {
-    const file = files.find((f) => f.hash === hash);
+  const handleDownload = useCallback(async (hash: string) => {
+    const file = filesByHashRef.current.get(hash);
     if (!file) return;
 
     setFiles((prev) =>
@@ -1431,10 +1145,372 @@ export default function App() {
         prev.map((f) => (f.hash === hash ? { ...f, sync_state: 'cloud_only' } : f))
       );
     }
-  };
+  }, [refetchStats, loadWorkspaceFiles]);
 
-  const handleSaveAs = async (hash: string) => {
-    const file = files.find((f) => f.hash === hash);
+  const handleBatchDelete = useCallback(async (hashes: string[]) => {
+    if (!hashes || hashes.length === 0) return;
+    const byHash = filesByHashRef.current;
+    const seen = new Set<string>();
+    const selectedList: FileEntry[] = [];
+    for (const h of hashes) {
+      if (seen.has(h)) continue;
+      seen.add(h);
+      const file = byHash.get(h);
+      if (file) selectedList.push(file);
+    }
+    const owned = selectedList.filter((f) => isSameNodeId(f.owner_node_id, nodeId));
+    const community = selectedList.filter((f) => !isSameNodeId(f.owner_node_id, nodeId));
+
+    let confirmMsg = '';
+    if (owned.length > 0 && community.length > 0) {
+      confirmMsg = `You selected ${hashes.length} file(s):\n- ${owned.length} owned file(s) will be PERMANENTLY DELETED.\n- ${community.length} community file(s) will receive your DELETE VOTE.\n\nProceed?`;
+    } else if (owned.length > 0) {
+      confirmMsg = `Are you sure you want to delete ${owned.length} file(s) owned by you?\n\nThis will remove them from the workspace.`;
+    } else {
+      confirmMsg = `Vote to mark ${community.length} file(s) for deletion?\n\nThis records your vote for community consensus.`;
+    }
+
+    if (!confirm(confirmMsg)) return;
+
+    try {
+      const deleted = await invoke<string[]>('batch_delete_files', { hashes });
+      setToastMessage(`Processed deletion/votes for ${deleted.length} file(s).`);
+      setSelectedHashes([]);
+      await loadWorkspaceFiles();
+      refetchStats();
+    } catch (err) {
+      alert(`Batch delete error: ${err}`);
+    }
+  }, [nodeId, loadWorkspaceFiles, refetchStats]);
+
+  const handleBatchMove = useCallback(async (hashes: string[]) => {
+    if (!hashes || hashes.length === 0) return;
+    const knownFolders = new Set<string>();
+    for (const f of filesRef.current) {
+      if (f.name.includes('/')) {
+        const parts = f.name.split('/');
+        parts.pop();
+        let acc = '';
+        for (const p of parts) {
+          acc = acc ? `${acc}/${p}` : p;
+          knownFolders.add(acc);
+        }
+      }
+    }
+    for (const cf of customFoldersRef.current) {
+      knownFolders.add(cf);
+    }
+
+    const folderList = Array.from(knownFolders).sort();
+    const folderHelp = folderList.length > 0 
+      ? `\n\nAvailable folders:\n- (leave empty for Root)\n` + folderList.map((f) => `- ${f}`).join('\n')
+      : '\n\nEnter destination folder name (or leave empty for Root)';
+
+    const destination = prompt(
+      `Move ${hashes.length} selected file(s) to folder:${folderHelp}`,
+      currentPrefix.replace(/\/$/, '')
+    );
+
+    if (destination === null) return;
+
+    try {
+      const moved = await invoke<string[]>('batch_move_files', {
+        hashes,
+        targetFolder: destination.trim(),
+      });
+      setToastMessage(`Moved ${moved.length} file(s) to "${destination.trim() || 'Root'}".`);
+      setSelectedHashes([]);
+      await loadWorkspaceFiles();
+      await loadWorkspaceFolders();
+    } catch (err) {
+      alert(`Batch move error: ${err}`);
+    }
+  }, [currentPrefix, loadWorkspaceFiles, loadWorkspaceFolders]);
+
+  const handleBatchDownload = useCallback(async (hashes: string[]) => {
+    if (!hashes || hashes.length === 0) return;
+
+    // SECURITY (AUDIT-50): Enforce quarantine skipping and dangerous-extension confirmation
+    // on batch downloads just like single-file actions.
+    const byHash = filesByHashRef.current;
+    const selectedFiles: FileEntry[] = [];
+    for (const h of hashes) {
+      const file = byHash.get(h);
+      if (file) selectedFiles.push(file);
+    }
+
+    const quarantined = selectedFiles.filter((f) => Boolean(f.is_quarantined));
+    const safeCandidates = selectedFiles.filter((f) => !f.is_quarantined);
+    if (safeCandidates.length === 0) {
+      if (quarantined.length > 0) {
+        setToastMessage(
+          `Skipped ${quarantined.length} quarantined file(s) during batch download for safety.`
+        );
+        setTimeout(() => setToastMessage(null), 5000);
+      }
+      return;
+    }
+
+    const dangerous = safeCandidates.filter((f) => isDangerousFile(f.name || ''));
+    if (dangerous.length > 0) {
+      const sample = dangerous
+        .slice(0, 3)
+        .map((f) => f.name || f.hash.slice(0, 8))
+        .join(', ');
+      const ok = window.confirm(
+        `Security Warning: ${dangerous.length} selected file(s) have executable, script, or macro-capable extensions (${sample}).\n\n` +
+          `Only download files from classmates you trust. Continue downloading all ${safeCandidates.length} file(s)?`
+      );
+      if (!ok) return;
+    }
+
+    const skipSuffix =
+      quarantined.length > 0 ? ` (skipped ${quarantined.length} quarantined)` : '';
+    setToastMessage(`Starting download of ${safeCandidates.length} file(s)${skipSuffix}...`);
+    for (const file of safeCandidates) {
+      await handleDownload(file.hash);
+    }
+  }, [handleDownload]);
+
+  const handleDelete = useCallback(async (hash: string) => {
+    const file = filesByHashRef.current.get(hash);
+    const fileName = file?.name || hash.slice(0, 8);
+    if (!confirm(`Are you sure you want to delete your file "${fileName}"?\n\nThis will remove it from the workspace.`)) {
+      return;
+    }
+
+    try {
+      await invoke('delete_file', { hash });
+      setFiles((prev) => prev.filter((f) => f.hash !== hash));
+      refetchStats();
+    } catch (err) {
+      console.error('Delete error:', err);
+      alert(`Delete failed: ${err}`);
+    }
+  }, [refetchStats]);
+
+  const handleVoteDelete = useCallback(async (hash: string) => {
+    const file = filesByHashRef.current.get(hash);
+    const fileName = file?.name || hash.slice(0, 8);
+    if (
+      !confirm(
+        `Vote to mark "${fileName}" for deletion?\n\nThis records your vote. Deletion requires at least 3 delete votes and an 86% community consensus ratio. Once reached, a 24-hour grace period allows peers to defend/keep the file before permanent removal.`
+      )
+    ) {
+      return;
+    }
+
+    try {
+      await invoke<number>('vote_delete_file', { hash });
+      await loadWorkspaceFiles();
+      refetchStats();
+    } catch (err) {
+      console.error('Vote delete error:', err);
+      alert(`Vote failed: ${err}`);
+    }
+  }, [loadWorkspaceFiles, refetchStats]);
+
+  const handleUnvoteDelete = useCallback(async (hash: string) => {
+    try {
+      await invoke<number>('unvote_delete_file', { hash });
+      await loadWorkspaceFiles();
+      refetchStats();
+    } catch (err) {
+      console.error('Unvote error:', err);
+      alert(`Unvote failed: ${err}`);
+    }
+  }, [loadWorkspaceFiles, refetchStats]);
+
+  const handleVoteKeep = useCallback(async (hash: string) => {
+    try {
+      await invoke<number>('vote_keep_file', { hash });
+      await loadWorkspaceFiles();
+      refetchStats();
+    } catch (err) {
+      console.error('Vote keep error:', err);
+      alert(`Vote to keep failed: ${err}`);
+    }
+  }, [loadWorkspaceFiles, refetchStats]);
+
+  const handleUnvoteKeep = useCallback(async (hash: string) => {
+    try {
+      await invoke<number>('unvote_keep_file', { hash });
+      await loadWorkspaceFiles();
+      refetchStats();
+    } catch (err) {
+      console.error('Unvote keep error:', err);
+      alert(`Unvote keep failed: ${err}`);
+    }
+  }, [loadWorkspaceFiles, refetchStats]);
+
+  const handleEvictLocal = useCallback(async (hash: string) => {
+    const file = filesByHashRef.current.get(hash);
+    if (file && (file.seeds_count ?? 1) <= 1) {
+      alert(
+        `Cannot remove "${file.name}" from local disk: You are currently the ONLY active seed in the swarm!\n\nIf you delete your copy, this file will be permanently lost for all students. Wait until at least one other peer caches it, or vote to delete the file if it is no longer needed.`
+      );
+      return;
+    }
+
+    try {
+      await invoke('evict_local_file', { hash });
+      setFiles((prev) =>
+        prev.map((f) => (f.hash === hash ? { ...f, sync_state: 'cloud_only' } : f))
+      );
+      refetchStats();
+    } catch (err) {
+      alert(`Failed to free local space: ${err}`);
+    }
+  }, [refetchStats]);
+
+  const handleMoveFile = useCallback(async (hash: string, targetFolderPath: string) => {
+    const file = filesByHashRef.current.get(hash);
+    if (!file) return;
+
+    const basename = file.name.split('/').pop() || file.name;
+    const cleanFolder = targetFolderPath.trim().replace(/^\/+|\/+$/g, '');
+    const newPath = cleanFolder ? `${cleanFolder}/${basename}` : basename;
+
+    if (newPath === file.name) return;
+
+    try {
+      await invoke('move_file', { hash, newPath });
+      await loadWorkspaceFiles();
+    } catch (err) {
+      console.error('Move file error:', err);
+      alert(`Failed to move file: ${err}`);
+    }
+  }, [loadWorkspaceFiles]);
+
+  const handlePromptMove = useCallback(async (hash: string) => {
+    const file = filesByHashRef.current.get(hash);
+    if (!file) return;
+
+    const knownFolders = new Set<string>();
+    for (const f of filesRef.current) {
+      if (f.name.includes('/')) {
+        const parts = f.name.split('/');
+        parts.pop();
+        let acc = '';
+        for (const p of parts) {
+          acc = acc ? `${acc}/${p}` : p;
+          knownFolders.add(acc);
+        }
+      }
+    }
+    for (const cf of customFoldersRef.current) {
+      knownFolders.add(cf);
+    }
+
+    const folderList = Array.from(knownFolders).sort();
+    const folderHelp = folderList.length > 0 
+      ? `\n\nAvailable folders:\n- (leave empty for Root)\n` + folderList.map((f) => `- ${f}`).join('\n')
+      : '\n\nEnter folder name (or leave empty for Root)';
+
+    const destination = prompt(
+      `Move "${file.name}" to folder:${folderHelp}`,
+      currentPrefix.replace(/\/$/, '')
+    );
+
+    if (destination === null) return;
+    await handleMoveFile(hash, destination.trim());
+  }, [currentPrefix, handleMoveFile]);
+
+  const handleMoveToFolder = useCallback(async (sourceHash: string, targetFolderName: string) => {
+    const targetPath = currentPrefix ? `${currentPrefix}${targetFolderName}` : targetFolderName;
+    await handleMoveFile(sourceHash, targetPath);
+  }, [currentPrefix, handleMoveFile]);
+
+  useEffect(() => {
+    if (currentView !== 'pdf') {
+      pdfLoadRequestIdRef.current += 1;
+      setPdfData(null);
+      setPdfLoading(false);
+    }
+    if (currentView !== 'markdown') {
+      setMarkdownHash(null);
+      setMarkdownName('');
+    }
+  }, [currentView]);
+
+  const handleRetryPdfViewer = useCallback(() => {
+    LazyPdfViewer = lazy(loadPdfViewer);
+    setViewerRetryKey((prev) => prev + 1);
+  }, []);
+
+  const handleRetryMarkdownEditor = useCallback(() => {
+    LazyMarkdownEditor = lazy(loadMarkdownEditor);
+    setViewerRetryKey((prev) => prev + 1);
+  }, []);
+
+  const handleSelectFile = useCallback(async (file: FileEntry) => {
+    setSelectedHash(file.hash);
+    const lowerName = file.name.toLowerCase();
+    if (lowerName.endsWith('.pdf')) {
+      const requestId = ++pdfLoadRequestIdRef.current;
+      setCurrentView('pdf');
+      setPdfData(null);
+      setPdfLoading(true);
+      try {
+        const bytes = await readFileBytes(file.hash);
+        if (pdfLoadRequestIdRef.current !== requestId) return;
+        if (bytes.length > 0) {
+          setPdfData(bytes);
+        } else {
+          setToastMessage(`"${file.name}" is empty or could not be read.`);
+          setTimeout(() => setToastMessage(null), 5000);
+        }
+      } catch (err) {
+        if (pdfLoadRequestIdRef.current !== requestId) return;
+        console.error(err);
+        setToastMessage(`Could not open "${file.name}". It may not be cached and no peers are online.`);
+        setTimeout(() => setToastMessage(null), 5000);
+      } finally {
+        if (pdfLoadRequestIdRef.current === requestId) {
+          setPdfLoading(false);
+        }
+      }
+    } else if (lowerName.endsWith('.md') || lowerName.endsWith('.txt')) {
+      setMarkdownHash(file.hash);
+      setMarkdownName(file.name);
+      setCurrentView('markdown');
+    } else {
+      setToastMessage(`Preview is not available for "${file.name}". Use Download to save it.`);
+      setTimeout(() => setToastMessage(null), 5000);
+    }
+  }, []);
+
+  const handlePreview = useCallback((hash: string) => {
+    const f = filesByHashRef.current.get(hash);
+    if (f) handleSelectFile(f);
+  }, [handleSelectFile]);
+
+  const handlePin = useCallback(async (hash: string) => {
+    try {
+      await invoke('pin_file', { hash });
+      setFiles((prev) =>
+        prev.map((f) => (f.hash === hash ? { ...f, sync_state: 'pinned' } : f))
+      );
+      refetchStats();
+    } catch (err) {
+      console.error(err);
+    }
+  }, [refetchStats]);
+
+  const handleUnpin = useCallback(async (hash: string) => {
+    try {
+      await invoke('unpin_file', { hash });
+      setFiles((prev) =>
+        prev.map((f) => (f.hash === hash ? { ...f, sync_state: 'cached' } : f))
+      );
+      refetchStats();
+    } catch (err) {
+      console.error(err);
+    }
+  }, [refetchStats]);
+
+  const handleSaveAs = useCallback(async (hash: string) => {
+    const file = filesByHashRef.current.get(hash);
     if (!file) return;
     try {
       const destPath = await invoke<string | null>('pick_file_save_dialog', {
@@ -1448,10 +1524,10 @@ export default function App() {
       setToastMessage(`Could not save "${file.name}": ${err}`);
       setTimeout(() => setToastMessage(null), 6000);
     }
-  };
+  }, []);
 
-  const handleOpenExternal = async (hash: string) => {
-    const file = files.find((f) => f.hash === hash);
+  const handleOpenExternal = useCallback(async (hash: string) => {
+    const file = filesByHashRef.current.get(hash);
     if (!file) return;
     try {
       setToastMessage(`Opening "${file.name}" in your system viewer...`);
@@ -1461,27 +1537,27 @@ export default function App() {
       setToastMessage(`Could not open "${file.name}": ${err}`);
       setTimeout(() => setToastMessage(null), 6000);
     }
-  };
+  }, []);
 
-  const handleRate = async (hash: string, rating: 1 | -1) => {
+  const handleRate = useCallback(async (hash: string, rating: 1 | -1) => {
     try {
       await invoke('rate_file', { hash, rating });
       await loadWorkspaceFiles();
     } catch (err) {
       console.warn('Failed to rate file:', err);
     }
-  };
+  }, [loadWorkspaceFiles]);
 
-  const handleToggleStar = async (hash: string) => {
+  const handleToggleStar = useCallback(async (hash: string) => {
     try {
       await invoke('toggle_star', { hash });
       await loadWorkspaceFiles();
     } catch (err) {
       console.warn('Failed to toggle star:', err);
     }
-  };
+  }, [loadWorkspaceFiles]);
 
-  const handleReportDangerous = async (hash: string, reason: string) => {
+  const handleReportDangerous = useCallback(async (hash: string, reason: string) => {
     try {
       await invoke('report_dangerous', { hash, reason });
       alert(`Security report submitted for file. Thank you for protecting the swarm!`);
@@ -1489,9 +1565,9 @@ export default function App() {
     } catch (err) {
       alert(`Failed to submit report: ${err}`);
     }
-  };
+  }, [loadWorkspaceFiles]);
 
-  const handleBlockFile = async (hash: string) => {
+  const handleBlockFile = useCallback(async (hash: string) => {
     try {
       await invoke('block_file', { hash, reason: 'user_blocked' });
       alert('File has been blocked locally and purged from your computer.');
@@ -1500,7 +1576,23 @@ export default function App() {
     } catch (err) {
       alert(`Failed to block file: ${err}`);
     }
-  };
+  }, [loadWorkspaceFiles, refetchStats]);
+
+  const handleInspectSecurity = useCallback((file: FileEntry) => {
+    setSecurityModalTarget(file);
+  }, []);
+
+  const handleToggleAllFavorites = useCallback(() => {
+    const next = !showAllFavorites;
+    setShowAllFavorites(next);
+    setSelectedHashes([]);
+    if (next) setPaths(['Shared Cloud']);
+  }, [showAllFavorites]);
+
+  const handleFileUploaded = useCallback(() => {
+    loadWorkspaceFiles();
+    refetchStats();
+  }, [loadWorkspaceFiles, refetchStats]);
 
   const currentDisplayFiles = useMemo(() => {
     const matchesFilter = (fileName: string) => {
@@ -1643,7 +1735,7 @@ export default function App() {
                   setToastMessage(`Copied Node ID to clipboard: ${nodeId.slice(0, 16)}...`);
                 }
               }}
-              className="text-[10px] font-mono text-gray-400 hover:text-blue-600 truncate max-w-[200px] text-left cursor-pointer transition-colors block"
+              className="text-[10px] font-mono text-fg-muted hover:text-blue-600 truncate max-w-[200px] text-left cursor-pointer transition-colors block"
               title={nodeId ? `Click to copy full Node ID: ${nodeId}` : 'Connecting to Iroh Swarm...'}
             >
               {nodeId ? `Node: ${nodeId.slice(0, 16)}...` : 'Connecting to Iroh Swarm...'}
@@ -1652,16 +1744,25 @@ export default function App() {
         </div>
 
         {/* Search Bar */}
-        <div className="flex-1 max-w-md mx-8 relative">
-          <Search className="w-4 h-4 absolute left-3 top-2.5 text-gray-400" />
-          <input
-            type="text"
-            placeholder="Search workspace files & hashes..."
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            className="w-full pl-9 pr-4 py-1.5 bg-gray-100 hover:bg-gray-100/80 focus:bg-white border border-transparent focus:border-blue-500 rounded-lg text-xs transition-all outline-hidden"
-          />
-        </div>
+        <FormField
+          label="Search workspace files and hashes"
+          visuallyHiddenLabel
+          className="flex-1 max-w-md mx-8"
+        >
+          {(controlProps) => (
+            <div className="relative">
+              <Search className="w-4 h-4 absolute left-3 top-2.5 text-fg-icon" aria-hidden="true" />
+              <input
+                {...controlProps}
+                type="text"
+                placeholder="Search workspace files & hashes..."
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                className="w-full pl-9 pr-4 py-1.5 bg-gray-100 hover:bg-gray-100/80 focus:bg-white border border-transparent focus:border-blue-500 rounded-lg text-xs transition-all outline-hidden"
+              />
+            </div>
+          )}
+        </FormField>
 
         {/* Global Action Buttons */}
         <div className="flex items-center gap-2">
@@ -1681,7 +1782,9 @@ export default function App() {
             <Upload className="w-3.5 h-3.5" />
             Upload File
           </button>
-          <button
+          <IconButton
+            label="Refresh Swarm Catalog & Verify Online Seeds"
+            title
             onClick={async () => {
               if (isRefreshing) return;
               setIsRefreshing(true);
@@ -1696,31 +1799,32 @@ export default function App() {
               setIsRefreshing(false);
             }}
             className="p-1.5 hover:bg-gray-100 rounded-lg text-gray-500 hover:text-gray-700 transition-colors cursor-pointer"
-            title="Refresh Swarm Catalog & Verify Online Seeds"
           >
             <RefreshCw className={`w-4 h-4 ${isRefreshing ? 'animate-spin text-blue-600' : ''}`} />
-          </button>
-          <button
+          </IconButton>
+          <IconButton
+            label={currentView === 'settings' ? 'Return to Files Explorer' : 'Application Settings'}
+            title
             onClick={() => setCurrentView((prev) => (prev === 'settings' ? 'explorer' : 'settings'))}
             className={`p-1.5 rounded-lg transition-colors cursor-pointer ${
               currentView === 'settings'
                 ? 'bg-blue-100 text-blue-700 font-semibold'
                 : 'hover:bg-gray-100 text-gray-500 hover:text-gray-700'
             }`}
-            title={currentView === 'settings' ? 'Return to Files Explorer' : 'Application Settings'}
           >
             <Settings className="w-4 h-4" />
-          </button>
-          <button
+          </IconButton>
+          <IconButton
+            label="Quit or Minimize P2P Workspace"
+            title
             onClick={handleRequestQuit}
             disabled={isVerifyingQuit}
             className={`p-1.5 hover:bg-rose-50 text-gray-500 hover:text-rose-600 rounded-lg transition-colors cursor-pointer ${
               isVerifyingQuit ? 'opacity-50 cursor-wait' : ''
             }`}
-            title="Quit or Minimize P2P Workspace"
           >
             <Power className={`w-4 h-4 ${isVerifyingQuit ? 'animate-pulse text-amber-500' : ''}`} />
-          </button>
+          </IconButton>
         </div>
       </header>
 
@@ -1728,12 +1832,14 @@ export default function App() {
       {toastMessage && (
         <div className="bg-blue-600 text-white text-xs px-4 py-2 font-medium flex items-center justify-between shadow-md z-30 transition-all">
           <span>{toastMessage}</span>
-          <button
+          <IconButton
+            label="Dismiss notification"
+            title="Dismiss"
             onClick={() => setToastMessage(null)}
             className="ml-4 text-blue-200 hover:text-white"
           >
             ✕
-          </button>
+          </IconButton>
         </div>
       )}
 
@@ -1743,7 +1849,7 @@ export default function App() {
         <aside className="w-60 bg-gray-50 border-r border-gray-200 flex flex-col justify-between py-4 select-none shrink-0 overflow-y-auto">
           <div className="space-y-6">
             <div>
-              <span className="px-3 text-[11px] font-semibold tracking-wider text-gray-400 uppercase">
+              <span className="px-3 text-[11px] font-semibold tracking-wider text-fg-muted uppercase">
                 Workspaces
               </span>
               <div className="mt-1.5 space-y-0.5">
@@ -1766,7 +1872,7 @@ export default function App() {
 
             <div>
               <div className="flex items-center justify-between px-3">
-                <span className="text-[11px] font-semibold tracking-wider text-gray-400 uppercase">
+                <span className="text-[11px] font-semibold tracking-wider text-fg-muted uppercase">
                   Quick Filters
                 </span>
                 <button
@@ -1803,7 +1909,7 @@ export default function App() {
                             : `Filter by ${filter.extensions.join(', ')}`
                         }
                       >
-                        <Filter className={`w-3.5 h-3.5 shrink-0 ${isActive ? 'text-blue-600' : 'text-gray-400'}`} />
+                        <Filter className={`w-3.5 h-3.5 shrink-0 ${isActive ? 'text-blue-600' : 'text-fg-icon'}`} />
                         <span className="truncate">{filter.name}</span>
                         {isActive && (
                           <span className="ml-auto text-[10px] bg-blue-100 text-blue-700 px-1.5 py-0.2 rounded font-mono">
@@ -1812,15 +1918,14 @@ export default function App() {
                         )}
                       </button>
                       {filter.isCustom && (
-                        <button
-                          type="button"
-                          onClick={(e) => handleDeleteCustomFilter(filter.id, filter.name, e)}
-                          className="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 p-1 text-gray-400 hover:text-rose-600 focus-visible:text-rose-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 focus-visible:ring-offset-1 rounded transition-opacity cursor-pointer mr-1"
-                          aria-label={`Delete custom filter ${filter.name}`}
+                        <IconButton
+                          label={`Delete custom filter ${filter.name}`}
                           title={`Delete custom filter "${filter.name}"`}
+                          onClick={(e) => handleDeleteCustomFilter(filter.id, filter.name, e)}
+                          className="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 text-fg-icon hover:text-rose-600 focus-visible:text-rose-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 focus-visible:ring-offset-1 rounded transition-opacity cursor-pointer mr-1"
                         >
                           <Trash2 className="w-3 h-3" />
-                        </button>
+                        </IconButton>
                       )}
                     </div>
                   );
@@ -1829,7 +1934,7 @@ export default function App() {
             </div>
 
             <div>
-              <span className="px-3 text-[11px] font-semibold tracking-wider text-gray-400 uppercase">
+              <span className="px-3 text-[11px] font-semibold tracking-wider text-fg-muted uppercase">
                 Configuration
               </span>
               <div className="mt-1.5 space-y-0.5">
@@ -1849,7 +1954,7 @@ export default function App() {
                     <HardDrive className="w-3.5 h-3.5 text-blue-500 shrink-0" />
                     <span className="truncate">Cache & Quota</span>
                   </span>
-                  <span className="text-[10px] font-bold text-blue-600 bg-blue-100/70 px-1.5 py-0.2 rounded ml-1 shrink-0">
+                  <span className="text-[10px] font-bold text-status-info bg-blue-100/70 px-1.5 py-0.2 rounded ml-1 shrink-0">
                     {stats ? `${Math.round(stats.quota_bytes / (1024 * 1024 * 1024))}GB` : '5GB'}
                   </span>
                 </button>
@@ -1957,13 +2062,14 @@ export default function App() {
                 >
                   Trusted Network
                 </button>
-                <button
+                <IconButton
+                  label="Dismiss prompt for this session"
+                  title
                   onClick={() => setDismissedNetworkPrompt(true)}
-                  className="text-gray-400 hover:text-white text-xs px-1 cursor-pointer"
-                  title="Dismiss prompt for this session"
+                  className="text-gray-400 hover:text-white text-xs rounded cursor-pointer"
                 >
                   ✕
-                </button>
+                </IconButton>
               </div>
             </div>
           )}
@@ -1993,6 +2099,7 @@ export default function App() {
                 selectedHash={selectedHash}
                 selectedHashes={selectedHashes}
                 onToggleSelectHash={handleToggleSelectHash}
+                onSetSelectedHashes={handleSetSelectedHashes}
                 onClearSelection={handleClearSelection}
                 onBatchDelete={handleBatchDelete}
                 onBatchDownload={handleBatchDownload}
@@ -2013,10 +2120,7 @@ export default function App() {
                 onDownload={handleDownload}
                 onSaveAs={handleSaveAs}
                 onOpenExternal={handleOpenExternal}
-                onPreview={(hash) => {
-                  const f = files.find((item) => item.hash === hash);
-                  if (f) handleSelectFile(f);
-                }}
+                onPreview={handlePreview}
                 onDelete={handleDelete}
                 onVoteDelete={handleVoteDelete}
                 onUnvoteDelete={handleUnvoteDelete}
@@ -2029,51 +2133,62 @@ export default function App() {
                 onToggleStar={handleToggleStar}
                 onReportDangerous={handleReportDangerous}
                 onBlockFile={handleBlockFile}
-                onInspectSecurity={(file) => setSecurityModalTarget(file)}
+                onInspectSecurity={handleInspectSecurity}
                 showAllFavorites={showAllFavorites}
-                onToggleAllFavorites={() => {
-                  setShowAllFavorites((prev) => !prev);
-                  setSelectedHashes([]);
-                  if (!showAllFavorites) setPaths(['Shared Cloud']);
-                }}
-                onFileUploaded={() => {
-                  loadWorkspaceFiles();
-                  refetchStats();
-                }}
+                onToggleAllFavorites={handleToggleAllFavorites}
+                onFileUploaded={handleFileUploaded}
                 onTriggerUpload={handleTriggerUpload}
               />
             </>
           )}
 
           {currentView === 'pdf' && (
-            <PdfViewer
-              data={pdfData}
-              isLoading={pdfLoading}
+            <ViewerErrorBoundary
+              viewerName="PDF viewer"
+              resetKey={`pdf-${viewerRetryKey}`}
+              onRetry={handleRetryPdfViewer}
               onClose={() => setCurrentView('explorer')}
-            />
+            >
+              <Suspense fallback={<ViewerLoadingFallback label="Loading PDF viewer..." />}>
+                <LazyPdfViewer
+                  data={pdfData}
+                  isLoading={pdfLoading}
+                  onClose={() => setCurrentView('explorer')}
+                />
+              </Suspense>
+            </ViewerErrorBoundary>
           )}
 
           {currentView === 'markdown' && (
-            <MarkdownEditor
-              hash={markdownHash ?? undefined}
-              fileName={markdownName || undefined}
-              initialContent={markdownHash ? '' : '# Notes & Markdown Preview\n\nEdit notes here or preview documents.'}
-              onSave={async (newContent) => {
-                if (!markdownHash) return;
-                const newHash = await invoke<string>('save_note', {
-                  hash: markdownHash,
-                  name: markdownName,
-                  content: newContent,
-                });
-                if (newHash !== markdownHash) {
-                  setMarkdownHash(newHash);
-                  setSelectedHash(newHash);
-                  await loadWorkspaceFiles();
-                  refetchStats();
-                }
-              }}
+            <ViewerErrorBoundary
+              viewerName="Markdown editor"
+              resetKey={`markdown-${viewerRetryKey}`}
+              onRetry={handleRetryMarkdownEditor}
               onClose={() => setCurrentView('explorer')}
-            />
+            >
+              <Suspense fallback={<ViewerLoadingFallback label="Loading Markdown editor..." />}>
+                <LazyMarkdownEditor
+                  hash={markdownHash ?? undefined}
+                  fileName={markdownName || undefined}
+                  initialContent={markdownHash ? '' : '# Notes & Markdown Preview\n\nEdit notes here or preview documents.'}
+                  onSave={async (newContent) => {
+                    if (!markdownHash) return;
+                    const newHash = await invoke<string>('save_note', {
+                      hash: markdownHash,
+                      name: markdownName,
+                      content: newContent,
+                    });
+                    if (newHash !== markdownHash) {
+                      setMarkdownHash(newHash);
+                      setSelectedHash(newHash);
+                      await loadWorkspaceFiles();
+                      refetchStats();
+                    }
+                  }}
+                  onClose={() => setCurrentView('explorer')}
+                />
+              </Suspense>
+            </ViewerErrorBoundary>
           )}
 
           {currentView === 'settings' && (
@@ -2146,10 +2261,10 @@ export default function App() {
                         }`}
                       >
                         <span className={`flex items-center gap-1.5 text-xs font-bold ${active ? 'text-blue-700' : 'text-gray-800'}`}>
-                          <Icon className={`w-4 h-4 ${active ? 'text-blue-600' : 'text-gray-400'}`} />
+                          <Icon className={`w-4 h-4 ${active ? 'text-blue-600' : 'text-fg-icon'}`} />
                           {tab.title}
                         </span>
-                        <span className="block mt-0.5 text-[10px] leading-snug text-gray-500">
+                        <span className="block mt-0.5 text-[10px] leading-snug text-fg-muted">
                           {tab.desc}
                         </span>
                       </button>
@@ -2270,9 +2385,14 @@ export default function App() {
                 </button>
               </div>
             </div>
-            <button onClick={handleDismissUpdateToast} className="text-slate-400 hover:text-white cursor-pointer">
+            <IconButton
+              label="Dismiss update notification"
+              title="Dismiss"
+              onClick={handleDismissUpdateToast}
+              className="text-slate-400 hover:text-white rounded cursor-pointer"
+            >
               <X className="w-4 h-4" />
-            </button>
+            </IconButton>
           </div>
         </div>
       )}
@@ -2373,46 +2493,51 @@ export default function App() {
               <Filter className="w-4 h-4 text-blue-600" aria-hidden="true" />
               Add Custom Quick Filter
             </h3>
-            <button
-              type="button"
+            <IconButton
+              label="Close custom filter dialog"
+              title="Close"
               onClick={() => setShowAddFilterModal(false)}
-              aria-label="Close custom filter dialog"
-              className="text-gray-400 hover:text-gray-600 p-1 cursor-pointer"
+              className="text-fg-icon hover:text-gray-600 p-1 cursor-pointer"
             >
-              <span aria-hidden="true">✕</span>
-            </button>
+              ✕
+            </IconButton>
           </div>
           <form onSubmit={handleAddCustomFilter} className="space-y-3">
-            <div>
-              <label htmlFor="custom-filter-label" className="block text-[11px] font-semibold text-gray-700 mb-1">
-                Filter Label
-              </label>
-              <input
-                id="custom-filter-label"
-                ref={filterNameInputRef}
-                type="text"
-                placeholder="e.g. Python Scripts, Datasets"
-                value={newFilterName}
-                onChange={(e) => setNewFilterName(e.target.value)}
-                className="w-full px-3 py-1.5 border border-gray-300 rounded-lg text-xs focus:border-blue-500 focus:outline-none"
-              />
-            </div>
-            <div>
-              <label htmlFor="custom-filter-extensions" className="block text-[11px] font-semibold text-gray-700 mb-1">
-                File Extensions or Keywords (comma-separated)
-              </label>
-              <input
-                id="custom-filter-extensions"
-                type="text"
-                placeholder="e.g. .py, .ipynb or .csv, .parquet"
-                value={newFilterExts}
-                onChange={(e) => setNewFilterExts(e.target.value)}
-                className="w-full px-3 py-1.5 border border-gray-300 rounded-lg text-xs focus:border-blue-500 focus:outline-none"
-              />
-              <p className="text-[10px] text-gray-400 mt-1">
-                Files matching any of these extensions will be displayed when this filter is clicked.
-              </p>
-            </div>
+            <FormField
+              id="custom-filter-label"
+              label="Filter Label"
+              labelClassName="block text-[11px] font-semibold text-gray-700 mb-1"
+            >
+              {(controlProps) => (
+                <input
+                  {...controlProps}
+                  ref={filterNameInputRef}
+                  type="text"
+                  placeholder="e.g. Python Scripts, Datasets"
+                  value={newFilterName}
+                  onChange={(e) => setNewFilterName(e.target.value)}
+                  className="w-full px-3 py-1.5 border border-gray-300 rounded-lg text-xs focus:border-blue-500 focus:outline-none"
+                />
+              )}
+            </FormField>
+            <FormField
+              id="custom-filter-extensions"
+              label="File Extensions or Keywords (comma-separated)"
+              labelClassName="block text-[11px] font-semibold text-gray-700 mb-1"
+              description="Files matching any of these extensions will be displayed when this filter is clicked."
+              descriptionClassName="text-[10px] text-fg-muted mt-1"
+            >
+              {(controlProps) => (
+                <input
+                  {...controlProps}
+                  type="text"
+                  placeholder="e.g. .py, .ipynb or .csv, .parquet"
+                  value={newFilterExts}
+                  onChange={(e) => setNewFilterExts(e.target.value)}
+                  className="w-full px-3 py-1.5 border border-gray-300 rounded-lg text-xs focus:border-blue-500 focus:outline-none"
+                />
+              )}
+            </FormField>
             <div className="flex items-center justify-end gap-2 pt-2 border-t border-gray-100">
               <button
                 type="button"

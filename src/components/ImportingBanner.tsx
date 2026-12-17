@@ -1,26 +1,11 @@
 import React, { useEffect } from 'react';
 import { PackageOpen, CheckCircle2, AlertCircle, X, HardDrive, Loader2 } from 'lucide-react';
 import { ImportProgress } from '../types';
+import { formatBytes, formatSpeed } from '../utils/formatters';
 
 interface ImportingBannerProps {
   progress: ImportProgress | null;
   onDismiss: () => void;
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes === 0) return '0 B';
-  const k = 1024;
-  const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
-}
-
-function formatSpeed(bytesPerSec: number): string {
-  if (!bytesPerSec || bytesPerSec <= 0) return '0.0 KB/s';
-  if (bytesPerSec < 1024 * 1024) {
-    return `${(bytesPerSec / 1024).toFixed(1)} KB/s`;
-  }
-  return `${(bytesPerSec / (1024 * 1024)).toFixed(1)} MB/s`;
 }
 
 export const ImportingBanner: React.FC<ImportingBannerProps> = ({ progress, onDismiss }) => {

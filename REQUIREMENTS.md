@@ -355,7 +355,7 @@ tauri          = { version = "2", features = ["tray-icon"] }
 tauri-plugin-shell = "2"
 tauri-plugin-single-instance = "2"
 tauri-plugin-fs    = "2"
-tauri-plugin-autostart = "2.0.0-rc.1"
+tauri-plugin-autostart = "2"
 zip            = { version = "9.4.1", default-features = false, features = ["deflate"] }
 iroh           = "1.4"
 blake3         = "1"

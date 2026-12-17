@@ -2,6 +2,8 @@ import React, { useState, useEffect } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Gauge, BatteryCharging, Wifi, ArrowUpRight, ArrowDownLeft, Shield, CheckCircle2, Leaf, Power } from 'lucide-react';
 import { AppSettings, BatteryMode, StorageStats } from '../../types';
+import { formatSpeed } from '../../utils/formatters';
+import { FormField, FieldsetGroup } from '../ui';
 
 interface BandwidthSettingsProps {
   stats?: StorageStats | null;
@@ -21,9 +23,6 @@ export const BandwidthSettings: React.FC<BandwidthSettingsProps> = ({ stats }) =
         if (settings?.bandwidth_cap) setBandwidthCap(settings.bandwidth_cap);
         if (settings?.battery_mode) {
           setBatteryMode(settings.battery_mode);
-        } else if (settings?.pause_on_battery !== undefined) {
-          // Migrate older builds that only had the boolean toggle.
-          setBatteryMode(settings.pause_on_battery ? 'pause' : 'normal');
         }
         if (settings?.warn_metered !== undefined) setWarnMetered(settings.warn_metered);
       })
@@ -47,12 +46,6 @@ export const BandwidthSettings: React.FC<BandwidthSettingsProps> = ({ stats }) =
     }
   };
 
-  const formatSpeed = (bytesPerSec?: number) => {
-    if (!bytesPerSec || bytesPerSec === 0) return '0.0 KB/s';
-    if (bytesPerSec < 1024 * 1024) return `${(bytesPerSec / 1024).toFixed(1)} KB/s`;
-    return `${(bytesPerSec / (1024 * 1024)).toFixed(2)} MB/s`;
-  };
-
   return (
     <div className="max-w-3xl mx-auto space-y-6">
       {/* Real-time Transfer Speed Monitor Card */}
@@ -65,7 +58,7 @@ export const BandwidthSettings: React.FC<BandwidthSettingsProps> = ({ stats }) =
               <p className="text-xs text-gray-500">Real-time peer-to-peer upload and download throughput.</p>
             </div>
           </div>
-          <span className="text-[11px] font-medium text-emerald-600 bg-emerald-50 border border-emerald-200 px-2.5 py-1 rounded-full flex items-center gap-1.5">
+          <span className="text-[11px] font-medium text-status-success bg-emerald-50 border border-emerald-200 px-2.5 py-1 rounded-full flex items-center gap-1.5">
             <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
             Live Monitoring
           </span>
@@ -80,9 +73,9 @@ export const BandwidthSettings: React.FC<BandwidthSettingsProps> = ({ stats }) =
               </span>
             </div>
             <div className="text-xl font-bold font-mono text-slate-900">
-              {formatSpeed(stats?.upload_bytes_per_sec)}
+              {formatSpeed(stats?.upload_bytes_per_sec, 2)}
             </div>
-            <p className="text-[10px] text-slate-400">Serving course chunks to peers</p>
+            <p className="text-[10px] text-fg-subtle">Serving course chunks to peers</p>
           </div>
 
           <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-1">
@@ -93,9 +86,9 @@ export const BandwidthSettings: React.FC<BandwidthSettingsProps> = ({ stats }) =
               </span>
             </div>
             <div className="text-xl font-bold font-mono text-slate-900">
-              {formatSpeed(stats?.download_bytes_per_sec)}
+              {formatSpeed(stats?.download_bytes_per_sec, 2)}
             </div>
-            <p className="text-[10px] text-slate-400">Receiving course documents</p>
+            <p className="text-[10px] text-fg-subtle">Receiving course documents</p>
           </div>
         </div>
       </div>
@@ -114,38 +107,38 @@ export const BandwidthSettings: React.FC<BandwidthSettingsProps> = ({ stats }) =
 
         <form onSubmit={handleSave} className="space-y-5">
           {/* Speed Limit Dropdown */}
-          <div className="space-y-1.5">
-            <label className="text-xs font-bold text-gray-800 flex items-center gap-1.5">
-              <Gauge className="w-4 h-4 text-indigo-500" />
-              Background Seeding Speed Limit
-            </label>
-            <p className="text-[11px] text-gray-500 leading-relaxed">
-              Caps unpinned cache replication and chunk seeding so it never saturates university Wi-Fi (Eduroam) or home connections.
-            </p>
-            <select
-              value={bandwidthCap}
-              onChange={(e) => setBandwidthCap(e.target.value)}
-              className="w-full text-xs bg-gray-50 border border-gray-200 rounded-lg px-3 py-2.5 text-gray-800 font-medium focus:bg-white focus:border-indigo-500 focus:outline-none transition-all cursor-pointer"
-            >
-              <option value="128kb">128 KB/s — Ultra-stealth / strict lecture hall mode</option>
-              <option value="512kb">512 KB/s — Recommended for university campus networks</option>
-              <option value="1mb">1.0 MB/s — Balanced residential broadband / library</option>
-              <option value="2mb">2.0 MB/s — High-speed broadband / dorm Wi-Fi</option>
-              <option value="unlimited">Unlimited — Uncapped high-speed LAN synchronization</option>
-            </select>
-          </div>
+          <FormField
+            label="Background Seeding Speed Limit"
+            labelIcon={<Gauge className="w-4 h-4 text-indigo-500" />}
+            labelClassName="text-xs font-bold text-gray-800 flex items-center gap-1.5"
+            description="Caps unpinned cache replication and chunk seeding so it never saturates university Wi-Fi (Eduroam) or home connections."
+            descriptionPosition="above"
+            className="space-y-1.5"
+          >
+            {(controlProps) => (
+              <select
+                {...controlProps}
+                value={bandwidthCap}
+                onChange={(e) => setBandwidthCap(e.target.value)}
+                className="w-full text-xs bg-gray-50 border border-gray-200 rounded-lg px-3 py-2.5 text-gray-800 font-medium focus:bg-white focus:border-indigo-500 focus:outline-none transition-all cursor-pointer"
+              >
+                <option value="128kb">128 KB/s — Ultra-stealth / strict lecture hall mode</option>
+                <option value="512kb">512 KB/s — Recommended for university campus networks</option>
+                <option value="1mb">1.0 MB/s — Balanced residential broadband / library</option>
+                <option value="2mb">2.0 MB/s — High-speed broadband / dorm Wi-Fi</option>
+                <option value="unlimited">Unlimited — Uncapped high-speed LAN synchronization</option>
+              </select>
+            )}
+          </FormField>
 
           <div className="space-y-3 pt-3 border-t border-gray-100">
             {/* Battery Behaviour Selector (three modes) */}
-            <div className="space-y-1.5">
-              <label className="text-xs font-bold text-gray-800 flex items-center gap-1.5">
-                <BatteryCharging className="w-4 h-4 text-amber-500" />
-                Battery Behaviour
-              </label>
-              <p className="text-[11px] text-gray-500 leading-relaxed">
-                Choose what P2PStud may do while your laptop is unplugged. Manual downloads always work.
-              </p>
-
+            <FieldsetGroup
+              legend="Battery Behaviour"
+              legendIcon={<BatteryCharging className="w-4 h-4 text-amber-500" />}
+              description="Choose what P2PStud may do while your laptop is unplugged. Manual downloads always work."
+              className="space-y-1.5"
+            >
               <div className="grid gap-2">
                 {(
                   [
@@ -190,7 +183,7 @@ export const BandwidthSettings: React.FC<BandwidthSettingsProps> = ({ stats }) =
                       />
                       <div className="space-y-0.5">
                         <span className="text-xs font-bold text-gray-900 flex items-center gap-1.5">
-                          <Icon className={`w-4 h-4 ${active ? 'text-indigo-600' : 'text-gray-400'}`} />
+                          <Icon className={`w-4 h-4 ${active ? 'text-indigo-600' : 'text-fg-icon'}`} aria-hidden="true" />
                           {option.title}
                         </span>
                         <p className="text-[11px] text-gray-500 leading-relaxed">{option.desc}</p>
@@ -199,7 +192,7 @@ export const BandwidthSettings: React.FC<BandwidthSettingsProps> = ({ stats }) =
                   );
                 })}
               </div>
-            </div>
+            </FieldsetGroup>
 
             {/* Metered / Hotspot Toggle */}
             <label className="flex items-start gap-3 p-3 bg-gray-50 hover:bg-gray-100/80 rounded-xl border border-gray-200 transition cursor-pointer select-none">

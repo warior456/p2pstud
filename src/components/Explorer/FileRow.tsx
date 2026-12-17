@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo, useCallback } from 'react';
 import { 
   Folder, 
   FileText, 
@@ -28,15 +28,18 @@ import {
 } from 'lucide-react';
 import { FileEntry } from '../../types';
 import { isSameNodeId } from '../../utils/nodeId';
+import { formatBytes } from '../../utils/formatters';
+import { IconButton } from '../ui';
 import { ActionMenu, ActionMenuEntry } from '../ui/ActionMenu';
 import { InteractiveRow, InteractiveRowPrimaryButton } from '../ui/InteractiveRow';
+import { TargetCheckbox } from '../ui/TargetCheckbox';
 
 interface FileRowProps {
   file: FileEntry;
   isSelected?: boolean;
   onToggleSelect?: (hash: string) => void;
   currentUserId?: string | null;
-  onClick: () => void;
+  onClick: (file: FileEntry) => void;
   onPin: (hash: string) => void;
   onUnpin: (hash: string) => void;
   onDownload: (hash: string) => void;
@@ -74,15 +77,7 @@ export function isDangerousFile(filename: string): boolean {
   return DANGEROUS_EXTENSIONS.some((ext) => lower.endsWith(ext));
 }
 
-function formatBytes(bytes: number): string {
-  if (bytes === 0) return '0 B';
-  const k = 1024;
-  const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
-}
-
-export const FileRow: React.FC<FileRowProps> = ({
+export const FileRow: React.FC<FileRowProps> = React.memo(({
   file,
   isSelected = false,
   onToggleSelect,
@@ -113,24 +108,52 @@ export const FileRow: React.FC<FileRowProps> = ({
   const [menuOpen, setMenuOpen] = useState(false);
   const [isDragTarget, setIsDragTarget] = useState(false);
 
-  const isOwner = Boolean(
-    file.owner_node_id && currentUserId && isSameNodeId(file.owner_node_id, currentUserId)
-  );
-  const isSoleSeed = (file.seeds_count ?? 1) <= 1;
-  const deleteVotes = file.delete_votes || [];
-  const keepVotes = file.keep_votes || [];
-  const hasVotedDelete = Boolean(currentUserId && deleteVotes.some((v) => isSameNodeId(v, currentUserId)));
-  const hasVotedKeep = Boolean(currentUserId && keepVotes.some((v) => isSameNodeId(v, currentUserId)));
+  const {
+    isOwner,
+    isSoleSeed,
+    deleteVotes,
+    keepVotes,
+    hasVotedDelete,
+    hasVotedKeep,
+    deleteRatio,
+    isScheduledForDeletion,
+    timeRemaining,
+  } = useMemo(() => {
+    const owner = Boolean(
+      file.owner_node_id && currentUserId && isSameNodeId(file.owner_node_id, currentUserId)
+    );
+    const soleSeed = (file.seeds_count ?? 1) <= 1;
+    const dVotes = file.delete_votes || [];
+    const kVotes = file.keep_votes || [];
+    const votedDelete = Boolean(currentUserId && dVotes.some((v) => isSameNodeId(v, currentUserId)));
+    const votedKeep = Boolean(currentUserId && kVotes.some((v) => isSameNodeId(v, currentUserId)));
 
-  const totalVotes = deleteVotes.length + keepVotes.length;
-  const deleteRatio = totalVotes > 0 ? Math.round((deleteVotes.length / totalVotes) * 100) : 0;
+    const totalVotes = dVotes.length + kVotes.length;
+    const ratio = totalVotes > 0 ? Math.round((dVotes.length / totalVotes) * 100) : 0;
 
-  const nowSecs = Math.floor(Date.now() / 1000);
-  const isScheduledForDeletion = Boolean(file.deletion_scheduled_at && file.deletion_scheduled_at > nowSecs);
-  const remainingSecs = isScheduledForDeletion ? ((file.deletion_scheduled_at || 0) - nowSecs) : 0;
-  const remainingHours = Math.floor(remainingSecs / 3600);
-  const remainingMins = Math.floor((remainingSecs % 3600) / 60);
-  const timeRemaining = remainingHours > 0 ? `${remainingHours}h ${remainingMins}m` : `${remainingMins}m`;
+    const nowSecs = Math.floor(Date.now() / 1000);
+    const scheduled = Boolean(file.deletion_scheduled_at && file.deletion_scheduled_at > nowSecs);
+    const remainingSecs = scheduled ? (file.deletion_scheduled_at || 0) - nowSecs : 0;
+    const remainingHours = Math.floor(remainingSecs / 3600);
+    const remainingMins = Math.floor((remainingSecs % 3600) / 60);
+    const remaining = remainingHours > 0 ? `${remainingHours}h ${remainingMins}m` : `${remainingMins}m`;
+
+    return {
+      isOwner: owner,
+      isSoleSeed: soleSeed,
+      deleteVotes: dVotes,
+      keepVotes: kVotes,
+      hasVotedDelete: votedDelete,
+      hasVotedKeep: votedKeep,
+      deleteRatio: ratio,
+      isScheduledForDeletion: scheduled,
+      timeRemaining: remaining,
+    };
+  }, [file, currentUserId]);
+
+  const handleActivate = useCallback(() => {
+    onClick(file);
+  }, [onClick, file]);
 
   const copyHash = (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -196,9 +219,7 @@ export const FileRow: React.FC<FileRowProps> = ({
       label: 'Open Folder',
       icon: <Folder className="w-3.5 h-3.5 text-blue-500" />,
       restoreFocus: false,
-      onSelect: () => {
-        if (onClick) onClick();
-      },
+      onSelect: handleActivate,
     });
     if (onExportFolderZip) {
       menuItems.push({
@@ -433,7 +454,7 @@ export const FileRow: React.FC<FileRowProps> = ({
 
   return (
     <InteractiveRow
-      onActivate={onClick}
+      onActivate={handleActivate}
       onOpenContextMenu={() => setMenuOpen(true)}
       draggable={!file.is_dir}
       onDragStart={(e) => {
@@ -474,9 +495,9 @@ export const FileRow: React.FC<FileRowProps> = ({
       <div className="flex items-center gap-3 overflow-hidden">
         {/* Selection Checkbox */}
         {onToggleSelect && !file.is_dir && (
-          <input
-            type="checkbox"
+          <TargetCheckbox
             checked={isSelected}
+            stopPropagation
             onChange={(e) => {
               e.stopPropagation();
               onToggleSelect(file.hash);
@@ -489,23 +510,22 @@ export const FileRow: React.FC<FileRowProps> = ({
 
         {/* Star Button for study prioritization */}
         {!file.is_dir && onToggleStar && (
-          <button
-            type="button"
+          <IconButton
+            label={file.is_starred ? `Remove star from ${file.name}` : `Star ${file.name}`}
+            aria-pressed={Boolean(file.is_starred)}
+            title={file.is_starred ? 'Remove star' : 'Star file for quick access'}
             onClick={(e) => {
               e.stopPropagation();
               onToggleStar(file.hash);
             }}
-            className="p-1 rounded text-gray-300 hover:text-amber-400 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-1"
-            aria-label={file.is_starred ? `Remove star from ${file.name}` : `Star ${file.name}`}
-            aria-pressed={Boolean(file.is_starred)}
-            title={file.is_starred ? 'Remove star' : 'Star file for quick access'}
+            className="p-1 rounded text-fg-icon hover:text-status-warning transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-1"
           >
             <Star
               className={`w-4 h-4 ${
-                file.is_starred ? 'text-amber-400 fill-amber-400' : 'hover:text-amber-400'
+                file.is_starred ? 'text-status-warning fill-status-warning' : 'hover:text-status-warning'
               }`}
             />
-          </button>
+          </IconButton>
         )}
 
         {file.is_dir ? (
@@ -513,13 +533,13 @@ export const FileRow: React.FC<FileRowProps> = ({
         ) : file.is_quarantined ? (
           <ShieldAlert className="w-5 h-5 text-red-600 shrink-0 animate-pulse" />
         ) : (
-          <FileText className="w-5 h-5 text-gray-400 shrink-0" />
+          <FileText className="w-5 h-5 text-fg-icon shrink-0" />
         )}
 
         <div className="flex flex-col truncate">
           <div className="flex items-center gap-2 truncate">
             <InteractiveRowPrimaryButton
-              onClick={onClick}
+              onClick={handleActivate}
               className={`text-sm font-medium truncate ${
                 file.is_quarantined ? 'text-red-900 line-through' : 'text-gray-800'
               }`}
@@ -586,7 +606,7 @@ export const FileRow: React.FC<FileRowProps> = ({
                     if (onVoteKeep) onVoteKeep(file.hash);
                   }
                 }}
-                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium transition-colors shadow-2xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 focus-visible:ring-inset ${
+                className={`target-min gap-1 px-2 py-0.5 rounded text-[10px] font-medium transition-colors shadow-2xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 focus-visible:ring-inset ${
                   hasVotedKeep
                     ? 'bg-emerald-600 text-white hover:bg-emerald-700'
                     : 'bg-emerald-50 text-emerald-700 border border-emerald-300 hover:bg-emerald-100'
@@ -617,7 +637,7 @@ export const FileRow: React.FC<FileRowProps> = ({
             )}
           </div>
 
-          <div className="flex items-center gap-2 text-[10px] text-gray-400 mt-0.5">
+          <div className="flex items-center gap-2 text-[10px] text-fg-muted mt-0.5">
             {file.is_dir ? (
               <span className="font-medium text-blue-600">
                 {file.item_count ?? 0} {file.item_count === 1 ? 'item' : 'items'}
@@ -635,7 +655,7 @@ export const FileRow: React.FC<FileRowProps> = ({
                     {isOwner ? 'You (Owner)' : `Owner: ${file.owner_node_id.slice(0, 8)}...`}
                   </span>
                 )}
-                <span className="font-mono text-gray-400" title={`Blob hash: ${file.hash}`}>
+                <span className="font-mono text-fg-muted" title={`Blob hash: ${file.hash}`}>
                   #{file.hash.slice(0, 8)}...
                 </span>
               </>
@@ -647,19 +667,18 @@ export const FileRow: React.FC<FileRowProps> = ({
       <div className="flex items-center gap-4">
         {/* Rating Controls (Thumbs up / down) */}
         {!file.is_dir && onRate && (
-          <div className="flex items-center gap-1 bg-gray-100/70 rounded-md px-1.5 py-0.5 text-xs text-gray-600">
-            <button
-              type="button"
+          <div className="flex items-center gap-1 bg-gray-100/70 rounded-md px-1 py-0.5 text-xs text-gray-600">
+            <IconButton
+              label={`Rate ${file.name} helpful (+1)`}
+              title="Helpful study material (+1)"
               onClick={(e) => {
                 e.stopPropagation();
                 onRate(file.hash, 1);
               }}
-              aria-label={`Rate ${file.name} helpful (+1)`}
-              className="p-0.5 rounded hover:text-emerald-600 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
-              title="Helpful study material (+1)"
+              className="rounded hover:text-emerald-600 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
             >
               <ThumbsUp className="w-3 h-3" />
-            </button>
+            </IconButton>
             <span
               className={`font-mono text-[11px] font-semibold px-0.5 ${
                 (file.net_rating ?? 0) > 0
@@ -671,22 +690,21 @@ export const FileRow: React.FC<FileRowProps> = ({
             >
               {(file.net_rating ?? 0) > 0 ? `+${file.net_rating}` : file.net_rating ?? 0}
             </span>
-            <button
-              type="button"
+            <IconButton
+              label={`Rate ${file.name} low quality (-1)`}
+              title="Low quality / inaccurate (-1)"
               onClick={(e) => {
                 e.stopPropagation();
                 onRate(file.hash, -1);
               }}
-              aria-label={`Rate ${file.name} low quality (-1)`}
-              className="p-0.5 rounded hover:text-red-600 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
-              title="Low quality / inaccurate (-1)"
+              className="rounded hover:text-red-600 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
             >
               <ThumbsDown className="w-3 h-3" />
-            </button>
+            </IconButton>
           </div>
         )}
 
-        <span className="text-xs text-gray-400 font-mono w-16 text-right">
+        <span className="text-xs text-fg-muted font-mono w-16 text-right">
           {formatBytes(file.size_bytes)}
         </span>
 
@@ -706,8 +724,11 @@ export const FileRow: React.FC<FileRowProps> = ({
           onOpenChange={setMenuOpen}
           triggerLabel={`Actions for ${file.name}`}
           triggerIcon={<MoreVertical className="w-4 h-4" />}
+          triggerClassName="inline-flex items-center justify-center min-w-6 min-h-6 p-1 rounded hover:bg-gray-200 text-gray-400 hover:text-gray-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-1"
         />
       </div>
     </InteractiveRow>
   );
-};
+});
+
+FileRow.displayName = 'FileRow';
