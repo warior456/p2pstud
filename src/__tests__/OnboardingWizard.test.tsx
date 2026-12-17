@@ -30,7 +30,7 @@ describe('OnboardingWizard workflows', () => {
     vi.restoreAllMocks();
   });
 
-  it('completes Quick Setup, persists settings in one update_app_settings call, and calls onComplete', async () => {
+  it('completes Quick Setup, persists battery_mode as pause in one update_app_settings call, and calls onComplete', async () => {
     const user = userEvent.setup();
     const onComplete = vi.fn();
     render(<OnboardingWizard onComplete={onComplete} />);
@@ -69,10 +69,12 @@ describe('OnboardingWizard workflows', () => {
       expect(onComplete).toHaveBeenCalledTimes(1);
     });
 
+    expect(harness.getCalls('set_battery_mode')).toHaveLength(0);
     expect(harness.getCalls('update_app_settings')).toHaveLength(1);
     expect(harness.state.settings.network_secret).toBe('cs101-fall-2026');
     expect(harness.state.settings.cache_limit_bytes).toBe(12 * 1024 * 1024 * 1024);
     expect(harness.state.settings.full_mirror).toBe(false);
+    expect(harness.state.settings.battery_mode).toBe('pause');
     expect(harness.state.settings.onboarding_complete).toBe('true');
   });
 
@@ -100,7 +102,7 @@ describe('OnboardingWizard workflows', () => {
     expect(harness.state.settings.onboarding_complete).toBe('true');
   });
 
-  it('completes the 5-step Advanced Setup flow and persists all custom options', async () => {
+  it('completes the 5-step Advanced Setup flow and persists battery_mode as normal when unchecked', async () => {
     const user = userEvent.setup();
     const onComplete = vi.fn();
     render(<OnboardingWizard onComplete={onComplete} />);
@@ -132,7 +134,7 @@ describe('OnboardingWizard workflows', () => {
     expect(screen.getByText(/Step 4 of 5: Advanced Setup/i)).toBeInTheDocument();
     await user.selectOptions(screen.getByRole('combobox'), '2mb');
     const batteryCheckbox = screen.getByLabelText(/Pause background seeding when running on battery/i);
-    await user.click(batteryCheckbox); // disable pauseOnBattery
+    await user.click(batteryCheckbox); // disable pauseOnBattery -> battery_mode: 'normal'
     await user.click(screen.getByRole('button', { name: /^Next$/i }));
 
     // Step 5: Relay Server
@@ -146,13 +148,46 @@ describe('OnboardingWizard workflows', () => {
       expect(onComplete).toHaveBeenCalledTimes(1);
     });
 
+    expect(harness.getCalls('set_battery_mode')).toEqual([
+      { command: 'set_battery_mode', args: { mode: 'normal' } },
+    ]);
     expect(harness.state.settings.network_secret).toBe('physics-lab-secret');
     expect(harness.state.settings.cache_limit_bytes).toBe(20 * 1024 * 1024 * 1024);
-    expect(harness.state.settings.network_profile_override).toBe('campus');
+    expect(harness.state.networkProfile.override_active).toBe('campus');
     expect(harness.state.settings.bandwidth_cap).toBe('2mb');
-    expect(harness.state.settings.pause_on_battery).toBe(false);
+    expect(harness.state.settings.battery_mode).toBe('normal');
     expect(harness.state.settings.warn_metered).toBe(false);
     expect(harness.state.settings.relay_url).toBe('https://relay.campus.example.edu/');
+    expect(harness.state.settings.onboarding_complete).toBe('true');
+  });
+
+  it('calls set_battery_mode and update_app_settings with pause when Advanced Setup checkbox remains checked', async () => {
+    const user = userEvent.setup();
+    const onComplete = vi.fn();
+    render(<OnboardingWizard onComplete={onComplete} />);
+
+    await user.click(screen.getByRole('button', { name: /Custom \/ Advanced Setup/i }));
+    // Step 1: Credentials
+    await user.click(screen.getByRole('button', { name: /Continue/i }));
+    // Step 2: Storage Quota
+    await user.click(screen.getByRole('button', { name: /^Next$/i }));
+    // Step 3: Network Profile
+    await user.click(screen.getByRole('button', { name: /^Next$/i }));
+    // Step 4: Bandwidth & Battery Defense (checkbox is checked by default)
+    const batteryCheckbox = screen.getByLabelText(/Pause background seeding when running on battery/i);
+    expect(batteryCheckbox).toBeChecked();
+    await user.click(screen.getByRole('button', { name: /^Next$/i }));
+    // Step 5: Relay Server
+    await user.click(screen.getByRole('button', { name: /Complete Setup/i }));
+
+    await waitFor(() => {
+      expect(onComplete).toHaveBeenCalledTimes(1);
+    });
+
+    expect(harness.getCalls('set_battery_mode')).toEqual([
+      { command: 'set_battery_mode', args: { mode: 'pause' } },
+    ]);
+    expect(harness.state.settings.battery_mode).toBe('pause');
     expect(harness.state.settings.onboarding_complete).toBe('true');
   });
 

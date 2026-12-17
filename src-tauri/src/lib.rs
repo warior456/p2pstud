@@ -62,6 +62,33 @@ impl AppState {
             false
         }
     }
+
+    /// Construct an isolated `AppState` backed by a real temporary SQLite `Database`
+    /// and initialized `FsStore` for unit and integration tests.
+    #[cfg(test)]
+    pub async fn new_for_test() -> (Self, tempfile::TempDir) {
+        let temp_dir = tempfile::TempDir::new().expect("failed to create test temp dir");
+        let data_dir = temp_dir.path().to_path_buf();
+        let db = Arc::new(
+            Database::open(&data_dir.join("p2pstud.db")).expect("failed to open test database"),
+        );
+        let blob_dir = data_dir.join("blobs");
+        std::fs::create_dir_all(&blob_dir).expect("failed to create test blob dir");
+        let fs_store = crate::p2p::engine::IrohEngine::load_store(&blob_dir)
+            .await
+            .expect("failed to load test FsStore");
+
+        let state = Self {
+            engine: Arc::new(RwLock::new(None)),
+            store: Arc::new(RwLock::new(Some(fs_store))),
+            db,
+            bandwidth: Arc::new(BandwidthTracker::new()),
+            data_dir,
+            approved_read_paths: std::sync::Mutex::new(std::collections::HashSet::new()),
+            approved_write_paths: std::sync::Mutex::new(std::collections::HashSet::new()),
+        };
+        (state, temp_dir)
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -155,10 +182,7 @@ pub fn run() {
             let bandwidth = Arc::new(BandwidthTracker::new());
             crate::p2p::bandwidth::set_global_bandwidth(bandwidth.clone());
 
-            let blob_dir = match db.get_setting("custom_blob_dir") {
-                Ok(Some(custom)) if !custom.trim().is_empty() => std::path::PathBuf::from(custom.trim()),
-                _ => data_dir.join("blobs"),
-            };
+            let blob_dir = db.resolve_blob_dir();
             let _ = std::fs::create_dir_all(&blob_dir);
 
             let state = AppState {
@@ -394,19 +418,16 @@ pub fn run() {
             commands::storage_cmds::get_app_settings,
             commands::storage_cmds::update_app_settings,
             commands::storage_cmds::set_bandwidth_cap,
-            commands::storage_cmds::set_pause_on_battery,
             commands::storage_cmds::set_battery_mode,
             commands::storage_cmds::set_warn_metered,
             commands::storage_cmds::set_auto_host_public_files,
             commands::storage_cmds::set_network_secret,
             commands::storage_cmds::set_cache_limit,
             commands::storage_cmds::set_full_mirror,
-            commands::storage_cmds::purge_cache,
             commands::storage_cmds::purge_unpinned_cache,
             commands::storage_cmds::optimize_database,
             commands::storage_cmds::open_data_dir,
             commands::storage_cmds::get_setting,
-            commands::storage_cmds::set_setting,
             commands::storage_cmds::is_autostart_enabled,
             commands::storage_cmds::set_autostart_enabled,
             commands::storage_cmds::get_cache_directory,
@@ -416,7 +437,6 @@ pub fn run() {
             commands::file_cmds::unpin_file,
             commands::file_cmds::block_file,
             commands::file_cmds::unblock_file,
-            commands::file_cmds::list_blocked_files,
             commands::file_cmds::list_blocked_files_detailed,
             commands::file_cmds::list_files,
             commands::file_cmds::read_file_bytes,
@@ -447,7 +467,6 @@ pub fn run() {
             commands::file_cmds::create_folder,
             commands::file_cmds::list_folders,
             commands::file_cmds::delete_folder,
-            commands::file_cmds::get_transfer_queue,
             commands::peer_cmds::list_peers,
             commands::peer_cmds::get_node_id,
             commands::peer_cmds::get_node_ticket,

@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { HardDrive, CheckCircle2 } from 'lucide-react';
 import { CredentialsStep } from './CredentialsStep';
+import { FormField } from '../ui';
 
 interface OnboardingSimpleProps {
   onFinish: (settings: { passphrase: string; cacheQuotaBytes: number; fullMirror: boolean }) => void;
@@ -50,23 +51,33 @@ export function OnboardingSimple({ onFinish, onBackToModeSelect }: OnboardingSim
       </div>
 
       <div className="bg-slate-800/60 border border-slate-700/60 rounded-xl p-5 space-y-4">
-        <div className="flex items-center justify-between text-xs">
-          <span className="text-slate-400">Cache Size</span>
-          <span className="font-semibold text-blue-400">
-            {fullMirror ? 'Full Mirror (Download All Files)' : `${quotaGb} GB`}
-          </span>
-        </div>
-
-        {!fullMirror && (
-          <input
-            type="range"
-            min={3}
-            max={50}
-            step={1}
-            value={quotaGb}
-            onChange={(e) => setQuotaGb(parseInt(e.target.value, 10))}
-            className="w-full accent-blue-500 cursor-pointer"
-          />
+        {fullMirror ? (
+          <div className="flex items-center justify-between text-xs">
+            <span className="text-slate-400">Cache Size</span>
+            <span className="font-semibold text-blue-400">
+              Full Mirror (Download All Files)
+            </span>
+          </div>
+        ) : (
+          <FormField
+            label="Cache Size"
+            labelClassName="text-slate-400"
+            labelRight={<span className="font-semibold text-blue-400">{quotaGb} GB</span>}
+            className="space-y-4"
+          >
+            {(controlProps) => (
+              <input
+                {...controlProps}
+                type="range"
+                min={3}
+                max={50}
+                step={1}
+                value={quotaGb}
+                onChange={(e) => setQuotaGb(parseInt(e.target.value, 10))}
+                className="w-full accent-blue-500 cursor-pointer"
+              />
+            )}
+          </FormField>
         )}
 
         <div className="flex items-center gap-2 pt-2 border-t border-slate-700/60">

@@ -22,7 +22,6 @@ describe('BandwidthSettings workflows', () => {
       settings: {
         bandwidth_cap: '1mb',
         battery_mode: 'eco',
-        pause_on_battery: false,
         warn_metered: false,
       },
     });
@@ -45,31 +44,11 @@ describe('BandwidthSettings workflows', () => {
     expect(screen.getByLabelText(/Warn on Mobile Hotspots/i)).not.toBeChecked();
   });
 
-  it('migrates legacy pause_on_battery flag when battery_mode is absent', async () => {
-    // Legacy pause_on_battery: false -> migrates to 'normal'
-    harness = createTauriIpcHarness({
-      settings: {
-        bandwidth_cap: '512kb',
-        battery_mode: undefined,
-        pause_on_battery: false,
-        warn_metered: true,
-      },
-    });
-    harness.bind(invokeMock);
-
-    const { unmount } = render(<BandwidthSettings />);
-
-    await waitFor(() => {
-      expect(screen.getByDisplayValue('normal')).toBeChecked();
-    });
-    unmount();
-
-    // Legacy pause_on_battery: true -> migrates to 'pause'
+  it('defaults battery_mode to pause when battery_mode is absent', async () => {
     harness = createTauriIpcHarness({
       settings: {
         bandwidth_cap: '128kb',
         battery_mode: undefined,
-        pause_on_battery: true,
         warn_metered: true,
       },
     });

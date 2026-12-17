@@ -17,8 +17,9 @@ use crate::p2p::network_profile::{
     resolve_network_profile, NetworkProfile,
 };
 use crate::p2p::rendezvous::{
-    connect_and_sync_discovered_peer, deobfuscate_ticket, get_active_peer_count,
-    is_valid_announcement_timestamp, obfuscate_ticket, RendezvousAnnouncement,
+    connect_and_sync_discovered_peer, deobfuscate_ticket, derive_rendezvous_topic,
+    get_active_peer_count, is_valid_announcement_timestamp, obfuscate_ticket,
+    RendezvousAnnouncement,
 };
 use crate::storage::db::Database;
 
@@ -99,10 +100,12 @@ pub fn start_lan_discovery(
                 .unwrap_or_default()
                 .as_secs();
 
-            let announcement = RendezvousAnnouncement::sign(
+            let topic = derive_rendezvous_topic(&secret);
+            let announcement = RendezvousAnnouncement::sign_for_topic(
                 node_id_broadcast.clone(),
                 masked_ticket,
                 now,
+                &topic,
                 &sk_send,
             );
 
@@ -150,63 +153,58 @@ pub fn start_lan_discovery(
                             .unwrap_or_default()
                             .as_secs();
 
-                        if peer.node_id != our_node_id
-                            && is_valid_announcement_timestamp(peer.timestamp, now)
-                        {
-                            let canonical_peer = crate::storage::db::to_canonical_node_id(&peer.node_id);
-                            let now_inst = Instant::now();
-                            if let Some(last) = peer_cooldowns.get(&canonical_peer) {
-                                if now_inst.duration_since(*last) < LAN_DIAL_COOLDOWN {
-                                    continue;
-                                }
-                            }
-
-                            if !peer.verify() {
+                        let canonical_peer = crate::storage::db::to_canonical_node_id(&peer.node_id);
+                        let now_inst = Instant::now();
+                        if let Some(last) = peer_cooldowns.get(&canonical_peer) {
+                            if now_inst.duration_since(*last) < LAN_DIAL_COOLDOWN {
                                 continue;
                             }
-
-                            // Bound cooldown map size
-                            if peer_cooldowns.len() >= MAX_COOLDOWN_ENTRIES {
-                                peer_cooldowns.retain(|_, t| now_inst.duration_since(*t) < LAN_DIAL_COOLDOWN);
-                                if peer_cooldowns.len() >= MAX_COOLDOWN_ENTRIES {
-                                    continue;
-                                }
-                            }
-                            peer_cooldowns.insert(canonical_peer, now_inst);
-
-                            let Ok(permit) = dial_semaphore.clone().try_acquire_owned() else {
-                                continue;
-                            };
-
-                            let secret = db_recv
-                                .get_setting("network_secret")
-                                .unwrap_or_default()
-                                .unwrap_or_default();
-
-                            let ticket_str = deobfuscate_ticket(&peer.ticket, &secret)
-                                .unwrap_or(peer.ticket);
-
-                            let ep_task = ep_recv.clone();
-                            let db_task = db_recv.clone();
-                            let store_task = store_recv.clone();
-                            let peer_id = peer.node_id;
-
-                            // AUDIT-19: Spawn bounded dial task so UDP receive loop never blocks
-                            tokio::spawn(async move {
-                                let _permit = permit;
-                                let _ = tokio::time::timeout(
-                                    Duration::from_secs(15),
-                                    connect_and_sync_discovered_peer(
-                                        &ep_task,
-                                        &db_task,
-                                        &store_task,
-                                        &ticket_str,
-                                        &peer_id,
-                                    ),
-                                )
-                                .await;
-                            });
                         }
+
+                        let secret = db_recv
+                            .get_setting("network_secret")
+                            .unwrap_or_default()
+                            .unwrap_or_default();
+
+                        let Some(ticket_str) =
+                            validate_lan_announcement(&peer, &our_node_id, now, &secret)
+                        else {
+                            continue;
+                        };
+
+                        // Bound cooldown map size (only updated after signature + ticket auth succeed)
+                        if peer_cooldowns.len() >= MAX_COOLDOWN_ENTRIES {
+                            peer_cooldowns.retain(|_, t| now_inst.duration_since(*t) < LAN_DIAL_COOLDOWN);
+                            if peer_cooldowns.len() >= MAX_COOLDOWN_ENTRIES {
+                                continue;
+                            }
+                        }
+                        peer_cooldowns.insert(canonical_peer, now_inst);
+
+                        let Ok(permit) = dial_semaphore.clone().try_acquire_owned() else {
+                            continue;
+                        };
+
+                        let ep_task = ep_recv.clone();
+                        let db_task = db_recv.clone();
+                        let store_task = store_recv.clone();
+                        let peer_id = peer.node_id;
+
+                        // AUDIT-19: Spawn bounded dial task so UDP receive loop never blocks
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(15),
+                                connect_and_sync_discovered_peer(
+                                    &ep_task,
+                                    &db_task,
+                                    &store_task,
+                                    &ticket_str,
+                                    &peer_id,
+                                ),
+                            )
+                            .await;
+                        });
                     }
                 }
                 Err(_) => {
@@ -215,4 +213,155 @@ pub fn start_lan_discovery(
             }
         }
     });
+}
+
+/// Validate a LAN discovery announcement and return the decrypted ticket string on success.
+///
+/// On private swarms (`!secret.trim().is_empty()`), this strictly requires:
+/// - A valid Ed25519 signature bound to `derive_rendezvous_topic(secret)` (rejects `"default"` and v1).
+/// - A valid `v2:` authenticated-encrypted ticket decryptable with `secret` (no plaintext fallback).
+///
+/// On the public open swarm (`secret.trim().is_empty()`), compatibility with legacy `"default"`-topic
+/// and v1 announcements is preserved.
+pub(crate) fn validate_lan_announcement(
+    peer: &RendezvousAnnouncement,
+    our_node_id: &str,
+    now: u64,
+    secret: &str,
+) -> Option<String> {
+    if crate::storage::db::is_matching_node_id(&peer.node_id, our_node_id)
+        || !is_valid_announcement_timestamp(peer.timestamp, now)
+    {
+        return None;
+    }
+
+    let is_open_swarm = secret.trim().is_empty();
+    let topic = derive_rendezvous_topic(secret);
+
+    let sig_valid = peer.verify_for_topic_compat(&topic, is_open_swarm)
+        || (is_open_swarm && peer.verify());
+    if !sig_valid {
+        tracing::debug!(
+            peer = %peer.node_id,
+            "Rejected LAN discovery announcement with invalid or wrong-topic signature"
+        );
+        return None;
+    }
+
+    let Some(ticket_str) = deobfuscate_ticket(&peer.ticket, secret) else {
+        tracing::warn!(
+            peer = %peer.node_id,
+            "Rejected LAN discovery announcement with invalid/unauthenticated ticket"
+        );
+        return None;
+    };
+
+    Some(ticket_str)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_swarm_rejects_plaintext_ticket_and_wrong_secret_and_default_topic() {
+        let now = 1_700_000_000u64;
+        let our_id = SecretKey::generate().public().to_string();
+        let peer_sk = SecretKey::generate();
+        let peer_id = peer_sk.public().to_string();
+        let secret = "private-course-secret-2026";
+        let topic = derive_rendezvous_topic(secret);
+        let raw_ticket = "endpoint-ticket-plaintext-payload";
+
+        // 1. Plaintext ticket signed with the private topic must be rejected (no unwrap_or fallback)
+        let plaintext_ann = RendezvousAnnouncement::sign_for_topic(
+            peer_id.clone(),
+            raw_ticket.to_string(),
+            now,
+            &topic,
+            &peer_sk,
+        );
+        assert!(
+            validate_lan_announcement(&plaintext_ann, &our_id, now, secret).is_none(),
+            "Private swarm must reject plaintext tickets"
+        );
+
+        // 2. Wrong-secret v2: ticket signed with the private topic must be rejected
+        let wrong_secret_ticket = obfuscate_ticket(raw_ticket, "wrong-secret");
+        let wrong_secret_ann = RendezvousAnnouncement::sign_for_topic(
+            peer_id.clone(),
+            wrong_secret_ticket,
+            now,
+            &topic,
+            &peer_sk,
+        );
+        assert!(
+            validate_lan_announcement(&wrong_secret_ann, &our_id, now, secret).is_none(),
+            "Private swarm must reject wrong-secret v2 tickets"
+        );
+
+        // 3. Valid v2: ticket signed with static "default" topic must be rejected on private swarms
+        let valid_ticket = obfuscate_ticket(raw_ticket, secret);
+        let default_topic_ann = RendezvousAnnouncement::sign(
+            peer_id.clone(),
+            valid_ticket.clone(),
+            now,
+            &peer_sk,
+        );
+        assert!(
+            validate_lan_announcement(&default_topic_ann, &our_id, now, secret).is_none(),
+            "Private swarm must reject default-topic signatures"
+        );
+
+        // 4. Valid v2: ticket signed with secret-derived topic must be accepted
+        let valid_ann = RendezvousAnnouncement::sign_for_topic(
+            peer_id,
+            valid_ticket,
+            now,
+            &topic,
+            &peer_sk,
+        );
+        let decrypted = validate_lan_announcement(&valid_ann, &our_id, now, secret)
+            .expect("Valid secret-bound LAN announcement must be accepted");
+        assert_eq!(decrypted, raw_ticket);
+    }
+
+    #[test]
+    fn open_swarm_accepts_topic_bound_and_legacy_default_announcements() {
+        let now = 1_700_000_000u64;
+        let our_id = SecretKey::generate().public().to_string();
+        let peer_sk = SecretKey::generate();
+        let peer_id = peer_sk.public().to_string();
+        let open_topic = derive_rendezvous_topic("");
+        let raw_ticket = "endpoint-ticket-open-swarm";
+        let masked_ticket = obfuscate_ticket(raw_ticket, "");
+
+        // 1. New topic-bound open-swarm announcement
+        let topic_ann = RendezvousAnnouncement::sign_for_topic(
+            peer_id.clone(),
+            masked_ticket.clone(),
+            now,
+            &open_topic,
+            &peer_sk,
+        );
+        assert_eq!(
+            validate_lan_announcement(&topic_ann, &our_id, now, "").as_deref(),
+            Some(raw_ticket)
+        );
+
+        // 2. Legacy "default"-topic announcement on open swarm (backwards compatibility)
+        let default_ann = RendezvousAnnouncement::sign(
+            peer_id.clone(),
+            masked_ticket,
+            now,
+            &peer_sk,
+        );
+        assert_eq!(
+            validate_lan_announcement(&default_ann, &our_id, now, "").as_deref(),
+            Some(raw_ticket)
+        );
+
+        // 3. Self-announcement is always ignored
+        assert!(validate_lan_announcement(&topic_ann, &peer_id, now, "").is_none());
+    }
 }

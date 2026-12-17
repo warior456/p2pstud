@@ -1449,4 +1449,28 @@ mod tests {
             "Expected indexed last_seen peer count ({idx_seed_us}us) < baseline ({base_seed_us}us)"
         );
     }
+
+    #[test]
+    fn test_resolve_blob_dir_default_and_custom() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("p2pstud.db")).unwrap();
+        let default_blobs = dir.path().join("blobs");
+
+        // Unset custom_blob_dir falls back to <data_dir>/blobs
+        assert_eq!(db.resolve_blob_dir(), default_blobs);
+
+        // Whitespace-only custom_blob_dir falls back to <data_dir>/blobs
+        db.set_setting("custom_blob_dir", "   \t  ").unwrap();
+        assert_eq!(db.resolve_blob_dir(), default_blobs);
+
+        // Non-empty custom_blob_dir is trimmed and returned
+        let custom_path = dir.path().join("custom_blobs_dir");
+        db.set_setting("custom_blob_dir", &format!("  {}  ", custom_path.display()))
+            .unwrap();
+        assert_eq!(db.resolve_blob_dir(), custom_path);
+
+        // Deleting custom_blob_dir restores default fallback
+        db.delete_setting("custom_blob_dir").unwrap();
+        assert_eq!(db.resolve_blob_dir(), default_blobs);
+    }
 }

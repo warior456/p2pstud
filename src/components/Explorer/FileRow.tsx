@@ -28,6 +28,11 @@ import {
 } from 'lucide-react';
 import { FileEntry } from '../../types';
 import { isSameNodeId } from '../../utils/nodeId';
+import { formatBytes } from '../../utils/formatters';
+import { IconButton } from '../ui';
+import { ActionMenu, ActionMenuEntry } from '../ui/ActionMenu';
+import { InteractiveRow, InteractiveRowPrimaryButton } from '../ui/InteractiveRow';
+import { TargetCheckbox } from '../ui/TargetCheckbox';
 
 interface FileRowProps {
   file: FileEntry;
@@ -70,14 +75,6 @@ export const DANGEROUS_EXTENSIONS = [
 export function isDangerousFile(filename: string): boolean {
   const lower = filename.toLowerCase();
   return DANGEROUS_EXTENSIONS.some((ext) => lower.endsWith(ext));
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes === 0) return '0 B';
-  const k = 1024;
-  const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
 }
 
 export const FileRow: React.FC<FileRowProps> = ({
@@ -130,15 +127,9 @@ export const FileRow: React.FC<FileRowProps> = ({
   const remainingMins = Math.floor((remainingSecs % 3600) / 60);
   const timeRemaining = remainingHours > 0 ? `${remainingHours}h ${remainingMins}m` : `${remainingMins}m`;
 
-  const handleContextMenu = (e: React.MouseEvent) => {
-    e.preventDefault();
-    setMenuOpen(true);
-  };
-
   const copyHash = (e: React.MouseEvent) => {
     e.stopPropagation();
     navigator.clipboard.writeText(file.hash);
-    setMenuOpen(false);
   };
 
   const handleSafeAction = (action: () => void, isDangerousPrompt: string) => {
@@ -192,10 +183,253 @@ export const FileRow: React.FC<FileRowProps> = ({
     }
   };
 
+  const menuItems: ActionMenuEntry[] = [];
+
+  if (file.is_dir) {
+    menuItems.push({
+      id: 'open-folder',
+      label: 'Open Folder',
+      icon: <Folder className="w-3.5 h-3.5 text-blue-500" />,
+      restoreFocus: false,
+      onSelect: () => {
+        if (onClick) onClick();
+      },
+    });
+    if (onExportFolderZip) {
+      menuItems.push({
+        id: 'export-folder-zip',
+        label: 'Export Folder as ZIP',
+        icon: <Archive className="w-3.5 h-3.5 text-amber-600" />,
+        title: 'Export this folder as a compressed ZIP archive',
+        onSelect: () => onExportFolderZip(file.name),
+      });
+    }
+    if (onDeleteFolder) {
+      menuItems.push({ id: 'sep-folder-delete', type: 'separator' });
+      menuItems.push({
+        id: 'delete-folder',
+        label: 'Delete Folder',
+        icon: <Trash2 className="w-3.5 h-3.5 text-red-600" />,
+        className: 'hover:bg-red-50 text-red-600 font-medium cursor-pointer',
+        restoreFocus: false,
+        onSelect: () => onDeleteFolder(file.name),
+      });
+    }
+  } else {
+    menuItems.push({
+      id: 'preview',
+      label: 'Preview',
+      icon: <Eye className="w-3.5 h-3.5" />,
+      restoreFocus: false,
+      onSelect: () => handleSafeAction(() => onPreview(file.hash), 'Preview'),
+    });
+    menuItems.push({
+      id: 'download',
+      label: 'Save to Downloads Folder',
+      icon: <Download className="w-3.5 h-3.5" />,
+      onSelect: () => handleSafeAction(() => onDownload(file.hash), 'Download'),
+    });
+    if (onSaveAs) {
+      menuItems.push({
+        id: 'save-as',
+        label: 'Save As...',
+        icon: <HardDriveDownload className="w-3.5 h-3.5 text-blue-600" />,
+        onSelect: () => handleSafeAction(() => onSaveAs(file.hash), 'Save As'),
+      });
+    }
+    if (onOpenExternal) {
+      menuItems.push({
+        id: 'open-external',
+        label: 'Open with System Viewer',
+        icon: <Eye className="w-3.5 h-3.5 text-indigo-600" />,
+        title: "Open this file in your operating system's default application",
+        onSelect: () => handleSafeAction(() => onOpenExternal(file.hash), 'Open'),
+      });
+    }
+    if (file.sync_state === 'pinned') {
+      menuItems.push({
+        id: 'unpin',
+        label: 'Unpin from Offline',
+        icon: <Pin className="w-3.5 h-3.5" />,
+        onSelect: () => onUnpin(file.hash),
+      });
+    } else {
+      menuItems.push({
+        id: 'pin',
+        label: 'Keep Offline (Pin)',
+        icon: <Pin className="w-3.5 h-3.5 text-green-600" />,
+        onSelect: () => onPin(file.hash),
+      });
+    }
+    if (onMove) {
+      menuItems.push({
+        id: 'move',
+        label: 'Move to Folder...',
+        icon: <FolderInput className="w-3.5 h-3.5 text-blue-600" />,
+        restoreFocus: false,
+        onSelect: () => onMove(file.hash),
+      });
+    }
+    if (file.sync_state !== 'cloud_only' && onEvictLocal) {
+      menuItems.push({
+        id: 'evict-local',
+        label: 'Free Local Disk Space',
+        icon: (
+          <HardDriveDownload
+            className={`w-3.5 h-3.5 ${isSoleSeed ? 'text-amber-500' : 'text-gray-500'}`}
+          />
+        ),
+        badge: isSoleSeed ? (
+          <span className="ml-auto text-[9px] font-semibold text-amber-700 bg-amber-50 px-1 py-0.5 rounded border border-amber-200">
+            Sole Seed
+          </span>
+        ) : undefined,
+        className: `hover:bg-gray-100 ${isSoleSeed ? 'text-gray-400' : 'text-gray-700'}`,
+        title: isSoleSeed
+          ? 'You are the only active seed! Eviction is blocked to prevent permanent file loss.'
+          : 'Remove local copy to free space; file stays in cloud catalog',
+        keepOpen: isSoleSeed,
+        onSelect: () => {
+          if (isSoleSeed) {
+            alert(
+              `Cannot remove "${file.name}" from local disk: You are currently the ONLY active seed in the swarm!\n\nIf you delete your copy, this file will be permanently lost for all students. Wait until at least one other peer caches it, or vote to delete the file if it is no longer needed.`
+            );
+            return;
+          }
+          onEvictLocal(file.hash);
+        },
+      });
+    }
+    menuItems.push({ id: 'sep-file-actions', type: 'separator' });
+  }
+
+  menuItems.push({
+    id: 'copy-hash',
+    label: 'Copy Hash (BLAKE3)',
+    icon: <Copy className="w-3.5 h-3.5" />,
+    onSelect: copyHash,
+  });
+
+  if (
+    !file.is_dir &&
+    onInspectSecurity &&
+    (file.is_quarantined || (file.quarantine_report_count || 0) > 0)
+  ) {
+    menuItems.push({
+      id: 'inspect-security',
+      label: 'View Threat Details',
+      icon: <ShieldAlert className="w-3.5 h-3.5 text-amber-600" />,
+      className: 'hover:bg-amber-50 text-amber-800 font-medium',
+      restoreFocus: false,
+      onSelect: () => onInspectSecurity(file),
+    });
+  }
+
+  if (!file.is_dir && onReportDangerous) {
+    menuItems.push({
+      id: 'report-dangerous',
+      label: 'Report Dangerous / Malicious',
+      icon: <ShieldAlert className="w-3.5 h-3.5 text-red-600" />,
+      className: 'hover:bg-red-50 text-red-600',
+      onSelect: () => {
+        const reason = window.prompt(
+          `Report "${file.name}" for security quarantine.\nProvide reason (e.g. malware, trojan, phishing, scam):`
+        );
+        if (reason && reason.trim()) {
+          onReportDangerous(file.hash, reason.trim());
+        }
+      },
+    });
+  }
+
+  if (!file.is_dir && onBlockFile) {
+    menuItems.push({
+      id: 'block-file',
+      label: 'Block & Purge Locally',
+      icon: <Ban className="w-3.5 h-3.5 text-rose-700" />,
+      className: 'hover:bg-rose-50 text-rose-700',
+      title: 'Permanently remove from local disk and block future sync',
+      restoreFocus: false,
+      onSelect: () => {
+        const confirm = window.confirm(
+          `Block and purge "${file.name}" locally?\n\nThis will permanently delete the file from your disk and ignore all swarm announcements for this content.`
+        );
+        if (confirm) {
+          onBlockFile(file.hash);
+        }
+      },
+    });
+  }
+
+  if (!file.is_dir) {
+    menuItems.push({ id: 'sep-file-governance', type: 'separator' });
+    if (isOwner) {
+      menuItems.push({
+        id: 'delete-my-file',
+        label: 'Delete My File',
+        icon: <Trash2 className="w-3.5 h-3.5 text-red-600" />,
+        className: 'hover:bg-red-50 text-red-600 font-medium',
+        restoreFocus: false,
+        onSelect: () => {
+          if (onDelete) onDelete(file.hash);
+        },
+      });
+    } else {
+      if (hasVotedKeep) {
+        menuItems.push({
+          id: 'unvote-keep',
+          label: `Retract Keep Vote (${keepVotes.length} 🛡️)`,
+          icon: <Shield className="w-3.5 h-3.5 text-emerald-600 fill-emerald-600" />,
+          className: 'hover:bg-emerald-50 text-emerald-800 font-medium',
+          title: 'Retract your vote to keep this file',
+          onSelect: () => {
+            if (onUnvoteKeep) onUnvoteKeep(file.hash);
+          },
+        });
+      } else {
+        menuItems.push({
+          id: 'vote-keep',
+          label: `Defend / Vote to Keep (${keepVotes.length} 🛡️)`,
+          icon: <Shield className="w-3.5 h-3.5 text-emerald-600" />,
+          className: 'hover:bg-emerald-50 text-emerald-800 font-medium',
+          title: 'Vote to KEEP/DEFEND this file against community deletion',
+          onSelect: () => {
+            if (onVoteKeep) onVoteKeep(file.hash);
+          },
+        });
+      }
+
+      if (hasVotedDelete) {
+        menuItems.push({
+          id: 'unvote-delete',
+          label: `Retract Delete Vote (${deleteVotes.length} 🗑️)`,
+          icon: <Vote className="w-3.5 h-3.5 text-amber-600" />,
+          className: 'hover:bg-amber-50 text-amber-800 font-medium',
+          title: 'Retract your vote to delete this file',
+          onSelect: () => {
+            if (onUnvoteDelete) onUnvoteDelete(file.hash);
+          },
+        });
+      } else {
+        menuItems.push({
+          id: 'vote-delete',
+          label: `Vote to Delete (${deleteVotes.length} 🗑️)`,
+          icon: <Vote className="w-3.5 h-3.5 text-amber-600" />,
+          className: 'hover:bg-amber-50 text-amber-800 font-medium',
+          title:
+            'Vote to delete this file. Requires 3 community votes and >= 86% ratio to schedule deletion.',
+          onSelect: () => {
+            if (onVoteDelete) onVoteDelete(file.hash);
+          },
+        });
+      }
+    }
+  }
+
   return (
-    <div
-      onClick={onClick}
-      onContextMenu={handleContextMenu}
+    <InteractiveRow
+      onActivate={onClick}
+      onOpenContextMenu={() => setMenuOpen(true)}
       draggable={!file.is_dir}
       onDragStart={(e) => {
         if (!file.is_dir) {
@@ -235,35 +469,37 @@ export const FileRow: React.FC<FileRowProps> = ({
       <div className="flex items-center gap-3 overflow-hidden">
         {/* Selection Checkbox */}
         {onToggleSelect && !file.is_dir && (
-          <input
-            type="checkbox"
+          <TargetCheckbox
             checked={isSelected}
+            stopPropagation
             onChange={(e) => {
               e.stopPropagation();
               onToggleSelect(file.hash);
             }}
             onClick={(e) => e.stopPropagation()}
-            className="w-4 h-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500 cursor-pointer shrink-0"
+            className="w-4 h-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-1 cursor-pointer shrink-0"
             aria-label={`Select ${file.name}`}
           />
         )}
 
         {/* Star Button for study prioritization */}
         {!file.is_dir && onToggleStar && (
-          <button
+          <IconButton
+            label={file.is_starred ? `Remove star from ${file.name}` : `Star ${file.name}`}
+            aria-pressed={Boolean(file.is_starred)}
+            title={file.is_starred ? 'Remove star' : 'Star file for quick access'}
             onClick={(e) => {
               e.stopPropagation();
               onToggleStar(file.hash);
             }}
-            className="p-1 rounded text-gray-300 hover:text-amber-400 transition-colors"
-            title={file.is_starred ? 'Remove star' : 'Star file for quick access'}
+            className="p-1 rounded text-fg-icon hover:text-status-warning transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-1"
           >
             <Star
               className={`w-4 h-4 ${
-                file.is_starred ? 'text-amber-400 fill-amber-400' : 'hover:text-amber-400'
+                file.is_starred ? 'text-status-warning fill-status-warning' : 'hover:text-status-warning'
               }`}
             />
-          </button>
+          </IconButton>
         )}
 
         {file.is_dir ? (
@@ -271,43 +507,48 @@ export const FileRow: React.FC<FileRowProps> = ({
         ) : file.is_quarantined ? (
           <ShieldAlert className="w-5 h-5 text-red-600 shrink-0 animate-pulse" />
         ) : (
-          <FileText className="w-5 h-5 text-gray-400 shrink-0" />
+          <FileText className="w-5 h-5 text-fg-icon shrink-0" />
         )}
 
         <div className="flex flex-col truncate">
           <div className="flex items-center gap-2 truncate">
-            <span
+            <InteractiveRowPrimaryButton
+              onClick={onClick}
               className={`text-sm font-medium truncate ${
                 file.is_quarantined ? 'text-red-900 line-through' : 'text-gray-800'
               }`}
             >
               {file.name}
-            </span>
+            </InteractiveRowPrimaryButton>
 
             {file.is_quarantined ? (
-              <span
+              <button
+                type="button"
                 onClick={(e) => {
                   e.stopPropagation();
                   onInspectSecurity?.(file);
                 }}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-red-100 text-red-800 border border-red-300 hover:bg-red-200 cursor-pointer transition-colors"
+                aria-label={`Inspect security details for quarantined file ${file.name} (${file.quarantine_report_count || 5} reports)`}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-red-100 text-red-800 border border-red-300 hover:bg-red-200 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500 focus-visible:ring-inset"
                 title={`Quarantined by community security reports (${file.quarantine_report_count || 5}+ reports). Click to inspect threat details.`}
               >
                 <ShieldAlert className="w-3 h-3 text-red-600" />
                 ⛔ Quarantined ({file.quarantine_report_count || 5} reports)
-              </span>
+              </button>
             ) : (file.quarantine_report_count || 0) > 0 ? (
-              <span
+              <button
+                type="button"
                 onClick={(e) => {
                   e.stopPropagation();
                   onInspectSecurity?.(file);
                 }}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-semibold bg-amber-100 text-amber-800 border border-amber-300 hover:bg-amber-200 cursor-pointer transition-colors"
+                aria-label={`Inspect security details for flagged file ${file.name} (${file.quarantine_report_count} reports)`}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-semibold bg-amber-100 text-amber-800 border border-amber-300 hover:bg-amber-200 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 focus-visible:ring-inset"
                 title={`Reported as suspicious by ${file.quarantine_report_count} peer(s). Click to inspect threat details.`}
               >
                 <ShieldAlert className="w-3 h-3 text-amber-600" />
                 ⚠️ Flagged ({file.quarantine_report_count})
-              </span>
+              </button>
             ) : null}
 
             {isScheduledForDeletion ? (
@@ -330,6 +571,7 @@ export const FileRow: React.FC<FileRowProps> = ({
 
             {!file.is_dir && !isOwner && (isScheduledForDeletion || deleteVotes.length > 0) && (
               <button
+                type="button"
                 onClick={(e) => {
                   e.stopPropagation();
                   if (hasVotedKeep) {
@@ -338,7 +580,7 @@ export const FileRow: React.FC<FileRowProps> = ({
                     if (onVoteKeep) onVoteKeep(file.hash);
                   }
                 }}
-                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium transition-colors shadow-2xs ${
+                className={`target-min gap-1 px-2 py-0.5 rounded text-[10px] font-medium transition-colors shadow-2xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 focus-visible:ring-inset ${
                   hasVotedKeep
                     ? 'bg-emerald-600 text-white hover:bg-emerald-700'
                     : 'bg-emerald-50 text-emerald-700 border border-emerald-300 hover:bg-emerald-100'
@@ -369,7 +611,7 @@ export const FileRow: React.FC<FileRowProps> = ({
             )}
           </div>
 
-          <div className="flex items-center gap-2 text-[10px] text-gray-400 mt-0.5">
+          <div className="flex items-center gap-2 text-[10px] text-fg-muted mt-0.5">
             {file.is_dir ? (
               <span className="font-medium text-blue-600">
                 {file.item_count ?? 0} {file.item_count === 1 ? 'item' : 'items'}
@@ -387,7 +629,7 @@ export const FileRow: React.FC<FileRowProps> = ({
                     {isOwner ? 'You (Owner)' : `Owner: ${file.owner_node_id.slice(0, 8)}...`}
                   </span>
                 )}
-                <span className="font-mono text-gray-400" title={`Blob hash: ${file.hash}`}>
+                <span className="font-mono text-fg-muted" title={`Blob hash: ${file.hash}`}>
                   #{file.hash.slice(0, 8)}...
                 </span>
               </>
@@ -399,17 +641,18 @@ export const FileRow: React.FC<FileRowProps> = ({
       <div className="flex items-center gap-4">
         {/* Rating Controls (Thumbs up / down) */}
         {!file.is_dir && onRate && (
-          <div className="flex items-center gap-1 bg-gray-100/70 rounded-md px-1.5 py-0.5 text-xs text-gray-600">
-            <button
+          <div className="flex items-center gap-1 bg-gray-100/70 rounded-md px-1 py-0.5 text-xs text-gray-600">
+            <IconButton
+              label={`Rate ${file.name} helpful (+1)`}
+              title="Helpful study material (+1)"
               onClick={(e) => {
                 e.stopPropagation();
                 onRate(file.hash, 1);
               }}
-              className="p-0.5 hover:text-emerald-600 transition-colors"
-              title="Helpful study material (+1)"
+              className="rounded hover:text-emerald-600 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
             >
               <ThumbsUp className="w-3 h-3" />
-            </button>
+            </IconButton>
             <span
               className={`font-mono text-[11px] font-semibold px-0.5 ${
                 (file.net_rating ?? 0) > 0
@@ -421,20 +664,21 @@ export const FileRow: React.FC<FileRowProps> = ({
             >
               {(file.net_rating ?? 0) > 0 ? `+${file.net_rating}` : file.net_rating ?? 0}
             </span>
-            <button
+            <IconButton
+              label={`Rate ${file.name} low quality (-1)`}
+              title="Low quality / inaccurate (-1)"
               onClick={(e) => {
                 e.stopPropagation();
                 onRate(file.hash, -1);
               }}
-              className="p-0.5 hover:text-red-600 transition-colors"
-              title="Low quality / inaccurate (-1)"
+              className="rounded hover:text-red-600 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
             >
               <ThumbsDown className="w-3 h-3" />
-            </button>
+            </IconButton>
           </div>
         )}
 
-        <span className="text-xs text-gray-400 font-mono w-16 text-right">
+        <span className="text-xs text-fg-muted font-mono w-16 text-right">
           {formatBytes(file.size_bytes)}
         </span>
 
@@ -448,318 +692,15 @@ export const FileRow: React.FC<FileRowProps> = ({
           )}
         </div>
 
-        <button
-          onClick={(e) => {
-            e.stopPropagation();
-            setMenuOpen(!menuOpen);
-          }}
-          className="p-1 rounded hover:bg-gray-200 text-gray-400 hover:text-gray-600"
-        >
-          <MoreVertical className="w-4 h-4" />
-        </button>
+        <ActionMenu
+          items={menuItems}
+          open={menuOpen}
+          onOpenChange={setMenuOpen}
+          triggerLabel={`Actions for ${file.name}`}
+          triggerIcon={<MoreVertical className="w-4 h-4" />}
+          triggerClassName="inline-flex items-center justify-center min-w-6 min-h-6 p-1 rounded hover:bg-gray-200 text-gray-400 hover:text-gray-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-1"
+        />
       </div>
-
-      {/* Context Menu */}
-      {menuOpen && (
-        <div
-          onMouseLeave={() => setMenuOpen(false)}
-          className="absolute right-4 top-10 bg-white border border-gray-200 shadow-lg rounded-lg py-1 z-20 text-xs w-60 font-normal"
-        >
-          {file.is_dir ? (
-            <>
-              <button
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setMenuOpen(false);
-                  if (onClick) onClick();
-                }}
-                className="w-full text-left px-3 py-1.5 flex items-center gap-2 hover:bg-gray-100 text-gray-700"
-              >
-                <Folder className="w-3.5 h-3.5 text-blue-500" /> Open Folder
-              </button>
-              {onExportFolderZip && (
-                <button
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setMenuOpen(false);
-                    onExportFolderZip(file.name);
-                  }}
-                  className="w-full text-left px-3 py-1.5 flex items-center gap-2 hover:bg-gray-100 text-gray-700"
-                  title="Export this folder as a compressed ZIP archive"
-                >
-                  <Archive className="w-3.5 h-3.5 text-amber-600" /> Export Folder as ZIP
-                </button>
-              )}
-              {onDeleteFolder && (
-                <>
-                  <div className="border-t border-gray-100 my-1" />
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setMenuOpen(false);
-                      onDeleteFolder(file.name);
-                    }}
-                    className="w-full text-left px-3 py-1.5 flex items-center gap-2 hover:bg-red-50 text-red-600 font-medium cursor-pointer"
-                  >
-                    <Trash2 className="w-3.5 h-3.5 text-red-600" /> Delete Folder
-                  </button>
-                </>
-              )}
-            </>
-          ) : (
-            <>
-              <button
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setMenuOpen(false);
-                  handleSafeAction(() => onPreview(file.hash), 'Preview');
-                }}
-                className="w-full text-left px-3 py-1.5 flex items-center gap-2 hover:bg-gray-100 text-gray-700"
-              >
-                <Eye className="w-3.5 h-3.5" /> Preview
-              </button>
-
-              <button
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setMenuOpen(false);
-                  handleSafeAction(() => onDownload(file.hash), 'Download');
-                }}
-                className="w-full text-left px-3 py-1.5 flex items-center gap-2 hover:bg-gray-100 text-gray-700"
-              >
-                <Download className="w-3.5 h-3.5" /> Save to Downloads Folder
-              </button>
-
-              {onSaveAs && (
-                <button
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setMenuOpen(false);
-                    handleSafeAction(() => onSaveAs(file.hash), 'Save As');
-                  }}
-                  className="w-full text-left px-3 py-1.5 flex items-center gap-2 hover:bg-gray-100 text-gray-700"
-                >
-                  <HardDriveDownload className="w-3.5 h-3.5 text-blue-600" /> Save As...
-                </button>
-              )}
-
-              {onOpenExternal && (
-                <button
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setMenuOpen(false);
-                    handleSafeAction(() => onOpenExternal(file.hash), 'Open');
-                  }}
-                  className="w-full text-left px-3 py-1.5 flex items-center gap-2 hover:bg-gray-100 text-gray-700"
-                  title="Open this file in your operating system's default application"
-                >
-                  <Eye className="w-3.5 h-3.5 text-indigo-600" /> Open with System Viewer
-                </button>
-              )}
-
-              {file.sync_state === 'pinned' ? (
-                <button
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onUnpin(file.hash);
-                    setMenuOpen(false);
-                  }}
-                  className="w-full text-left px-3 py-1.5 flex items-center gap-2 hover:bg-gray-100 text-gray-700"
-                >
-                  <Pin className="w-3.5 h-3.5" /> Unpin from Offline
-                </button>
-              ) : (
-                <button
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onPin(file.hash);
-                    setMenuOpen(false);
-                  }}
-                  className="w-full text-left px-3 py-1.5 flex items-center gap-2 hover:bg-gray-100 text-gray-700"
-                >
-                  <Pin className="w-3.5 h-3.5 text-green-600" /> Keep Offline (Pin)
-                </button>
-              )}
-
-              {onMove && (
-                <button
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setMenuOpen(false);
-                    onMove(file.hash);
-                  }}
-                  className="w-full text-left px-3 py-1.5 flex items-center gap-2 hover:bg-gray-100 text-gray-700"
-                >
-                  <FolderInput className="w-3.5 h-3.5 text-blue-600" /> Move to Folder...
-                </button>
-              )}
-
-              {file.sync_state !== 'cloud_only' && onEvictLocal && (
-                <button
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    if (isSoleSeed) {
-                      alert(
-                        `Cannot remove "${file.name}" from local disk: You are currently the ONLY active seed in the swarm!\n\nIf you delete your copy, this file will be permanently lost for all students. Wait until at least one other peer caches it, or vote to delete the file if it is no longer needed.`
-                      );
-                      return;
-                    }
-                    onEvictLocal(file.hash);
-                    setMenuOpen(false);
-                  }}
-                  className={`w-full text-left px-3 py-1.5 flex items-center gap-2 hover:bg-gray-100 ${
-                    isSoleSeed ? 'text-gray-400' : 'text-gray-700'
-                  }`}
-                  title={
-                    isSoleSeed
-                      ? 'You are the only active seed! Eviction is blocked to prevent permanent file loss.'
-                      : 'Remove local copy to free space; file stays in cloud catalog'
-                  }
-                >
-                  <HardDriveDownload className={`w-3.5 h-3.5 ${isSoleSeed ? 'text-amber-500' : 'text-gray-500'}`} />
-                  <span>Free Local Disk Space</span>
-                  {isSoleSeed && (
-                    <span className="ml-auto text-[9px] font-semibold text-amber-700 bg-amber-50 px-1 py-0.5 rounded border border-amber-200">
-                      Sole Seed
-                    </span>
-                  )}
-                </button>
-              )}
-
-              <div className="border-t border-gray-100 my-1" />
-            </>
-          )}
-
-          <button
-            onClick={copyHash}
-            className="w-full text-left px-3 py-1.5 flex items-center gap-2 hover:bg-gray-100 text-gray-700"
-          >
-            <Copy className="w-3.5 h-3.5" /> Copy Hash (BLAKE3)
-          </button>
-
-          {!file.is_dir && onInspectSecurity && (file.is_quarantined || (file.quarantine_report_count || 0) > 0) && (
-            <button
-              onClick={(e) => {
-                e.stopPropagation();
-                setMenuOpen(false);
-                onInspectSecurity(file);
-              }}
-              className="w-full text-left px-3 py-1.5 flex items-center gap-2 hover:bg-amber-50 text-amber-800 font-medium"
-            >
-              <ShieldAlert className="w-3.5 h-3.5 text-amber-600" /> View Threat Details
-            </button>
-          )}
-
-          {!file.is_dir && onReportDangerous && (
-            <button
-              onClick={(e) => {
-                e.stopPropagation();
-                setMenuOpen(false);
-                const reason = window.prompt(
-                  `Report "${file.name}" for security quarantine.\nProvide reason (e.g. malware, trojan, phishing, scam):`
-                );
-                if (reason && reason.trim()) {
-                  onReportDangerous(file.hash, reason.trim());
-                }
-              }}
-              className="w-full text-left px-3 py-1.5 flex items-center gap-2 hover:bg-red-50 text-red-600"
-            >
-              <ShieldAlert className="w-3.5 h-3.5 text-red-600" /> Report Dangerous / Malicious
-            </button>
-          )}
-
-          {!file.is_dir && onBlockFile && (
-            <button
-              onClick={(e) => {
-                e.stopPropagation();
-                setMenuOpen(false);
-                const confirm = window.confirm(
-                  `Block and purge "${file.name}" locally?\n\nThis will permanently delete the file from your disk and ignore all swarm announcements for this content.`
-                );
-                if (confirm) {
-                  onBlockFile(file.hash);
-                }
-              }}
-              className="w-full text-left px-3 py-1.5 flex items-center gap-2 hover:bg-rose-50 text-rose-700"
-              title="Permanently remove from local disk and block future sync"
-            >
-              <Ban className="w-3.5 h-3.5 text-rose-700" /> Block & Purge Locally
-            </button>
-          )}
-
-          {!file.is_dir && (
-            <>
-              <div className="border-t border-gray-100 my-1" />
-              {isOwner ? (
-                <button
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    if (onDelete) onDelete(file.hash);
-                    setMenuOpen(false);
-                  }}
-                  className="w-full text-left px-3 py-1.5 flex items-center gap-2 hover:bg-red-50 text-red-600 font-medium"
-                >
-                  <Trash2 className="w-3.5 h-3.5 text-red-600" /> Delete My File
-                </button>
-              ) : (
-                <>
-                  {hasVotedKeep ? (
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        if (onUnvoteKeep) onUnvoteKeep(file.hash);
-                        setMenuOpen(false);
-                      }}
-                      className="w-full text-left px-3 py-1.5 flex items-center gap-2 hover:bg-emerald-50 text-emerald-800 font-medium"
-                      title="Retract your vote to keep this file"
-                    >
-                      <Shield className="w-3.5 h-3.5 text-emerald-600 fill-emerald-600" /> Retract Keep Vote ({keepVotes.length} 🛡️)
-                    </button>
-                  ) : (
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        if (onVoteKeep) onVoteKeep(file.hash);
-                        setMenuOpen(false);
-                      }}
-                      className="w-full text-left px-3 py-1.5 flex items-center gap-2 hover:bg-emerald-50 text-emerald-800 font-medium"
-                      title="Vote to KEEP/DEFEND this file against community deletion"
-                    >
-                      <Shield className="w-3.5 h-3.5 text-emerald-600" /> Defend / Vote to Keep ({keepVotes.length} 🛡️)
-                    </button>
-                  )}
-
-                  {hasVotedDelete ? (
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        if (onUnvoteDelete) onUnvoteDelete(file.hash);
-                        setMenuOpen(false);
-                      }}
-                      className="w-full text-left px-3 py-1.5 flex items-center gap-2 hover:bg-amber-50 text-amber-800 font-medium"
-                      title="Retract your vote to delete this file"
-                    >
-                      <Vote className="w-3.5 h-3.5 text-amber-600" /> Retract Delete Vote ({deleteVotes.length} 🗑️)
-                    </button>
-                  ) : (
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        if (onVoteDelete) onVoteDelete(file.hash);
-                        setMenuOpen(false);
-                      }}
-                      className="w-full text-left px-3 py-1.5 flex items-center gap-2 hover:bg-amber-50 text-amber-800 font-medium"
-                      title="Vote to delete this file. Requires 3 community votes and >= 86% ratio to schedule deletion."
-                    >
-                      <Vote className="w-3.5 h-3.5 text-amber-600" /> Vote to Delete ({deleteVotes.length} 🗑️)
-                    </button>
-                  )}
-                </>
-              )}
-            </>
-          )}
-        </div>
-      )}
-    </div>
+    </InteractiveRow>
   );
 };
