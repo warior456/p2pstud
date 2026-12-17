@@ -266,14 +266,7 @@ impl CatalogSyncHandler {
                 let mut my_records = list_all_blobs(&self.db).unwrap_or_default();
                 my_records.truncate(500);
                 if let Some(ref s) = self.store {
-                    for rec in &mut my_records {
-                        if let Ok(parsed) = rec.hash.parse::<iroh_blobs::Hash>() {
-                            rec.is_cached = matches!(
-                                s.blobs().status(parsed).await,
-                                Ok(iroh_blobs::api::blobs::BlobStatus::Complete { .. })
-                            );
-                        }
-                    }
+                    populate_records_is_cached(s, &mut my_records).await;
                 }
                 Ok(Some(SyncMessage::CatalogDump(my_records)))
             }
@@ -941,6 +934,176 @@ pub fn get_active_peer_ids() -> Vec<iroh::EndpointId> {
     }
 }
 
+/// Default concurrency limit for bounded parallel peer syncs and lookups.
+pub const DEFAULT_PEER_SYNC_CONCURRENCY: usize = 8;
+
+/// Default per-peer timeout for bounded parallel peer syncs and rendezvous dials.
+pub const DEFAULT_PEER_SYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Default concurrency limit for bounded parallel blob status checks.
+pub const DEFAULT_BLOB_STATUS_CONCURRENCY: usize = 24;
+
+/// Execute an async operation across `items` with bounded concurrency (`max_concurrency`)
+/// and an optional per-item timeout (`per_item_timeout`) using `tokio::sync::Semaphore`
+/// and `tokio::task::JoinSet`.
+///
+/// The semaphore permit is acquired before starting the per-item timeout so queued items
+/// are not penalized while waiting for a concurrency slot.
+pub async fn run_bounded_concurrent<T, F, Fut>(
+    items: impl IntoIterator<Item = T>,
+    max_concurrency: usize,
+    per_item_timeout: Option<std::time::Duration>,
+    op: F,
+) where
+    T: Send + 'static,
+    F: Fn(T) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let items: Vec<T> = items.into_iter().collect();
+    if items.is_empty() {
+        return;
+    }
+
+    let sem = Arc::new(tokio::sync::Semaphore::new(max_concurrency.max(1)));
+    let op = Arc::new(op);
+    let mut set = tokio::task::JoinSet::new();
+
+    for item in items {
+        let sem_clone = sem.clone();
+        let op_clone = op.clone();
+        set.spawn(async move {
+            let Ok(_permit) = sem_clone.acquire_owned().await else {
+                return;
+            };
+            match per_item_timeout {
+                Some(timeout) => {
+                    let _ = tokio::time::timeout(timeout, op_clone(item)).await;
+                }
+                None => {
+                    op_clone(item).await;
+                }
+            }
+        });
+    }
+
+    while set.join_next().await.is_some() {}
+}
+
+/// Map an async operation across `items` with bounded concurrency (`max_concurrency`),
+/// preserving input order in the returned `Vec`.
+pub async fn map_bounded_concurrent<T, R, F, Fut>(
+    items: impl IntoIterator<Item = T>,
+    max_concurrency: usize,
+    op: F,
+) -> Vec<R>
+where
+    T: Send + 'static,
+    R: Send + 'static,
+    F: Fn(T) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = R> + Send + 'static,
+{
+    let items: Vec<T> = items.into_iter().collect();
+    let count = items.len();
+    if count == 0 {
+        return Vec::new();
+    }
+
+    let sem = Arc::new(tokio::sync::Semaphore::new(max_concurrency.max(1)));
+    let op = Arc::new(op);
+    let mut set = tokio::task::JoinSet::new();
+
+    for (idx, item) in items.into_iter().enumerate() {
+        let sem_clone = sem.clone();
+        let op_clone = op.clone();
+        set.spawn(async move {
+            let _permit = sem_clone
+                .acquire_owned()
+                .await
+                .expect("semaphore should not be closed");
+            (idx, op_clone(item).await)
+        });
+    }
+
+    let mut ordered: Vec<Option<R>> = (0..count).map(|_| None).collect();
+    while let Some(res) = set.join_next().await {
+        if let Ok((idx, value)) = res {
+            ordered[idx] = Some(value);
+        }
+    }
+
+    ordered.into_iter().flatten().collect()
+}
+
+/// Fan out `sync_catalog_with_peer` across `peer_addrs` with bounded concurrency and
+/// per-peer timeouts so slow or unresponsive peers do not block remaining peers.
+pub async fn sync_catalog_with_peers(
+    endpoint: &Endpoint,
+    db: &Arc<Database>,
+    store: Option<&iroh_blobs::store::fs::FsStore>,
+    peer_addrs: Vec<EndpointAddr>,
+    max_concurrency: usize,
+    per_peer_timeout: std::time::Duration,
+) {
+    if peer_addrs.is_empty() {
+        return;
+    }
+
+    let endpoint = endpoint.clone();
+    let db = db.clone();
+    let store = store.cloned();
+
+    run_bounded_concurrent(
+        peer_addrs,
+        max_concurrency,
+        Some(per_peer_timeout),
+        move |addr| {
+            let endpoint = endpoint.clone();
+            let db = db.clone();
+            let store = store.clone();
+            async move {
+                let _ = sync_catalog_with_peer(&endpoint, &db, store.as_ref(), addr).await;
+            }
+        },
+    )
+    .await;
+}
+
+/// Populate `is_cached` on each catalog record using bounded-parallel `store.blobs().status()` calls.
+pub async fn populate_records_is_cached(
+    store: &iroh_blobs::store::fs::FsStore,
+    records: &mut [BlobRecord],
+) {
+    if records.is_empty() {
+        return;
+    }
+
+    let hashes: Vec<Option<iroh_blobs::Hash>> = records
+        .iter()
+        .map(|rec| rec.hash.parse::<iroh_blobs::Hash>().ok())
+        .collect();
+    let store = store.clone();
+
+    let statuses = map_bounded_concurrent(hashes, DEFAULT_BLOB_STATUS_CONCURRENCY, move |parsed_opt| {
+        let store = store.clone();
+        async move {
+            match parsed_opt {
+                Some(parsed) => Some(matches!(
+                    store.blobs().status(parsed).await,
+                    Ok(iroh_blobs::api::blobs::BlobStatus::Complete { .. })
+                )),
+                None => None,
+            }
+        }
+    })
+    .await;
+
+    for (rec, cached_opt) in records.iter_mut().zip(statuses) {
+        if let Some(is_cached) = cached_opt {
+            rec.is_cached = is_cached;
+        }
+    }
+}
+
 /// Perform a bi-directional catalog exchange with a remote peer.
 pub async fn sync_catalog_with_peer(
     endpoint: &Endpoint,
@@ -976,62 +1139,92 @@ pub async fn sync_catalog_with_peer(
         }
     };
 
-    // Exchange version announcements for swarm median version calculation
+    // Run NodeAnnounce and TombstoneDump concurrently over separate QUIC streams,
+    // then run CatalogDump strictly after TombstoneDump finishes so legitimate owner
+    // deletions purge before catalog records merge.
     let my_node_id = endpoint.id().to_string();
     let my_version = env!("CARGO_PKG_VERSION").to_string();
-    if let Ok(Ok((mut ann_send, mut ann_recv))) = tokio::time::timeout(io_timeout, connection.open_bi()).await {
-        let ann_msg = SyncMessage::NodeAnnounce {
-            node_id: my_node_id,
-            app_version: my_version,
-        };
-        if let Ok(ann_bytes) = serde_json::to_vec(&ann_msg) {
-            let _ = tokio::time::timeout(io_timeout, ann_send.write_all(&ann_bytes)).await;
-            let _ = ann_send.finish();
-            if let Ok(Ok(reply)) = tokio::time::timeout(io_timeout, ann_recv.read_to_end(64 * 1024)).await {
-                if let Ok(SyncMessage::NodeAnnounce { node_id: _, app_version }) = serde_json::from_slice(&reply) {
-                    if is_valid_app_version(&app_version) {
-                        let _ = crate::storage::blob_tracker::record_peer_version(db, &peer_id_str, &app_version);
+    let announce_fut = async {
+        if let Ok(Ok((mut ann_send, mut ann_recv))) =
+            tokio::time::timeout(io_timeout, connection.open_bi()).await
+        {
+            let ann_msg = SyncMessage::NodeAnnounce {
+                node_id: my_node_id,
+                app_version: my_version,
+            };
+            if let Ok(ann_bytes) = serde_json::to_vec(&ann_msg) {
+                let _ = tokio::time::timeout(io_timeout, ann_send.write_all(&ann_bytes)).await;
+                let _ = ann_send.finish();
+                if let Ok(Ok(reply)) =
+                    tokio::time::timeout(io_timeout, ann_recv.read_to_end(64 * 1024)).await
+                {
+                    if let Ok(SyncMessage::NodeAnnounce {
+                        node_id: _,
+                        app_version,
+                    }) = serde_json::from_slice(&reply)
+                    {
+                        if is_valid_app_version(&app_version) {
+                            let _ = crate::storage::blob_tracker::record_peer_version(
+                                db,
+                                &peer_id_str,
+                                &app_version,
+                            );
+                        }
+                    } else {
+                        let _ = crate::storage::blob_tracker::record_peer_version(
+                            db,
+                            &peer_id_str,
+                            "0.1.0",
+                        );
                     }
                 } else {
-                    let _ = crate::storage::blob_tracker::record_peer_version(db, &peer_id_str, "0.1.0");
+                    let _ =
+                        crate::storage::blob_tracker::record_peer_version(db, &peer_id_str, "0.1.0");
                 }
-            } else {
-                let _ = crate::storage::blob_tracker::record_peer_version(db, &peer_id_str, "0.1.0");
             }
+        } else {
+            let _ = crate::storage::blob_tracker::record_peer_version(db, &peer_id_str, "0.1.0");
         }
-    } else {
-        let _ = crate::storage::blob_tracker::record_peer_version(db, &peer_id_str, "0.1.0");
-    }
+    };
 
-    // 1. Synchronize cryptographically signed deletion tombstones first
-    // so any files deleted by their legitimate owners are purged locally and remotely before catalog exchange
-    let mut my_tombstones = crate::storage::blob_tracker::list_all_tombstones(db).unwrap_or_default();
-    my_tombstones.truncate(500);
-    if let Ok(Ok((mut t_send, mut t_recv))) = tokio::time::timeout(io_timeout, connection.open_bi()).await {
-        let t_msg = SyncMessage::TombstoneDump(my_tombstones);
-        if let Ok(t_bytes) = serde_json::to_vec(&t_msg) {
-            let _ = tokio::time::timeout(io_timeout, t_send.write_all(&t_bytes)).await;
-            let _ = t_send.finish();
-            if let Ok(Ok(t_reply_bytes)) = tokio::time::timeout(io_timeout, t_recv.read_to_end(1024 * 1024)).await {
-                if let Ok(SyncMessage::TombstoneDump(mut remote_tombstones)) =
-                    serde_json::from_slice::<SyncMessage>(&t_reply_bytes)
+    let tombstone_fut = async {
+        let mut my_tombstones =
+            crate::storage::blob_tracker::list_all_tombstones(db).unwrap_or_default();
+        my_tombstones.truncate(500);
+        if let Ok(Ok((mut t_send, mut t_recv))) =
+            tokio::time::timeout(io_timeout, connection.open_bi()).await
+        {
+            let t_msg = SyncMessage::TombstoneDump(my_tombstones);
+            if let Ok(t_bytes) = serde_json::to_vec(&t_msg) {
+                let _ = tokio::time::timeout(io_timeout, t_send.write_all(&t_bytes)).await;
+                let _ = t_send.finish();
+                if let Ok(Ok(t_reply_bytes)) =
+                    tokio::time::timeout(io_timeout, t_recv.read_to_end(1024 * 1024)).await
                 {
-                    remote_tombstones.truncate(500);
-                    for t in remote_tombstones {
-                        if !is_valid_blob_hash(&t.hash) {
-                            continue;
-                        }
-                        let hash_clone = t.hash.clone();
-                        if crate::storage::blob_tracker::record_deletion_tombstone(db, &t).unwrap_or(false) {
-                            if let Some(s) = store {
-                                let _ = s.tags().delete(hash_clone.as_bytes()).await;
+                    if let Ok(SyncMessage::TombstoneDump(mut remote_tombstones)) =
+                        serde_json::from_slice::<SyncMessage>(&t_reply_bytes)
+                    {
+                        remote_tombstones.truncate(500);
+                        for t in remote_tombstones {
+                            if !is_valid_blob_hash(&t.hash) {
+                                continue;
+                            }
+                            let hash_clone = t.hash.clone();
+                            if crate::storage::blob_tracker::record_deletion_tombstone(db, &t)
+                                .unwrap_or(false)
+                            {
+                                if let Some(s) = store {
+                                    let _ = s.tags().delete(hash_clone.as_bytes()).await;
+                                }
                             }
                         }
                     }
                 }
             }
         }
-    }
+    };
+
+    tokio::join!(announce_fut, tombstone_fut);
 
     let (mut send, mut recv) = tokio::time::timeout(io_timeout, connection.open_bi())
         .await
@@ -1040,13 +1233,7 @@ pub async fn sync_catalog_with_peer(
     let mut my_records = list_all_blobs(db)?;
     my_records.truncate(500);
     if let Some(s) = store {
-        for rec in &mut my_records {
-            if let Ok(parsed) = rec.hash.parse::<iroh_blobs::Hash>() {
-                if let Ok(status) = s.blobs().status(parsed).await {
-                    rec.is_cached = matches!(status, iroh_blobs::api::blobs::BlobStatus::Complete { .. });
-                }
-            }
-        }
+        populate_records_is_cached(s, &mut my_records).await;
     }
     let msg = SyncMessage::CatalogDump(my_records);
     let bytes = serde_json::to_vec(&msg)?;
@@ -1352,5 +1539,377 @@ mod tests {
             )
             .unwrap();
         assert_eq!(forged_count, 0);
+    }
+
+    #[tokio::test]
+    async fn test_bounded_peer_sync_fanout_benchmark_and_regression() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        // 16 peers total: 2 unresponsive peers that stall beyond per-peer timeout,
+        // and 14 responsive peers that complete quickly.
+        let peers: Vec<usize> = (0..16).collect();
+        let per_peer_timeout = Duration::from_millis(80);
+        let responsive_delay = Duration::from_millis(15);
+        let stalled_delay = Duration::from_millis(250);
+
+        // Baseline: sequential execution
+        let seq_start = Instant::now();
+        let mut seq_completed = 0usize;
+        for &peer in &peers {
+            let is_stalled = peer == 0 || peer == 1;
+            let delay = if is_stalled { stalled_delay } else { responsive_delay };
+            if tokio::time::timeout(per_peer_timeout, tokio::time::sleep(delay))
+                .await
+                .is_ok()
+            {
+                seq_completed += 1;
+            }
+        }
+        let seq_elapsed = seq_start.elapsed();
+        assert_eq!(seq_completed, 14);
+
+        // Post-fix: bounded parallel fan-out with DEFAULT_PEER_SYNC_CONCURRENCY (8)
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let completed = Arc::new(AtomicUsize::new(0));
+
+        let par_start = Instant::now();
+        run_bounded_concurrent(
+            peers,
+            DEFAULT_PEER_SYNC_CONCURRENCY,
+            Some(per_peer_timeout),
+            {
+                let in_flight = in_flight.clone();
+                let max_in_flight = max_in_flight.clone();
+                let completed = completed.clone();
+                move |peer| {
+                    let in_flight = in_flight.clone();
+                    let max_in_flight = max_in_flight.clone();
+                    let completed = completed.clone();
+                    async move {
+                        let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_in_flight.fetch_max(cur, Ordering::SeqCst);
+                        let is_stalled = peer == 0 || peer == 1;
+                        let delay = if is_stalled { stalled_delay } else { responsive_delay };
+                        tokio::time::sleep(delay).await;
+                        completed.fetch_add(1, Ordering::SeqCst);
+                        in_flight.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }
+            },
+        )
+        .await;
+        let par_elapsed = par_start.elapsed();
+
+        let observed_max = max_in_flight.load(Ordering::SeqCst);
+        let observed_completed = completed.load(Ordering::SeqCst);
+        eprintln!(
+            "[benchmark] 16-peer sync (2 stalled): sequential={:?}, bounded_parallel(limit={})={:?}, max_in_flight={}",
+            seq_elapsed, DEFAULT_PEER_SYNC_CONCURRENCY, par_elapsed, observed_max
+        );
+
+        assert_eq!(
+            observed_completed, 14,
+            "all 14 responsive peers must complete while 2 stalled peers time out"
+        );
+        assert!(
+            observed_max <= DEFAULT_PEER_SYNC_CONCURRENCY,
+            "in-flight peers ({observed_max}) must not exceed semaphore limit ({DEFAULT_PEER_SYNC_CONCURRENCY})"
+        );
+        assert!(
+            observed_max >= 2,
+            "regression: peer syncs executed sequentially (max_in_flight={observed_max})"
+        );
+        assert!(
+            par_elapsed * 2 < seq_elapsed,
+            "bounded parallel peer sync ({par_elapsed:?}) must be >2x faster than sequential ({seq_elapsed:?})"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_blob_status_fanout_500_records_benchmark_and_regression() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        let items: Vec<usize> = (0..500).collect();
+        let lookup_latency = Duration::from_millis(1);
+
+        // Baseline: sequential 500-record status lookup
+        let seq_start = Instant::now();
+        let mut seq_results = Vec::with_capacity(items.len());
+        for &i in &items {
+            tokio::time::sleep(lookup_latency).await;
+            seq_results.push(i % 3 == 0);
+        }
+        let seq_elapsed = seq_start.elapsed();
+
+        // Post-fix: bounded parallel 500-record status lookup (concurrency 24)
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+
+        let par_start = Instant::now();
+        let par_results = map_bounded_concurrent(items, DEFAULT_BLOB_STATUS_CONCURRENCY, {
+            let in_flight = in_flight.clone();
+            let max_in_flight = max_in_flight.clone();
+            move |i| {
+                let in_flight = in_flight.clone();
+                let max_in_flight = max_in_flight.clone();
+                async move {
+                    let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_in_flight.fetch_max(cur, Ordering::SeqCst);
+                    tokio::time::sleep(lookup_latency).await;
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    i % 3 == 0
+                }
+            }
+        })
+        .await;
+        let par_elapsed = par_start.elapsed();
+
+        let observed_max = max_in_flight.load(Ordering::SeqCst);
+        eprintln!(
+            "[benchmark] 500-blob status check: sequential={:?}, bounded_parallel(limit={})={:?}, max_in_flight={}",
+            seq_elapsed, DEFAULT_BLOB_STATUS_CONCURRENCY, par_elapsed, observed_max
+        );
+
+        assert_eq!(par_results, seq_results, "parallel results must match sequential order and values");
+        assert!(
+            observed_max <= DEFAULT_BLOB_STATUS_CONCURRENCY,
+            "in-flight status checks ({observed_max}) must not exceed semaphore limit ({DEFAULT_BLOB_STATUS_CONCURRENCY})"
+        );
+        assert!(
+            observed_max >= 4,
+            "regression: blob status checks executed sequentially (max_in_flight={observed_max})"
+        );
+        assert!(
+            par_elapsed * 3 <= seq_elapsed,
+            "bounded parallel 500-blob status check ({par_elapsed:?}) must be at least 3x faster than sequential ({seq_elapsed:?})"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_populate_records_is_cached_matches_store_for_500_records() {
+        let dir = TempDir::new().unwrap();
+        let store = iroh_blobs::store::fs::FsStore::load(dir.path().join("blobs"))
+            .await
+            .unwrap();
+
+        let mut records = Vec::with_capacity(500);
+        let mut expected_cached = Vec::with_capacity(500);
+
+        // Add 25 real blobs to the FsStore and 474 uncached valid hashes + 1 invalid hash
+        for i in 0..500usize {
+            if i < 25 {
+                let payload = format!("blob-payload-{i}").into_bytes();
+                let outcome = store.blobs().add_bytes(payload).await.unwrap();
+                records.push(BlobRecord {
+                    hash: outcome.hash.to_string(),
+                    name: Some(format!("file_{i}.txt")),
+                    size_bytes: 16,
+                    is_cached: false,
+                    ..Default::default()
+                });
+                expected_cached.push(true);
+            } else if i == 499 {
+                records.push(BlobRecord {
+                    hash: "not-a-valid-hash".to_string(),
+                    name: Some("invalid.txt".to_string()),
+                    is_cached: true, // Should remain untouched when hash parse fails
+                    ..Default::default()
+                });
+                expected_cached.push(true);
+            } else {
+                let fake_hash = blake3::hash(format!("missing-blob-{i}").as_bytes()).to_hex().to_string();
+                records.push(BlobRecord {
+                    hash: fake_hash,
+                    name: Some(format!("missing_{i}.txt")),
+                    size_bytes: 16,
+                    is_cached: true, // Should flip to false since not in store
+                    ..Default::default()
+                });
+                expected_cached.push(false);
+            }
+        }
+
+        populate_records_is_cached(&store, &mut records).await;
+        let actual_cached: Vec<bool> = records.iter().map(|r| r.is_cached).collect();
+        assert_eq!(actual_cached, expected_cached);
+    }
+
+    #[tokio::test]
+    async fn test_map_bounded_concurrent_preserves_order_and_bounds() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        // Earlier items intentionally sleep longer so completion order differs from input order.
+        let inputs: Vec<usize> = (0..12).collect();
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+
+        let outputs = map_bounded_concurrent(inputs.clone(), 4, {
+            let in_flight = in_flight.clone();
+            let max_in_flight = max_in_flight.clone();
+            move |i| {
+                let in_flight = in_flight.clone();
+                let max_in_flight = max_in_flight.clone();
+                async move {
+                    let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_in_flight.fetch_max(cur, Ordering::SeqCst);
+                    let delay_ms = (12 - i) as u64 * 3;
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    format!("peer-{i}")
+                }
+            }
+        })
+        .await;
+
+        let expected: Vec<String> = (0..12).map(|i| format!("peer-{i}")).collect();
+        assert_eq!(outputs, expected);
+        let observed_max = max_in_flight.load(Ordering::SeqCst);
+        assert!((2..=4).contains(&observed_max));
+    }
+
+    #[tokio::test]
+    async fn test_sync_catalog_with_peer_concurrent_announce_tombstone_then_catalog() {
+        use iroh::endpoint::presets;
+        use iroh::protocol::Router;
+
+        let dir_a = TempDir::new().unwrap();
+        let db_a = Arc::new(Database::open(&dir_a.path().join("db_a.db")).unwrap());
+        db_a.set_setting("network_profile_override", "trusted").unwrap();
+        let store_a = iroh_blobs::store::fs::FsStore::load(dir_a.path().join("blobs"))
+            .await
+            .unwrap();
+        let secret_a = SecretKey::generate();
+        let endpoint_a = Endpoint::builder(presets::N0)
+            .secret_key(secret_a.clone())
+            .relay_mode(iroh::RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+
+        let dir_b = TempDir::new().unwrap();
+        let db_b = Arc::new(Database::open(&dir_b.path().join("db_b.db")).unwrap());
+        db_b.set_setting("network_profile_override", "trusted").unwrap();
+        let store_b = iroh_blobs::store::fs::FsStore::load(dir_b.path().join("blobs"))
+            .await
+            .unwrap();
+        let secret_b = SecretKey::generate();
+        let endpoint_b = Endpoint::builder(presets::N0)
+            .secret_key(secret_b.clone())
+            .relay_mode(iroh::RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+
+        let node_a_id = endpoint_a.id().to_string();
+        let node_b_id = endpoint_b.id().to_string();
+
+        // Node A has two blobs: one live blob owned by A, and one blob owned by B that B has tombstoned.
+        let live_outcome = store_a
+            .blobs()
+            .add_bytes(b"live-catalog-file".to_vec())
+            .await
+            .unwrap();
+        let live_hash = live_outcome.hash.to_string();
+        crate::storage::blob_tracker::upsert_blob(
+            &db_a,
+            &live_hash,
+            Some("lecture1.pdf"),
+            17,
+            false,
+            Some(&node_a_id),
+        )
+        .unwrap();
+
+        let deleted_outcome = store_a
+            .blobs()
+            .add_bytes(b"deleted-by-owner-b".to_vec())
+            .await
+            .unwrap();
+        let deleted_hash = deleted_outcome.hash.to_string();
+        crate::storage::blob_tracker::upsert_blob(
+            &db_a,
+            &deleted_hash,
+            Some("obsolete.pdf"),
+            18,
+            false,
+            Some(&node_b_id),
+        )
+        .unwrap();
+
+        // Node B has a signed owner deletion tombstone for `deleted_hash`.
+        let tombstone = crate::storage::blob_tracker::DeletionTombstone::create_signed(
+            deleted_hash.clone(),
+            node_b_id.clone(),
+            1_700_000_000,
+            &secret_b,
+        );
+        assert!(crate::storage::blob_tracker::record_deletion_tombstone(&db_b, &tombstone).unwrap());
+
+        let sync_alpn = get_sync_alpn(&db_a);
+        let handler_a = Arc::new(CatalogSyncHandler::new(
+            db_a.clone(),
+            Some(store_a.clone()),
+            node_a_id.clone(),
+        ));
+        let _router_a = Router::builder(endpoint_a.clone())
+            .accept(sync_alpn.clone(), handler_a)
+            .spawn();
+
+        // Node B syncs with Node A: NodeAnnounce + TombstoneDump run concurrently,
+        // then CatalogDump runs after TombstoneDump completes.
+        sync_catalog_with_peer(&endpoint_b, &db_b, Some(&store_b), endpoint_a.addr())
+            .await
+            .unwrap();
+
+        // 1. NodeAnnounce succeeded on both sides
+        let count_b: i64 = {
+            let conn = db_b.lock();
+            conn.query_row(
+                "SELECT COUNT(*) FROM peer_versions WHERE node_id = ?1",
+                rusqlite::params![&node_a_id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(count_b, 1, "Node B should record Node A version via NodeAnnounce");
+
+        let count_a: i64 = {
+            let conn = db_a.lock();
+            conn.query_row(
+                "SELECT COUNT(*) FROM peer_versions WHERE node_id = ?1",
+                rusqlite::params![&node_b_id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(count_a, 1, "Node A should record Node B version via NodeAnnounce");
+
+        // 2. TombstoneDump purged `deleted_hash` on Node A before CatalogDump merged
+        assert!(
+            crate::storage::blob_tracker::is_blob_tombstoned(&db_a, &deleted_hash).unwrap(),
+            "Node A must record owner deletion tombstone"
+        );
+        assert!(
+            get_blob(&db_a, &deleted_hash).unwrap().is_none(),
+            "Node A must purge tombstoned blob before CatalogDump"
+        );
+        assert!(
+            get_blob(&db_b, &deleted_hash).unwrap().is_none(),
+            "Node B must not resurrect its tombstoned blob from CatalogDump"
+        );
+
+        // 3. CatalogDump synced `live_hash` with accurate is_cached -> peer seed recorded on Node B
+        let synced_live = get_blob(&db_b, &live_hash)
+            .unwrap()
+            .expect("Node B must receive live_hash from CatalogDump");
+        assert_eq!(synced_live.name.as_deref(), Some("lecture1.pdf"));
+        assert!(
+            synced_live.seed_count >= 1,
+            "Node B must record Node A as a seed because populate_records_is_cached marked live_hash cached"
+        );
     }
 }
