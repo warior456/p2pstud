@@ -23,17 +23,25 @@ pub const DEFAULT_SYNC_ALPN: &[u8] = b"/p2pstud/sync/1";
 pub const SYNC_ALPN: &[u8] = b"/p2pstud/sync/1";
 pub const SYNC_BATCH_LIMIT: usize = 500;
 
+/// Compute the QUIC ALPN for catalog sync from a workspace/network secret string.
+/// If blank, uses DEFAULT_SYNC_ALPN.
+/// Otherwise derives a unique 16-hex ALPN suffix to isolate the swarm from other networks.
+pub fn derive_sync_alpn(secret: &str) -> Vec<u8> {
+    let trimmed = secret.trim();
+    if !trimmed.is_empty() {
+        let hash = iroh_blobs::Hash::new(format!("p2pstud-net-secret:{trimmed}").as_bytes());
+        let short = &hash.to_hex()[..16];
+        return format!("/p2pstud/sync/1/{short}").into_bytes();
+    }
+    DEFAULT_SYNC_ALPN.to_vec()
+}
+
 /// Compute the QUIC ALPN for catalog sync based on the workspace secret.
 /// If no secret is configured, uses DEFAULT_SYNC_ALPN.
 /// If a secret is set, derives a unique 16-hex ALPN suffix to isolate the swarm from other networks.
 pub fn get_sync_alpn(db: &Database) -> Vec<u8> {
     if let Ok(Some(secret)) = db.get_setting("network_secret") {
-        let trimmed = secret.trim();
-        if !trimmed.is_empty() {
-            let hash = iroh_blobs::Hash::new(format!("p2pstud-net-secret:{trimmed}").as_bytes());
-            let short = &hash.to_hex()[..16];
-            return format!("/p2pstud/sync/1/{short}").into_bytes();
-        }
+        return derive_sync_alpn(&secret);
     }
     DEFAULT_SYNC_ALPN.to_vec()
 }
@@ -298,7 +306,7 @@ fn derive_swarm_auth_key(secret: &str) -> [u8; 32] {
 
 /// Compute a keyed-BLAKE3 MAC bound to `role` ("client" | "server"), canonical client/server IDs,
 /// and the per-handshake nonce.
-pub(crate) fn compute_swarm_auth_mac(
+pub fn compute_swarm_auth_mac(
     secret: &str,
     role: &str,
     client_id: &str,
@@ -318,7 +326,7 @@ pub(crate) fn compute_swarm_auth_mac(
 }
 
 /// Constant-time verification of a private-swarm authentication MAC.
-pub(crate) fn verify_swarm_auth_mac(
+pub fn verify_swarm_auth_mac(
     secret: &str,
     role: &str,
     client_id: &str,

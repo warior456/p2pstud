@@ -3,30 +3,36 @@
 //
 // Provides:
 //   - Full-mirror blob storage (eviction disabled)
-//   - Optional embedded iroh-net relay server on port 443 (TLS)
-//   - Token-bucket egress rate limiting
+//   - Private-workspace peer authentication & per-peer connection rate limiting on iroh-blobs
+//   - Optional embedded iroh-net relay server on port 443 (TLS) with per-client rate limiting
 //
 // Run as:   anchor --data-dir /var/lib/p2pstud --workspace-id <ID>
 // No-relay: anchor --data-dir /var/lib/p2pstud --workspace-id <ID> --no-relay
 
+use std::collections::HashMap;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use clap::Parser;
-// rate limiting uses native token-bucket implementation
 use iroh::endpoint::presets;
-use iroh::{Endpoint, RelayMode, SecretKey};
+use iroh::protocol::{ProtocolHandler, Router};
+use iroh::{Endpoint, EndpointId, RelayMode, SecretKey};
 use iroh_blobs::BlobsProtocol;
 use iroh_blobs::store::fs::FsStore as BlobStore;
-// done
 use tokio::signal;
+use tokio::sync::Semaphore;
 use tracing_subscriber::EnvFilter;
 
-// Reuse shared identity logic from the library crate.
+// Reuse shared identity and private-swarm auth logic from the library crate.
 use p2pstud_lib::p2p::identity::load_or_create_secret_key;
+use p2pstud_lib::p2p::sync::{
+    compute_swarm_auth_mac, derive_sync_alpn, verify_swarm_auth_mac, SyncMessage,
+    DEFAULT_SYNC_ALPN,
+};
 
 /// P2P Campus Workspace — headless anchor node
 #[derive(Parser, Debug)]
@@ -50,17 +56,23 @@ struct Args {
     #[arg(long, default_value = "/etc/letsencrypt/live/relay.yourcampus.org")]
     cert_dir: PathBuf,
 
-    /// Optional workspace namespace ID to mirror (defaults to the default shared campus swarm).
+    /// Optional private workspace namespace ID/secret to mirror.
+    /// When set, peers must authenticate on the derived private sync ALPN before fetching blobs.
+    /// Defaults to the public shared campus swarm if omitted.
     #[arg(long)]
     workspace_id: Option<String>,
 
-    /// Maximum egress bytes/sec per peer session (token-bucket).
+    /// Maximum receive bytes/sec per client on the embedded relay server (`relay_cfg.limits.client_rx`).
+    /// Applies only to the embedded relay; unused when `--no-relay` is set and does not throttle
+    /// `iroh-blobs` egress (use Linux `tc` / `wondershaper` for hard VPS blob egress limits).
     #[arg(long, default_value_t = 153_600)]
     max_session_bps: u32,
 
-    /// Maximum aggregate egress bytes/sec across all sessions (token-bucket).
-    #[arg(long, default_value_t = 2_097_152)]
-    max_aggregate_bps: u32,
+    /// [DEPRECATED / no-op] Previously reserved for aggregate blob egress throttling.
+    /// `iroh-blobs` does not expose aggregate byte throttling; enforce hard VPS egress caps
+    /// with Linux `tc` / `wondershaper`.
+    #[arg(long)]
+    max_aggregate_bps: Option<u32>,
 
     /// Disable the embedded relay server; run as a storage-only node.
     /// Use this when the relay is hosted separately, or inside Docker with
@@ -154,23 +166,17 @@ async fn main() -> Result<()> {
 
     tracing::info!(addr = ?endpoint.addr(), "Endpoint bound");
 
-    // Attach blobs protocol.
-    let blobs = BlobsProtocol::new(&store, None);
-    let router = iroh::protocol::Router::builder(endpoint)
-        .accept(iroh_blobs::ALPN, blobs.clone());
-    let running_router = router.spawn();
+    // Attach guarded blobs protocol (and private workspace auth handshake handler when configured).
+    let rate_limiter = Arc::new(AnchorRateLimiter::default_limits());
+    let (running_router, workspace_auth_enabled) =
+        spawn_anchor_router(endpoint, &store, args.workspace_id.as_deref(), rate_limiter);
 
-    // Build rate limiter shared state (staged for future per-stream iroh-blobs hooks;
-    // VPS operators should enforce hard egress caps with Linux `tc` / `wondershaper` — AUDIT-37).
-    let shared_aggregate = Arc::new(tokio::sync::Mutex::new((
-        args.max_aggregate_bps as f64,
-        Instant::now(),
-    )));
-    let _session_limiter = SessionLimiter::new(
-        args.max_session_bps,
-        args.max_aggregate_bps,
-        shared_aggregate,
-    );
+    if let Some(deprecated_bps) = args.max_aggregate_bps {
+        tracing::warn!(
+            max_aggregate_bps = deprecated_bps,
+            "--max-aggregate-bps is deprecated and has no effect; enforce hard VPS blob egress limits via Linux tc/wondershaper"
+        );
+    }
 
     // Relay server (optional).
     let _relay_server = if !args.no_relay {
@@ -181,9 +187,12 @@ async fn main() -> Result<()> {
 
     tracing::info!(
         no_relay = args.no_relay,
-        workspace_id = ?args.workspace_id,
-        max_session_bps = args.max_session_bps,
-        max_agg_bps = args.max_aggregate_bps,
+        workspace_auth_enabled,
+        embedded_relay_max_session_bps = if args.no_relay {
+            None
+        } else {
+            Some(args.max_session_bps)
+        },
         "Anchor node running — press Ctrl+C to stop (enforce hard VPS blob egress limits via Linux tc/wondershaper)"
     );
 
@@ -231,6 +240,338 @@ async fn start_relay_server(args: &Args) -> Result<Option<iroh_relay::server::Se
     let server = iroh_relay::server::Server::spawn(config).await?;
     tracing::info!("Embedded relay server running successfully with per-client rate limits");
     Ok(Some(server))
+}
+
+/// Bounded LRU registry of peers that have completed private-workspace authentication
+/// on the anchor's derived sync ALPN.
+#[derive(Debug, Default)]
+struct AnchorAuthState {
+    peers: RwLock<HashMap<EndpointId, Instant>>,
+}
+
+impl AnchorAuthState {
+    const MAX_AUTHENTICATED_PEERS: usize = 2048;
+
+    fn record_authenticated(&self, peer_id: EndpointId) {
+        if let Ok(mut lock) = self.peers.write() {
+            let now = Instant::now();
+            if !lock.contains_key(&peer_id) && lock.len() >= Self::MAX_AUTHENTICATED_PEERS {
+                if let Some(oldest) = lock.iter().min_by_key(|(_, ts)| **ts).map(|(k, _)| *k) {
+                    lock.remove(&oldest);
+                }
+            }
+            lock.insert(peer_id, now);
+        }
+    }
+
+    fn is_authenticated(&self, peer_id: EndpointId) -> bool {
+        match self.peers.read() {
+            Ok(lock) => lock.contains_key(&peer_id),
+            // Fail closed on poisoned lock.
+            Err(_) => false,
+        }
+    }
+}
+
+/// Per-peer incoming connection/stream rate limiter for the headless anchor node.
+#[derive(Debug)]
+struct AnchorRateLimiter {
+    entries: Mutex<HashMap<EndpointId, (u32, Instant)>>,
+    max_per_window: u32,
+    window: Duration,
+}
+
+impl AnchorRateLimiter {
+    const DEFAULT_MAX_PER_WINDOW: u32 = 40;
+    const DEFAULT_WINDOW: Duration = Duration::from_secs(10);
+    const MAX_TRACKED_PEERS: usize = 4096;
+
+    fn new(max_per_window: u32, window: Duration) -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+            max_per_window,
+            window,
+        }
+    }
+
+    fn default_limits() -> Self {
+        Self::new(Self::DEFAULT_MAX_PER_WINDOW, Self::DEFAULT_WINDOW)
+    }
+
+    fn check(&self, peer_id: EndpointId) -> bool {
+        // Fail closed on poisoned mutex rather than bypassing rate limit.
+        let mut lock = match self.entries.lock() {
+            Ok(guard) => guard,
+            Err(_) => return false,
+        };
+
+        let now = Instant::now();
+        if lock.len() >= 1024 {
+            lock.retain(|_, (_, ts)| now.duration_since(*ts) <= self.window * 2);
+        }
+        if !lock.contains_key(&peer_id) && lock.len() >= Self::MAX_TRACKED_PEERS {
+            if let Some(oldest_key) = lock
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| *k)
+            {
+                lock.remove(&oldest_key);
+            }
+        }
+
+        let entry = lock.entry(peer_id).or_insert((0, now));
+        if now.duration_since(entry.1) > self.window {
+            *entry = (1, now);
+            true
+        } else if entry.0 < self.max_per_window {
+            entry.0 += 1;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Guarded `BlobsProtocol` wrapper for the headless anchor node.
+/// - Enforces private-workspace peer authentication when `--workspace-id` is configured.
+/// - Enforces per-peer incoming connection rate limiting on both private and public anchors.
+#[derive(Debug, Clone)]
+struct AnchorBlobsProtocol {
+    inner: BlobsProtocol,
+    auth_state: Option<Arc<AnchorAuthState>>,
+    rate_limiter: Arc<AnchorRateLimiter>,
+}
+
+impl AnchorBlobsProtocol {
+    fn new(
+        inner: BlobsProtocol,
+        auth_state: Option<Arc<AnchorAuthState>>,
+        rate_limiter: Arc<AnchorRateLimiter>,
+    ) -> Self {
+        Self {
+            inner,
+            auth_state,
+            rate_limiter,
+        }
+    }
+}
+
+impl ProtocolHandler for AnchorBlobsProtocol {
+    fn accept(
+        &self,
+        connection: iroh::endpoint::Connection,
+    ) -> impl Future<Output = std::result::Result<(), iroh::protocol::AcceptError>> + Send {
+        let this = self.clone();
+        async move {
+            let remote_id = connection.remote_id();
+            if let Some(auth_state) = &this.auth_state {
+                if !auth_state.is_authenticated(remote_id) {
+                    tracing::warn!(
+                        remote = %remote_id,
+                        "Rejected unauthenticated blob request on private workspace anchor"
+                    );
+                    connection.close(2u32.into(), b"unauthorized_workspace_peer");
+                    return Ok(());
+                }
+            }
+            if !this.rate_limiter.check(remote_id) {
+                tracing::warn!(
+                    remote = %remote_id,
+                    "Rate-limited incoming anchor blob connection"
+                );
+                connection.close(3u32.into(), b"rate_limited");
+                return Ok(());
+            }
+            this.inner.accept(connection).await
+        }
+    }
+}
+
+/// Lightweight private-workspace authentication handler mounted on the derived sync ALPN
+/// (`/p2pstud/sync/1/<16-hex>`). Interoperates with desktop peers calling
+/// `ensure_private_swarm_auth` (`SwarmAuthChallenge` -> `SwarmAuthResponse`) and
+/// `sync_catalog_with_peer` (subsequent `NodeAnnounce` after authentication).
+#[derive(Debug, Clone)]
+struct AnchorWorkspaceAuthHandler {
+    workspace_secret: Arc<String>,
+    our_node_id: Arc<String>,
+    auth_state: Arc<AnchorAuthState>,
+    rate_limiter: Arc<AnchorRateLimiter>,
+    stream_semaphore: Arc<Semaphore>,
+}
+
+impl AnchorWorkspaceAuthHandler {
+    const MAX_CONCURRENT_STREAMS: usize = 64;
+    const MAX_AUTH_MSG_BYTES: usize = 64 * 1024;
+    const IO_TIMEOUT: Duration = Duration::from_secs(15);
+
+    fn new(
+        workspace_secret: String,
+        our_node_id: String,
+        auth_state: Arc<AnchorAuthState>,
+        rate_limiter: Arc<AnchorRateLimiter>,
+    ) -> Self {
+        Self {
+            workspace_secret: Arc::new(workspace_secret),
+            our_node_id: Arc::new(our_node_id),
+            auth_state,
+            rate_limiter,
+            stream_semaphore: Arc::new(Semaphore::new(Self::MAX_CONCURRENT_STREAMS)),
+        }
+    }
+}
+
+impl ProtocolHandler for AnchorWorkspaceAuthHandler {
+    fn accept(
+        &self,
+        connection: iroh::endpoint::Connection,
+    ) -> impl Future<Output = std::result::Result<(), iroh::protocol::AcceptError>> + Send {
+        let this = self.clone();
+        async move {
+            let remote_id = connection.remote_id();
+            let remote_id_str = remote_id.to_string();
+
+            while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+                if !this.rate_limiter.check(remote_id) {
+                    tracing::warn!(
+                        remote = %remote_id,
+                        "Rate-limited incoming anchor workspace auth stream"
+                    );
+                    let _ = send.finish();
+                    continue;
+                }
+                let Ok(permit) = this.stream_semaphore.clone().try_acquire_owned() else {
+                    tracing::warn!(
+                        remote = %remote_id,
+                        "Anchor workspace auth concurrency limit reached; rejecting stream"
+                    );
+                    let _ = send.finish();
+                    continue;
+                };
+
+                let handler = this.clone();
+                let peer_str = remote_id_str.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    if let Ok(Ok(bytes)) = tokio::time::timeout(
+                        Self::IO_TIMEOUT,
+                        recv.read_to_end(Self::MAX_AUTH_MSG_BYTES),
+                    )
+                    .await
+                    {
+                        if let Ok(msg) = serde_json::from_slice::<SyncMessage>(&bytes) {
+                            let reply = match msg {
+                                SyncMessage::SwarmAuthChallenge {
+                                    nonce_hex,
+                                    client_mac_hex,
+                                } => match hex::decode(&nonce_hex) {
+                                    Ok(nonce) if nonce.len() == 32 => {
+                                        if verify_swarm_auth_mac(
+                                            &handler.workspace_secret,
+                                            "client",
+                                            &peer_str,
+                                            &handler.our_node_id,
+                                            &nonce,
+                                            &client_mac_hex,
+                                        ) {
+                                            handler.auth_state.record_authenticated(remote_id);
+                                            let server_mac = compute_swarm_auth_mac(
+                                                &handler.workspace_secret,
+                                                "server",
+                                                &peer_str,
+                                                &handler.our_node_id,
+                                                &nonce,
+                                            );
+                                            Some(SyncMessage::SwarmAuthResponse {
+                                                server_mac_hex: hex::encode(server_mac),
+                                            })
+                                        } else {
+                                            tracing::warn!(
+                                                remote = %remote_id,
+                                                "Rejected private-workspace auth challenge with invalid client MAC"
+                                            );
+                                            None
+                                        }
+                                    }
+                                    _ => {
+                                        tracing::warn!(
+                                            remote = %remote_id,
+                                            "Rejected private-workspace auth challenge with invalid nonce"
+                                        );
+                                        None
+                                    }
+                                },
+                                SyncMessage::NodeAnnounce { .. } => {
+                                    if handler.auth_state.is_authenticated(remote_id) {
+                                        Some(SyncMessage::NodeAnnounce {
+                                            node_id: (*handler.our_node_id).clone(),
+                                            app_version: env!("CARGO_PKG_VERSION").to_string(),
+                                        })
+                                    } else {
+                                        tracing::warn!(
+                                            remote = %remote_id,
+                                            "Rejected unauthenticated NodeAnnounce on private workspace anchor"
+                                        );
+                                        None
+                                    }
+                                }
+                                _ => None,
+                            };
+
+                            if let Some(reply_msg) = reply {
+                                if let Ok(reply_bytes) = serde_json::to_vec(&reply_msg) {
+                                    let _ = tokio::time::timeout(
+                                        Self::IO_TIMEOUT,
+                                        send.write_all(&reply_bytes),
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
+                    }
+                    let _ = send.finish();
+                });
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Build and spawn the anchor protocol router with guarded blobs and optional private-workspace auth.
+/// Returns `(Router, workspace_auth_enabled)`.
+fn spawn_anchor_router(
+    endpoint: Endpoint,
+    store: &BlobStore,
+    workspace_id: Option<&str>,
+    rate_limiter: Arc<AnchorRateLimiter>,
+) -> (Router, bool) {
+    let trimmed_secret = workspace_id.map(str::trim).filter(|s| !s.is_empty());
+    let blobs = BlobsProtocol::new(store, None);
+
+    if let Some(secret) = trimmed_secret {
+        let sync_alpn = derive_sync_alpn(secret);
+        debug_assert_ne!(sync_alpn.as_slice(), DEFAULT_SYNC_ALPN);
+        let auth_state = Arc::new(AnchorAuthState::default());
+        let guarded_blobs =
+            AnchorBlobsProtocol::new(blobs, Some(Arc::clone(&auth_state)), Arc::clone(&rate_limiter));
+        let auth_handler = AnchorWorkspaceAuthHandler::new(
+            secret.to_string(),
+            endpoint.id().to_string(),
+            auth_state,
+            rate_limiter,
+        );
+        let router = Router::builder(endpoint)
+            .accept(iroh_blobs::ALPN, guarded_blobs)
+            .accept(sync_alpn, auth_handler)
+            .spawn();
+        (router, true)
+    } else {
+        let guarded_blobs = AnchorBlobsProtocol::new(blobs, None, rate_limiter);
+        let router = Router::builder(endpoint)
+            .accept(iroh_blobs::ALPN, guarded_blobs)
+            .spawn();
+        (router, false)
+    }
 }
 
 /// Token-bucket rate limiter state for egress throttling.
@@ -488,5 +829,304 @@ mod tests {
             chunk_start.elapsed() >= Duration::from_millis(180),
             "expected chunked refill delay for excess 25 KB at 100 KB/s"
         );
+    }
+
+    #[test]
+    fn args_parse_deprecated_max_aggregate_bps_optional() {
+        let default_args = Args::try_parse_from(["anchor"]).unwrap();
+        assert_eq!(default_args.max_aggregate_bps, None);
+        assert_eq!(default_args.max_session_bps, 153_600);
+
+        let compat_args =
+            Args::try_parse_from(["anchor", "--max-aggregate-bps", "2097152"]).unwrap();
+        assert_eq!(compat_args.max_aggregate_bps, Some(2_097_152));
+    }
+
+    async fn bind_loopback_endpoint(
+        lookup: Option<iroh::address_lookup::MemoryLookup>,
+    ) -> Result<Endpoint> {
+        let mut builder = Endpoint::builder(presets::N0)
+            .secret_key(SecretKey::generate())
+            .relay_mode(RelayMode::Disabled)
+            .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled);
+        if let Some(mem) = lookup {
+            builder = builder.address_lookup(mem);
+        }
+        Ok(builder.bind().await?)
+    }
+
+    async fn assert_close_code(
+        conn: iroh::endpoint::Connection,
+        expected_code: u64,
+        expected_reason: &[u8],
+    ) {
+        let err = tokio::time::timeout(Duration::from_secs(10), conn.closed())
+            .await
+            .expect("timed out waiting for anchor to close rejected connection");
+        match err {
+            iroh::endpoint::ConnectionError::ApplicationClosed(close) => {
+                assert_eq!(
+                    close.error_code.into_inner(),
+                    expected_code,
+                    "unexpected close code (reason: {:?})",
+                    String::from_utf8_lossy(&close.reason)
+                );
+                assert_eq!(close.reason.as_ref(), expected_reason);
+            }
+            other => panic!("expected ApplicationClosed({expected_code}), got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn private_workspace_rejects_unauthenticated_and_allows_authenticated_blob_fetch() -> Result<()> {
+        let secret = "private-anchor-test-secret";
+
+        // Start headless anchor node with private workspace authentication enabled.
+        let anchor_dir = tempfile::TempDir::new()?;
+        let anchor_store = BlobStore::load(&anchor_dir.path().join("blobs")).await?;
+        let anchor_ep = bind_loopback_endpoint(None).await?;
+        let anchor_addr = anchor_ep.addr();
+        let anchor_id = anchor_ep.id();
+
+        let payload = b"Private Workspace Anchor Blob Payload 2026";
+        let hash = anchor_store
+            .blobs()
+            .add_bytes(bytes::Bytes::from_static(payload))
+            .await?
+            .hash;
+
+        let rate_limiter = Arc::new(AnchorRateLimiter::default_limits());
+        let (anchor_router, auth_enabled) =
+            spawn_anchor_router(anchor_ep, &anchor_store, Some(secret), rate_limiter);
+        assert!(auth_enabled);
+
+        let workspace_alpn = derive_sync_alpn(secret);
+
+        // Setup a desktop-like peer with MemoryLookup so downloader + ensure_private_swarm_auth can reach anchor.
+        let peer_dir = tempfile::TempDir::new()?;
+        let peer_db = Arc::new(p2pstud_lib::storage::db::Database::open(
+            &peer_dir.path().join("peer.db"),
+        )?);
+        peer_db.set_setting("network_profile_override", "trusted")?;
+        peer_db.set_setting("network_secret", secret)?;
+        let peer_store = BlobStore::load(&peer_dir.path().join("blobs")).await?;
+        let lookup = iroh::address_lookup::MemoryLookup::new();
+        lookup.add_endpoint_info(anchor_addr.clone());
+        let peer_ep = bind_loopback_endpoint(Some(lookup)).await?;
+
+        // 1. Unauthenticated peer dialing iroh_blobs::ALPN must be rejected with unauthorized_workspace_peer.
+        let unauth_conn = tokio::time::timeout(
+            Duration::from_secs(10),
+            peer_ep.connect(anchor_addr.clone(), iroh_blobs::ALPN),
+        )
+        .await??;
+        assert_close_code(unauth_conn, 2, b"unauthorized_workspace_peer").await;
+
+        // 2. Sending NodeAnnounce without SwarmAuthChallenge must NOT authenticate the peer.
+        let spoof_conn = tokio::time::timeout(
+            Duration::from_secs(10),
+            peer_ep.connect(anchor_addr.clone(), &workspace_alpn),
+        )
+        .await??;
+        let (mut send, mut recv) = spoof_conn.open_bi().await?;
+        let announce = serde_json::to_vec(&SyncMessage::NodeAnnounce {
+            node_id: peer_ep.id().to_string(),
+            app_version: "0.1.66".to_string(),
+        })?;
+        send.write_all(&announce).await?;
+        send.finish()?;
+        let spoof_reply = tokio::time::timeout(Duration::from_secs(5), recv.read_to_end(16 * 1024))
+            .await??;
+        assert!(
+            spoof_reply.is_empty(),
+            "unauthenticated NodeAnnounce must not receive a reply"
+        );
+        spoof_conn.close(0u32.into(), b"done");
+
+        let still_unauth = tokio::time::timeout(
+            Duration::from_secs(10),
+            peer_ep.connect(anchor_addr.clone(), iroh_blobs::ALPN),
+        )
+        .await??;
+        assert_close_code(still_unauth, 2, b"unauthorized_workspace_peer").await;
+
+        // 3. Wrong-secret SwarmAuthChallenge must NOT authenticate the peer.
+        let wrong_dir = tempfile::TempDir::new()?;
+        let wrong_db = Arc::new(p2pstud_lib::storage::db::Database::open(
+            &wrong_dir.path().join("wrong.db"),
+        )?);
+        wrong_db.set_setting("network_profile_override", "trusted")?;
+        wrong_db.set_setting("network_secret", "wrong-secret")?;
+        let bad_auth_conn = tokio::time::timeout(
+            Duration::from_secs(10),
+            peer_ep.connect(anchor_addr.clone(), &workspace_alpn),
+        )
+        .await??;
+        let bad_res = p2pstud_lib::p2p::sync::perform_private_swarm_auth(
+            &bad_auth_conn,
+            &wrong_db,
+            peer_ep.id(),
+            anchor_id,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(bad_res.is_err(), "wrong secret must fail auth handshake");
+        bad_auth_conn.close(0u32.into(), b"done");
+
+        let still_unauth2 = tokio::time::timeout(
+            Duration::from_secs(10),
+            peer_ep.connect(anchor_addr.clone(), iroh_blobs::ALPN),
+        )
+        .await??;
+        assert_close_code(still_unauth2, 2, b"unauthorized_workspace_peer").await;
+
+        // 4. Desktop peer completing ensure_private_swarm_auth over workspace ALPN succeeds and fetches blob.
+        p2pstud_lib::p2p::sync::clear_active_peers();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            p2pstud_lib::p2p::sync::ensure_private_swarm_auth(&peer_ep, &peer_db, anchor_id),
+        )
+        .await?;
+        assert!(
+            p2pstud_lib::p2p::sync::is_authenticated_swarm_peer(anchor_id),
+            "ensure_private_swarm_auth must authenticate with anchor"
+        );
+
+        let downloader = peer_store.downloader(&peer_ep);
+        tokio::time::timeout(Duration::from_secs(10), downloader.download(hash, vec![anchor_id]))
+            .await??;
+
+        let fetched = peer_store.blobs().get_bytes(hash).await?;
+        assert_eq!(&fetched[..], payload);
+
+        // 5. After authentication, NodeAnnounce on the workspace ALPN receives the anchor's NodeAnnounce.
+        let ann_conn = tokio::time::timeout(
+            Duration::from_secs(10),
+            peer_ep.connect(anchor_addr, &workspace_alpn),
+        )
+        .await??;
+        let (mut ann_send, mut ann_recv) = ann_conn.open_bi().await?;
+        ann_send.write_all(&announce).await?;
+        ann_send.finish()?;
+        let ann_reply =
+            tokio::time::timeout(Duration::from_secs(5), ann_recv.read_to_end(16 * 1024)).await??;
+        let parsed: SyncMessage = serde_json::from_slice(&ann_reply)?;
+        match parsed {
+            SyncMessage::NodeAnnounce { node_id, .. } => {
+                assert_eq!(node_id, anchor_id.to_string());
+            }
+            other => panic!("expected NodeAnnounce reply, got {other:?}"),
+        }
+
+        let _ = anchor_router.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn public_anchor_serves_blobs_and_rate_limits_excess_connections() -> Result<()> {
+        let anchor_dir = tempfile::TempDir::new()?;
+        let anchor_store = BlobStore::load(&anchor_dir.path().join("blobs")).await?;
+        let anchor_ep = bind_loopback_endpoint(None).await?;
+        let anchor_addr = anchor_ep.addr();
+        let anchor_id = anchor_ep.id();
+
+        let payload = b"Public Swarm Anchor Blob Payload";
+        let hash = anchor_store
+            .blobs()
+            .add_bytes(bytes::Bytes::from_static(payload))
+            .await?
+            .hash;
+
+        // Allow 2 connections per 10s window so the 3rd triggers rate limiting.
+        let rate_limiter = Arc::new(AnchorRateLimiter::new(2, Duration::from_secs(10)));
+        let (anchor_router, auth_enabled) =
+            spawn_anchor_router(anchor_ep, &anchor_store, None, rate_limiter);
+        assert!(!auth_enabled);
+
+        let peer_dir = tempfile::TempDir::new()?;
+        let peer_store = BlobStore::load(&peer_dir.path().join("blobs")).await?;
+        let lookup = iroh::address_lookup::MemoryLookup::new();
+        lookup.add_endpoint_info(anchor_addr.clone());
+        let peer_ep = bind_loopback_endpoint(Some(lookup)).await?;
+
+        // 1. Public-swarm peer can fetch blobs without workspace auth (uses slot 1).
+        let downloader = peer_store.downloader(&peer_ep);
+        tokio::time::timeout(Duration::from_secs(10), downloader.download(hash, vec![anchor_id]))
+            .await??;
+        let fetched = peer_store.blobs().get_bytes(hash).await?;
+        assert_eq!(&fetched[..], payload);
+
+        // 2. Second connection uses slot 2, third connection must be rejected with rate_limited (code 3).
+        let conn2 = tokio::time::timeout(
+            Duration::from_secs(10),
+            peer_ep.connect(anchor_addr.clone(), iroh_blobs::ALPN),
+        )
+        .await??;
+        // Brief pause so anchor processes conn2 before conn3.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        conn2.close(0u32.into(), b"done");
+
+        let conn3 = tokio::time::timeout(
+            Duration::from_secs(10),
+            peer_ep.connect(anchor_addr, iroh_blobs::ALPN),
+        )
+        .await??;
+        assert_close_code(conn3, 3, b"rate_limited").await;
+
+        let _ = anchor_router.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn private_workspace_rate_limits_excess_authenticated_connections() -> Result<()> {
+        let secret = "rate-limit-private-ws";
+        let anchor_dir = tempfile::TempDir::new()?;
+        let anchor_store = BlobStore::load(&anchor_dir.path().join("blobs")).await?;
+        let anchor_ep = bind_loopback_endpoint(None).await?;
+        let anchor_addr = anchor_ep.addr();
+        let anchor_id = anchor_ep.id();
+
+        // Allow 2 total events per window (1 for auth stream, 1 for first blob connection -> 2nd blob rejected).
+        let rate_limiter = Arc::new(AnchorRateLimiter::new(2, Duration::from_secs(10)));
+        let (anchor_router, auth_enabled) =
+            spawn_anchor_router(anchor_ep, &anchor_store, Some(secret), rate_limiter);
+        assert!(auth_enabled);
+
+        let peer_dir = tempfile::TempDir::new()?;
+        let peer_db = Arc::new(p2pstud_lib::storage::db::Database::open(
+            &peer_dir.path().join("peer.db"),
+        )?);
+        peer_db.set_setting("network_profile_override", "trusted")?;
+        peer_db.set_setting("network_secret", secret)?;
+        let lookup = iroh::address_lookup::MemoryLookup::new();
+        lookup.add_endpoint_info(anchor_addr.clone());
+        let peer_ep = bind_loopback_endpoint(Some(lookup)).await?;
+
+        // Authenticate (consumes slot 1).
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            p2pstud_lib::p2p::sync::ensure_private_swarm_auth(&peer_ep, &peer_db, anchor_id),
+        )
+        .await?;
+
+        // First blob connection (consumes slot 2).
+        let conn1 = tokio::time::timeout(
+            Duration::from_secs(10),
+            peer_ep.connect(anchor_addr.clone(), iroh_blobs::ALPN),
+        )
+        .await??;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        conn1.close(0u32.into(), b"done");
+
+        // Second blob connection exceeds limit -> rejected with rate_limited (code 3).
+        let conn2 = tokio::time::timeout(
+            Duration::from_secs(10),
+            peer_ep.connect(anchor_addr, iroh_blobs::ALPN),
+        )
+        .await??;
+        assert_close_code(conn2, 3, b"rate_limited").await;
+
+        let _ = anchor_router.shutdown().await;
+        Ok(())
     }
 }
