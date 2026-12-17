@@ -20,6 +20,10 @@ pub struct PeerInfo {
 /// Return a list of currently connected peers.
 #[tauri::command]
 pub async fn list_peers(state: State<'_, AppState>) -> Result<Vec<PeerInfo>, String> {
+    list_peers_impl(&state).await
+}
+
+pub(crate) async fn list_peers_impl(state: &AppState) -> Result<Vec<PeerInfo>, String> {
     let Some(engine) = state.snapshot_engine().await else {
         return Ok(vec![]);
     };
@@ -79,6 +83,10 @@ pub async fn list_peers(state: State<'_, AppState>) -> Result<Vec<PeerInfo>, Str
 /// Always resolves immediately even if offline or before network engine starts.
 #[tauri::command]
 pub async fn get_node_id(state: State<'_, AppState>) -> Result<String, String> {
+    get_node_id_impl(&state).await
+}
+
+pub(crate) async fn get_node_id_impl(state: &AppState) -> Result<String, String> {
     if let Some(engine) = state.snapshot_engine().await {
         return Ok(engine.node_id().to_string());
     }
@@ -297,6 +305,14 @@ pub async fn add_ssid_rule(
     profile: String,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    add_ssid_rule_impl(&state, ssid, profile).await
+}
+
+pub(crate) async fn add_ssid_rule_impl(
+    state: &AppState,
+    ssid: String,
+    profile: String,
+) -> Result<(), String> {
     crate::p2p::network_profile::save_ssid_rule(&state.db, &ssid, &profile).map_err(|e| e.to_string())?;
     crate::p2p::network_profile::invalidate_ssid_cache();
 
@@ -315,12 +331,25 @@ pub async fn add_ssid_rule(
 pub async fn list_ssid_rules(
     state: State<'_, AppState>,
 ) -> Result<Vec<crate::p2p::network_profile::SsidRule>, String> {
+    list_ssid_rules_impl(&state).await
+}
+
+pub(crate) async fn list_ssid_rules_impl(
+    state: &AppState,
+) -> Result<Vec<crate::p2p::network_profile::SsidRule>, String> {
     crate::p2p::network_profile::list_all_ssid_rules(&state.db).map_err(|e| e.to_string())
 }
 
 /// Delete an SSID classification rule.
 #[tauri::command]
 pub async fn delete_ssid_rule(ssid: String, state: State<'_, AppState>) -> Result<(), String> {
+    delete_ssid_rule_impl(&state, ssid).await
+}
+
+pub(crate) async fn delete_ssid_rule_impl(
+    state: &AppState,
+    ssid: String,
+) -> Result<(), String> {
     crate::p2p::network_profile::delete_ssid_rule_db(&state.db, &ssid).map_err(|e| e.to_string())?;
     crate::p2p::network_profile::invalidate_ssid_cache();
 
@@ -363,6 +392,21 @@ pub async fn verify_single_peer_online(
 
     match connect_res {
         Ok(Ok(connection)) => {
+            if alpn != crate::p2p::sync::DEFAULT_SYNC_ALPN
+                && crate::p2p::sync::perform_private_swarm_auth(
+                    &connection,
+                    db,
+                    endpoint.id(),
+                    peer_id,
+                    std::time::Duration::from_millis(800),
+                )
+                .await
+                .is_err()
+            {
+                connection.close(2u32.into(), b"unauthorized_swarm_peer");
+                crate::p2p::sync::unregister_active_peer(peer_id);
+                return false;
+            }
             let my_node_id = endpoint.id().to_string();
             let my_version = env!("CARGO_PKG_VERSION").to_string();
             if let Ok(Ok((mut send, _recv))) = tokio::time::timeout(
@@ -629,4 +673,76 @@ pub async fn get_rendezvous_topic(state: State<'_, AppState>) -> Result<String, 
         .unwrap_or_default()
         .unwrap_or_default();
     Ok(crate::p2p::rendezvous::derive_rendezvous_topic(&secret))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn get_node_id_offline_is_deterministic_and_valid() {
+        let (state, _dir) = AppState::new_for_test().await;
+
+        let id1 = get_node_id_impl(&state).await.unwrap();
+        let id2 = get_node_id_impl(&state).await.unwrap();
+        assert!(!id1.is_empty());
+        assert_eq!(id1, id2);
+        assert!(
+            id1.parse::<iroh::EndpointId>().is_ok(),
+            "offline node_id should parse as a valid iroh::EndpointId: {id1}"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_peers_with_empty_engine_returns_empty_vec() {
+        let (state, _dir) = AppState::new_for_test().await;
+
+        let peers = list_peers_impl(&state).await.unwrap();
+        assert!(peers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn ssid_rule_crud_commands_add_list_update_and_delete() {
+        let (state, _dir) = AppState::new_for_test().await;
+
+        // Add a custom trusted SSID rule.
+        add_ssid_rule_impl(&state, "HomeFiber5G".to_string(), "trusted".to_string())
+            .await
+            .unwrap();
+        let rules = list_ssid_rules_impl(&state).await.unwrap();
+        let found = rules.iter().find(|r| r.ssid == "HomeFiber5G");
+        assert!(found.is_some(), "expected HomeFiber5G rule to be listed");
+        assert_eq!(found.unwrap().profile, "trusted");
+
+        // Update the existing rule to campus.
+        add_ssid_rule_impl(&state, "HomeFiber5G".to_string(), "campus".to_string())
+            .await
+            .unwrap();
+        let updated = list_ssid_rules_impl(&state).await.unwrap();
+        assert_eq!(
+            updated
+                .iter()
+                .find(|r| r.ssid == "HomeFiber5G")
+                .unwrap()
+                .profile,
+            "campus"
+        );
+
+        // Delete the custom rule.
+        delete_ssid_rule_impl(&state, "HomeFiber5G".to_string())
+            .await
+            .unwrap();
+        let after_delete = list_ssid_rules_impl(&state).await.unwrap();
+        assert!(
+            after_delete.iter().all(|r| r.ssid != "HomeFiber5G"),
+            "deleted SSID rule should no longer be listed"
+        );
+
+        // Invalid profile must fail cleanly.
+        assert!(
+            add_ssid_rule_impl(&state, "SomeWifi".to_string(), "invalid_profile".to_string())
+                .await
+                .is_err()
+        );
+    }
 }
