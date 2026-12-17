@@ -3,7 +3,7 @@ import { UploadCloud, CheckCircle2, AlertCircle, Loader2, X } from 'lucide-react
 import { UploadItem } from '../../types';
 import { formatBytes } from '../../utils/formatters';
 import { DisclosureHeader } from '../ui/DisclosureHeader';
-import { IconButton } from '../ui';
+import { IconButton, ProgressBar, StatusBanner } from '../ui';
 
 interface UploadQueueDrawerProps {
   queue: UploadItem[];
@@ -26,7 +26,11 @@ export const UploadQueueDrawer: React.FC<UploadQueueDrawerProps> = ({
   const completedCount = queue.filter((item) => item.status === 'completed').length;
 
   return (
-    <div className="fixed bottom-10 right-6 z-50 w-96 max-w-[calc(100vw-2rem)] bg-white rounded-xl shadow-2xl border border-gray-200 overflow-hidden transition-all duration-200 animate-in slide-in-from-bottom-4">
+    <StatusBanner
+      urgency="polite"
+      atomic={false}
+      className="fixed bottom-10 right-6 z-50 w-96 max-w-[calc(100vw-2rem)] bg-white rounded-xl shadow-2xl border border-gray-200 overflow-hidden transition-all duration-200 animate-in slide-in-from-bottom-4"
+    >
       {/* Drawer Header */}
       <DisclosureHeader
         isExpanded={!isCollapsed}
@@ -108,20 +112,19 @@ export const UploadQueueDrawer: React.FC<UploadQueueDrawerProps> = ({
               </div>
 
               {/* Progress bar */}
-              <div className="w-full bg-gray-100 h-1.5 rounded-full overflow-hidden">
-                <div
-                  className={`h-full transition-all duration-300 ${
-                    item.status === 'completed'
-                      ? 'bg-emerald-500 w-full'
-                      : item.status === 'error'
-                      ? 'bg-red-500 w-full'
-                      : 'bg-blue-600'
-                  }`}
-                  style={{
-                    width: item.status === 'error' || item.status === 'completed' ? '100%' : `${item.progress}%`,
-                  }}
-                />
-              </div>
+              <ProgressBar
+                value={item.status === 'completed' ? 100 : item.progress}
+                label={`Upload progress for ${item.name}`}
+                fillWidthPercent={item.status === 'error' || item.status === 'completed' ? 100 : undefined}
+                className="w-full bg-gray-100 h-1.5 rounded-full overflow-hidden"
+                indicatorClassName={`h-full transition-all duration-300 ${
+                  item.status === 'completed'
+                    ? 'bg-emerald-500 w-full'
+                    : item.status === 'error'
+                    ? 'bg-red-500 w-full'
+                    : 'bg-blue-600'
+                }`}
+              />
 
               {/* Status footer message */}
               <div className="flex items-center justify-between text-[10px]">
@@ -148,7 +151,7 @@ export const UploadQueueDrawer: React.FC<UploadQueueDrawerProps> = ({
           ))}
         </div>
       )}
-    </div>
+    </StatusBanner>
   );
 };
 

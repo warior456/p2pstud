@@ -21,6 +21,7 @@ import { isSameNodeId } from '../../utils/nodeId';
 import { formatBytes } from '../../utils/formatters';
 import { FileRow } from './FileRow';
 import { TargetCheckbox } from '../ui/TargetCheckbox';
+import { ProgressBar, StatusBanner } from '../ui';
 
 interface FileTreeProps {
   files: FileEntry[];
@@ -278,7 +279,10 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
     >
       {/* Pending Community Deletion Swarm Warning Banner */}
       {pendingDeletionFiles.length > 0 && (
-        <div className="bg-red-50 border-b border-red-200 px-4 py-2.5 flex items-center justify-between text-xs text-red-900 shadow-2xs">
+        <StatusBanner
+          urgency="assertive"
+          className="bg-red-50 border-b border-red-200 px-4 py-2.5 flex items-center justify-between text-xs text-red-900 shadow-2xs"
+        >
           <div className="flex items-center gap-2">
             <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 animate-bounce" />
             <span>
@@ -290,7 +294,7 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
             <Shield className="w-3.5 h-3.5 text-red-600" />
             <span>Grace Period Active</span>
           </div>
-        </div>
+        </StatusBanner>
       )}
 
       {/* Action Toolbar */}
@@ -327,6 +331,7 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
           <div className="flex items-center gap-1 border-l border-gray-200 pl-2 ml-1">
             <button
               type="button"
+              aria-pressed={offlineOnly}
               onClick={() => setOfflineOnly(!offlineOnly)}
               className={`target-min gap-1 px-2 py-0.5 rounded text-xs transition-colors ${
                 offlineOnly
@@ -341,6 +346,7 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
 
             <button
               type="button"
+              aria-pressed={favoritesActive}
               onClick={handleToggleFavoriteFilter}
               className={`target-min gap-1 px-2 py-0.5 rounded text-xs transition-colors ${
                 favoritesActive
@@ -402,12 +408,12 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
                     <span className="text-xs font-semibold text-gray-800 truncate">{item.name}</span>
                     <span className="text-[10px] text-blue-600 font-mono font-medium">{item.progress}%</span>
                   </div>
-                  <div className="w-full bg-blue-200/60 h-1.5 rounded-full mt-1 overflow-hidden">
-                    <div
-                      className="bg-blue-600 h-full transition-all duration-300"
-                      style={{ width: `${item.progress}%` }}
-                    />
-                  </div>
+                  <ProgressBar
+                    value={item.progress}
+                    label={`Uploading ${item.name}`}
+                    className="w-full bg-blue-200/60 h-1.5 rounded-full mt-1 overflow-hidden"
+                    indicatorClassName="bg-blue-600 h-full transition-all duration-300"
+                  />
                 </div>
               </div>
               <div className="text-[10px] text-fg-muted font-mono shrink-0">

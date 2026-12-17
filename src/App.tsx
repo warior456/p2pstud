@@ -50,7 +50,7 @@ import { TelemetryBar } from './components/Footer/TelemetryBar';
 import { readFileBytes } from './utils/readFileBytes';
 import { OfflineBanner } from './components/OfflineBanner';
 import { SoleSeedBanner } from './components/SoleSeedBanner';
-import { FormField, IconButton } from './components/ui';
+import { FormField, IconButton, ProgressBar, StatusBanner, Tabs } from './components/ui';
 import { ImportingBanner } from './components/ImportingBanner';
 import { OnboardingWizard } from './components/Onboarding/OnboardingWizard';
 import { ZipImportModal, ZipFileItem } from './components/Explorer/ZipImportModal';
@@ -1805,6 +1805,7 @@ export default function App() {
           <IconButton
             label={currentView === 'settings' ? 'Return to Files Explorer' : 'Application Settings'}
             title
+            aria-pressed={currentView === 'settings'}
             onClick={() => setCurrentView((prev) => (prev === 'settings' ? 'explorer' : 'settings'))}
             className={`p-1.5 rounded-lg transition-colors cursor-pointer ${
               currentView === 'settings'
@@ -1829,19 +1830,22 @@ export default function App() {
       </header>
 
       {/* Toast Notification */}
-      {toastMessage && (
-        <div className="bg-blue-600 text-white text-xs px-4 py-2 font-medium flex items-center justify-between shadow-md z-30 transition-all">
-          <span>{toastMessage}</span>
-          <IconButton
-            label="Dismiss notification"
-            title="Dismiss"
-            onClick={() => setToastMessage(null)}
-            className="ml-4 text-blue-200 hover:text-white"
-          >
-            ✕
-          </IconButton>
-        </div>
-      )}
+      <StatusBanner
+        urgency="polite"
+        visible={Boolean(toastMessage)}
+        keepMounted
+        className="bg-blue-600 text-white text-xs px-4 py-2 font-medium flex items-center justify-between shadow-md z-30 transition-all"
+      >
+        <span>{toastMessage}</span>
+        <IconButton
+          label="Dismiss notification"
+          title="Dismiss"
+          onClick={() => setToastMessage(null)}
+          className="ml-4 text-blue-200 hover:text-white"
+        >
+          ✕
+        </IconButton>
+      </StatusBanner>
 
       {/* Main Body */}
       <div className="flex-1 flex overflow-hidden">
@@ -1894,6 +1898,7 @@ export default function App() {
                     >
                       <button
                         type="button"
+                        aria-pressed={isActive}
                         onClick={() => {
                           setCurrentView('explorer');
                           setActiveFilterId((prev) => (prev === filter.id ? null : filter.id));
@@ -2039,40 +2044,47 @@ export default function App() {
           <ImportingBanner progress={importProgress} onDismiss={() => setImportProgress(null)} />
 
           {/* Unrecognized Network Prompt (R17.4) */}
-          {networkProfile?.ssid && !networkProfile?.is_known_network && !dismissedNetworkPrompt && (
-            <div className="bg-gradient-to-r from-blue-900 via-indigo-900 to-blue-950 text-white px-4 py-2.5 flex items-center justify-between text-xs border-b border-indigo-700/60 shadow-md animate-in fade-in">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <Wifi className="w-4 h-4 text-cyan-400 shrink-0" />
-                <span className="truncate">
-                  New Wi-Fi detected: <strong className="text-white font-mono">{networkProfile.ssid}</strong>. How should P2PStud classify this network?
-                </span>
-              </div>
-              <div className="flex items-center gap-2 shrink-0">
-                <button
-                  onClick={() => handleClassifyNetwork(networkProfile.ssid!, 'campus')}
-                  className="px-2.5 py-1 bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold rounded text-xs transition cursor-pointer shadow-2xs"
-                  title="Limit background sync speeds to 512 KB/s and enable lecture stealth"
-                >
-                  Campus Stealth
-                </button>
-                <button
-                  onClick={() => handleClassifyNetwork(networkProfile.ssid!, 'trusted')}
-                  className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-500 text-white font-semibold rounded text-xs transition cursor-pointer shadow-2xs"
-                  title="Enable unrestricted high-speed sync for home or lab Wi-Fi"
-                >
-                  Trusted Network
-                </button>
-                <IconButton
-                  label="Dismiss prompt for this session"
-                  title
-                  onClick={() => setDismissedNetworkPrompt(true)}
-                  className="text-gray-400 hover:text-white text-xs rounded cursor-pointer"
-                >
-                  ✕
-                </IconButton>
-              </div>
-            </div>
-          )}
+          <StatusBanner
+            urgency="polite"
+            visible={Boolean(networkProfile?.ssid && !networkProfile?.is_known_network && !dismissedNetworkPrompt)}
+            keepMounted
+            className="bg-gradient-to-r from-blue-900 via-indigo-900 to-blue-950 text-white px-4 py-2.5 flex items-center justify-between text-xs border-b border-indigo-700/60 shadow-md animate-in fade-in"
+          >
+            {networkProfile?.ssid && (
+              <>
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <Wifi className="w-4 h-4 text-cyan-400 shrink-0" />
+                  <span className="truncate">
+                    New Wi-Fi detected: <strong className="text-white font-mono">{networkProfile.ssid}</strong>. How should P2PStud classify this network?
+                  </span>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    onClick={() => handleClassifyNetwork(networkProfile.ssid!, 'campus')}
+                    className="px-2.5 py-1 bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold rounded text-xs transition cursor-pointer shadow-2xs"
+                    title="Limit background sync speeds to 512 KB/s and enable lecture stealth"
+                  >
+                    Campus Stealth
+                  </button>
+                  <button
+                    onClick={() => handleClassifyNetwork(networkProfile.ssid!, 'trusted')}
+                    className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-500 text-white font-semibold rounded text-xs transition cursor-pointer shadow-2xs"
+                    title="Enable unrestricted high-speed sync for home or lab Wi-Fi"
+                  >
+                    Trusted Network
+                  </button>
+                  <IconButton
+                    label="Dismiss prompt for this session"
+                    title
+                    onClick={() => setDismissedNetworkPrompt(true)}
+                    className="text-gray-400 hover:text-white text-xs rounded cursor-pointer"
+                  >
+                    ✕
+                  </IconButton>
+                </div>
+              </>
+            )}
+          </StatusBanner>
 
           {currentView === 'explorer' && (
             <>
@@ -2219,74 +2231,64 @@ export default function App() {
                 </div>
 
                 {/* Settings Navigation Tabs */}
-                <div className="grid grid-cols-2 lg:grid-cols-4 gap-2">
-                  {(
+                <Tabs
+                  tabs={
                     [
-                      {
-                        id: 'cache' as const,
-                        icon: HardDrive,
-                        title: 'Cache & Quota',
-                        desc: 'Disk usage, quotas and eviction',
-                      },
-                      {
-                        id: 'bandwidth' as const,
-                        icon: Gauge,
-                        title: 'Bandwidth & Battery',
-                        desc: 'Speed caps and power behaviour',
-                      },
-                      {
-                        id: 'network' as const,
-                        icon: Network,
-                        title: 'Network & Swarm',
-                        desc: 'Wi-Fi profile, peers and relay',
-                      },
-                      {
-                        id: 'backup' as const,
-                        icon: DatabaseBackup,
-                        title: 'Backup & Updates',
-                        desc: 'Export, restore and app updates',
-                      },
-                    ]
-                  ).map((tab) => {
-                    const Icon = tab.icon;
-                    const active = settingsTab === tab.id;
+                      { id: 'cache', label: 'Cache & Quota' },
+                      { id: 'bandwidth', label: 'Bandwidth & Battery' },
+                      { id: 'network', label: 'Network & Swarm' },
+                      { id: 'backup', label: 'Backup & Updates' },
+                    ] as const
+                  }
+                  activeTab={settingsTab}
+                  onChange={setSettingsTab}
+                  ariaLabel="Application settings sections"
+                  className="space-y-6"
+                  listClassName="grid grid-cols-2 lg:grid-cols-4 gap-2"
+                  tabClassName={(active) =>
+                    `text-left p-3 rounded-xl border transition cursor-pointer ${
+                      active
+                        ? 'bg-blue-50 border-blue-300 ring-1 ring-blue-200'
+                        : 'bg-white border-gray-200 hover:border-gray-300 hover:bg-gray-50'
+                    }`
+                  }
+                  renderTab={(tab, active) => {
+                    const meta = {
+                      cache: { icon: HardDrive, desc: 'Disk usage, quotas and eviction' },
+                      bandwidth: { icon: Gauge, desc: 'Speed caps and power behaviour' },
+                      network: { icon: Network, desc: 'Wi-Fi profile, peers and relay' },
+                      backup: { icon: DatabaseBackup, desc: 'Export, restore and app updates' },
+                    }[tab.id];
+                    const Icon = meta.icon;
                     return (
-                      <button
-                        key={tab.id}
-                        onClick={() => setSettingsTab(tab.id)}
-                        className={`text-left p-3 rounded-xl border transition cursor-pointer ${
-                          active
-                            ? 'bg-blue-50 border-blue-300 ring-1 ring-blue-200'
-                            : 'bg-white border-gray-200 hover:border-gray-300 hover:bg-gray-50'
-                        }`}
-                      >
+                      <>
                         <span className={`flex items-center gap-1.5 text-xs font-bold ${active ? 'text-blue-700' : 'text-gray-800'}`}>
                           <Icon className={`w-4 h-4 ${active ? 'text-blue-600' : 'text-fg-icon'}`} />
-                          {tab.title}
+                          {tab.label}
                         </span>
                         <span className="block mt-0.5 text-[10px] leading-snug text-fg-muted">
-                          {tab.desc}
+                          {meta.desc}
                         </span>
-                      </button>
+                      </>
                     );
-                  })}
-                </div>
+                  }}
+                >
+                  {settingsTab === 'cache' && (
+                    <CacheSlider stats={stats} onStatsUpdated={refetchStats} />
+                  )}
 
-                {settingsTab === 'cache' && (
-                  <CacheSlider stats={stats} onStatsUpdated={refetchStats} />
-                )}
+                  {settingsTab === 'bandwidth' && (
+                    <BandwidthSettings stats={stats} onStatsUpdated={refetchStats} />
+                  )}
 
-                {settingsTab === 'bandwidth' && (
-                  <BandwidthSettings stats={stats} onStatsUpdated={refetchStats} />
-                )}
+                  {settingsTab === 'network' && (
+                    <NetworkSettings />
+                  )}
 
-                {settingsTab === 'network' && (
-                  <NetworkSettings />
-                )}
-
-                {settingsTab === 'backup' && (
-                  <BackupSettings />
-                )}
+                  {settingsTab === 'backup' && (
+                    <BackupSettings />
+                  )}
+                </Tabs>
               </div>
             </div>
           )}
@@ -2339,8 +2341,14 @@ export default function App() {
       />
 
       {/* Non-intrusive Update Available Toast (R23.3) */}
-      {availableUpdate && (
-        <div className="fixed bottom-12 right-6 bg-slate-900 text-white p-4 rounded-xl shadow-2xl border border-slate-700 z-50 max-w-sm animate-in fade-in slide-in-from-bottom-4">
+      <StatusBanner
+        urgency="polite"
+        atomic={false}
+        visible={Boolean(availableUpdate)}
+        keepMounted
+        className="fixed bottom-12 right-6 bg-slate-900 text-white p-4 rounded-xl shadow-2xl border border-slate-700 z-50 max-w-sm animate-in fade-in slide-in-from-bottom-4"
+      >
+        {availableUpdate && (
           <div className="flex items-start gap-3">
             <Sparkles className="w-5 h-5 text-blue-400 shrink-0 mt-0.5" />
             <div className="flex-1 min-w-0">
@@ -2352,12 +2360,12 @@ export default function App() {
                     <span>Downloading: {(downloadProgress.downloaded_bytes / (1024 * 1024)).toFixed(1)} / {(downloadProgress.total_bytes / (1024 * 1024)).toFixed(1)} MB</span>
                     <span>{downloadProgress.percentage.toFixed(0)}%</span>
                   </div>
-                  <div className="w-full bg-slate-700 rounded-full h-1.5 overflow-hidden">
-                    <div
-                      className="bg-blue-400 h-1.5 rounded-full transition-all duration-150"
-                      style={{ width: `${downloadProgress.percentage}%` }}
-                    />
-                  </div>
+                  <ProgressBar
+                    value={downloadProgress.percentage}
+                    label={`Update download progress for v${availableUpdate.version}`}
+                    className="w-full bg-slate-700 rounded-full h-1.5 overflow-hidden"
+                    indicatorClassName="bg-blue-400 h-1.5 rounded-full transition-all duration-150"
+                  />
                 </div>
               )}
               <div className="flex flex-wrap items-center gap-2 mt-3">
@@ -2394,8 +2402,8 @@ export default function App() {
               <X className="w-4 h-4" />
             </IconButton>
           </div>
-        </div>
-      )}
+        )}
+      </StatusBanner>
 
       {/* Quit Intercept / Safe Shutdown Confirmation Modal (R16.2/3, R23.3) */}
       <ModalDialog

@@ -194,7 +194,7 @@ describe('Accessible Names Across Views', () => {
     expect(await screen.findByRole('button', { name: /Delete rule for eduroam/i })).toBeInTheDocument();
 
     // Peers section
-    fireEvent.click(screen.getByRole('button', { name: /Peers & Identity/i }));
+    fireEvent.click(screen.getByRole('tab', { name: /Peers & Identity/i }));
     expect(screen.getByLabelText(/Public Node ID/i)).toBeInTheDocument();
     expect(screen.getByLabelText(/Complete Node Ticket/i)).toBeInTheDocument();
     expect(screen.getByLabelText(/Peer \/ Anchor Ticket or Node ID/i)).toBeInTheDocument();
@@ -202,13 +202,13 @@ describe('Accessible Names Across Views', () => {
     expect(screen.getByRole('button', { name: /Refresh Peers/i })).toBeInTheDocument();
 
     // Workspaces section
-    fireEvent.click(screen.getByRole('button', { name: /Workspaces/i }));
+    fireEvent.click(screen.getByRole('tab', { name: /Workspaces/i }));
     expect(screen.getByRole('button', { name: /Refresh database list/i })).toBeInTheDocument();
     fireEvent.click(await screen.findByRole('button', { name: /Transfer Files/i }));
     expect(screen.getByLabelText(/Destination Network Passphrase/i)).toBeInTheDocument();
 
     // Security section
-    fireEvent.click(screen.getByRole('button', { name: /Security & Relay/i }));
+    fireEvent.click(screen.getByRole('tab', { name: /Security & Relay/i }));
     expect(screen.getByLabelText(/Network Secret Passphrase/i)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Show passphrase/i })).toBeInTheDocument();
     expect(screen.getByLabelText(/Relay Server URL/i)).toBeInTheDocument();

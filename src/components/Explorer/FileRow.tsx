@@ -598,6 +598,7 @@ export const FileRow: React.FC<FileRowProps> = React.memo(({
             {!file.is_dir && !isOwner && (isScheduledForDeletion || deleteVotes.length > 0) && (
               <button
                 type="button"
+                aria-pressed={hasVotedKeep}
                 onClick={(e) => {
                   e.stopPropagation();
                   if (hasVotedKeep) {
