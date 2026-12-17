@@ -11,9 +11,9 @@ use iroh::protocol::ProtocolHandler;
 use serde::{Deserialize, Serialize};
 
 use crate::storage::blob_tracker::{
-    cast_delete_vote, cast_keep_vote, delete_blob, get_blob, list_all_blobs, record_peer_seed,
-    remove_delete_vote, remove_keep_vote, remove_peer_seed, rename_blob,
-    upsert_remote_catalog_blob, BlobRecord,
+    cast_delete_vote, cast_keep_vote, delete_blob, get_blob, ingest_remote_catalog_batch,
+    ingest_remote_tombstones_batch, list_all_blobs, record_peer_seed, remove_delete_vote,
+    remove_keep_vote, remove_peer_seed, rename_blob, upsert_remote_catalog_blob, BlobRecord,
 };
 use crate::storage::db::Database;
 
@@ -226,42 +226,12 @@ impl CatalogSyncHandler {
             SyncMessage::CatalogDump(mut remote_records) => {
                 // SECURITY: Cap batch size to defend against memory exhaustion and SQLite write lockouts
                 remote_records.truncate(500);
-                for r in remote_records {
-                    if !is_valid_blob_hash(&r.hash) {
-                        continue;
-                    }
-                    // SECURITY (AUDIT-28): Do not short-circuit on is_blob_tombstoned here;
-                    // let upsert_remote_catalog_blob validate and purge any unauthorized preemptive tombstone.
-                    let clean_name = sanitize_incoming_name(r.name.as_deref());
-                    let _ = upsert_remote_catalog_blob(
-                        &self.db,
-                        &r.hash,
-                        clean_name.as_deref(),
-                        r.size_bytes.min(10 * 1024 * 1024 * 1024),
-                        r.owner_node_id.as_deref(),
-                        sender_peer_id,
-                    );
-                    if let Some(peer_id) = sender_peer_id {
-                        for voter in r.delete_votes.into_iter().take(64) {
-                            // SECURITY (VULN-02 / AUDIT-04): Verify match, then persist canonical authenticated peer_id
-                            if crate::storage::db::is_matching_node_id(peer_id, &voter) {
-                                let _ = cast_delete_vote(&self.db, &r.hash, peer_id);
-                                break;
-                            }
-                        }
-                        for voter in r.keep_votes.into_iter().take(64) {
-                            if crate::storage::db::is_matching_node_id(peer_id, &voter) {
-                                let _ = cast_keep_vote(&self.db, &r.hash, peer_id);
-                                break;
-                            }
-                        }
-                        if r.is_cached {
-                            let _ = record_peer_seed(&self.db, &r.hash, peer_id);
-                        } else {
-                            let _ = remove_peer_seed(&self.db, &r.hash, peer_id);
-                        }
-                    }
-                }
+                let db = self.db.clone();
+                let sender = sender_peer_id.map(str::to_string);
+                let _ = tokio::task::spawn_blocking(move || {
+                    ingest_remote_catalog_batch(&db, remote_records, sender.as_deref())
+                })
+                .await;
                 // Respond with our own catalog dump with accurate is_cached flags (capped to 500, AUDIT-07)
                 let mut my_records = list_all_blobs(&self.db).unwrap_or_default();
                 my_records.truncate(500);
@@ -400,15 +370,17 @@ impl CatalogSyncHandler {
             SyncMessage::TombstoneDump(mut remote_tombstones) => {
                 // SECURITY: Cap batch size to defend against memory exhaustion and SQLite write lockouts
                 remote_tombstones.truncate(500);
-                for t in remote_tombstones {
-                    if !is_valid_blob_hash(&t.hash) {
-                        continue;
-                    }
-                    let hash_clone = t.hash.clone();
-                    if crate::storage::blob_tracker::record_deletion_tombstone(&self.db, &t).unwrap_or(false) {
-                        if let Some(ref s) = self.store {
-                            let _ = s.tags().delete(hash_clone.as_bytes()).await;
-                        }
+                let db = self.db.clone();
+                let accepted_hashes = tokio::task::spawn_blocking(move || {
+                    ingest_remote_tombstones_batch(&db, remote_tombstones)
+                })
+                .await
+                .ok()
+                .and_then(|res| res.ok())
+                .unwrap_or_default();
+                if let Some(ref s) = self.store {
+                    for hash in accepted_hashes {
+                        let _ = s.tags().delete(hash.as_bytes()).await;
                     }
                 }
                 let mut my_tombstones = crate::storage::blob_tracker::list_all_tombstones(&self.db).unwrap_or_default();
@@ -1017,15 +989,17 @@ pub async fn sync_catalog_with_peer(
                     serde_json::from_slice::<SyncMessage>(&t_reply_bytes)
                 {
                     remote_tombstones.truncate(500);
-                    for t in remote_tombstones {
-                        if !is_valid_blob_hash(&t.hash) {
-                            continue;
-                        }
-                        let hash_clone = t.hash.clone();
-                        if crate::storage::blob_tracker::record_deletion_tombstone(db, &t).unwrap_or(false) {
-                            if let Some(s) = store {
-                                let _ = s.tags().delete(hash_clone.as_bytes()).await;
-                            }
+                    let db_clone = db.clone();
+                    let accepted_hashes = tokio::task::spawn_blocking(move || {
+                        ingest_remote_tombstones_batch(&db_clone, remote_tombstones)
+                    })
+                    .await
+                    .ok()
+                    .and_then(|res| res.ok())
+                    .unwrap_or_default();
+                    if let Some(s) = store {
+                        for hash in accepted_hashes {
+                            let _ = s.tags().delete(hash.as_bytes()).await;
                         }
                     }
                 }
@@ -1062,40 +1036,12 @@ pub async fn sync_catalog_with_peer(
             serde_json::from_slice::<SyncMessage>(&reply_bytes)
         {
             remote_records.truncate(500);
+            let db_clone = db.clone();
             let peer_id_str = peer_addr.id.to_string();
-            for r in remote_records {
-                if !is_valid_blob_hash(&r.hash) {
-                    continue;
-                }
-                // SECURITY (AUDIT-28): Allow upsert_remote_catalog_blob to purge unauthorized tombstones.
-                let clean_name = sanitize_incoming_name(r.name.as_deref());
-                let _ = upsert_remote_catalog_blob(
-                    db,
-                    &r.hash,
-                    clean_name.as_deref(),
-                    r.size_bytes.min(10 * 1024 * 1024 * 1024),
-                    r.owner_node_id.as_deref(),
-                    Some(&peer_id_str),
-                );
-                for voter in r.delete_votes.into_iter().take(64) {
-                    // SECURITY (VULN-02 / AUDIT-04): Pass canonical authenticated peer_id_str
-                    if crate::storage::db::is_matching_node_id(&voter, &peer_id_str) {
-                        let _ = cast_delete_vote(db, &r.hash, &peer_id_str);
-                        break;
-                    }
-                }
-                for voter in r.keep_votes.into_iter().take(64) {
-                    if crate::storage::db::is_matching_node_id(&voter, &peer_id_str) {
-                        let _ = cast_keep_vote(db, &r.hash, &peer_id_str);
-                        break;
-                    }
-                }
-                if r.is_cached {
-                    let _ = record_peer_seed(db, &r.hash, &peer_id_str);
-                } else {
-                    let _ = remove_peer_seed(db, &r.hash, &peer_id_str);
-                }
-            }
+            let _ = tokio::task::spawn_blocking(move || {
+                ingest_remote_catalog_batch(&db_clone, remote_records, Some(&peer_id_str))
+            })
+            .await;
         }
     }
 
