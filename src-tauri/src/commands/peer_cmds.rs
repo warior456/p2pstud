@@ -398,6 +398,21 @@ pub async fn verify_single_peer_online(
 
     match connect_res {
         Ok(Ok(connection)) => {
+            if alpn != crate::p2p::sync::DEFAULT_SYNC_ALPN
+                && crate::p2p::sync::perform_private_swarm_auth(
+                    &connection,
+                    db,
+                    endpoint.id(),
+                    peer_id,
+                    std::time::Duration::from_millis(800),
+                )
+                .await
+                .is_err()
+            {
+                connection.close(2u32.into(), b"unauthorized_swarm_peer");
+                crate::p2p::sync::unregister_active_peer(peer_id);
+                return false;
+            }
             let my_node_id = endpoint.id().to_string();
             let my_version = env!("CARGO_PKG_VERSION").to_string();
             if let Ok(Ok((mut send, _recv))) = tokio::time::timeout(

@@ -918,7 +918,6 @@ mod tests {
             network_secret: String::new(),
             onboarding_complete: Some("true".to_string()),
             bandwidth_cap: Some("512kb".to_string()),
-            pause_on_battery: Some(true),
             battery_mode: Some("pause".to_string()),
             warn_metered: Some(true),
             auto_host_public_files: Some(false),
@@ -936,7 +935,6 @@ mod tests {
             network_secret: "ku-leuven-private-cohort".to_string(),
             onboarding_complete: Some("true".to_string()),
             bandwidth_cap: Some("2mb".to_string()),
-            pause_on_battery: Some(false),
             battery_mode: Some("eco".to_string()),
             warn_metered: Some(false),
             auto_host_public_files: Some(true),
@@ -953,7 +951,6 @@ mod tests {
         assert_eq!(loaded_private.onboarding_complete.as_deref(), Some("true"));
         assert_eq!(loaded_private.bandwidth_cap.as_deref(), Some("2mb"));
         assert_eq!(loaded_private.battery_mode.as_deref(), Some("eco"));
-        assert_eq!(loaded_private.pause_on_battery, Some(false));
         assert_eq!(loaded_private.warn_metered, Some(false));
         assert_eq!(loaded_private.auto_host_public_files, Some(true));
 
@@ -981,7 +978,6 @@ mod tests {
             network_secret: "should-not-switch".to_string(),
             onboarding_complete: Some("true".to_string()),
             bandwidth_cap: None,
-            pause_on_battery: None,
             battery_mode: None,
             warn_metered: None,
             auto_host_public_files: None,
