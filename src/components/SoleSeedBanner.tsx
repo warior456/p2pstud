@@ -4,6 +4,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { SoleSeedFile } from '../types';
 import { useInterval } from '../hooks/useInterval';
 import { areArraysEqual, areShallowEqual } from '../utils/equality';
+import { StatusBanner } from './ui';
 
 interface SoleSeedBannerProps {
   onShowSoleSeeds?: () => void;
@@ -40,7 +41,10 @@ export function SoleSeedBanner({ onShowSoleSeeds }: SoleSeedBannerProps) {
   const count = soleSeedFiles.length;
 
   return (
-    <div className="bg-amber-50 border-b border-amber-200 px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900 shadow-2xs">
+    <StatusBanner
+      urgency="polite"
+      className="bg-amber-50 border-b border-amber-200 px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900 shadow-2xs"
+    >
       <div className="flex items-center gap-2 min-w-0">
         <Zap className="w-4 h-4 text-amber-600 animate-pulse motion-reduce:animate-none shrink-0" />
         <span className="font-semibold text-amber-900">
@@ -64,6 +68,6 @@ export function SoleSeedBanner({ onShowSoleSeeds }: SoleSeedBannerProps) {
           <X className="w-4 h-4" />
         </button>
       </div>
-    </div>
+    </StatusBanner>
   );
 }

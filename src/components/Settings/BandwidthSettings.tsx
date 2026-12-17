@@ -3,7 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { Gauge, BatteryCharging, Wifi, ArrowUpRight, ArrowDownLeft, Shield, CheckCircle2, Leaf, Power } from 'lucide-react';
 import { AppSettings, BatteryMode, StorageStats } from '../../types';
 import { formatSpeed } from '../../utils/formatters';
-import { FormField, FieldsetGroup } from '../ui';
+import { FormField, FieldsetGroup, StatusBanner } from '../ui';
 
 interface BandwidthSettingsProps {
   stats?: StorageStats | null;
@@ -223,12 +223,16 @@ export const BandwidthSettings: React.FC<BandwidthSettingsProps> = ({ stats }) =
               <Gauge className="w-4 h-4" />
               {saving ? 'Saving...' : 'Save Bandwidth & Battery Settings'}
             </button>
-            {savedSuccess && (
-              <span className="text-xs text-emerald-600 font-semibold flex items-center gap-1">
-                <CheckCircle2 className="w-4 h-4 text-emerald-500" />
-                Settings saved successfully!
-              </span>
-            )}
+            <StatusBanner
+              as="span"
+              urgency="polite"
+              visible={savedSuccess}
+              keepMounted
+              className="text-xs text-emerald-600 font-semibold flex items-center gap-1"
+            >
+              <CheckCircle2 className="w-4 h-4 text-emerald-500" />
+              Settings saved successfully!
+            </StatusBanner>
           </div>
         </form>
       </div>

@@ -13,7 +13,7 @@ import {
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { UpdateInfo, UpdateDownloadProgress } from '../../types';
-import { FormField } from '../ui';
+import { FormField, ProgressBar, StatusBanner } from '../ui';
 
 export function BackupSettings() {
   // Export states
@@ -255,23 +255,26 @@ export function BackupSettings() {
               <span>Downloading installer package...</span>
               <span>{downloadProgress.percentage.toFixed(0)}%</span>
             </div>
-            <div className="w-full bg-indigo-200/60 rounded-full h-2 overflow-hidden">
-              <div
-                className="bg-indigo-600 h-2 rounded-full transition-all duration-150"
-                style={{ width: `${downloadProgress.percentage}%` }}
-              />
-            </div>
+            <ProgressBar
+              value={downloadProgress.percentage}
+              label="Installer package download progress"
+              className="w-full bg-indigo-200/60 rounded-full h-2 overflow-hidden"
+              indicatorClassName="bg-indigo-600 h-2 rounded-full transition-all duration-150"
+            />
             <div className="text-[11px] text-indigo-700 font-mono">
               {(downloadProgress.downloaded_bytes / (1024 * 1024)).toFixed(1)} MB / {(downloadProgress.total_bytes / (1024 * 1024)).toFixed(1)} MB
             </div>
           </div>
         )}
 
-        {updateActionMsg && (
-          <div className="p-3 bg-gray-50 border border-gray-200 rounded-lg text-xs text-gray-800 font-medium">
-            {updateActionMsg}
-          </div>
-        )}
+        <StatusBanner
+          urgency={updateActionMsg?.toLowerCase().includes('failed') ? 'assertive' : 'polite'}
+          visible={Boolean(updateActionMsg)}
+          keepMounted
+          className="p-3 bg-gray-50 border border-gray-200 rounded-lg text-xs text-gray-800 font-medium"
+        >
+          {updateActionMsg}
+        </StatusBanner>
       </div>
 
       {/* Full App Data Backup Export */}
@@ -328,18 +331,19 @@ export function BackupSettings() {
           )}
         </FormField>
 
-        {exportMessage && (
-          <div
-            className={`p-3 rounded-lg text-xs flex items-center gap-2 font-medium ${
-              isSuccess
-                ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
-                : 'bg-red-50 text-red-800 border border-red-200'
-            }`}
-          >
-            {isSuccess && <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />}
-            <span>{exportMessage}</span>
-          </div>
-        )}
+        <StatusBanner
+          urgency={exportMessage && !isSuccess ? 'assertive' : 'polite'}
+          visible={Boolean(exportMessage)}
+          keepMounted
+          className={`p-3 rounded-lg text-xs flex items-center gap-2 font-medium ${
+            isSuccess
+              ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+              : 'bg-red-50 text-red-800 border border-red-200'
+          }`}
+        >
+          {isSuccess && <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />}
+          <span>{exportMessage}</span>
+        </StatusBanner>
       </div>
 
       {/* Restore Workspace Backup */}
@@ -390,22 +394,23 @@ export function BackupSettings() {
           )}
         </FormField>
 
-        {restoreMessage && (
-          <div
-            className={`p-3 rounded-lg text-xs flex items-center gap-2 font-medium ${
-              restoreSuccess
-                ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
-                : 'bg-red-50 text-red-800 border border-red-200'
-            }`}
-          >
-            {restoreSuccess ? (
-              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-            ) : (
-              <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
-            )}
-            <span>{restoreMessage}</span>
-          </div>
-        )}
+        <StatusBanner
+          urgency={restoreMessage && !restoreSuccess ? 'assertive' : 'polite'}
+          visible={Boolean(restoreMessage)}
+          keepMounted
+          className={`p-3 rounded-lg text-xs flex items-center gap-2 font-medium ${
+            restoreSuccess
+              ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+              : 'bg-red-50 text-red-800 border border-red-200'
+          }`}
+        >
+          {restoreSuccess ? (
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+          ) : (
+            <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
+          )}
+          <span>{restoreMessage}</span>
+        </StatusBanner>
       </div>
     </div>
   );

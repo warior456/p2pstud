@@ -2,6 +2,7 @@ import React, { useEffect } from 'react';
 import { PackageOpen, CheckCircle2, AlertCircle, X, HardDrive, Loader2 } from 'lucide-react';
 import { ImportProgress } from '../types';
 import { formatBytes, formatSpeed } from '../utils/formatters';
+import { ProgressBar, StatusBanner } from './ui';
 
 interface ImportingBannerProps {
   progress: ImportProgress | null;
@@ -33,9 +34,9 @@ export const ImportingBanner: React.FC<ImportingBannerProps> = ({ progress, onDi
     : 0;
 
   return (
-    <div
-      role="status"
-      aria-live="polite"
+    <StatusBanner
+      urgency={isError ? 'assertive' : 'polite'}
+      atomic={false}
       className={`border-b px-4 py-2.5 transition-all duration-300 shadow-2xs ${
         isCompleted
           ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
@@ -144,13 +145,13 @@ export const ImportingBanner: React.FC<ImportingBannerProps> = ({ progress, onDi
 
       {/* Progress Bar (Voortgangsbalk) */}
       {(isImporting || isCompleted) && (
-        <div className={`w-full rounded-full h-1.5 overflow-hidden mt-2 ${isCompleted ? 'bg-emerald-200' : 'bg-indigo-200/80'}`}>
-          <div
-            className={`h-1.5 rounded-full transition-all duration-150 ease-out ${isCompleted ? 'bg-emerald-600' : 'bg-indigo-600'}`}
-            style={{ width: `${percent}%` }}
-          />
-        </div>
+        <ProgressBar
+          value={percent}
+          label={`Import progress for ${progress.archive_name}`}
+          className={`w-full rounded-full h-1.5 overflow-hidden mt-2 ${isCompleted ? 'bg-emerald-200' : 'bg-indigo-200/80'}`}
+          indicatorClassName={`h-1.5 rounded-full transition-all duration-150 ease-out ${isCompleted ? 'bg-emerald-600' : 'bg-indigo-600'}`}
+        />
       )}
-    </div>
+    </StatusBanner>
   );
 };

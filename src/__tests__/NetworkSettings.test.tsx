@@ -74,14 +74,14 @@ describe('NetworkSettings workflows', () => {
       expect(harness.listenerCount('iroh-node-ready')).toBe(1);
     });
 
-    await user.click(screen.getByRole('button', { name: /Peers & Identity/i }));
+    await user.click(screen.getByRole('tab', { name: /Peers & Identity/i }));
     expect(screen.getByText(/Your Swarm Identity/i)).toBeInTheDocument();
     expect(screen.getByText(/Automated Swarm Rendezvous/i)).toBeInTheDocument();
 
-    await user.click(screen.getByRole('button', { name: /Workspaces/i }));
+    await user.click(screen.getByRole('tab', { name: /Workspaces/i }));
     expect(screen.getByText(/Network Databases & Workspaces/i)).toBeInTheDocument();
 
-    await user.click(screen.getByRole('button', { name: /Security & Relay/i }));
+    await user.click(screen.getByRole('tab', { name: /Security & Relay/i }));
     expect(screen.getByText(/P2P Network Passphrase \/ Swarm Secret/i)).toBeInTheDocument();
     expect(screen.getByText(/Encrypted Swarm Relay/i)).toBeInTheDocument();
 
@@ -138,7 +138,7 @@ describe('NetworkSettings workflows', () => {
     const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
 
     render(<NetworkSettings />);
-    await user.click(screen.getByRole('button', { name: /Workspaces/i }));
+    await user.click(screen.getByRole('tab', { name: /Workspaces/i }));
 
     await waitFor(() => {
       expect(screen.getByText('CS Cohort 2026')).toBeInTheDocument();
@@ -169,7 +169,7 @@ describe('NetworkSettings workflows', () => {
     const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
 
     render(<NetworkSettings />);
-    await user.click(screen.getByRole('button', { name: /Workspaces/i }));
+    await user.click(screen.getByRole('tab', { name: /Workspaces/i }));
 
     await waitFor(() => {
       expect(screen.getByText('CS Cohort 2026')).toBeInTheDocument();
@@ -215,7 +215,7 @@ describe('NetworkSettings workflows', () => {
     const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
 
     render(<NetworkSettings />);
-    await user.click(screen.getByRole('button', { name: /Workspaces/i }));
+    await user.click(screen.getByRole('tab', { name: /Workspaces/i }));
 
     await waitFor(() => {
       expect(screen.getByText('Default Open Network')).toBeInTheDocument();

@@ -3,6 +3,7 @@ import { CheckCircle2, XCircle, RefreshCw, AlertCircle, Stethoscope, Play, Shiel
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { DoctorTestResult, DoctorReport, NetworkProfileInfo } from '../../types';
+import { StatusBanner } from '../ui';
 
 interface ConnectionDoctorProps {
   onClose?: () => void;
@@ -144,7 +145,10 @@ export function ConnectionDoctor({ onClose: _onClose }: ConnectionDoctorProps) {
       </div>
 
       {networkUnverified && (
-        <div className="bg-amber-50 border border-amber-200 rounded-xl p-3.5 flex items-start gap-2.5">
+        <StatusBanner
+          urgency="polite"
+          className="bg-amber-50 border border-amber-200 rounded-xl p-3.5 flex items-start gap-2.5"
+        >
           <ShieldQuestion className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
           <div className="text-xs text-amber-900 leading-relaxed">
             <strong>Unverified network{profile?.ssid ? ` "${profile.ssid}"` : ''}.</strong> P2PStud has not
@@ -152,7 +156,7 @@ export function ConnectionDoctor({ onClose: _onClose }: ConnectionDoctorProps) {
             your local network — nothing is uploaded or shared. Classify the network from the network banner
             or Settings → Network so campus stealth rules apply.
           </div>
-        </div>
+        </StatusBanner>
       )}
 
       {!hasRun && !isRunning && (
@@ -177,81 +181,88 @@ export function ConnectionDoctor({ onClose: _onClose }: ConnectionDoctorProps) {
         </div>
       )}
 
-      {(hasRun || isRunning) && (
-        <div className="space-y-3">
-          {TESTS.map((t) => {
-            const res = testResults[t.id];
-            const isPending = isRunning && !res;
+      <StatusBanner
+        urgency="polite"
+        atomic={false}
+        visible={hasRun || isRunning}
+        keepMounted
+        className="space-y-3"
+      >
+        {TESTS.map((t) => {
+          const res = testResults[t.id];
+          const isPending = isRunning && !res;
 
-            return (
-              <div
-                key={t.id}
-                className="bg-white border border-gray-200 rounded-xl p-3.5 flex items-start justify-between gap-4 shadow-2xs"
-              >
-                <div className="space-y-1">
-                  <div className="flex items-center gap-2">
-                    <span className="text-xs font-semibold text-gray-900">{t.name}</span>
-                    {t.critical && (
-                      <span className="text-[9px] font-bold uppercase tracking-wide bg-rose-50 text-rose-700 border border-rose-200 px-1.5 py-0.5 rounded">
-                        Required
-                      </span>
-                    )}
+          return (
+            <div
+              key={t.id}
+              className="bg-white border border-gray-200 rounded-xl p-3.5 flex items-start justify-between gap-4 shadow-2xs"
+            >
+              <div className="space-y-1">
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-semibold text-gray-900">{t.name}</span>
+                  {t.critical && (
+                    <span className="text-[9px] font-bold uppercase tracking-wide bg-rose-50 text-rose-700 border border-rose-200 px-1.5 py-0.5 rounded">
+                      Required
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] text-gray-500">{t.desc}</p>
+                {res && (
+                  <p className={`text-[11px] mt-1 font-mono font-medium ${res.ok ? 'text-teal-700' : 'text-rose-700'}`}>
+                    {res.detail}
+                  </p>
+                )}
+                {!isPending && !res && (
+                  <p className="text-[11px] mt-1 font-mono font-medium text-gray-500">
+                    Not run yet
+                  </p>
+                )}
+              </div>
+
+              <div className="shrink-0 pt-0.5">
+                {isPending && (
+                  <div className="flex items-center gap-1.5 text-xs text-amber-600 font-medium">
+                    <span className="w-2 h-2 rounded-full bg-amber-500 animate-ping" />
+                    <span>Testing...</span>
                   </div>
-                  <p className="text-[11px] text-gray-500">{t.desc}</p>
-                  {res && (
-                    <p className={`text-[11px] mt-1 font-mono font-medium ${res.ok ? 'text-teal-700' : 'text-rose-700'}`}>
-                      {res.detail}
-                    </p>
-                  )}
-                  {!isPending && !res && (
-                    <p className="text-[11px] mt-1 font-mono font-medium text-gray-500">
-                      Not run yet
-                    </p>
-                  )}
-                </div>
-
-                <div className="shrink-0 pt-0.5">
-                  {isPending && (
-                    <div className="flex items-center gap-1.5 text-xs text-amber-600 font-medium">
-                      <span className="w-2 h-2 rounded-full bg-amber-500 animate-ping" />
-                      <span>Testing...</span>
+                )}
+                {!isPending && res && (
+                  res.ok ? (
+                    <div className="flex items-center gap-1 text-xs text-teal-700 font-semibold bg-teal-50 px-2 py-0.5 rounded border border-teal-200">
+                      <CheckCircle2 className="w-4 h-4 text-teal-600" />
+                      <span>Pass</span>
                     </div>
-                  )}
-                  {!isPending && res && (
-                    res.ok ? (
-                      <div className="flex items-center gap-1 text-xs text-teal-700 font-semibold bg-teal-50 px-2 py-0.5 rounded border border-teal-200">
-                        <CheckCircle2 className="w-4 h-4 text-teal-600" />
-                        <span>Pass</span>
-                      </div>
-                    ) : (
-                      <div className="flex items-center gap-1 text-xs text-rose-700 font-semibold bg-rose-50 px-2 py-0.5 rounded border border-rose-200">
-                        <XCircle className="w-4 h-4 text-rose-600" />
-                        <span>{t.critical ? 'Blocked' : 'Unavailable'}</span>
-                      </div>
-                    )
-                  )}
-                </div>
+                  ) : (
+                    <div className="flex items-center gap-1 text-xs text-rose-700 font-semibold bg-rose-50 px-2 py-0.5 rounded border border-rose-200">
+                      <XCircle className="w-4 h-4 text-rose-600" />
+                      <span>{t.critical ? 'Blocked' : 'Unavailable'}</span>
+                    </div>
+                  )
+                )}
               </div>
-            );
-          })}
-        </div>
-      )}
+            </div>
+          );
+        })}
+      </StatusBanner>
 
-      {adviceList.length > 0 && (
-        <div className="bg-amber-50 border border-amber-200 rounded-xl p-4 space-y-2">
-          <div className="flex items-center gap-2 text-xs font-bold text-amber-900">
-            <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
-            <span>Campus Network Diagnostic Advice</span>
-          </div>
-          <div className="space-y-1.5 text-xs text-amber-900/90 pl-6 list-disc font-medium">
-            {adviceList.map((advice, i) => (
-              <div key={i} className="leading-relaxed">
-                • {advice}
-              </div>
-            ))}
-          </div>
+      <StatusBanner
+        urgency="polite"
+        visible={adviceList.length > 0}
+        keepMounted
+        className="bg-amber-50 border border-amber-200 rounded-xl p-4 space-y-2"
+      >
+        <div className="flex items-center gap-2 text-xs font-bold text-amber-900">
+          <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+          <span>Campus Network Diagnostic Advice</span>
         </div>
-      )}
+        <div className="space-y-1.5 text-xs text-amber-900/90 pl-6 list-disc font-medium">
+          {adviceList.map((advice, i) => (
+            <div key={i} className="leading-relaxed">
+              • {advice}
+            </div>
+          ))}
+        </div>
+      </StatusBanner>
     </div>
   );
 }
