@@ -14,7 +14,7 @@ use anyhow::Result;
 
 use crate::p2p::engine::IrohEngine;
 use crate::storage::blob_tracker::{
-    delete_blob, get_seed_count, oldest_unpinned, total_unpinned_bytes, BlobRecord,
+    delete_blob, oldest_unpinned_for_node, total_unpinned_bytes, BlobRecord,
 };
 use crate::storage::db::Database;
 
@@ -44,7 +44,7 @@ pub fn select_eviction_candidates_ext(
     now: i64,
     relax_dwell: bool,
 ) -> Result<Vec<BlobRecord>> {
-    let unpinned = oldest_unpinned(db, 200)?;
+    let unpinned = oldest_unpinned_for_node(db, 200, local_node_id)?;
     let mut eligible = Vec::new();
 
     for blob in unpinned {
@@ -57,22 +57,22 @@ pub fn select_eviction_candidates_ext(
         }
 
         // Rule 2: Sole-seed hard block (remote seeds must be >= 1)
-        let remote_seeds = get_seed_count(db, &blob.hash, local_node_id, false).unwrap_or(0);
-        if remote_seeds == 0 {
+        if blob.seed_count == 0 {
             continue;
         }
 
-        eligible.push((blob, remote_seeds));
+        eligible.push(blob);
     }
 
     // Rule 3: Sort by remote_seeds DESC, then last_accessed_at ASC
-    eligible.sort_by(|(blob_a, seeds_a), (blob_b, seeds_b)| {
-        seeds_b
-            .cmp(seeds_a)
+    eligible.sort_by(|blob_a, blob_b| {
+        blob_b
+            .seed_count
+            .cmp(&blob_a.seed_count)
             .then_with(|| blob_a.last_accessed_at.cmp(&blob_b.last_accessed_at))
     });
 
-    Ok(eligible.into_iter().map(|(b, _)| b).collect())
+    Ok(eligible)
 }
 
 /// Read the cache quota from the settings table.
@@ -242,7 +242,7 @@ pub fn spawn_eviction_worker(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::blob_tracker::{total_bytes, upsert_blob};
+    use crate::storage::blob_tracker::{oldest_unpinned, total_bytes, upsert_blob};
     use crate::storage::db::Database;
     use std::sync::Arc;
     use tempfile::TempDir;

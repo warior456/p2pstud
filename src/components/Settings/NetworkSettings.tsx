@@ -26,6 +26,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { NetworkProfileInfo, SsidRule, PeerInfo, NetworkDatabaseInfo, TransferSummary, AppSettings } from '../../types';
 import { ConnectionDoctor } from '../Onboarding/ConnectionDoctor';
+import { FormField, IconButton } from '../ui';
 import { useInterval } from '../../hooks/useInterval';
 import { areArraysEqual, areShallowEqual } from '../../utils/equality';
 
@@ -468,48 +469,57 @@ export function NetworkSettings() {
         </div>
 
         <div className="space-y-3">
-          <div>
-            <label className="text-xs font-semibold text-gray-700">Public Node ID</label>
-            <div className="flex gap-2 mt-1">
-              <input
-                type="text"
-                readOnly
-                value={nodeId || 'Generating node identity...'}
-                className="w-full text-xs font-mono bg-gray-50 border border-gray-200 rounded-lg px-3 py-2 text-gray-600 select-all focus:outline-none"
-              />
-              <button
-                onClick={() => copyToClipboard(nodeId, false)}
-                disabled={!nodeId}
-                className="px-3 py-2 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-lg text-xs font-semibold transition flex items-center gap-1.5 shrink-0"
-              >
-                {copiedId ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-                {copiedId ? 'Copied' : 'Copy'}
-              </button>
-            </div>
-          </div>
+          <FormField
+            label="Public Node ID"
+            labelClassName="text-xs font-semibold text-gray-700"
+          >
+            {(controlProps) => (
+              <div className="flex gap-2 mt-1">
+                <input
+                  {...controlProps}
+                  type="text"
+                  readOnly
+                  value={nodeId || 'Generating node identity...'}
+                  className="w-full text-xs font-mono bg-gray-50 border border-gray-200 rounded-lg px-3 py-2 text-gray-600 select-all focus:outline-none"
+                />
+                <button
+                  onClick={() => copyToClipboard(nodeId, false)}
+                  disabled={!nodeId}
+                  className="px-3 py-2 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-lg text-xs font-semibold transition flex items-center gap-1.5 shrink-0"
+                >
+                  {copiedId ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                  {copiedId ? 'Copied' : 'Copy'}
+                </button>
+              </div>
+            )}
+          </FormField>
 
-          <div>
-            <label className="text-xs font-semibold text-gray-700">Complete Node Ticket (Recommended)</label>
-            <div className="flex gap-2 mt-1">
-              <input
-                type="text"
-                readOnly
-                value={nodeTicket || 'Generating ticket...'}
-                className="w-full text-xs font-mono bg-gray-50 border border-gray-200 rounded-lg px-3 py-2 text-gray-600 select-all focus:outline-none"
-              />
-              <button
-                onClick={() => copyToClipboard(nodeTicket, true)}
-                disabled={!nodeTicket}
-                className="px-3 py-2 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-lg text-xs font-semibold transition flex items-center gap-1.5 shrink-0"
-              >
-                {copiedTicket ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-                {copiedTicket ? 'Copied Ticket' : 'Copy Ticket'}
-              </button>
-            </div>
-            <p className="text-[11px] text-gray-400 mt-1">
-              This ticket encodes your Node ID, direct IPs, and relay addresses. Friends can paste this directly to link.
-            </p>
-          </div>
+          <FormField
+            label="Complete Node Ticket (Recommended)"
+            labelClassName="text-xs font-semibold text-gray-700"
+            description="This ticket encodes your Node ID, direct IPs, and relay addresses. Friends can paste this directly to link."
+            descriptionClassName="text-[11px] text-gray-400 mt-1"
+          >
+            {(controlProps) => (
+              <div className="flex gap-2 mt-1">
+                <input
+                  {...controlProps}
+                  type="text"
+                  readOnly
+                  value={nodeTicket || 'Generating ticket...'}
+                  className="w-full text-xs font-mono bg-gray-50 border border-gray-200 rounded-lg px-3 py-2 text-gray-600 select-all focus:outline-none"
+                />
+                <button
+                  onClick={() => copyToClipboard(nodeTicket, true)}
+                  disabled={!nodeTicket}
+                  className="px-3 py-2 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-lg text-xs font-semibold transition flex items-center gap-1.5 shrink-0"
+                >
+                  {copiedTicket ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                  {copiedTicket ? 'Copied Ticket' : 'Copy Ticket'}
+                </button>
+              </div>
+            )}
+          </FormField>
           {nodeAddr && (
             <p className="text-[10px] font-mono text-gray-400 truncate">
               Direct Socket Address: {nodeAddr}
@@ -575,27 +585,37 @@ export function NetworkSettings() {
         </div>
 
         <form onSubmit={handleConnectPeer} className="space-y-3">
-          <div>
-            <label className="text-xs font-semibold text-gray-700">Peer / Anchor Ticket or Node ID</label>
-            <input
-              type="text"
-              placeholder="node... or 64-char hex Node ID (e.g. node_id@ip:port)"
-              value={peerInput}
-              onChange={(e) => setPeerInput(e.target.value)}
-              className="w-full mt-1 text-xs font-mono bg-gray-50 border border-gray-200 rounded-lg px-3 py-2 focus:bg-white focus:border-blue-500 focus:outline-none transition-all"
-            />
-          </div>
+          <FormField
+            label="Peer / Anchor Ticket or Node ID"
+            labelClassName="text-xs font-semibold text-gray-700"
+          >
+            {(controlProps) => (
+              <input
+                {...controlProps}
+                type="text"
+                placeholder="node... or 64-char hex Node ID (e.g. node_id@ip:port)"
+                value={peerInput}
+                onChange={(e) => setPeerInput(e.target.value)}
+                className="w-full mt-1 text-xs font-mono bg-gray-50 border border-gray-200 rounded-lg px-3 py-2 focus:bg-white focus:border-blue-500 focus:outline-none transition-all"
+              />
+            )}
+          </FormField>
 
-          <div>
-            <label className="text-xs font-semibold text-gray-700">Relay URL (Optional for raw Node ID)</label>
-            <input
-              type="text"
-              placeholder="Leave empty to use default relay"
-              value={peerRelayInput}
-              onChange={(e) => setPeerRelayInput(e.target.value)}
-              className="w-full mt-1 text-xs font-mono bg-gray-50 border border-gray-200 rounded-lg px-3 py-2 focus:bg-white focus:border-blue-500 focus:outline-none transition-all"
-            />
-          </div>
+          <FormField
+            label="Relay URL (Optional for raw Node ID)"
+            labelClassName="text-xs font-semibold text-gray-700"
+          >
+            {(controlProps) => (
+              <input
+                {...controlProps}
+                type="text"
+                placeholder="Leave empty to use default relay"
+                value={peerRelayInput}
+                onChange={(e) => setPeerRelayInput(e.target.value)}
+                className="w-full mt-1 text-xs font-mono bg-gray-50 border border-gray-200 rounded-lg px-3 py-2 focus:bg-white focus:border-blue-500 focus:outline-none transition-all"
+              />
+            )}
+          </FormField>
 
           {connectStatus && (
             <div className={`p-3 rounded-lg text-xs font-medium ${connectStatus.isError ? 'bg-red-50 text-red-700 border border-red-200' : 'bg-emerald-50 text-emerald-700 border border-emerald-200'}`}>
@@ -624,13 +644,14 @@ export function NetworkSettings() {
               <p className="text-xs text-gray-500">Live peers contributing and syncing documents with your local node.</p>
             </div>
           </div>
-          <button
+          <IconButton
+            label="Refresh Peers"
+            title
             onClick={loadNetworkInfo}
             className="p-1.5 hover:bg-gray-100 rounded-lg text-gray-500 hover:text-gray-700 transition"
-            title="Refresh Peers"
           >
             <RefreshCw className="w-4 h-4" />
-          </button>
+          </IconButton>
         </div>
 
         {peers.length === 0 ? (
@@ -746,13 +767,14 @@ export function NetworkSettings() {
                   >
                     {rule.profile === 'campus' ? 'Campus Stealth' : 'Trusted Network'}
                   </span>
-                  <button
+                  <IconButton
+                    label={`Delete rule for ${rule.ssid}`}
+                    title="Delete rule"
                     onClick={() => handleDeleteRule(rule.ssid)}
                     className="text-gray-400 hover:text-red-600 transition cursor-pointer p-0.5"
-                    title="Delete rule"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
-                  </button>
+                  </IconButton>
                 </div>
               </div>
             ))}
@@ -760,21 +782,38 @@ export function NetworkSettings() {
 
           {/* Add Rule Form */}
           <form onSubmit={handleAddRule} className="flex gap-2 pt-1">
-            <input
-              type="text"
-              placeholder="Wi-Fi SSID name (e.g. eduroam, LibraryGuest)"
-              value={newSsid}
-              onChange={(e) => setNewSsid(e.target.value)}
-              className="flex-1 bg-white border border-gray-300 rounded-lg px-3 py-1.5 text-xs text-gray-900 placeholder-gray-400 focus:outline-none focus:border-blue-500 shadow-2xs"
-            />
-            <select
-              value={newProfile}
-              onChange={(e) => setNewProfile(e.target.value as 'campus' | 'trusted')}
-              className="bg-white border border-gray-300 rounded-lg px-3 py-1.5 text-xs text-gray-800 focus:outline-none focus:border-blue-500 shadow-2xs"
+            <FormField
+              label="Wi-Fi SSID Name"
+              visuallyHiddenLabel
+              className="flex-1"
             >
-              <option value="campus">Campus Stealth</option>
-              <option value="trusted">Trusted Network</option>
-            </select>
+              {(controlProps) => (
+                <input
+                  {...controlProps}
+                  type="text"
+                  placeholder="Wi-Fi SSID name (e.g. eduroam, LibraryGuest)"
+                  value={newSsid}
+                  onChange={(e) => setNewSsid(e.target.value)}
+                  className="w-full bg-white border border-gray-300 rounded-lg px-3 py-1.5 text-xs text-gray-900 placeholder-gray-400 focus:outline-none focus:border-blue-500 shadow-2xs"
+                />
+              )}
+            </FormField>
+            <FormField
+              label="Network Profile for SSID Rule"
+              visuallyHiddenLabel
+            >
+              {(controlProps) => (
+                <select
+                  {...controlProps}
+                  value={newProfile}
+                  onChange={(e) => setNewProfile(e.target.value as 'campus' | 'trusted')}
+                  className="bg-white border border-gray-300 rounded-lg px-3 py-1.5 text-xs text-gray-800 focus:outline-none focus:border-blue-500 shadow-2xs"
+                >
+                  <option value="campus">Campus Stealth</option>
+                  <option value="trusted">Trusted Network</option>
+                </select>
+              )}
+            </FormField>
             <button
               type="submit"
               disabled={isSavingRule || !newSsid.trim()}
@@ -803,13 +842,14 @@ export function NetworkSettings() {
               </p>
             </div>
           </div>
-          <button
+          <IconButton
+            label="Refresh database list"
+            title
             onClick={fetchDatabases}
             className="p-1.5 hover:bg-gray-100 rounded-lg text-gray-500 hover:text-gray-700 transition"
-            title="Refresh database list"
           >
             <RefreshCw className="w-4 h-4" />
-          </button>
+          </IconButton>
         </div>
 
         <div className="space-y-3">
@@ -906,25 +946,31 @@ export function NetworkSettings() {
               ⚠️ <strong>Strict Seed Guarantee:</strong> Only files you have cached or pinned will be transferred, and your node will become their authoritative owner and seeder in the target network. Cloud-only files are skipped to avoid creating dead files on the swarm.
             </p>
 
-            <div className="space-y-1.5">
-              <label className="text-xs font-semibold text-gray-700">Destination Network Passphrase</label>
-              <div className="relative">
-                <input
-                  type={showSecret ? 'text' : 'password'}
-                  placeholder="Enter target network secret (or leave blank for Default Open Network)"
-                  value={transferTarget}
-                  onChange={(e) => setTransferTarget(e.target.value)}
-                  className="w-full text-xs font-mono bg-white border border-gray-200 rounded-lg px-3 py-2 pr-14 focus:border-indigo-500 focus:outline-none"
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowSecret((v) => !v)}
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] text-gray-500 hover:text-gray-700 cursor-pointer"
-                >
-                  {showSecret ? 'Hide' : 'Show'}
-                </button>
-              </div>
-            </div>
+            <FormField
+              label="Destination Network Passphrase"
+              labelClassName="text-xs font-semibold text-gray-700"
+              className="space-y-1.5"
+            >
+              {(controlProps) => (
+                <div className="relative">
+                  <input
+                    {...controlProps}
+                    type={showSecret ? 'text' : 'password'}
+                    placeholder="Enter target network secret (or leave blank for Default Open Network)"
+                    value={transferTarget}
+                    onChange={(e) => setTransferTarget(e.target.value)}
+                    className="w-full text-xs font-mono bg-white border border-gray-200 rounded-lg px-3 py-2 pr-14 focus:border-indigo-500 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowSecret((v) => !v)}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] text-gray-500 hover:text-gray-700 cursor-pointer"
+                  >
+                    {showSecret ? 'Hide' : 'Show'}
+                  </button>
+                </div>
+              )}
+            </FormField>
 
             {transferSummary && (
               <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs space-y-1">
@@ -970,29 +1016,33 @@ export function NetworkSettings() {
         </div>
 
         <form onSubmit={handleSaveSecret} className="space-y-3">
-          <div>
-            <label className="text-xs font-semibold text-gray-700">Network Secret Passphrase</label>
-            <div className="relative mt-1">
-              <input
-                type={showSecret ? "text" : "password"}
-                placeholder="Enter secret passphrase (e.g. course-group-2026)"
-                value={networkSecret}
-                onChange={(e) => setNetworkSecret(e.target.value)}
-                className="w-full text-xs font-mono bg-gray-50 border border-gray-200 rounded-lg pl-3 pr-10 py-2 focus:bg-white focus:border-indigo-500 focus:outline-none transition-all"
-              />
-              <button
-                type="button"
-                onClick={() => setShowSecret(!showSecret)}
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 cursor-pointer"
-                title={showSecret ? "Hide passphrase" : "Show passphrase"}
-              >
-                {showSecret ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-              </button>
-            </div>
-            <p className="text-[11px] text-gray-400 mt-1">
-              Leave blank to use the default open network. Changing this secret isolates your workspace from other student groups.
-            </p>
-          </div>
+          <FormField
+            label="Network Secret Passphrase"
+            labelClassName="text-xs font-semibold text-gray-700"
+            description="Leave blank to use the default open network. Changing this secret isolates your workspace from other student groups."
+            descriptionClassName="text-[11px] text-gray-400 mt-1"
+          >
+            {(controlProps) => (
+              <div className="relative mt-1">
+                <input
+                  {...controlProps}
+                  type={showSecret ? "text" : "password"}
+                  placeholder="Enter secret passphrase (e.g. course-group-2026)"
+                  value={networkSecret}
+                  onChange={(e) => setNetworkSecret(e.target.value)}
+                  className="w-full text-xs font-mono bg-gray-50 border border-gray-200 rounded-lg pl-3 pr-10 py-2 focus:bg-white focus:border-indigo-500 focus:outline-none transition-all"
+                />
+                <IconButton
+                  label={showSecret ? "Hide passphrase" : "Show passphrase"}
+                  title
+                  onClick={() => setShowSecret(!showSecret)}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 cursor-pointer"
+                >
+                  {showSecret ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </IconButton>
+              </div>
+            )}
+          </FormField>
 
           <button
             type="submit"
@@ -1030,16 +1080,21 @@ export function NetworkSettings() {
         </div>
 
         <form onSubmit={handleSaveRelay} className="space-y-3">
-          <div>
-            <label className="text-xs font-semibold text-gray-700">Relay Server URL</label>
-            <input
-              type="text"
-              value={relayUrl}
-              onChange={(e) => setRelayUrl(e.target.value)}
-              placeholder="https://euc1-1.relay.n0.iroh.link/"
-              className="w-full mt-1 text-xs font-mono bg-gray-50 border border-gray-200 rounded-lg px-3 py-2 focus:bg-white focus:border-blue-500 focus:outline-none transition-all"
-            />
-          </div>
+          <FormField
+            label="Relay Server URL"
+            labelClassName="text-xs font-semibold text-gray-700"
+          >
+            {(controlProps) => (
+              <input
+                {...controlProps}
+                type="text"
+                value={relayUrl}
+                onChange={(e) => setRelayUrl(e.target.value)}
+                placeholder="https://euc1-1.relay.n0.iroh.link/"
+                className="w-full mt-1 text-xs font-mono bg-gray-50 border border-gray-200 rounded-lg px-3 py-2 focus:bg-white focus:border-blue-500 focus:outline-none transition-all"
+              />
+            )}
+          </FormField>
 
           <div className="flex items-center gap-2">
             <button

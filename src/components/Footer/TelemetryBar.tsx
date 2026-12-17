@@ -1,5 +1,6 @@
 import { Users, Database, Shield, Wifi, PackageOpen } from 'lucide-react';
 import { StorageStats, NetworkProfileInfo, ImportProgress } from '../../types';
+import { formatGigabytes, formatSpeed } from '../../utils/formatters';
 
 interface TelemetryBarProps {
   stats: StorageStats | null;
@@ -8,18 +9,6 @@ interface TelemetryBarProps {
   onOpenSettings?: () => void;
   onOpenNetworkSettings?: () => void;
   onOpenBandwidthSettings?: () => void;
-}
-
-function formatGigabytes(bytes: number): string {
-  return (bytes / (1024 * 1024 * 1024)).toFixed(1);
-}
-
-function formatSpeed(bytesPerSec: number): string {
-  if (!bytesPerSec || bytesPerSec <= 0) return '0.0 KB/s';
-  if (bytesPerSec < 1024 * 1024) {
-    return `${(bytesPerSec / 1024).toFixed(1)} KB/s`;
-  }
-  return `${(bytesPerSec / (1024 * 1024)).toFixed(1)} MB/s`;
 }
 
 export const TelemetryBar: React.FC<TelemetryBarProps> = ({ 

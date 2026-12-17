@@ -864,4 +864,26 @@ mod tests {
         assert_eq!(sanitized.ip_addrs().count(), 1);
         assert!(sanitized.relay_urls().any(|r| r == &relay_url));
     }
+
+    #[test]
+    fn test_get_battery_mode_prefers_battery_mode_and_falls_back_to_pause_on_battery() {
+        let (_dir, db) = make_test_db();
+
+        // Default when neither key is set -> Pause
+        assert_eq!(get_battery_mode(&db), BatteryMode::Pause);
+
+        // Legacy fallback when only pause_on_battery is stored
+        db.set_setting("pause_on_battery", "false").unwrap();
+        assert_eq!(get_battery_mode(&db), BatteryMode::Normal);
+
+        db.set_setting("pause_on_battery", "true").unwrap();
+        assert_eq!(get_battery_mode(&db), BatteryMode::Pause);
+
+        // Explicit battery_mode takes precedence over legacy pause_on_battery
+        db.set_setting("battery_mode", "eco").unwrap();
+        assert_eq!(get_battery_mode(&db), BatteryMode::Eco);
+
+        db.set_setting("battery_mode", "normal").unwrap();
+        assert_eq!(get_battery_mode(&db), BatteryMode::Normal);
+    }
 }

@@ -13,6 +13,7 @@ import {
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { UpdateInfo, UpdateDownloadProgress } from '../../types';
+import { FormField } from '../ui';
 
 export function BackupSettings() {
   // Export states
@@ -292,36 +293,40 @@ export function BackupSettings() {
           <span className="font-medium">Keep your backup file secure: it contains your cryptographic identity key.</span>
         </div>
 
-        <div className="space-y-2">
-          <label className="block text-xs font-semibold text-gray-700">
-            Destination Backup File Path
-          </label>
-          <div className="flex gap-2">
-            <input
-              type="text"
-              readOnly
-              value={destPath}
-              placeholder="Click Browse or Export Backup to choose save location..."
-              className="flex-1 bg-gray-50 border border-gray-300 rounded-lg px-3 py-1.5 text-xs text-gray-900 placeholder-gray-400 focus:outline-none shadow-2xs font-mono"
-            />
-            <button
-              onClick={handleBrowseExportPath}
-              className="px-3 py-1.5 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-lg text-xs font-medium flex items-center gap-1 transition cursor-pointer border border-gray-200"
-              title="Browse destination folder"
-            >
-              <FolderSearch className="w-3.5 h-3.5" />
-              <span>Browse...</span>
-            </button>
-            <button
-              onClick={handleExportBackup}
-              disabled={isExporting}
-              className="px-4 py-1.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 shadow-2xs transition cursor-pointer"
-            >
-              <Download className="w-3.5 h-3.5" />
-              <span>{isExporting ? 'Exporting...' : 'Export Backup'}</span>
-            </button>
-          </div>
-        </div>
+        <FormField
+          label="Destination Backup File Path"
+          labelClassName="block text-xs font-semibold text-gray-700"
+          className="space-y-2"
+        >
+          {(controlProps) => (
+            <div className="flex gap-2">
+              <input
+                {...controlProps}
+                type="text"
+                readOnly
+                value={destPath}
+                placeholder="Click Browse or Export Backup to choose save location..."
+                className="flex-1 bg-gray-50 border border-gray-300 rounded-lg px-3 py-1.5 text-xs text-gray-900 placeholder-gray-400 focus:outline-none shadow-2xs font-mono"
+              />
+              <button
+                onClick={handleBrowseExportPath}
+                className="px-3 py-1.5 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-lg text-xs font-medium flex items-center gap-1 transition cursor-pointer border border-gray-200"
+                title="Browse destination folder"
+              >
+                <FolderSearch className="w-3.5 h-3.5" />
+                <span>Browse...</span>
+              </button>
+              <button
+                onClick={handleExportBackup}
+                disabled={isExporting}
+                className="px-4 py-1.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 shadow-2xs transition cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>{isExporting ? 'Exporting...' : 'Export Backup'}</span>
+              </button>
+            </div>
+          )}
+        </FormField>
 
         {exportMessage && (
           <div
@@ -351,35 +356,39 @@ export function BackupSettings() {
           </div>
         </div>
 
-        <div className="space-y-2">
-          <label className="block text-xs font-semibold text-gray-700">
-            Backup ZIP Archive Location
-          </label>
-          <div className="flex gap-2">
-            <input
-              type="text"
-              readOnly
-              value={restorePath}
-              placeholder="Click Select File to choose a p2pstud backup ZIP archive..."
-              className="flex-1 bg-gray-50 border border-gray-300 rounded-lg px-3 py-1.5 text-xs text-gray-900 placeholder-gray-400 focus:outline-none shadow-2xs font-mono"
-            />
-            <button
-              onClick={handleBrowseRestorePath}
-              className="px-3 py-1.5 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-lg text-xs font-medium flex items-center gap-1 transition cursor-pointer border border-gray-200"
-            >
-              <FolderSearch className="w-3.5 h-3.5" />
-              <span>Select File...</span>
-            </button>
-            <button
-              onClick={handleRestoreBackup}
-              disabled={isRestoring || !restorePath.trim()}
-              className="px-4 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 shadow-2xs transition cursor-pointer"
-            >
-              <Upload className="w-3.5 h-3.5" />
-              <span>{isRestoring ? 'Restoring...' : 'Restore Backup'}</span>
-            </button>
-          </div>
-        </div>
+        <FormField
+          label="Backup ZIP Archive Location"
+          labelClassName="block text-xs font-semibold text-gray-700"
+          className="space-y-2"
+        >
+          {(controlProps) => (
+            <div className="flex gap-2">
+              <input
+                {...controlProps}
+                type="text"
+                readOnly
+                value={restorePath}
+                placeholder="Click Select File to choose a p2pstud backup ZIP archive..."
+                className="flex-1 bg-gray-50 border border-gray-300 rounded-lg px-3 py-1.5 text-xs text-gray-900 placeholder-gray-400 focus:outline-none shadow-2xs font-mono"
+              />
+              <button
+                onClick={handleBrowseRestorePath}
+                className="px-3 py-1.5 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-lg text-xs font-medium flex items-center gap-1 transition cursor-pointer border border-gray-200"
+              >
+                <FolderSearch className="w-3.5 h-3.5" />
+                <span>Select File...</span>
+              </button>
+              <button
+                onClick={handleRestoreBackup}
+                disabled={isRestoring || !restorePath.trim()}
+                className="px-4 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 shadow-2xs transition cursor-pointer"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                <span>{isRestoring ? 'Restoring...' : 'Restore Backup'}</span>
+              </button>
+            </div>
+          )}
+        </FormField>
 
         {restoreMessage && (
           <div

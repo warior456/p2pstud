@@ -28,6 +28,8 @@ import {
 } from 'lucide-react';
 import { FileEntry } from '../../types';
 import { isSameNodeId } from '../../utils/nodeId';
+import { formatBytes } from '../../utils/formatters';
+import { IconButton } from '../ui';
 import { ActionMenu, ActionMenuEntry } from '../ui/ActionMenu';
 import { InteractiveRow, InteractiveRowPrimaryButton } from '../ui/InteractiveRow';
 
@@ -72,14 +74,6 @@ export const DANGEROUS_EXTENSIONS = [
 export function isDangerousFile(filename: string): boolean {
   const lower = filename.toLowerCase();
   return DANGEROUS_EXTENSIONS.some((ext) => lower.endsWith(ext));
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes === 0) return '0 B';
-  const k = 1024;
-  const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
 }
 
 export const FileRow: React.FC<FileRowProps> = ({
@@ -489,23 +483,22 @@ export const FileRow: React.FC<FileRowProps> = ({
 
         {/* Star Button for study prioritization */}
         {!file.is_dir && onToggleStar && (
-          <button
-            type="button"
+          <IconButton
+            label={file.is_starred ? `Remove star from ${file.name}` : `Star ${file.name}`}
+            aria-pressed={Boolean(file.is_starred)}
+            title={file.is_starred ? 'Remove star' : 'Star file for quick access'}
             onClick={(e) => {
               e.stopPropagation();
               onToggleStar(file.hash);
             }}
             className="p-1 rounded text-gray-300 hover:text-amber-400 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-1"
-            aria-label={file.is_starred ? `Remove star from ${file.name}` : `Star ${file.name}`}
-            aria-pressed={Boolean(file.is_starred)}
-            title={file.is_starred ? 'Remove star' : 'Star file for quick access'}
           >
             <Star
               className={`w-4 h-4 ${
                 file.is_starred ? 'text-amber-400 fill-amber-400' : 'hover:text-amber-400'
               }`}
             />
-          </button>
+          </IconButton>
         )}
 
         {file.is_dir ? (
@@ -648,18 +641,17 @@ export const FileRow: React.FC<FileRowProps> = ({
         {/* Rating Controls (Thumbs up / down) */}
         {!file.is_dir && onRate && (
           <div className="flex items-center gap-1 bg-gray-100/70 rounded-md px-1.5 py-0.5 text-xs text-gray-600">
-            <button
-              type="button"
+            <IconButton
+              label={`Rate ${file.name} helpful (+1)`}
+              title="Helpful study material (+1)"
               onClick={(e) => {
                 e.stopPropagation();
                 onRate(file.hash, 1);
               }}
-              aria-label={`Rate ${file.name} helpful (+1)`}
               className="p-0.5 rounded hover:text-emerald-600 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
-              title="Helpful study material (+1)"
             >
               <ThumbsUp className="w-3 h-3" />
-            </button>
+            </IconButton>
             <span
               className={`font-mono text-[11px] font-semibold px-0.5 ${
                 (file.net_rating ?? 0) > 0
@@ -671,18 +663,17 @@ export const FileRow: React.FC<FileRowProps> = ({
             >
               {(file.net_rating ?? 0) > 0 ? `+${file.net_rating}` : file.net_rating ?? 0}
             </span>
-            <button
-              type="button"
+            <IconButton
+              label={`Rate ${file.name} low quality (-1)`}
+              title="Low quality / inaccurate (-1)"
               onClick={(e) => {
                 e.stopPropagation();
                 onRate(file.hash, -1);
               }}
-              aria-label={`Rate ${file.name} low quality (-1)`}
               className="p-0.5 rounded hover:text-red-600 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
-              title="Low quality / inaccurate (-1)"
             >
               <ThumbsDown className="w-3 h-3" />
-            </button>
+            </IconButton>
           </div>
         )}
 

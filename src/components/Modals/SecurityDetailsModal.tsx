@@ -2,6 +2,7 @@ import React, { useState, useEffect, useId } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { ShieldAlert, ShieldX, Copy, Check, X, AlertTriangle, AlertOctagon, Info } from 'lucide-react';
 import { FileEntry, QuarantineInfo } from '../../types';
+import { FormField, IconButton } from '../ui';
 import { ModalDialog } from './ModalDialog';
 
 interface SecurityDetailsModalProps {
@@ -103,14 +104,14 @@ export const SecurityDetailsModal: React.FC<SecurityDetailsModalProps> = ({
               <p id={descriptionId} className="text-[11px] text-gray-500">Security consensus & threat report details</p>
             </div>
           </div>
-          <button
-            type="button"
+          <IconButton
+            label="Close security details"
+            title="Close"
             onClick={onClose}
-            aria-label="Close security details"
             className="p-1.5 rounded-lg text-gray-400 hover:text-gray-600 hover:bg-black/5 transition-colors"
           >
-            <X className="w-4 h-4" aria-hidden="true" />
-          </button>
+            <X className="w-4 h-4" />
+          </IconButton>
         </div>
 
         {/* Content */}
@@ -186,16 +187,22 @@ export const SecurityDetailsModal: React.FC<SecurityDetailsModalProps> = ({
           {/* Report Form Toggle */}
           {showReportInput ? (
             <div className="p-3 bg-red-50/50 border border-red-200 rounded-xl space-y-2">
-              <label className="text-xs font-semibold text-gray-700 block">
-                Add your security report:
-              </label>
-              <textarea
-                value={reportReason}
-                onChange={(e) => setReportReason(e.target.value)}
-                placeholder="Describe the threat (e.g., malware executable, phishing link, scam)..."
-                rows={2}
-                className="w-full text-xs p-2 rounded-lg border border-gray-300 focus:outline-hidden focus:ring-1 focus:ring-red-500"
-              />
+              <FormField
+                label="Add your security report:"
+                labelClassName="text-xs font-semibold text-gray-700 block"
+                className="space-y-2"
+              >
+                {(controlProps) => (
+                  <textarea
+                    {...controlProps}
+                    value={reportReason}
+                    onChange={(e) => setReportReason(e.target.value)}
+                    placeholder="Describe the threat (e.g., malware executable, phishing link, scam)..."
+                    rows={2}
+                    className="w-full text-xs p-2 rounded-lg border border-gray-300 focus:outline-hidden focus:ring-1 focus:ring-red-500"
+                  />
+                )}
+              </FormField>
               <div className="flex justify-end gap-2">
                 <button
                   type="button"
