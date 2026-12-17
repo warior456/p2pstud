@@ -269,21 +269,29 @@ impl IrohEngine {
                 }
 
                 // Also maintain periodic catalog synchronization with all active peers
-                for peer_id in crate::p2p::sync::get_active_peer_ids() {
-                    if peer_id != bg_endpoint.id() {
+                let local_relays: Vec<iroh::RelayUrl> =
+                    bg_endpoint.addr().relay_urls().cloned().collect();
+                let active_addrs: Vec<EndpointAddr> = crate::p2p::sync::get_active_peer_ids()
+                    .into_iter()
+                    .filter(|peer_id| *peer_id != bg_endpoint.id())
+                    .map(|peer_id| {
                         let addr = EndpointAddr::from(peer_id);
-                        let sanitized = crate::p2p::network_profile::sanitize_endpoint_addr(
+                        crate::p2p::network_profile::sanitize_endpoint_addr(
                             &bg_db,
                             addr,
-                            bg_endpoint.addr().relay_urls().cloned(),
-                        );
-                        let _ = tokio::time::timeout(
-                            std::time::Duration::from_secs(30),
-                            sync_catalog_with_peer_if_due(&bg_endpoint, &bg_db, Some(&bg_store), sanitized),
+                            local_relays.iter().cloned(),
                         )
-                        .await;
-                    }
-                }
+                    })
+                    .collect();
+                crate::p2p::sync::sync_catalog_with_peers_if_due(
+                    &bg_endpoint,
+                    &bg_db,
+                    Some(&bg_store),
+                    active_addrs,
+                    crate::p2p::sync::DEFAULT_PEER_SYNC_CONCURRENCY,
+                    crate::p2p::sync::DEFAULT_PEER_SYNC_TIMEOUT,
+                )
+                .await;
             }
         });
 

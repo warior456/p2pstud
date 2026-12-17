@@ -395,8 +395,9 @@ pub async fn run_rendezvous_cycle(
                 if let Ok(poll_resp) = client.get(&poll_url).send().await {
                     if poll_resp.status().is_success() {
                         let text = read_response_text_capped(poll_resp, MAX_RENDEZVOUS_POLL_BYTES).await;
+                        let mut peers_to_dial: Vec<(String, String)> = Vec::new();
                         for line in text.lines() {
-                            if dials_attempted >= MAX_DIALS_PER_CYCLE {
+                            if dials_attempted + peers_to_dial.len() >= MAX_DIALS_PER_CYCLE {
                                 break;
                             }
                             let line = line.trim();
@@ -437,22 +438,39 @@ pub async fn run_rendezvous_cycle(
                                                 continue;
                                             };
 
-                                            let _ = tokio::time::timeout(
-                                                Duration::from_secs(30),
-                                                connect_and_sync_discovered_peer(
-                                                    endpoint,
-                                                    db,
-                                                    store,
-                                                    &ticket_str,
-                                                    &peer.node_id,
-                                                ),
-                                            )
-                                            .await;
-                                            dials_attempted += 1;
+                                            peers_to_dial.push((ticket_str, peer.node_id));
                                         }
                                     }
                                 }
                             }
+                        }
+
+                        dials_attempted += peers_to_dial.len();
+                        if !peers_to_dial.is_empty() {
+                            let ep = endpoint.clone();
+                            let db_clone = db.clone();
+                            let store_clone = store.clone();
+                            crate::p2p::sync::run_bounded_concurrent(
+                                peers_to_dial,
+                                MAX_DIALS_PER_CYCLE,
+                                Some(crate::p2p::sync::DEFAULT_PEER_SYNC_TIMEOUT),
+                                move |(ticket_str, node_id)| {
+                                    let ep = ep.clone();
+                                    let db_clone = db_clone.clone();
+                                    let store_clone = store_clone.clone();
+                                    async move {
+                                        connect_and_sync_discovered_peer(
+                                            &ep,
+                                            &db_clone,
+                                            &store_clone,
+                                            &ticket_str,
+                                            &node_id,
+                                        )
+                                        .await;
+                                    }
+                                },
+                            )
+                            .await;
                         }
                     }
                 }

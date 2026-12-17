@@ -29,6 +29,9 @@ pub(crate) async fn list_peers_impl(state: &AppState) -> Result<Vec<PeerInfo>, S
     };
 
     let my_node_id = engine.node_id().to_string();
+    let endpoint = engine.endpoint.clone();
+    drop(guard);
+
     let mut peer_ids: Vec<String> = {
         let conn = state.db.lock();
         let mut stmt = conn
@@ -58,23 +61,38 @@ pub(crate) async fn list_peers_impl(state: &AppState) -> Result<Vec<PeerInfo>, S
         }
     }
 
-    let mut peers = Vec::new();
-    for peer_id_str in peer_ids {
-        if let Ok(endpoint_id) = peer_id_str.parse::<iroh::EndpointId>() {
-            let remote_info = engine.endpoint.remote_info(endpoint_id).await;
-            let relay_url = remote_info.as_ref().and_then(|info| {
-                info.addrs().find_map(|a| match a.addr() {
-                    iroh::TransportAddr::Relay(url) => Some(url.to_string()),
-                    _ => None,
-                })
-            });
-            peers.push(PeerInfo {
-                node_id: peer_id_str,
-                relay_url,
-                latency_ms: None,
-            });
-        }
-    }
+    let valid_peers: Vec<(String, iroh::EndpointId)> = peer_ids
+        .into_iter()
+        .filter_map(|peer_id_str| {
+            peer_id_str
+                .parse::<iroh::EndpointId>()
+                .ok()
+                .map(|endpoint_id| (peer_id_str, endpoint_id))
+        })
+        .collect();
+
+    let peers = crate::p2p::sync::map_bounded_concurrent(
+        valid_peers,
+        crate::p2p::sync::DEFAULT_PEER_SYNC_CONCURRENCY,
+        move |(peer_id_str, endpoint_id)| {
+            let endpoint = endpoint.clone();
+            async move {
+                let remote_info = endpoint.remote_info(endpoint_id).await;
+                let relay_url = remote_info.as_ref().and_then(|info| {
+                    info.addrs().find_map(|a| match a.addr() {
+                        iroh::TransportAddr::Relay(url) => Some(url.to_string()),
+                        _ => None,
+                    })
+                });
+                PeerInfo {
+                    node_id: peer_id_str,
+                    relay_url,
+                    latency_ms: None,
+                }
+            }
+        },
+    )
+    .await;
 
     Ok(peers)
 }
@@ -548,11 +566,14 @@ pub async fn refresh_swarm_catalog(state: State<'_, AppState>) -> Result<(), Str
     // 2. Perform live verification of all known candidate peers
     verify_candidate_remote_seeds(&endpoint, &db, &our_node_id).await;
 
-    // 3. For all verified active peers, sync catalog
-    for peer_id in crate::p2p::sync::get_active_peer_ids() {
-        if peer_id.to_string() != our_node_id {
+    // 3. For all verified active peers, sync catalog concurrently with bounded fan-out
+    let local_relays: Vec<iroh::RelayUrl> = endpoint.addr().relay_urls().cloned().collect();
+    let active_addrs: Vec<iroh::EndpointAddr> = crate::p2p::sync::get_active_peer_ids()
+        .into_iter()
+        .filter(|peer_id| peer_id.to_string() != our_node_id)
+        .map(|peer_id| {
             let mut addr = iroh::EndpointAddr::from(peer_id);
-            for relay in endpoint.addr().relay_urls() {
+            for relay in &local_relays {
                 addr = addr.with_relay_url(relay.clone());
             }
             if addr.relay_urls().next().is_none() {
@@ -560,9 +581,18 @@ pub async fn refresh_swarm_catalog(state: State<'_, AppState>) -> Result<(), Str
                     addr = addr.with_relay_url(relay);
                 }
             }
-            let _ = crate::p2p::sync::sync_catalog_with_peer(&endpoint, &db, Some(&store), addr).await;
-        }
-    }
+            addr
+        })
+        .collect();
+    crate::p2p::sync::sync_catalog_with_peers(
+        &endpoint,
+        &db,
+        Some(&store),
+        active_addrs,
+        crate::p2p::sync::DEFAULT_PEER_SYNC_CONCURRENCY,
+        crate::p2p::sync::DEFAULT_PEER_SYNC_TIMEOUT,
+    )
+    .await;
 
     Ok(())
 }
