@@ -369,6 +369,12 @@ fn batch_ingestion_matches_single_record_helpers_state() {
         upsert_blob(db, &h_tomb_pinned, Some("pinned_keep.pdf"), 200, true, Some(&owner_a)).unwrap();
         upsert_blob(db, &h_tomb_ownerless, Some("legacy.pdf"), 200, false, None).unwrap();
         upsert_blob(db, &h_tomb_non_owner, Some("bob_file.pdf"), 200, false, Some(&owner_b)).unwrap();
+
+        // Normalize seeded written_at so a 1-second wall-clock rollover between seeding
+        // db_single and db_batch cannot cause spurious snapshot diffs.
+        db.lock()
+            .execute("UPDATE local_blobs SET written_at = 1700000000", [])
+            .unwrap();
     }
 
     // Build CatalogDump payload exercising all branches
