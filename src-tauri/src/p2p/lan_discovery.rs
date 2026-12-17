@@ -17,12 +17,72 @@ use crate::p2p::network_profile::{
     resolve_network_profile, NetworkProfile,
 };
 use crate::p2p::rendezvous::{
-    connect_and_sync_discovered_peer, deobfuscate_ticket, get_active_peer_count,
-    is_valid_announcement_timestamp, obfuscate_ticket, RendezvousAnnouncement,
+    connect_and_sync_discovered_peer, deobfuscate_ticket, derive_rendezvous_topic,
+    get_active_peer_count, is_valid_announcement_timestamp, obfuscate_ticket,
+    RendezvousAnnouncement,
 };
 use crate::storage::db::Database;
 
 pub const LAN_DISCOVERY_PORT: u16 = 27888;
+const LAN_DIAL_COOLDOWN: Duration = Duration::from_secs(30);
+const MAX_COOLDOWN_ENTRIES: usize = 256;
+
+/// Returns true when Campus stealth rules apply (either resolved profile is Campus
+/// or the atomic OS-transition stealth flag is active).
+fn is_campus_stealth(profile: NetworkProfile, stealth_flag: bool) -> bool {
+    profile == NetworkProfile::Campus || stealth_flag
+}
+
+/// Compute delay before the next LAN discovery broadcast announcement.
+fn broadcast_delay(is_campus: bool, active_peer_count: usize) -> Duration {
+    if is_campus {
+        Duration::from_secs(15)
+    } else if active_peer_count == 0 {
+        Duration::from_secs(3)
+    } else {
+        Duration::from_secs(12)
+    }
+}
+
+/// Returns true when subnet-wide UDP broadcast (`255.255.255.255`) is permitted.
+/// Suppressed on Campus/Eduroam networks to avoid WIDS/WIPS alerts.
+fn should_broadcast_to_subnet(is_campus: bool) -> bool {
+    !is_campus
+}
+
+/// Returns true when an incoming discovery packet must be dropped due to Campus stealth.
+/// Loopback packets remain allowed for same-host multi-instance testing.
+fn should_drop_packet(profile: NetworkProfile, stealth_flag: bool, from_addr: SocketAddr) -> bool {
+    is_campus_stealth(profile, stealth_flag) && !from_addr.ip().is_loopback()
+}
+
+/// Returns true if `canonical_peer` was dialed within `LAN_DIAL_COOLDOWN`.
+fn is_peer_in_cooldown(
+    peer_cooldowns: &HashMap<String, Instant>,
+    canonical_peer: &str,
+    now: Instant,
+) -> bool {
+    peer_cooldowns
+        .get(canonical_peer)
+        .is_some_and(|last| now.duration_since(*last) < LAN_DIAL_COOLDOWN)
+}
+
+/// Record a peer dial timestamp in the bounded cooldown map (max `MAX_COOLDOWN_ENTRIES`).
+/// Evicts expired entries when at capacity; returns `false` if still full after eviction.
+fn record_peer_cooldown(
+    peer_cooldowns: &mut HashMap<String, Instant>,
+    canonical_peer: String,
+    now: Instant,
+) -> bool {
+    if peer_cooldowns.len() >= MAX_COOLDOWN_ENTRIES {
+        peer_cooldowns.retain(|_, t| now.duration_since(*t) < LAN_DIAL_COOLDOWN);
+        if peer_cooldowns.len() >= MAX_COOLDOWN_ENTRIES {
+            return false;
+        }
+    }
+    peer_cooldowns.insert(canonical_peer, now);
+    true
+}
 
 /// Create a reusable broadcast UDP socket.
 fn create_discovery_socket(port: u16) -> Option<tokio::net::UdpSocket> {
@@ -75,16 +135,10 @@ pub fn start_lan_discovery(
         loop {
             let (profile, _) = resolve_network_profile(&db_send, get_cached_or_detect_ssid().as_deref());
             // AUDIT-12: Gate on both resolved profile and atomic transition flag
-            let is_campus = profile == NetworkProfile::Campus || is_campus_stealth_active();
+            let is_campus = is_campus_stealth(profile, is_campus_stealth_active());
 
             let peer_count = get_active_peer_count(&db_send, &node_id_broadcast);
-            let next_delay = if is_campus {
-                Duration::from_secs(15)
-            } else if peer_count == 0 {
-                Duration::from_secs(3)
-            } else {
-                Duration::from_secs(12)
-            };
+            let next_delay = broadcast_delay(is_campus, peer_count);
 
             let secret = db_send
                 .get_setting("network_secret")
@@ -99,10 +153,12 @@ pub fn start_lan_discovery(
                 .unwrap_or_default()
                 .as_secs();
 
-            let announcement = RendezvousAnnouncement::sign(
+            let topic = derive_rendezvous_topic(&secret);
+            let announcement = RendezvousAnnouncement::sign_for_topic(
                 node_id_broadcast.clone(),
                 masked_ticket,
                 now,
+                &topic,
                 &sk_send,
             );
 
@@ -110,7 +166,7 @@ pub fn start_lan_discovery(
                 // If on Campus/Eduroam, NEVER broadcast to 255.255.255.255!
                 // Sending subnet-wide broadcast on port 27888 triggers campus WIDS/WIPS IDS alerts.
                 // Only send to 127.0.0.1 on loopback for multi-instance testing on the same host.
-                if !is_campus {
+                if should_broadcast_to_subnet(is_campus) {
                     let _ = send_socket.send_to(&payload, broadcast_addr).await;
                 }
                 let _ = send_socket.send_to(&payload, loopback_addr).await;
@@ -127,8 +183,6 @@ pub fn start_lan_discovery(
 
     tokio::spawn(async move {
         const MAX_CONCURRENT_LAN_DIALS: usize = 4;
-        const LAN_DIAL_COOLDOWN: Duration = Duration::from_secs(30);
-        const MAX_COOLDOWN_ENTRIES: usize = 256;
 
         let dial_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_LAN_DIALS));
         let mut peer_cooldowns: HashMap<String, Instant> = HashMap::new();
@@ -138,9 +192,7 @@ pub fn start_lan_discovery(
                 Ok((len, from_addr)) => {
                     let (profile, _) = resolve_network_profile(&db_recv, get_cached_or_detect_ssid().as_deref());
                     // On campus networks (or during OS network transition), ignore non-loopback packets
-                    if (profile == NetworkProfile::Campus || is_campus_stealth_active())
-                        && !from_addr.ip().is_loopback()
-                    {
+                    if should_drop_packet(profile, is_campus_stealth_active(), from_addr) {
                         continue;
                     }
 
@@ -150,63 +202,52 @@ pub fn start_lan_discovery(
                             .unwrap_or_default()
                             .as_secs();
 
-                        if peer.node_id != our_node_id
-                            && is_valid_announcement_timestamp(peer.timestamp, now)
-                        {
-                            let canonical_peer = crate::storage::db::to_canonical_node_id(&peer.node_id);
-                            let now_inst = Instant::now();
-                            if let Some(last) = peer_cooldowns.get(&canonical_peer) {
-                                if now_inst.duration_since(*last) < LAN_DIAL_COOLDOWN {
-                                    continue;
-                                }
-                            }
-
-                            if !peer.verify() {
-                                continue;
-                            }
-
-                            // Bound cooldown map size
-                            if peer_cooldowns.len() >= MAX_COOLDOWN_ENTRIES {
-                                peer_cooldowns.retain(|_, t| now_inst.duration_since(*t) < LAN_DIAL_COOLDOWN);
-                                if peer_cooldowns.len() >= MAX_COOLDOWN_ENTRIES {
-                                    continue;
-                                }
-                            }
-                            peer_cooldowns.insert(canonical_peer, now_inst);
-
-                            let Ok(permit) = dial_semaphore.clone().try_acquire_owned() else {
-                                continue;
-                            };
-
-                            let secret = db_recv
-                                .get_setting("network_secret")
-                                .unwrap_or_default()
-                                .unwrap_or_default();
-
-                            let ticket_str = deobfuscate_ticket(&peer.ticket, &secret)
-                                .unwrap_or(peer.ticket);
-
-                            let ep_task = ep_recv.clone();
-                            let db_task = db_recv.clone();
-                            let store_task = store_recv.clone();
-                            let peer_id = peer.node_id;
-
-                            // AUDIT-19: Spawn bounded dial task so UDP receive loop never blocks
-                            tokio::spawn(async move {
-                                let _permit = permit;
-                                let _ = tokio::time::timeout(
-                                    Duration::from_secs(15),
-                                    connect_and_sync_discovered_peer(
-                                        &ep_task,
-                                        &db_task,
-                                        &store_task,
-                                        &ticket_str,
-                                        &peer_id,
-                                    ),
-                                )
-                                .await;
-                            });
+                        let canonical_peer = crate::storage::db::to_canonical_node_id(&peer.node_id);
+                        let now_inst = Instant::now();
+                        if is_peer_in_cooldown(&peer_cooldowns, &canonical_peer, now_inst) {
+                            continue;
                         }
+
+                        let secret = db_recv
+                            .get_setting("network_secret")
+                            .unwrap_or_default()
+                            .unwrap_or_default();
+
+                        let Some(ticket_str) =
+                            validate_lan_announcement(&peer, &our_node_id, now, &secret)
+                        else {
+                            continue;
+                        };
+
+                        // Bound cooldown map size (only updated after signature + ticket auth succeed)
+                        if !record_peer_cooldown(&mut peer_cooldowns, canonical_peer, now_inst) {
+                            continue;
+                        }
+
+                        let Ok(permit) = dial_semaphore.clone().try_acquire_owned() else {
+                            continue;
+                        };
+
+                        let ep_task = ep_recv.clone();
+                        let db_task = db_recv.clone();
+                        let store_task = store_recv.clone();
+                        let peer_id = peer.node_id;
+
+                        // AUDIT-19: Spawn bounded dial task so UDP receive loop never blocks
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(15),
+                                connect_and_sync_discovered_peer(
+                                    &ep_task,
+                                    &db_task,
+                                    &store_task,
+                                    &ticket_str,
+                                    &peer_id,
+                                ),
+                            )
+                            .await;
+                        });
                     }
                 }
                 Err(_) => {
@@ -215,4 +256,275 @@ pub fn start_lan_discovery(
             }
         }
     });
+}
+
+/// Validate a LAN discovery announcement and return the decrypted ticket string on success.
+///
+/// On private swarms (`!secret.trim().is_empty()`), this strictly requires:
+/// - A valid Ed25519 signature bound to `derive_rendezvous_topic(secret)` (rejects `"default"` and v1).
+/// - A valid `v2:` authenticated-encrypted ticket decryptable with `secret` (no plaintext fallback).
+///
+/// On the public open swarm (`secret.trim().is_empty()`), compatibility with legacy `"default"`-topic
+/// and v1 announcements is preserved.
+pub(crate) fn validate_lan_announcement(
+    peer: &RendezvousAnnouncement,
+    our_node_id: &str,
+    now: u64,
+    secret: &str,
+) -> Option<String> {
+    if crate::storage::db::is_matching_node_id(&peer.node_id, our_node_id)
+        || !is_valid_announcement_timestamp(peer.timestamp, now)
+    {
+        return None;
+    }
+
+    let is_open_swarm = secret.trim().is_empty();
+    let topic = derive_rendezvous_topic(secret);
+
+    let sig_valid = peer.verify_for_topic_compat(&topic, is_open_swarm)
+        || (is_open_swarm && peer.verify());
+    if !sig_valid {
+        tracing::debug!(
+            peer = %peer.node_id,
+            "Rejected LAN discovery announcement with invalid or wrong-topic signature"
+        );
+        return None;
+    }
+
+    let Some(ticket_str) = deobfuscate_ticket(&peer.ticket, secret) else {
+        tracing::warn!(
+            peer = %peer.node_id,
+            "Rejected LAN discovery announcement with invalid/unauthenticated ticket"
+        );
+        return None;
+    };
+
+    Some(ticket_str)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv6Addr};
+
+    #[test]
+    fn campus_stealth_suppresses_subnet_broadcast_and_slows_cadence() {
+        // Campus profile or active stealth transition flag both enforce stealth.
+        assert!(is_campus_stealth(NetworkProfile::Campus, false));
+        assert!(is_campus_stealth(NetworkProfile::Trusted, true));
+        assert!(is_campus_stealth(NetworkProfile::Campus, true));
+        assert!(!is_campus_stealth(NetworkProfile::Trusted, false));
+
+        assert!(!should_broadcast_to_subnet(true));
+        assert!(should_broadcast_to_subnet(false));
+
+        // Cadence: 15s on campus, 3s on trusted with 0 peers, 12s on trusted with >=1 peers.
+        assert_eq!(broadcast_delay(true, 0), Duration::from_secs(15));
+        assert_eq!(broadcast_delay(true, 5), Duration::from_secs(15));
+        assert_eq!(broadcast_delay(false, 0), Duration::from_secs(3));
+        assert_eq!(broadcast_delay(false, 1), Duration::from_secs(12));
+    }
+
+    #[test]
+    fn campus_stealth_drops_non_loopback_packets_but_allows_loopback() {
+        let lan_v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 42)), LAN_DISCOVERY_PORT);
+        let campus_v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 42, 0, 7)), LAN_DISCOVERY_PORT);
+        let lan_v6 = SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)),
+            LAN_DISCOVERY_PORT,
+        );
+        let loopback_v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), LAN_DISCOVERY_PORT);
+        let loopback_v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), LAN_DISCOVERY_PORT);
+
+        // Campus profile drops non-loopback packets, allows loopback.
+        assert!(should_drop_packet(NetworkProfile::Campus, false, lan_v4));
+        assert!(should_drop_packet(NetworkProfile::Campus, false, campus_v4));
+        assert!(should_drop_packet(NetworkProfile::Campus, false, lan_v6));
+        assert!(!should_drop_packet(NetworkProfile::Campus, false, loopback_v4));
+        assert!(!should_drop_packet(NetworkProfile::Campus, false, loopback_v6));
+
+        // Atomic transition stealth flag also drops non-loopback even if profile resolved Trusted.
+        assert!(should_drop_packet(NetworkProfile::Trusted, true, lan_v4));
+        assert!(!should_drop_packet(NetworkProfile::Trusted, true, loopback_v4));
+
+        // Trusted profile with stealth inactive allows both LAN and loopback packets.
+        assert!(!should_drop_packet(NetworkProfile::Trusted, false, lan_v4));
+        assert!(!should_drop_packet(NetworkProfile::Trusted, false, lan_v6));
+        assert!(!should_drop_packet(NetworkProfile::Trusted, false, loopback_v4));
+    }
+
+    #[test]
+    fn cooldown_blocks_within_30s_and_expires_at_30s() {
+        let t0 = Instant::now();
+        let mut cooldowns = HashMap::new();
+
+        assert!(!is_peer_in_cooldown(&cooldowns, "peer-a", t0));
+        assert!(record_peer_cooldown(&mut cooldowns, "peer-a".to_string(), t0));
+
+        assert!(is_peer_in_cooldown(&cooldowns, "peer-a", t0));
+        assert!(is_peer_in_cooldown(
+            &cooldowns,
+            "peer-a",
+            t0 + Duration::from_secs(29)
+        ));
+        assert!(!is_peer_in_cooldown(
+            &cooldowns,
+            "peer-a",
+            t0 + Duration::from_secs(30)
+        ));
+        assert!(!is_peer_in_cooldown(
+            &cooldowns,
+            "peer-a",
+            t0 + Duration::from_secs(31)
+        ));
+    }
+
+    #[test]
+    fn cooldown_map_caps_at_256_active_entries_and_evicts_expired() {
+        let t0 = Instant::now();
+        let mut cooldowns = HashMap::new();
+
+        // Fill to 256 entries: first 100 at t0, remaining 156 at t0 + 10s.
+        for i in 0..100 {
+            assert!(record_peer_cooldown(
+                &mut cooldowns,
+                format!("old-peer-{i}"),
+                t0
+            ));
+        }
+        let t10 = t0 + Duration::from_secs(10);
+        for i in 0..156 {
+            assert!(record_peer_cooldown(
+                &mut cooldowns,
+                format!("recent-peer-{i}"),
+                t10
+            ));
+        }
+        assert_eq!(cooldowns.len(), MAX_COOLDOWN_ENTRIES);
+
+        // At t0 + 20s, all 256 entries are still active (< 30s), so the 257th peer is rejected.
+        let t20 = t0 + Duration::from_secs(20);
+        assert!(!record_peer_cooldown(
+            &mut cooldowns,
+            "overflow-peer".to_string(),
+            t20
+        ));
+        assert_eq!(cooldowns.len(), MAX_COOLDOWN_ENTRIES);
+        assert!(!cooldowns.contains_key("overflow-peer"));
+
+        // At t0 + 30s, the first 100 entries have expired (>= 30s) while the 156 recent entries
+        // are still active (20s old). Recording a new peer evicts the 100 expired entries and succeeds.
+        let t30 = t0 + Duration::from_secs(30);
+        assert!(record_peer_cooldown(
+            &mut cooldowns,
+            "new-peer".to_string(),
+            t30
+        ));
+        assert_eq!(cooldowns.len(), 156 + 1);
+        assert!(cooldowns.contains_key("new-peer"));
+        assert!(!cooldowns.contains_key("old-peer-0"));
+        assert!(cooldowns.contains_key("recent-peer-0"));
+    }
+
+    #[test]
+    fn private_swarm_rejects_plaintext_ticket_and_wrong_secret_and_default_topic() {
+        let now = 1_700_000_000u64;
+        let our_id = SecretKey::generate().public().to_string();
+        let peer_sk = SecretKey::generate();
+        let peer_id = peer_sk.public().to_string();
+        let secret = "private-course-secret-2026";
+        let topic = derive_rendezvous_topic(secret);
+        let raw_ticket = "endpoint-ticket-plaintext-payload";
+
+        // 1. Plaintext ticket signed with the private topic must be rejected (no unwrap_or fallback)
+        let plaintext_ann = RendezvousAnnouncement::sign_for_topic(
+            peer_id.clone(),
+            raw_ticket.to_string(),
+            now,
+            &topic,
+            &peer_sk,
+        );
+        assert!(
+            validate_lan_announcement(&plaintext_ann, &our_id, now, secret).is_none(),
+            "Private swarm must reject plaintext tickets"
+        );
+
+        // 2. Wrong-secret v2: ticket signed with the private topic must be rejected
+        let wrong_secret_ticket = obfuscate_ticket(raw_ticket, "wrong-secret");
+        let wrong_secret_ann = RendezvousAnnouncement::sign_for_topic(
+            peer_id.clone(),
+            wrong_secret_ticket,
+            now,
+            &topic,
+            &peer_sk,
+        );
+        assert!(
+            validate_lan_announcement(&wrong_secret_ann, &our_id, now, secret).is_none(),
+            "Private swarm must reject wrong-secret v2 tickets"
+        );
+
+        // 3. Valid v2: ticket signed with static "default" topic must be rejected on private swarms
+        let valid_ticket = obfuscate_ticket(raw_ticket, secret);
+        let default_topic_ann = RendezvousAnnouncement::sign(
+            peer_id.clone(),
+            valid_ticket.clone(),
+            now,
+            &peer_sk,
+        );
+        assert!(
+            validate_lan_announcement(&default_topic_ann, &our_id, now, secret).is_none(),
+            "Private swarm must reject default-topic signatures"
+        );
+
+        // 4. Valid v2: ticket signed with secret-derived topic must be accepted
+        let valid_ann = RendezvousAnnouncement::sign_for_topic(
+            peer_id,
+            valid_ticket,
+            now,
+            &topic,
+            &peer_sk,
+        );
+        let decrypted = validate_lan_announcement(&valid_ann, &our_id, now, secret)
+            .expect("Valid secret-bound LAN announcement must be accepted");
+        assert_eq!(decrypted, raw_ticket);
+    }
+
+    #[test]
+    fn open_swarm_accepts_topic_bound_and_legacy_default_announcements() {
+        let now = 1_700_000_000u64;
+        let our_id = SecretKey::generate().public().to_string();
+        let peer_sk = SecretKey::generate();
+        let peer_id = peer_sk.public().to_string();
+        let open_topic = derive_rendezvous_topic("");
+        let raw_ticket = "endpoint-ticket-open-swarm";
+        let masked_ticket = obfuscate_ticket(raw_ticket, "");
+
+        // 1. New topic-bound open-swarm announcement
+        let topic_ann = RendezvousAnnouncement::sign_for_topic(
+            peer_id.clone(),
+            masked_ticket.clone(),
+            now,
+            &open_topic,
+            &peer_sk,
+        );
+        assert_eq!(
+            validate_lan_announcement(&topic_ann, &our_id, now, "").as_deref(),
+            Some(raw_ticket)
+        );
+
+        // 2. Legacy "default"-topic announcement on open swarm (backwards compatibility)
+        let default_ann = RendezvousAnnouncement::sign(
+            peer_id.clone(),
+            masked_ticket,
+            now,
+            &peer_sk,
+        );
+        assert_eq!(
+            validate_lan_announcement(&default_ann, &our_id, now, "").as_deref(),
+            Some(raw_ticket)
+        );
+
+        // 3. Self-announcement is always ignored
+        assert!(validate_lan_announcement(&topic_ann, &peer_id, now, "").is_none());
+    }
 }

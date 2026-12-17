@@ -2,6 +2,22 @@
 @tailwind components;
 @tailwind utilities;
 
+:root {
+  /* Semantic light-surface foreground and status contrast tokens (WCAG 2.2 AA) */
+  --fg-muted: #4b5563;        /* 7.56:1 on #fff, 7.23:1 on #f9fafb, 7.22:1 on #f8fafc */
+  --fg-subtle: #475569;       /* 7.58:1 on #fff, 7.25:1 on #f9fafb, 7.24:1 on #f8fafc */
+  --fg-icon: #6b7280;         /* 4.83:1 on #fff, 4.63:1 on #f9fafb (SC 1.4.11 & 1.4.3) */
+  --status-info: #1d4ed8;     /* 6.70:1 on #fff, 5.76:1 on #e4effd */
+  --status-success: #047857;  /* 5.48:1 on #fff, 5.25:1 on #f9fafb, 5.01:1 on #ecfdf5 */
+  --status-warning: #b45309;  /* 5.02:1 on #fff, 4.81:1 on #f9fafb */
+}
+
+@layer components {
+  .target-min {
+    @apply min-w-6 min-h-6 inline-flex items-center justify-center;
+  }
+}
+
 html, body, #root {
   height: 100%;
   margin: 0;

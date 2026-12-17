@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { CheckCircle2, ChevronRight } from 'lucide-react';
 import { CredentialsStep } from './CredentialsStep';
+import { FormField } from '../ui';
 
 interface OnboardingAdvancedProps {
   onFinish: (settings: {
@@ -74,21 +75,30 @@ export function OnboardingAdvanced({ onFinish, onBackToModeSelect }: OnboardingA
           </div>
 
           <div className="bg-slate-800/60 border border-slate-700/60 rounded-xl p-4 space-y-3">
-            <div className="flex justify-between text-xs">
-              <span className="text-slate-400">Allocated Space</span>
-              <span className="font-medium text-blue-400">
-                {fullMirror ? 'Full Mirror' : `${quotaGb} GB`}
-              </span>
-            </div>
-            {!fullMirror && (
-              <input
-                type="range"
-                min={3}
-                max={100}
-                value={quotaGb}
-                onChange={(e) => setQuotaGb(parseInt(e.target.value, 10))}
-                className="w-full accent-blue-500 cursor-pointer"
-              />
+            {fullMirror ? (
+              <div className="flex justify-between text-xs">
+                <span className="text-slate-400">Allocated Space</span>
+                <span className="font-medium text-blue-400">Full Mirror</span>
+              </div>
+            ) : (
+              <FormField
+                label="Allocated Space"
+                labelClassName="text-slate-400"
+                labelRight={<span className="font-medium text-blue-400">{quotaGb} GB</span>}
+                className="space-y-3"
+              >
+                {(controlProps) => (
+                  <input
+                    {...controlProps}
+                    type="range"
+                    min={3}
+                    max={100}
+                    value={quotaGb}
+                    onChange={(e) => setQuotaGb(parseInt(e.target.value, 10))}
+                    className="w-full accent-blue-500 cursor-pointer"
+                  />
+                )}
+              </FormField>
             )}
             <label className="flex items-center gap-2 pt-2 border-t border-slate-700/60 text-xs text-slate-300 cursor-pointer">
               <input
@@ -188,21 +198,25 @@ export function OnboardingAdvanced({ onFinish, onBackToModeSelect }: OnboardingA
           </div>
 
           <div className="space-y-4 bg-slate-800/60 border border-slate-700/60 rounded-xl p-4">
-            <div className="space-y-2">
-              <label className="block text-xs font-medium text-slate-300">
-                Background Seeding Speed Limit
-              </label>
-              <select
-                value={bandwidthCap}
-                onChange={(e) => setBandwidthCap(e.target.value)}
-                className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-blue-500"
-              >
-                <option value="128kb">128 KB/s (Minimal impact during lectures)</option>
-                <option value="512kb">512 KB/s (Recommended for campus networks)</option>
-                <option value="2mb">2 MB/s (Standard broadband)</option>
-                <option value="unlimited">Unlimited (Fast LAN / Home fiber)</option>
-              </select>
-            </div>
+            <FormField
+              label="Background Seeding Speed Limit"
+              labelClassName="block text-xs font-medium text-slate-300"
+              className="space-y-2"
+            >
+              {(controlProps) => (
+                <select
+                  {...controlProps}
+                  value={bandwidthCap}
+                  onChange={(e) => setBandwidthCap(e.target.value)}
+                  className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-blue-500"
+                >
+                  <option value="128kb">128 KB/s (Minimal impact during lectures)</option>
+                  <option value="512kb">512 KB/s (Recommended for campus networks)</option>
+                  <option value="2mb">2 MB/s (Standard broadband)</option>
+                  <option value="unlimited">Unlimited (Fast LAN / Home fiber)</option>
+                </select>
+              )}
+            </FormField>
 
             <label className="flex items-center gap-2 pt-2 border-t border-slate-700/60 text-xs text-slate-300 cursor-pointer">
               <input
@@ -241,21 +255,24 @@ export function OnboardingAdvanced({ onFinish, onBackToModeSelect }: OnboardingA
           </div>
 
           <div className="space-y-3 bg-slate-800/60 border border-slate-700/60 rounded-xl p-4">
-            <div className="space-y-2">
-              <label className="block text-xs font-medium text-slate-300">
-                Relay Server URL
-              </label>
-              <input
-                type="text"
-                value={relayUrl}
-                onChange={(e) => setRelayUrl(e.target.value)}
-                placeholder="https://euc1-1.relay.n0.iroh.link/"
-                className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-blue-500"
-              />
-              <p className="text-[11px] text-slate-400">
-                Leave as default or enter your campus group's private VPS anchor relay URL.
-              </p>
-            </div>
+            <FormField
+              label="Relay Server URL"
+              labelClassName="block text-xs font-medium text-slate-300"
+              description="Leave as default or enter your campus group's private VPS anchor relay URL."
+              descriptionClassName="text-[11px] text-slate-400"
+              className="space-y-2"
+            >
+              {(controlProps) => (
+                <input
+                  {...controlProps}
+                  type="text"
+                  value={relayUrl}
+                  onChange={(e) => setRelayUrl(e.target.value)}
+                  placeholder="https://euc1-1.relay.n0.iroh.link/"
+                  className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-blue-500"
+                />
+              )}
+            </FormField>
           </div>
 
           <div className="flex justify-between pt-4 border-t border-slate-800">

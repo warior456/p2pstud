@@ -63,8 +63,6 @@ pub struct AppSettings {
     #[serde(default)]
     pub bandwidth_cap: Option<String>,
     #[serde(default)]
-    pub pause_on_battery: Option<bool>,
-    #[serde(default)]
     pub battery_mode: Option<String>,
     #[serde(default)]
     pub warn_metered: Option<bool>,
@@ -89,7 +87,6 @@ impl std::fmt::Debug for AppSettings {
             )
             .field("onboarding_complete", &self.onboarding_complete)
             .field("bandwidth_cap", &self.bandwidth_cap)
-            .field("pause_on_battery", &self.pause_on_battery)
             .field("battery_mode", &self.battery_mode)
             .field("warn_metered", &self.warn_metered)
             .field("auto_host_public_files", &self.auto_host_public_files)
@@ -187,6 +184,10 @@ pub async fn optimize_database(state: State<'_, AppState>) -> Result<u64, String
 /// Return all application configuration settings.
 #[tauri::command]
 pub async fn get_app_settings(state: State<'_, AppState>) -> Result<AppSettings, String> {
+    get_app_settings_impl(&state).await
+}
+
+pub(crate) async fn get_app_settings_impl(state: &AppState) -> Result<AppSettings, String> {
     let relay_url = state
         .db
         .get_setting("relay_url")
@@ -271,7 +272,6 @@ pub async fn get_app_settings(state: State<'_, AppState>) -> Result<AppSettings,
         network_secret,
         onboarding_complete,
         bandwidth_cap: Some(bandwidth_cap),
-        pause_on_battery: Some(pause_on_battery),
         battery_mode: Some(battery_mode),
         warn_metered: Some(warn_metered),
         auto_host_public_files: Some(auto_host_public_files),
@@ -298,6 +298,13 @@ fn validate_relay_setting(raw: &str) -> Result<String, String> {
 pub async fn update_app_settings(
     settings: AppSettings,
     state: State<'_, AppState>,
+) -> Result<(), String> {
+    update_app_settings_impl(&state, settings).await
+}
+
+pub(crate) async fn update_app_settings_impl(
+    state: &AppState,
+    settings: AppSettings,
 ) -> Result<(), String> {
     let valid_relay = validate_relay_setting(&settings.relay_url)?;
 
@@ -348,23 +355,11 @@ pub async fn update_app_settings(
             .map_err(|e| e.to_string())?;
     }
 
-    if let Some(pause) = settings.pause_on_battery {
-        state
-            .db
-            .set_setting("pause_on_battery", &pause.to_string())
-            .map_err(|e| e.to_string())?;
-    }
-
     if let Some(ref mode) = settings.battery_mode {
         let normalized = normalize_battery_mode(mode)?;
         state
             .db
             .set_setting("battery_mode", normalized)
-            .map_err(|e| e.to_string())?;
-        // Keep the legacy boolean in sync for older builds / downgrades.
-        state
-            .db
-            .set_setting("pause_on_battery", &(normalized == "pause").to_string())
             .map_err(|e| e.to_string())?;
     }
 
@@ -422,22 +417,6 @@ fn normalize_battery_mode(raw: &str) -> Result<&'static str, String> {
     }
 }
 
-/// Set pause on battery setting (legacy boolean, kept for compatibility).
-#[tauri::command]
-pub async fn set_pause_on_battery(
-    pause: bool,
-    state: State<'_, AppState>,
-) -> Result<(), String> {
-    state
-        .db
-        .set_setting("pause_on_battery", &pause.to_string())
-        .map_err(|e| e.to_string())?;
-    state
-        .db
-        .set_setting("battery_mode", if pause { "pause" } else { "normal" })
-        .map_err(|e| e.to_string())
-}
-
 /// Set the three-way battery behaviour: `pause`, `eco`, or `normal`.
 #[tauri::command]
 pub async fn set_battery_mode(mode: String, state: State<'_, AppState>) -> Result<(), String> {
@@ -445,10 +424,6 @@ pub async fn set_battery_mode(mode: String, state: State<'_, AppState>) -> Resul
     state
         .db
         .set_setting("battery_mode", normalized)
-        .map_err(|e| e.to_string())?;
-    state
-        .db
-        .set_setting("pause_on_battery", &(normalized == "pause").to_string())
         .map_err(|e| e.to_string())
 }
 
@@ -487,11 +462,10 @@ pub async fn set_network_secret(
     Ok(())
 }
 
-/// Update the cache limit quota. Accepts either `limit_bytes` or `bytes` / `full_mirror`.
+/// Update the cache limit quota and optional full-mirror flag.
 #[tauri::command]
 pub async fn set_cache_limit(
-    limit_bytes: Option<u64>,
-    bytes: Option<Option<u64>>,
+    bytes: Option<u64>,
     full_mirror: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
@@ -501,8 +475,7 @@ pub async fn set_cache_limit(
             .set_setting("full_mirror", &fm.to_string())
             .map_err(|e| e.to_string())?;
     }
-    let target_limit = limit_bytes.or(bytes.flatten());
-    if let Some(val) = target_limit {
+    if let Some(val) = bytes {
         state
             .db
             .set_setting("cache_limit_bytes", &val.to_string())
@@ -526,7 +499,7 @@ pub async fn set_full_mirror(enabled: bool, state: State<'_, AppState>) -> Resul
 /// Purge all unpinned cached blobs from disk to immediately free space.
 /// SECURITY (AUDIT-53): Protects sole-seed files so purging cache never destroys the only copy in the swarm.
 #[tauri::command]
-pub async fn purge_cache(state: State<'_, AppState>) -> Result<u64, String> {
+pub async fn purge_unpinned_cache(state: State<'_, AppState>) -> Result<u64, String> {
     let unpinned = oldest_unpinned(&state.db, 10_000).map_err(|e| e.to_string())?;
     let (store, our_node_id) = {
         let guard = state.engine.read().await;
@@ -564,12 +537,6 @@ pub async fn purge_cache(state: State<'_, AppState>) -> Result<u64, String> {
 
     tracing::info!(freed_bytes, "Purged unpinned cache (preserving sole-seed files)");
     Ok(freed_bytes)
-}
-
-/// Alias for purge_cache
-#[tauri::command]
-pub async fn purge_unpinned_cache(state: State<'_, AppState>) -> Result<u64, String> {
-    purge_cache(state).await
 }
 
 /// Open the local data storage folder in the system file manager.
@@ -616,16 +583,8 @@ const ALLOWED_READ_SETTINGS: &[&str] = &[
     "auto_host_public_files",
     "autostart_enabled",
     "bandwidth_cap",
-    "pause_on_battery",
+    "battery_mode",
     "warn_metered",
-    "theme",
-];
-
-/// Explicit allowlist of non-sensitive UI settings writable from the WebView (AUDIT-03).
-/// Security-sensitive keys (`update_*`, `custom_blob_dir`, `network_secret`, etc.) must only
-/// be modified by dedicated validated Rust commands.
-const ALLOWED_WRITE_SETTINGS: &[&str] = &[
-    "onboarding_complete",
     "theme",
 ];
 
@@ -636,15 +595,6 @@ pub async fn get_setting(key: String, state: State<'_, AppState>) -> Result<Opti
         return Err(format!("Access denied: setting '{key}' is not readable via generic IPC"));
     }
     state.db.get_setting(&key).map_err(|e| e.to_string())
-}
-
-/// Persist an allowlisted application setting by key.
-#[tauri::command]
-pub async fn set_setting(key: String, value: String, state: State<'_, AppState>) -> Result<(), String> {
-    if !ALLOWED_WRITE_SETTINGS.contains(&key.as_str()) {
-        return Err(format!("Access denied: setting '{key}' is not writable via generic IPC"));
-    }
-    state.db.set_setting(&key, &value).map_err(|e| e.to_string())
 }
 
 /// Check if application is configured to start on PC startup.
@@ -946,7 +896,6 @@ mod tests {
             network_secret: "super-secret-passphrase-2026".to_string(),
             onboarding_complete: Some("true".to_string()),
             bandwidth_cap: None,
-            pause_on_battery: Some(true),
             battery_mode: Some("eco".to_string()),
             warn_metered: Some(true),
             auto_host_public_files: Some(false),
@@ -954,5 +903,87 @@ mod tests {
         let debug_str = format!("{:?}", settings);
         assert!(!debug_str.contains("super-secret-passphrase-2026"));
         assert!(debug_str.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn cdc9eec_update_app_settings_switches_network_before_persisting() {
+        let (state, _dir) = AppState::new_for_test().await;
+
+        // Seed distinct initial settings in the default public network database.
+        let initial = AppSettings {
+            relay_url: "default".to_string(),
+            cache_limit_bytes: 1_000_000_000,
+            full_mirror: false,
+            node_id: None,
+            network_secret: String::new(),
+            onboarding_complete: Some("true".to_string()),
+            bandwidth_cap: Some("512kb".to_string()),
+            battery_mode: Some("pause".to_string()),
+            warn_metered: Some(true),
+            auto_host_public_files: Some(false),
+        };
+        update_app_settings_impl(&state, initial).await.unwrap();
+
+        // Switch to a private network while simultaneously updating settings.
+        // Regression from cdc9eec: switch_network must happen BEFORE persisting settings
+        // so values never split across the old and new databases.
+        let private_settings = AppSettings {
+            relay_url: "https://relay.example.org/".to_string(),
+            cache_limit_bytes: 2_500_000_000,
+            full_mirror: true,
+            node_id: None,
+            network_secret: "ku-leuven-private-cohort".to_string(),
+            onboarding_complete: Some("true".to_string()),
+            bandwidth_cap: Some("2mb".to_string()),
+            battery_mode: Some("eco".to_string()),
+            warn_metered: Some(false),
+            auto_host_public_files: Some(true),
+        };
+        update_app_settings_impl(&state, private_settings)
+            .await
+            .unwrap();
+
+        assert_eq!(state.db.active_network_secret(), "ku-leuven-private-cohort");
+        let loaded_private = get_app_settings_impl(&state).await.unwrap();
+        assert_eq!(loaded_private.relay_url, "https://relay.example.org/");
+        assert_eq!(loaded_private.cache_limit_bytes, 2_500_000_000);
+        assert!(loaded_private.full_mirror);
+        assert_eq!(loaded_private.onboarding_complete.as_deref(), Some("true"));
+        assert_eq!(loaded_private.bandwidth_cap.as_deref(), Some("2mb"));
+        assert_eq!(loaded_private.battery_mode.as_deref(), Some("eco"));
+        assert_eq!(loaded_private.warn_metered, Some(false));
+        assert_eq!(loaded_private.auto_host_public_files, Some(true));
+
+        // Switch back to the public network and verify its settings were untouched.
+        state.db.switch_network("").unwrap();
+        let loaded_public = get_app_settings_impl(&state).await.unwrap();
+        assert_eq!(loaded_public.relay_url, "default");
+        assert_eq!(loaded_public.cache_limit_bytes, 1_000_000_000);
+        assert!(!loaded_public.full_mirror);
+        assert_eq!(loaded_public.bandwidth_cap.as_deref(), Some("512kb"));
+        assert_eq!(loaded_public.battery_mode.as_deref(), Some("pause"));
+        assert_eq!(loaded_public.warn_metered, Some(true));
+        assert_eq!(loaded_public.auto_host_public_files, Some(false));
+    }
+
+    #[tokio::test]
+    async fn update_app_settings_rejects_invalid_relay_without_switching_network() {
+        let (state, _dir) = AppState::new_for_test().await;
+
+        let bad = AppSettings {
+            relay_url: "http://127.0.0.1:8080".to_string(),
+            cache_limit_bytes: 5_000_000_000,
+            full_mirror: true,
+            node_id: None,
+            network_secret: "should-not-switch".to_string(),
+            onboarding_complete: Some("true".to_string()),
+            bandwidth_cap: None,
+            battery_mode: None,
+            warn_metered: None,
+            auto_host_public_files: None,
+        };
+        let err = update_app_settings_impl(&state, bad).await.unwrap_err();
+        assert!(err.contains("Invalid relay URL"), "unexpected error: {err}");
+        assert_eq!(state.db.active_network_secret(), "");
     }
 }

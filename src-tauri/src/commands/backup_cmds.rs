@@ -410,6 +410,28 @@ pub async fn export_folder_zip(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    let downloads_dir = if !Path::new(&dest_path).is_absolute() {
+        Some(app.path().download_dir().unwrap_or_else(|_| PathBuf::from(".")))
+    } else {
+        None
+    };
+    export_folder_zip_impl(
+        &state,
+        virtual_path,
+        dest_path,
+        downloads_dir.as_deref(),
+        Some(&app),
+    )
+    .await
+}
+
+pub(crate) async fn export_folder_zip_impl(
+    state: &AppState,
+    virtual_path: String,
+    dest_path: String,
+    downloads_dir: Option<&Path>,
+    app: Option<&AppHandle>,
+) -> Result<(), String> {
     if dest_path.contains('\0') {
         return Err("Invalid destination path: contains null byte".to_string());
     }
@@ -436,9 +458,19 @@ pub async fn export_folder_zip(
         .collect();
 
     // SECURITY (AUDIT-38): Clone store handle and drop engine_lock.read() before disk/ZIP I/O.
+    // Fall back to the preloaded local store when the network engine is offline/uninitialized.
     let store = {
         let guard = state.engine.read().await;
-        guard.as_ref().ok_or("Iroh engine not yet started")?.store.clone()
+        if let Some(engine) = guard.as_ref() {
+            engine.store.clone()
+        } else {
+            drop(guard);
+            let store_guard = state.store.read().await;
+            store_guard
+                .as_ref()
+                .cloned()
+                .ok_or("Iroh engine not yet started")?
+        }
     };
 
     let dest = if Path::new(&dest_path).is_absolute() {
@@ -451,9 +483,9 @@ pub async fn export_folder_zip(
         let file_name = Path::new(&dest_path)
             .file_name()
             .unwrap_or_else(|| std::ffi::OsStr::new("folder-export.zip"));
-        app.path()
-            .download_dir()
-            .unwrap_or_else(|_| PathBuf::from("."))
+        downloads_dir
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."))
             .join(file_name)
     };
     if let Some(parent) = dest.parent() {
@@ -507,7 +539,9 @@ pub async fn export_folder_zip(
             done: u32,
             total: u32,
         }
-        let _ = app.emit("export-progress", ExportProgress { done, total });
+        if let Some(app) = app {
+            let _ = app.emit("export-progress", ExportProgress { done, total });
+        }
     }
 
     let zip_ref = zip.clone();
@@ -1080,6 +1114,18 @@ pub async fn check_app_update(force: Option<bool>, _app: AppHandle, state: State
 /// Download application update installer from GitHub releases to disk with real-time progress.
 #[tauri::command]
 pub async fn download_app_update(app: AppHandle, state: State<'_, AppState>) -> Result<String, String> {
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| state.data_dir.clone());
+    download_app_update_impl(&state, &data_dir, Some(&app)).await
+}
+
+pub(crate) async fn download_app_update_impl(
+    state: &AppState,
+    data_dir: &Path,
+    app: Option<&AppHandle>,
+) -> Result<String, String> {
     // SECURITY (AUDIT-22): Check for pinned release-signing key BEFORE downloading the installer
     // so unsigned builds fail fast without wasting bandwidth.
     let Some(pubkey_str) = RELEASE_SIGNING_PUBKEY.filter(|s| !s.trim().is_empty()) else {
@@ -1107,11 +1153,6 @@ pub async fn download_app_update(app: AppHandle, state: State<'_, AppState>) -> 
 
     let asset_name = sanitize_update_asset_name(&raw_asset_name)
         .ok_or_else(|| "Stored update asset name is unsafe; please check for updates again.".to_string())?;
-
-    let data_dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("Failed to resolve app data dir: {e}"))?;
 
     let updates_dir = data_dir.join("updates");
     tokio::fs::create_dir_all(&updates_dir)
@@ -1177,14 +1218,16 @@ pub async fn download_app_update(app: AppHandle, state: State<'_, AppState>) -> 
 
     let mut last_progress_pct = 0.0;
 
-    let _ = app.emit(
-        "update-download-progress",
-        UpdateDownloadProgress {
-            downloaded_bytes: 0,
-            total_bytes: total_size,
-            percentage: 0.0,
-        },
-    );
+    if let Some(app) = app {
+        let _ = app.emit(
+            "update-download-progress",
+            UpdateDownloadProgress {
+                downloaded_bytes: 0,
+                total_bytes: total_size,
+                percentage: 0.0,
+            },
+        );
+    }
 
     while let Some(chunk) = resp
         .chunk()
@@ -1211,14 +1254,16 @@ pub async fn download_app_update(app: AppHandle, state: State<'_, AppState>) -> 
 
         if pct - last_progress_pct >= 1.0 || downloaded == total_size {
             last_progress_pct = pct;
-            let _ = app.emit(
-                "update-download-progress",
-                UpdateDownloadProgress {
-                    downloaded_bytes: downloaded,
-                    total_bytes: total_size,
-                    percentage: pct,
-                },
-            );
+            if let Some(app) = app {
+                let _ = app.emit(
+                    "update-download-progress",
+                    UpdateDownloadProgress {
+                        downloaded_bytes: downloaded,
+                        total_bytes: total_size,
+                        percentage: pct,
+                    },
+                );
+            }
         }
     }
 
@@ -1279,7 +1324,9 @@ pub async fn download_app_update(app: AppHandle, state: State<'_, AppState>) -> 
     let _ = state.db.set_setting("update_installer_sig", &sig_hex);
     let _ = state.db.set_setting("update_installer_sha256", &sha256_hex);
     let _ = state.db.set_setting("update_pending", "true");
-    let _ = app.emit("update-downloaded", ());
+    if let Some(app) = app {
+        let _ = app.emit("update-downloaded", ());
+    }
 
     tracing::info!(dest = %dest_path.display(), hash = %hash, "Application update cryptographically verified and staged");
     Ok("Update downloaded and cryptographically verified. Ready to apply.".to_string())
@@ -1692,5 +1739,168 @@ mod tests {
         assert!(db.get_setting("update_installer_path").unwrap().is_none());
         assert!(db.get_setting("update_installer_hash").unwrap().is_none());
         assert!(db.get_setting("custom_blob_dir").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn cdc9eec_export_folder_zip_enforces_allowlist_and_exports_valid_zip() {
+        let (state, dir) = AppState::new_for_test().await;
+        let store = state.store.read().await.as_ref().unwrap().clone();
+
+        // Seed two files inside "math101/" and one outside it.
+        let f1_bytes = b"Linear algebra notes";
+        let f1_tag = store
+            .blobs()
+            .add_bytes(bytes::Bytes::from_static(f1_bytes))
+            .await
+            .unwrap();
+        let f1_hash = f1_tag.hash.to_hex().to_string();
+        crate::storage::blob_tracker::upsert_blob(
+            &state.db,
+            &f1_hash,
+            Some("math101/week1/notes.txt"),
+            f1_bytes.len() as u64,
+            false,
+            None,
+        )
+        .unwrap();
+
+        let f2_bytes = b"Other course file";
+        let f2_tag = store
+            .blobs()
+            .add_bytes(bytes::Bytes::from_static(f2_bytes))
+            .await
+            .unwrap();
+        let f2_hash = f2_tag.hash.to_hex().to_string();
+        crate::storage::blob_tracker::upsert_blob(
+            &state.db,
+            &f2_hash,
+            Some("physics/lab.txt"),
+            f2_bytes.len() as u64,
+            false,
+            None,
+        )
+        .unwrap();
+
+        // Reject traversal and null bytes.
+        assert!(export_folder_zip_impl(
+            &state,
+            "math101".to_string(),
+            "../evil.zip".to_string(),
+            Some(dir.path()),
+            None,
+        )
+        .await
+        .unwrap_err()
+        .contains(".."));
+
+        assert!(export_folder_zip_impl(
+            &state,
+            "math101".to_string(),
+            "bad\0name.zip".to_string(),
+            Some(dir.path()),
+            None,
+        )
+        .await
+        .unwrap_err()
+        .contains("null byte"));
+
+        // Reject unapproved absolute path.
+        let abs_zip = dir.path().join("math101-export.zip");
+        let abs_zip_str = abs_zip.to_string_lossy().to_string();
+        assert!(export_folder_zip_impl(
+            &state,
+            "math101".to_string(),
+            abs_zip_str.clone(),
+            None,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .contains("native save dialog"));
+        assert!(!abs_zip.exists());
+
+        // Approve write path -> succeeds and creates valid ZIP with only math101 entries.
+        state.approve_write_path(&abs_zip_str);
+        export_folder_zip_impl(
+            &state,
+            "math101".to_string(),
+            abs_zip_str.clone(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(abs_zip.exists());
+
+        let zip_file = std::fs::File::open(&abs_zip).unwrap();
+        let mut archive = zip::ZipArchive::new(zip_file).unwrap();
+        assert_eq!(archive.len(), 1);
+        let mut entry = archive.by_name("week1/notes.txt").unwrap();
+        let mut extracted = Vec::new();
+        std::io::Read::read_to_end(&mut entry, &mut extracted).unwrap();
+        assert_eq!(extracted, f1_bytes);
+
+        // Allowlist entry is single-use.
+        assert!(export_folder_zip_impl(
+            &state,
+            "math101".to_string(),
+            abs_zip_str,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .contains("native save dialog"));
+    }
+
+    #[tokio::test]
+    async fn cdc9eec_download_app_update_fails_fast_and_clears_staged_settings_without_signing_key() {
+        let (state, _dir) = AppState::new_for_test().await;
+
+        // Seed stale staged update settings before invoking download_app_update_impl.
+        state
+            .db
+            .set_setting(
+                "update_download_url",
+                "https://github.com/warior456/p2pstud/releases/download/v0.1.99/p2pstud.exe",
+            )
+            .unwrap();
+        state.db.set_setting("update_pending", "true").unwrap();
+        state
+            .db
+            .set_setting("update_installer_path", "/tmp/stale-installer.exe")
+            .unwrap();
+        state
+            .db
+            .set_setting("update_installer_hash", "deadbeef")
+            .unwrap();
+        state
+            .db
+            .set_setting("update_installer_sig", "cafebabe")
+            .unwrap();
+        state
+            .db
+            .set_setting("update_installer_sha256", "01234567")
+            .unwrap();
+
+        // In unsigned test builds (P2PSTUD_RELEASE_SIGNING_PUBKEY unset), download_app_update_impl
+        // must fail fast without touching the network and clear all staged installer settings.
+        if RELEASE_SIGNING_PUBKEY.filter(|s| !s.trim().is_empty()).is_none() {
+            let err = download_app_update_impl(&state, &state.data_dir, None)
+                .await
+                .unwrap_err();
+            assert!(
+                err.contains("P2PSTUD_RELEASE_SIGNING_PUBKEY"),
+                "expected pinned signing key error, got: {err}"
+            );
+            assert_eq!(
+                state.db.get_setting("update_pending").unwrap().as_deref(),
+                Some("false")
+            );
+            assert!(state.db.get_setting("update_installer_path").unwrap().is_none());
+            assert!(state.db.get_setting("update_installer_hash").unwrap().is_none());
+            assert!(state.db.get_setting("update_installer_sig").unwrap().is_none());
+            assert!(state.db.get_setting("update_installer_sha256").unwrap().is_none());
+        }
     }
 }
