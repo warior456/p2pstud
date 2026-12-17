@@ -63,8 +63,6 @@ pub struct AppSettings {
     #[serde(default)]
     pub bandwidth_cap: Option<String>,
     #[serde(default)]
-    pub pause_on_battery: Option<bool>,
-    #[serde(default)]
     pub battery_mode: Option<String>,
     #[serde(default)]
     pub warn_metered: Option<bool>,
@@ -89,7 +87,6 @@ impl std::fmt::Debug for AppSettings {
             )
             .field("onboarding_complete", &self.onboarding_complete)
             .field("bandwidth_cap", &self.bandwidth_cap)
-            .field("pause_on_battery", &self.pause_on_battery)
             .field("battery_mode", &self.battery_mode)
             .field("warn_metered", &self.warn_metered)
             .field("auto_host_public_files", &self.auto_host_public_files)
@@ -287,7 +284,6 @@ pub async fn get_app_settings(state: State<'_, AppState>) -> Result<AppSettings,
         network_secret,
         onboarding_complete,
         bandwidth_cap: Some(bandwidth_cap),
-        pause_on_battery: Some(pause_on_battery),
         battery_mode: Some(battery_mode),
         warn_metered: Some(warn_metered),
         auto_host_public_files: Some(auto_host_public_files),
@@ -364,23 +360,11 @@ pub async fn update_app_settings(
             .map_err(|e| e.to_string())?;
     }
 
-    if let Some(pause) = settings.pause_on_battery {
-        state
-            .db
-            .set_setting("pause_on_battery", &pause.to_string())
-            .map_err(|e| e.to_string())?;
-    }
-
     if let Some(ref mode) = settings.battery_mode {
         let normalized = normalize_battery_mode(mode)?;
         state
             .db
             .set_setting("battery_mode", normalized)
-            .map_err(|e| e.to_string())?;
-        // Keep the legacy boolean in sync for older builds / downgrades.
-        state
-            .db
-            .set_setting("pause_on_battery", &(normalized == "pause").to_string())
             .map_err(|e| e.to_string())?;
     }
 
@@ -438,22 +422,6 @@ fn normalize_battery_mode(raw: &str) -> Result<&'static str, String> {
     }
 }
 
-/// Set pause on battery setting (legacy boolean, kept for compatibility).
-#[tauri::command]
-pub async fn set_pause_on_battery(
-    pause: bool,
-    state: State<'_, AppState>,
-) -> Result<(), String> {
-    state
-        .db
-        .set_setting("pause_on_battery", &pause.to_string())
-        .map_err(|e| e.to_string())?;
-    state
-        .db
-        .set_setting("battery_mode", if pause { "pause" } else { "normal" })
-        .map_err(|e| e.to_string())
-}
-
 /// Set the three-way battery behaviour: `pause`, `eco`, or `normal`.
 #[tauri::command]
 pub async fn set_battery_mode(mode: String, state: State<'_, AppState>) -> Result<(), String> {
@@ -461,10 +429,6 @@ pub async fn set_battery_mode(mode: String, state: State<'_, AppState>) -> Resul
     state
         .db
         .set_setting("battery_mode", normalized)
-        .map_err(|e| e.to_string())?;
-    state
-        .db
-        .set_setting("pause_on_battery", &(normalized == "pause").to_string())
         .map_err(|e| e.to_string())
 }
 
@@ -503,11 +467,10 @@ pub async fn set_network_secret(
     Ok(())
 }
 
-/// Update the cache limit quota. Accepts either `limit_bytes` or `bytes` / `full_mirror`.
+/// Update the cache limit quota and optional full-mirror flag.
 #[tauri::command]
 pub async fn set_cache_limit(
-    limit_bytes: Option<u64>,
-    bytes: Option<Option<u64>>,
+    bytes: Option<u64>,
     full_mirror: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
@@ -517,8 +480,7 @@ pub async fn set_cache_limit(
             .set_setting("full_mirror", &fm.to_string())
             .map_err(|e| e.to_string())?;
     }
-    let target_limit = limit_bytes.or(bytes.flatten());
-    if let Some(val) = target_limit {
+    if let Some(val) = bytes {
         state
             .db
             .set_setting("cache_limit_bytes", &val.to_string())
@@ -542,7 +504,7 @@ pub async fn set_full_mirror(enabled: bool, state: State<'_, AppState>) -> Resul
 /// Purge all unpinned cached blobs from disk to immediately free space.
 /// SECURITY (AUDIT-53): Protects sole-seed files so purging cache never destroys the only copy in the swarm.
 #[tauri::command]
-pub async fn purge_cache(state: State<'_, AppState>) -> Result<u64, String> {
+pub async fn purge_unpinned_cache(state: State<'_, AppState>) -> Result<u64, String> {
     let unpinned = oldest_unpinned(&state.db, 10_000).map_err(|e| e.to_string())?;
     let (store, our_node_id) = {
         let guard = state.engine.read().await;
@@ -590,12 +552,6 @@ pub async fn purge_cache(state: State<'_, AppState>) -> Result<u64, String> {
     Ok(freed_bytes)
 }
 
-/// Alias for purge_cache
-#[tauri::command]
-pub async fn purge_unpinned_cache(state: State<'_, AppState>) -> Result<u64, String> {
-    purge_cache(state).await
-}
-
 /// Open the local data storage folder in the system file manager.
 #[tauri::command]
 pub async fn open_data_dir(app: tauri::AppHandle) -> Result<(), String> {
@@ -640,16 +596,8 @@ const ALLOWED_READ_SETTINGS: &[&str] = &[
     "auto_host_public_files",
     "autostart_enabled",
     "bandwidth_cap",
-    "pause_on_battery",
+    "battery_mode",
     "warn_metered",
-    "theme",
-];
-
-/// Explicit allowlist of non-sensitive UI settings writable from the WebView (AUDIT-03).
-/// Security-sensitive keys (`update_*`, `custom_blob_dir`, `network_secret`, etc.) must only
-/// be modified by dedicated validated Rust commands.
-const ALLOWED_WRITE_SETTINGS: &[&str] = &[
-    "onboarding_complete",
     "theme",
 ];
 
@@ -660,15 +608,6 @@ pub async fn get_setting(key: String, state: State<'_, AppState>) -> Result<Opti
         return Err(format!("Access denied: setting '{key}' is not readable via generic IPC"));
     }
     state.db.get_setting(&key).map_err(|e| e.to_string())
-}
-
-/// Persist an allowlisted application setting by key.
-#[tauri::command]
-pub async fn set_setting(key: String, value: String, state: State<'_, AppState>) -> Result<(), String> {
-    if !ALLOWED_WRITE_SETTINGS.contains(&key.as_str()) {
-        return Err(format!("Access denied: setting '{key}' is not writable via generic IPC"));
-    }
-    state.db.set_setting(&key, &value).map_err(|e| e.to_string())
 }
 
 /// Check if application is configured to start on PC startup.
@@ -977,7 +916,6 @@ mod tests {
             network_secret: "super-secret-passphrase-2026".to_string(),
             onboarding_complete: Some("true".to_string()),
             bandwidth_cap: None,
-            pause_on_battery: Some(true),
             battery_mode: Some("eco".to_string()),
             warn_metered: Some(true),
             auto_host_public_files: Some(false),

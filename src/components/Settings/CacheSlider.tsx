@@ -14,14 +14,12 @@ import {
   RotateCcw
 } from 'lucide-react';
 import { StorageStats, BlockedFileRecord } from '../../types';
+import { formatGigabytes } from '../../utils/formatters';
+import { FormField } from '../ui';
 
 interface CacheSliderProps {
   stats: StorageStats | null;
   onStatsUpdated?: () => void;
-}
-
-function formatGigabytes(bytes: number): string {
-  return (bytes / (1024 * 1024 * 1024)).toFixed(2);
 }
 
 export const CacheSlider: React.FC<CacheSliderProps> = ({ stats, onStatsUpdated }) => {
@@ -254,16 +252,16 @@ export const CacheSlider: React.FC<CacheSliderProps> = ({ stats, onStatsUpdated 
         <div className="grid grid-cols-2 gap-4">
           <div className="p-4 bg-gray-50 rounded-lg border border-gray-100">
             <div className="text-xs font-medium text-gray-500">Currently Used</div>
-            <div className="text-2xl font-bold text-gray-900 mt-1">{formatGigabytes(stats?.used_bytes || 0)} GB</div>
+            <div className="text-2xl font-bold text-gray-900 mt-1">{formatGigabytes(stats?.used_bytes || 0, 2)} GB</div>
             <div className="text-[11px] text-gray-400 mt-0.5">
-              ~{((stats?.used_bytes || 0) / 1_000_000_000).toFixed(2)} decimal GB (binary {formatGigabytes(stats?.used_bytes || 0)} GiB)
+              ~{((stats?.used_bytes || 0) / 1_000_000_000).toFixed(2)} decimal GB (binary {formatGigabytes(stats?.used_bytes || 0, 2)} GiB)
             </div>
           </div>
           <div className="p-4 bg-gray-50 rounded-lg border border-gray-100">
             <div className="text-xs font-medium text-gray-500">Pinned (Protected)</div>
-            <div className="text-2xl font-bold text-green-600 mt-1">{formatGigabytes(stats?.pinned_bytes || 0)} GB</div>
+            <div className="text-2xl font-bold text-green-600 mt-1">{formatGigabytes(stats?.pinned_bytes || 0, 2)} GB</div>
             <div className="text-[11px] text-gray-400 mt-0.5">
-              ~{((stats?.pinned_bytes || 0) / 1_000_000_000).toFixed(2)} decimal GB (binary {formatGigabytes(stats?.pinned_bytes || 0)} GiB)
+              ~{((stats?.pinned_bytes || 0) / 1_000_000_000).toFixed(2)} decimal GB (binary {formatGigabytes(stats?.pinned_bytes || 0, 2)} GiB)
             </div>
           </div>
         </div>
@@ -281,21 +279,25 @@ export const CacheSlider: React.FC<CacheSliderProps> = ({ stats, onStatsUpdated 
         </div>
 
         <div className="space-y-4 pt-2">
-          <div className="flex justify-between items-center text-xs">
-            <label htmlFor="cache-slider" className="font-semibold text-gray-700">Cache Quota Limit</label>
-            <span className="font-bold text-blue-600 text-sm">{sliderGb} GB</span>
-          </div>
-
-          <input
-            id="cache-slider"
-            type="range"
-            min="3"
-            max="50"
-            value={sliderGb}
-            disabled={fullMirror || savingStorage}
-            onChange={(e) => handleSliderChange(parseInt(e.target.value, 10))}
-            className="w-full h-2 bg-gray-200 rounded-lg appearance-none cursor-pointer accent-blue-600 disabled:opacity-50"
-          />
+          <FormField
+            label="Cache Quota Limit"
+            labelClassName="font-semibold text-gray-700"
+            labelRight={<span className="font-bold text-blue-600 text-sm">{sliderGb} GB</span>}
+            className="space-y-4"
+          >
+            {(controlProps) => (
+              <input
+                {...controlProps}
+                type="range"
+                min="3"
+                max="50"
+                value={sliderGb}
+                disabled={fullMirror || savingStorage}
+                onChange={(e) => handleSliderChange(parseInt(e.target.value, 10))}
+                className="w-full h-2 bg-gray-200 rounded-lg appearance-none cursor-pointer accent-blue-600 disabled:opacity-50"
+              />
+            )}
+          </FormField>
 
           <div className="flex justify-between text-[11px] text-gray-400">
             <span>Min: 3 GB</span>
@@ -396,30 +398,38 @@ export const CacheSlider: React.FC<CacheSliderProps> = ({ stats, onStatsUpdated 
             Configure where cached course files and seeding chunks are stored on disk (e.g. on a secondary drive or external SSD).
           </p>
           <div className="space-y-2">
-            <div className="flex gap-2">
-              <input
-                type="text"
-                readOnly
-                value={customCacheDirInput}
-                placeholder="Select a folder via native picker"
-                className="flex-1 bg-gray-100 border border-gray-300 rounded-lg px-3 py-1.5 text-xs font-mono text-gray-800 placeholder-gray-400 focus:outline-none shadow-2xs"
-              />
-              <button
-                onClick={handlePickCacheDir}
-                disabled={savingCacheDir}
-                className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white rounded-lg text-xs font-semibold transition cursor-pointer shadow-2xs"
-              >
-                {savingCacheDir ? 'Saving...' : 'Choose Folder...'}
-              </button>
-              <button
-                onClick={() => handleSaveCacheDir(true)}
-                disabled={savingCacheDir}
-                className="px-2.5 py-1.5 bg-gray-200 hover:bg-gray-300 text-gray-700 rounded-lg text-xs font-medium transition cursor-pointer"
-                title="Reset to default AppData path"
-              >
-                Reset Default
-              </button>
-            </div>
+            <FormField
+              label="Cache Storage Location"
+              visuallyHiddenLabel
+            >
+              {(controlProps) => (
+                <div className="flex gap-2">
+                  <input
+                    {...controlProps}
+                    type="text"
+                    readOnly
+                    value={customCacheDirInput}
+                    placeholder="Select a folder via native picker"
+                    className="flex-1 bg-gray-100 border border-gray-300 rounded-lg px-3 py-1.5 text-xs font-mono text-gray-800 placeholder-gray-400 focus:outline-none shadow-2xs"
+                  />
+                  <button
+                    onClick={handlePickCacheDir}
+                    disabled={savingCacheDir}
+                    className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white rounded-lg text-xs font-semibold transition cursor-pointer shadow-2xs"
+                  >
+                    {savingCacheDir ? 'Saving...' : 'Choose Folder...'}
+                  </button>
+                  <button
+                    onClick={() => handleSaveCacheDir(true)}
+                    disabled={savingCacheDir}
+                    className="px-2.5 py-1.5 bg-gray-200 hover:bg-gray-300 text-gray-700 rounded-lg text-xs font-medium transition cursor-pointer"
+                    title="Reset to default AppData path"
+                  >
+                    Reset Default
+                  </button>
+                </div>
+              )}
+            </FormField>
             {cacheDirFeedback && (
               <div className={`p-2 rounded text-[11px] font-medium ${cacheDirFeedback.isError ? 'bg-red-50 text-red-700 border border-red-200' : 'bg-emerald-50 text-emerald-800 border border-emerald-200'}`}>
                 {cacheDirFeedback.msg}

@@ -26,10 +26,27 @@ pub type NodeAddr = EndpointAddr;
 /// - On private swarms (`network_secret` set), requires the remote peer to be authenticated
 ///   on the active private `sync_alpn` before serving any blobs.
 #[derive(Debug, Clone)]
-struct GuardedBlobsProtocol {
+pub struct GuardedBlobsProtocol {
     inner: BlobsProtocol,
     db: Arc<Database>,
     expected_alpn: Vec<u8>,
+    battery_pause_override: Option<bool>,
+}
+
+impl GuardedBlobsProtocol {
+    pub fn new(inner: BlobsProtocol, db: Arc<Database>, expected_alpn: Vec<u8>) -> Self {
+        Self {
+            inner,
+            db,
+            expected_alpn,
+            battery_pause_override: None,
+        }
+    }
+
+    pub fn with_battery_pause_override(mut self, paused: bool) -> Self {
+        self.battery_pause_override = Some(paused);
+        self
+    }
 }
 
 impl ProtocolHandler for GuardedBlobsProtocol {
@@ -44,7 +61,10 @@ impl ProtocolHandler for GuardedBlobsProtocol {
                 connection.close(4u32.into(), b"network_switched");
                 return Ok(());
             }
-            if crate::p2p::network_profile::should_pause_on_battery(&this.db) {
+            let paused_on_battery = this
+                .battery_pause_override
+                .unwrap_or_else(|| crate::p2p::network_profile::should_pause_on_battery(&this.db));
+            if paused_on_battery {
                 connection.close(1u32.into(), b"paused_on_battery");
                 return Ok(());
             }
@@ -85,11 +105,11 @@ impl IrohEngine {
         crate::p2p::sync::clear_active_peers();
         let new_alpn = get_sync_alpn(&db);
         self.sync_alpn = new_alpn.clone();
-        let guarded_blobs = GuardedBlobsProtocol {
-            inner: (*self.blobs).clone(),
-            db: db.clone(),
-            expected_alpn: new_alpn.clone(),
-        };
+        let guarded_blobs = GuardedBlobsProtocol::new(
+            (*self.blobs).clone(),
+            db.clone(),
+            new_alpn.clone(),
+        );
         let sync_handler = Arc::new(CatalogSyncHandler::new(db, Some(self.store.clone()), self.node_id().to_string()));
         let router = Router::builder(self.endpoint.clone())
             .accept(iroh_blobs::ALPN, guarded_blobs)
@@ -203,11 +223,11 @@ impl IrohEngine {
 
         let sync_alpn = get_sync_alpn(&db);
         let blobs = Arc::new(BlobsProtocol::new(&store, None));
-        let guarded_blobs = GuardedBlobsProtocol {
-            inner: (*blobs).clone(),
-            db: db.clone(),
-            expected_alpn: sync_alpn.clone(),
-        };
+        let guarded_blobs = GuardedBlobsProtocol::new(
+            (*blobs).clone(),
+            db.clone(),
+            sync_alpn.clone(),
+        );
         let sync_handler = Arc::new(CatalogSyncHandler::new(db.clone(), Some(store.clone()), node_id.to_string()));
         let router = Router::builder(endpoint.clone())
             .accept(iroh_blobs::ALPN, guarded_blobs)
@@ -279,6 +299,39 @@ impl IrohEngine {
             secret_key,
             _router: Arc::new(running_router),
         })
+    }
+
+    /// Construct a lightweight `IrohEngine` bound to a caller-provided endpoint (e.g. `RelayMode::Disabled`)
+    /// without starting background LAN discovery or external HTTPS rendezvous tasks.
+    pub fn new_for_loopback_test(
+        endpoint: Endpoint,
+        secret_key: SecretKey,
+        db: Arc<Database>,
+        store: BlobStore,
+    ) -> Self {
+        let node_id = endpoint.id();
+        let sync_alpn = get_sync_alpn(&db);
+        let blobs = Arc::new(BlobsProtocol::new(&store, None));
+        let guarded_blobs = GuardedBlobsProtocol::new((*blobs).clone(), db.clone(), sync_alpn.clone())
+            .with_battery_pause_override(false);
+        let sync_handler = Arc::new(CatalogSyncHandler::new(
+            db,
+            Some(store.clone()),
+            node_id.to_string(),
+        ));
+        let router = Router::builder(endpoint.clone())
+            .accept(iroh_blobs::ALPN, guarded_blobs)
+            .accept(sync_alpn.clone(), sync_handler);
+        let running_router = router.spawn();
+
+        IrohEngine {
+            endpoint,
+            blobs,
+            store,
+            sync_alpn,
+            secret_key,
+            _router: Arc::new(running_router),
+        }
     }
 
     /// Returns the public NodeId (Ed25519 public key) of this node.
