@@ -108,7 +108,7 @@ export const SecurityDetailsModal: React.FC<SecurityDetailsModalProps> = ({
             label="Close security details"
             title="Close"
             onClick={onClose}
-            className="p-1.5 rounded-lg text-gray-400 hover:text-gray-600 hover:bg-black/5 transition-colors"
+            className="p-1.5 rounded-lg text-fg-icon hover:text-gray-600 hover:bg-black/5 transition-colors"
           >
             <X className="w-4 h-4" />
           </IconButton>
@@ -124,7 +124,7 @@ export const SecurityDetailsModal: React.FC<SecurityDetailsModalProps> = ({
               <button
                 type="button"
                 onClick={handleCopyHash}
-                className="inline-flex items-center gap-1 text-xs text-blue-600 hover:text-blue-800 shrink-0 font-sans"
+                className="target-min gap-1 px-1.5 text-xs text-blue-600 hover:text-blue-800 rounded shrink-0 font-sans"
               >
                 {copied ? <Check className="w-3.5 h-3.5 text-green-600" aria-hidden="true" /> : <Copy className="w-3.5 h-3.5" aria-hidden="true" />}
                 {copied ? 'Copied' : 'Copy'}
@@ -164,7 +164,7 @@ export const SecurityDetailsModal: React.FC<SecurityDetailsModalProps> = ({
               <span>Reported Security Reasons:</span>
             </div>
             {loading ? (
-              <div className="text-xs text-gray-400 italic py-2">Loading reports...</div>
+              <div className="text-xs text-fg-muted italic py-2">Loading reports...</div>
             ) : reasons.length > 0 ? (
               <div className="space-y-1.5">
                 {reasons.map((reason, idx) => (
@@ -226,7 +226,7 @@ export const SecurityDetailsModal: React.FC<SecurityDetailsModalProps> = ({
               <button
                 type="button"
                 onClick={() => setShowReportInput(true)}
-                className="text-xs text-red-600 hover:text-red-700 font-semibold underline underline-offset-2"
+                className="target-min text-xs text-red-600 hover:text-red-700 font-semibold underline underline-offset-2"
               >
                 + Submit your own report for this file
               </button>

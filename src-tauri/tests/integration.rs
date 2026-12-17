@@ -445,4 +445,110 @@ mod integration {
         clear_active_peers();
         Ok(())
     }
+
+    #[tokio::test]
+    async fn two_nodes_private_swarm_mutual_auth_and_rejects_unauthenticated_peer() -> anyhow::Result<()> {
+        let secret = "private-swarm-integration-2026";
+
+        // Setup Node A (private swarm, Trusted profile so RelayMode::Disabled loopback IPs are retained)
+        let dir_a = TempDir::new()?;
+        let db_a = Arc::new(Database::open(&dir_a.path().join("db_a.db"))?);
+        db_a.set_setting("network_profile_override", "trusted")?;
+        db_a.set_setting("network_secret", secret)?;
+        let store_a = BlobStore::load(&dir_a.path().join("blobs")).await?;
+        let endpoint_a = Endpoint::builder(presets::N0)
+            .secret_key(SecretKey::generate())
+            .relay_mode(iroh::RelayMode::Disabled)
+            .bind()
+            .await?;
+
+        // Setup Node B (private swarm with matching secret)
+        let dir_b = TempDir::new()?;
+        let db_b = Arc::new(Database::open(&dir_b.path().join("db_b.db"))?);
+        db_b.set_setting("network_profile_override", "trusted")?;
+        db_b.set_setting("network_secret", secret)?;
+        let store_b = BlobStore::load(&dir_b.path().join("blobs")).await?;
+        let endpoint_b = Endpoint::builder(presets::N0)
+            .secret_key(SecretKey::generate())
+            .relay_mode(iroh::RelayMode::Disabled)
+            .bind()
+            .await?;
+
+        let private_alpn = p2pstud_lib::p2p::sync::get_sync_alpn(&db_a);
+        assert_ne!(private_alpn, p2pstud_lib::p2p::sync::DEFAULT_SYNC_ALPN);
+
+        // Seed a private file on Node B so we can verify it is synced to A and NOT leaked to Attacker
+        let private_hash = "1111111111111111111111111111111111111111111111111111111111111111";
+        p2pstud_lib::storage::blob_tracker::upsert_blob(
+            &db_b,
+            private_hash,
+            Some("exam_solutions.pdf"),
+            4096,
+            false,
+            Some(&endpoint_b.id().to_string()),
+        )?;
+
+        let handler_a = Arc::new(p2pstud_lib::p2p::sync::CatalogSyncHandler::new(
+            db_a.clone(),
+            Some(store_a.clone()),
+            endpoint_a.id().to_string(),
+        ));
+        let _router_a = Router::builder(endpoint_a.clone())
+            .accept(private_alpn.clone(), handler_a)
+            .spawn();
+
+        // 1. Authorized private-swarm sync between Node B and Node A succeeds
+        p2pstud_lib::p2p::sync::sync_catalog_with_peer(
+            &endpoint_b,
+            &db_b,
+            Some(&store_b),
+            endpoint_a.addr(),
+        )
+        .await?;
+        assert!(p2pstud_lib::p2p::sync::is_authenticated_swarm_peer(endpoint_a.id()));
+        assert!(
+            p2pstud_lib::storage::blob_tracker::get_blob(&db_a, private_hash)?.is_some(),
+            "Authorized private-swarm peer must receive synced catalog entry"
+        );
+
+        // 2. Setup Attacker Node E without the secret, accepting the same private_alpn
+        //    (simulates a rogue server echoing the client's offered ALPN)
+        let dir_e = TempDir::new()?;
+        let db_e = Arc::new(Database::open(&dir_e.path().join("db_e.db"))?);
+        db_e.set_setting("network_secret", "wrong-secret")?;
+        let endpoint_e = Endpoint::builder(presets::N0)
+            .secret_key(SecretKey::generate())
+            .relay_mode(iroh::RelayMode::Disabled)
+            .bind()
+            .await?;
+        let handler_e = Arc::new(p2pstud_lib::p2p::sync::CatalogSyncHandler::new(
+            db_e.clone(),
+            None,
+            endpoint_e.id().to_string(),
+        ));
+        let _router_e = Router::builder(endpoint_e.clone())
+            .accept(private_alpn.clone(), handler_e)
+            .spawn();
+
+        // Node B dials Attacker E; mutual auth MUST fail, E must NOT be marked authenticated,
+        // and Node B must NOT leak its catalog to E.
+        let res = p2pstud_lib::p2p::sync::sync_catalog_with_peer(
+            &endpoint_b,
+            &db_b,
+            Some(&store_b),
+            endpoint_e.addr(),
+        )
+        .await;
+        assert!(res.is_err(), "Sync with unauthenticated peer must fail");
+        assert!(
+            !p2pstud_lib::p2p::sync::is_authenticated_swarm_peer(endpoint_e.id()),
+            "Unauthenticated peer must NOT be marked authenticated"
+        );
+        assert!(
+            p2pstud_lib::storage::blob_tracker::get_blob(&db_e, private_hash)?.is_none(),
+            "Private catalog must NOT be transmitted to unauthenticated peer"
+        );
+
+        Ok(())
+    }
 }

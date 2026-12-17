@@ -65,7 +65,7 @@ export const ZipImportModal: React.FC<ZipImportModalProps> = ({
             label="Close ZIP import dialog"
             title="Close"
             onClick={onCancel}
-            className="p-1 text-gray-400 hover:text-gray-600 rounded-lg hover:bg-white/80 transition-colors cursor-pointer"
+            className="p-1 text-fg-icon hover:text-gray-600 rounded-lg hover:bg-white/80 transition-colors cursor-pointer"
           >
             <X className="w-4 h-4" />
           </IconButton>
@@ -135,7 +135,7 @@ export const ZipImportModal: React.FC<ZipImportModalProps> = ({
             <button
               type="button"
               onClick={onCancel}
-              className="w-full py-1.5 text-xs font-medium text-gray-400 hover:text-gray-600 text-center transition-colors cursor-pointer"
+              className="w-full py-1.5 text-xs font-medium text-fg-muted hover:text-gray-600 text-center transition-colors cursor-pointer"
             >
               Cancel
             </button>
