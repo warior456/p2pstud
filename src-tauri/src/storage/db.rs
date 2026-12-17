@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use anyhow::{Context, Result};
@@ -236,10 +237,12 @@ const MIGRATIONS: &[&str] = &[
     WHERE id NOT IN (SELECT MIN(id) FROM seeding_receipts GROUP BY signature);
     CREATE UNIQUE INDEX IF NOT EXISTS idx_receipts_signature_unique ON seeding_receipts(signature);
     "#,
-    // Migration 0021 — Secondary indexes for hot catalog, quarantine, and peer-status filters
+    // Migration 0021 — Index local_blobs(name) to eliminate full table scans during catalog sync
     r#"
-    CREATE INDEX IF NOT EXISTS idx_local_blobs_name
-        ON local_blobs(name);
+    CREATE INDEX IF NOT EXISTS idx_local_blobs_name ON local_blobs(name);
+    "#,
+    // Migration 0022 — Secondary indexes for hot catalog, quarantine, and peer-status filters
+    r#"
     CREATE INDEX IF NOT EXISTS idx_local_blobs_owner_written
         ON local_blobs(owner_node_id, written_at);
     CREATE INDEX IF NOT EXISTS idx_local_blobs_quarantine_expires
@@ -254,6 +257,7 @@ const MIGRATIONS: &[&str] = &[
 ];
 
 fn apply_migrations_to_conn(conn: &Connection) -> Result<()> {
+    conn.set_prepared_statement_cache_capacity(64);
     conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA wal_autocheckpoint=1000;")?;
     let current_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let current_ver = current_version.max(0) as usize;
@@ -452,6 +456,7 @@ pub struct Database {
     conn: Mutex<Connection>,
     data_dir: PathBuf,
     active_network_secret: Mutex<String>,
+    lock_acquisitions: AtomicUsize,
 }
 
 impl Database {
@@ -493,6 +498,7 @@ impl Database {
             conn: Mutex::new(conn),
             data_dir,
             active_network_secret: Mutex::new(initial_secret.clone()),
+            lock_acquisitions: AtomicUsize::new(0),
         };
 
         let _ = db.register_known_network(&initial_secret);
@@ -886,7 +892,7 @@ impl Database {
 
     /// Retrieve a settings value by key. Returns `Ok(None)` if not set.
     pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock();
         let result = conn.query_row(
             "SELECT value FROM settings WHERE key = ?1",
             params![key],
@@ -945,7 +951,13 @@ impl Database {
     /// Expose a reference to the inner connection for use by other modules.
     /// Callers must lock it themselves; this gives controlled access.
     pub fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.lock_acquisitions.fetch_add(1, Ordering::Relaxed);
         self.conn.lock().unwrap()
+    }
+
+    /// Return the cumulative number of `Database::lock()` acquisitions on this instance.
+    pub fn lock_count(&self) -> usize {
+        self.lock_acquisitions.load(Ordering::Relaxed)
     }
 }
 
@@ -1048,7 +1060,7 @@ mod tests {
     }
 
     #[test]
-    fn test_migration_0021_secondary_indexes_and_edge_cases() {
+    fn test_migration_0022_secondary_indexes_and_edge_cases() {
         let expected_indexes = [
             "idx_local_blobs_name",
             "idx_local_blobs_owner_written",
@@ -1058,7 +1070,7 @@ mod tests {
             "idx_quarantine_reports_hash_reported",
         ];
 
-        // 1. Fresh database + multi-network switch applies Migration 0021 once per network DB
+        // 1. Fresh database + multi-network switch applies Migrations 0021..=0022 once per network DB
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("p2pstud.db");
         let db = Database::open(&db_path).unwrap();
@@ -1085,12 +1097,13 @@ mod tests {
             }
         }
 
-        // 2. Existing v20 database upgrade with NULL values in indexed columns + idempotency
+        // 2. Existing v21 database upgrade (already has M0021 idx_local_blobs_name) with NULL values
+        //    in indexed columns + CREATE INDEX IF NOT EXISTS idempotency
         let conn = Connection::open_in_memory().unwrap();
-        for sql in &MIGRATIONS[..20] {
+        for sql in &MIGRATIONS[..21] {
             conn.execute_batch(sql).unwrap();
         }
-        conn.execute_batch("PRAGMA user_version = 20;").unwrap();
+        conn.execute_batch("PRAGMA user_version = 21;").unwrap();
 
         // Seed rows with NULLs in name, owner_node_id, and quarantine_expires_at
         conn.execute(
@@ -1112,9 +1125,11 @@ mod tests {
         )
         .unwrap();
 
-        // Pre-create one index to verify CREATE INDEX IF NOT EXISTS idempotency
-        conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_local_blobs_name ON local_blobs(name);")
-            .unwrap();
+        // Pre-create one Migration 0022 index to verify CREATE INDEX IF NOT EXISTS idempotency
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_local_blobs_owner_written ON local_blobs(owner_node_id, written_at);",
+        )
+        .unwrap();
 
         apply_migrations_to_conn(&conn).unwrap();
         // Calling a second time must be a clean no-op
@@ -1124,6 +1139,17 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(user_version, MIGRATIONS.len() as i64);
+
+        for idx in &expected_indexes {
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                    params![idx],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(exists, 1, "index {idx} missing after v21 -> v22 upgrade");
+        }
 
         // Confirm NULL values do not break queries on indexed columns
         let found: Option<String> = conn
@@ -1306,7 +1332,7 @@ mod tests {
         use std::time::Instant;
 
         let conn = Connection::open_in_memory().unwrap();
-        // Apply migrations 0001..=0020 (baseline without Migration 0021 secondary indexes)
+        // Apply migrations 0001..=0020 (baseline without Migration 0021/0022 secondary indexes)
         for sql in &MIGRATIONS[..20] {
             conn.execute_batch(sql).unwrap();
         }
@@ -1408,7 +1434,7 @@ mod tests {
         let (base_name_us, base_owner_us, base_seed_us, base_found, base_uncached, base_peers) =
             run_queries(&conn);
 
-        // Apply Migration 0021
+        // Apply Migrations 0021..=0022
         apply_migrations_to_conn(&conn).unwrap();
 
         let (idx_name_us, idx_owner_us, idx_seed_us, idx_found, idx_uncached, idx_peers) =
@@ -1448,6 +1474,411 @@ mod tests {
             idx_seed_us < base_seed_us,
             "Expected indexed last_seen peer count ({idx_seed_us}us) < baseline ({base_seed_us}us)"
         );
+    }
+
+    #[test]
+    fn test_incremental_migrations_from_v1_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy_v1.db");
+        let conn = Connection::open(&db_path).unwrap();
+
+        // Seed database at PRAGMA user_version = 1 (Migration 0001 only)
+        conn.execute_batch(MIGRATIONS[0]).unwrap();
+        conn.execute_batch("PRAGMA user_version = 1;").unwrap();
+
+        // Insert a legacy local_blobs row before written_at / catalog_first_seen_at existed
+        conn.execute(
+            "INSERT INTO local_blobs (hash, size_bytes, last_accessed_at, is_pinned)
+             VALUES ('legacy_hash_1', 4242, 1700000123, 1)",
+            [],
+        )
+        .unwrap();
+
+        // Run all remaining migrations (2..=22)
+        apply_migrations_to_conn(&conn).unwrap();
+
+        // Verify final user_version == 22
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, MIGRATIONS.len() as i64);
+        assert_eq!(version, 22);
+
+        // Verify preserved row + written_at (M0009) and catalog_first_seen_at (M0012) backfills
+        let (size, last_acc, pinned, written_at, catalog_first_seen_at): (i64, i64, i64, Option<i64>, Option<i64>) = conn
+            .query_row(
+                "SELECT size_bytes, last_accessed_at, is_pinned, written_at, catalog_first_seen_at
+                 FROM local_blobs WHERE hash = 'legacy_hash_1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(size, 4242);
+        assert_eq!(last_acc, 1_700_000_123);
+        assert_eq!(pinned, 1);
+        assert_eq!(written_at, Some(1_700_000_123));
+        assert_eq!(catalog_first_seen_at, Some(1_700_000_123));
+
+        // Verify relay_url updated from '' -> Iroh 1.4 EU relay (M0015 & M0016)
+        let relay_url: String = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'relay_url'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(relay_url, "https://euc1-1.relay.n0.iroh.link/");
+
+        // Verify public safety default setting (M0018)
+        let auto_host: String = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'auto_host_public_files'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(auto_host, "false");
+
+        // Re-running apply_migrations_to_conn at v22 is idempotent
+        apply_migrations_to_conn(&conn).unwrap();
+        let version_after: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version_after, 22);
+    }
+
+    #[test]
+    fn test_incremental_migrations_from_v14_relay_and_receipt_dedup() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy_v14.db");
+        let conn = Connection::open(&db_path).unwrap();
+
+        // Seed database at PRAGMA user_version = 14 (Migrations 0001..=0014)
+        for sql in &MIGRATIONS[0..14] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.execute_batch("PRAGMA user_version = 14;").unwrap();
+
+        // Set legacy US relay URL that should be migrated by M0015 -> M0016
+        conn.execute(
+            "UPDATE settings SET value = 'https://use1-1.relay.iroh.network/' WHERE key = 'relay_url'",
+            [],
+        )
+        .unwrap();
+
+        // Seed duplicate seeding_receipts with identical signature (before M0020 UNIQUE index)
+        conn.execute(
+            "INSERT INTO seeding_receipts (hash, seeder_node_id, recipient_node_id, bytes_transferred, issued_at, signature)
+             VALUES ('h1', 'seeder_a', 'recip_a', 1000, 100, 'dup_sig_1')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO seeding_receipts (hash, seeder_node_id, recipient_node_id, bytes_transferred, issued_at, signature)
+             VALUES ('h1', 'seeder_a', 'recip_a', 9999, 200, 'dup_sig_1')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO seeding_receipts (hash, seeder_node_id, recipient_node_id, bytes_transferred, issued_at, signature)
+             VALUES ('h2', 'seeder_b', 'recip_b', 2000, 300, 'unique_sig_2')",
+            [],
+        )
+        .unwrap();
+
+        // Apply migrations 15..=22
+        apply_migrations_to_conn(&conn).unwrap();
+
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 22);
+
+        // Relay URL upgraded to Iroh 1.4 EU endpoint
+        let relay_url: String = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'relay_url'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(relay_url, "https://euc1-1.relay.n0.iroh.link/");
+
+        // Duplicate signature deduplicated, keeping MIN(id) row (bytes_transferred = 1000)
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM seeding_receipts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 2);
+
+        let kept_bytes: i64 = conn
+            .query_row(
+                "SELECT bytes_transferred FROM seeding_receipts WHERE signature = 'dup_sig_1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept_bytes, 1000);
+
+        // UNIQUE(signature) index now rejects duplicate signatures
+        let dup_insert = conn.execute(
+            "INSERT INTO seeding_receipts (hash, seeder_node_id, recipient_node_id, bytes_transferred, issued_at, signature)
+             VALUES ('h1', 'seeder_a', 'recip_a', 500, 400, 'dup_sig_1')",
+            [],
+        );
+        assert!(dup_insert.is_err(), "UNIQUE(signature) index must reject duplicates");
+
+        // M0019 quarantine_reports.reason column exists and accepts values
+        conn.execute(
+            "INSERT INTO quarantine_reports (hash, reporter_node_id, reported_at, reason)
+             VALUES ('h1', 'rep_1', 500, 'malware')",
+            [],
+        )
+        .unwrap();
+
+        // Verify custom user relay URL is NOT overwritten by M0015/M0016
+        let custom_conn = Connection::open(dir.path().join("legacy_v14_custom.db")).unwrap();
+        for sql in &MIGRATIONS[0..14] {
+            custom_conn.execute_batch(sql).unwrap();
+        }
+        custom_conn.execute_batch("PRAGMA user_version = 14;").unwrap();
+        custom_conn
+            .execute(
+                "UPDATE settings SET value = 'https://custom-campus-relay.example.edu/' WHERE key = 'relay_url'",
+                [],
+            )
+            .unwrap();
+        apply_migrations_to_conn(&custom_conn).unwrap();
+        let custom_relay: String = custom_conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'relay_url'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(custom_relay, "https://custom-campus-relay.example.edu/");
+    }
+
+    fn encode_base32_nopad(bytes: &[u8]) -> String {
+        const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+        let mut out = String::with_capacity((bytes.len() * 8).div_ceil(5));
+        let mut acc: u32 = 0;
+        let mut bits: u32 = 0;
+        for &b in bytes {
+            acc = (acc << 8) | u32::from(b);
+            bits += 8;
+            while bits >= 5 {
+                bits -= 5;
+                out.push(ALPHABET[((acc >> bits) & 0x1F) as usize] as char);
+            }
+        }
+        if bits > 0 {
+            out.push(ALPHABET[((acc << (5 - bits)) & 0x1F) as usize] as char);
+        }
+        out
+    }
+
+    #[test]
+    fn test_canonicalize_node_ids_all_tables_and_pk_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = Connection::open(dir.path().join("canon_test.db")).unwrap();
+        apply_migrations_to_conn(&conn).unwrap();
+
+        // Generate real EndpointIds and construct legacy base32 non-canonical forms
+        let id_a = iroh::SecretKey::generate().public();
+        let id_b = iroh::SecretKey::generate().public();
+        let canon_a = id_a.to_string();
+        let non_canon_a = encode_base32_nopad(id_a.as_bytes());
+        let canon_b = id_b.to_string();
+        let non_canon_b = encode_base32_nopad(id_b.as_bytes());
+        assert_ne!(canon_a, non_canon_a);
+        assert_eq!(non_canon_a.parse::<iroh::EndpointId>().unwrap(), id_a);
+        assert_eq!(non_canon_b.parse::<iroh::EndpointId>().unwrap(), id_b);
+
+        // 1. local_blobs.owner_node_id
+        conn.execute(
+            "INSERT INTO local_blobs (hash, size_bytes, last_accessed_at, is_pinned, owner_node_id)
+             VALUES ('h1', 100, 1000, 0, ?1)",
+            params![&non_canon_a],
+        )
+        .unwrap();
+
+        // 2. file_seeds.peer_node_id (both single non-canonical row and PK conflict with canonical row)
+        conn.execute(
+            "INSERT INTO file_seeds (hash, peer_node_id, last_seen_at) VALUES ('h1', ?1, 1000)",
+            params![&canon_a],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO file_seeds (hash, peer_node_id, last_seen_at) VALUES ('h1', ?1, 1001)",
+            params![&non_canon_a],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO file_seeds (hash, peer_node_id, last_seen_at) VALUES ('h2', ?1, 1002)",
+            params![&non_canon_b],
+        )
+        .unwrap();
+
+        // 3. file_delete_votes, file_keep_votes, file_ratings (each with PK conflict + standalone non-canonical)
+        for (table, extra_col, extra_val) in [
+            ("file_delete_votes", "", ""),
+            ("file_keep_votes", "", ""),
+            ("file_ratings", ", rating", ", 1"),
+        ] {
+            conn.execute(
+                &format!("INSERT INTO {table} (hash, voter_node_id, voted_at{extra_col}) VALUES ('h1', ?1, 1000{extra_val})"),
+                params![&canon_a],
+            )
+            .unwrap();
+            conn.execute(
+                &format!("INSERT INTO {table} (hash, voter_node_id, voted_at{extra_col}) VALUES ('h1', ?1, 1001{extra_val})"),
+                params![&non_canon_a],
+            )
+            .unwrap();
+            conn.execute(
+                &format!("INSERT INTO {table} (hash, voter_node_id, voted_at{extra_col}) VALUES ('h2', ?1, 1002{extra_val})"),
+                params![&non_canon_b],
+            )
+            .unwrap();
+        }
+
+        // 4. quarantine_reports (PK conflict + standalone)
+        conn.execute(
+            "INSERT INTO quarantine_reports (hash, reporter_node_id, reported_at) VALUES ('h1', ?1, 1000)",
+            params![&canon_a],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO quarantine_reports (hash, reporter_node_id, reported_at) VALUES ('h1', ?1, 1001)",
+            params![&non_canon_a],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO quarantine_reports (hash, reporter_node_id, reported_at) VALUES ('h2', ?1, 1002)",
+            params![&non_canon_b],
+        )
+        .unwrap();
+
+        // 5. seeding_receipts (seeder_node_id & recipient_node_id)
+        conn.execute(
+            "INSERT INTO seeding_receipts (hash, seeder_node_id, recipient_node_id, bytes_transferred, issued_at, signature)
+             VALUES ('h1', ?1, ?2, 500, 1000, 'sig_canon_test')",
+            params![&non_canon_a, &non_canon_b],
+        )
+        .unwrap();
+
+        // 6. peer_versions (PK conflict + standalone)
+        conn.execute(
+            "INSERT INTO peer_versions (node_id, app_version, last_seen_at) VALUES (?1, '0.1.60', 1000)",
+            params![&canon_a],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO peer_versions (node_id, app_version, last_seen_at) VALUES (?1, '0.1.61', 1001)",
+            params![&non_canon_a],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO peer_versions (node_id, app_version, last_seen_at) VALUES (?1, '0.1.62', 1002)",
+            params![&non_canon_b],
+        )
+        .unwrap();
+
+        // 7. settings.bootstrap_peer (with whitespace + non-canonical uppercase)
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('bootstrap_peer', ?1)",
+            params![format!("  {non_canon_a}  ")],
+        )
+        .unwrap();
+
+        // Run canonicalization
+        canonicalize_node_ids_in_conn(&conn).unwrap();
+
+        // Verify 1: local_blobs
+        let owner: String = conn
+            .query_row("SELECT owner_node_id FROM local_blobs WHERE hash = 'h1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(owner, canon_a);
+
+        // Verify 2: file_seeds deduplicated on h1 and normalized on h2
+        let seeds_h1: Vec<String> = {
+            let mut stmt = conn.prepare("SELECT peer_node_id FROM file_seeds WHERE hash = 'h1'").unwrap();
+            stmt.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect()
+        };
+        assert_eq!(seeds_h1, vec![canon_a.clone()]);
+        let seed_h2: String = conn
+            .query_row("SELECT peer_node_id FROM file_seeds WHERE hash = 'h2'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(seed_h2, canon_b);
+
+        // Verify 3: file_delete_votes, file_keep_votes, file_ratings
+        for table in ["file_delete_votes", "file_keep_votes", "file_ratings"] {
+            let voters_h1: Vec<String> = {
+                let mut stmt = conn
+                    .prepare(&format!("SELECT voter_node_id FROM {table} WHERE hash = 'h1'"))
+                    .unwrap();
+                stmt.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect()
+            };
+            assert_eq!(voters_h1, vec![canon_a.clone()], "PK conflict failed for {table}");
+            let voter_h2: String = conn
+                .query_row(
+                    &format!("SELECT voter_node_id FROM {table} WHERE hash = 'h2'"),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(voter_h2, canon_b, "Normalization failed for {table}");
+        }
+
+        // Verify 4: quarantine_reports
+        let reporters_h1: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT reporter_node_id FROM quarantine_reports WHERE hash = 'h1'")
+                .unwrap();
+            stmt.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect()
+        };
+        assert_eq!(reporters_h1, vec![canon_a.clone()]);
+        let reporter_h2: String = conn
+            .query_row(
+                "SELECT reporter_node_id FROM quarantine_reports WHERE hash = 'h2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(reporter_h2, canon_b);
+
+        // Verify 5: seeding_receipts
+        let (seeder, recipient): (String, String) = conn
+            .query_row(
+                "SELECT seeder_node_id, recipient_node_id FROM seeding_receipts WHERE signature = 'sig_canon_test'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(seeder, canon_a);
+        assert_eq!(recipient, canon_b);
+
+        // Verify 6: peer_versions
+        let mut versions: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT node_id FROM peer_versions ORDER BY node_id")
+                .unwrap();
+            stmt.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect()
+        };
+        let mut expected_versions = vec![canon_a.clone(), canon_b.clone()];
+        versions.sort();
+        expected_versions.sort();
+        assert_eq!(versions, expected_versions);
+
+        // Verify 7: settings.bootstrap_peer
+        let bootstrap: String = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'bootstrap_peer'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(bootstrap, canon_a);
     }
 
     #[test]
