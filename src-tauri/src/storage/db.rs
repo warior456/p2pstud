@@ -257,6 +257,22 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX IF NOT EXISTS idx_quarantine_reports_hash_reported
         ON quarantine_reports(hash, reported_at);
     "#,
+    // Migration 0023 — Track remote catalog sender for per-sender and global uncached caps
+    r#"
+    CREATE TABLE IF NOT EXISTS catalog_entry_senders (
+        hash           TEXT PRIMARY KEY,
+        sender_peer_id TEXT NOT NULL
+    );
+    INSERT OR IGNORE INTO catalog_entry_senders(hash, sender_peer_id)
+        SELECT hash, owner_node_id
+        FROM local_blobs
+        WHERE (written_at IS NULL OR written_at = 0)
+          AND owner_node_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_catalog_entry_senders_peer
+        ON catalog_entry_senders(sender_peer_id);
+    CREATE INDEX IF NOT EXISTS idx_local_blobs_written_at
+        ON local_blobs(written_at);
+    "#,
 ];
 
 fn apply_migrations_to_conn(conn: &Connection) -> Result<()> {
@@ -1670,15 +1686,15 @@ mod tests {
         )
         .unwrap();
 
-        // Run all remaining migrations (2..=22)
+        // Run all remaining migrations (2..=23)
         apply_migrations_to_conn(&conn).unwrap();
 
-        // Verify final user_version == 22
+        // Verify final user_version == 23
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(version, MIGRATIONS.len() as i64);
-        assert_eq!(version, 22);
+        assert_eq!(version, 23);
 
         // Verify preserved row + written_at (M0009) and catalog_first_seen_at (M0012) backfills
         let (size, last_acc, pinned, written_at, catalog_first_seen_at): (i64, i64, i64, Option<i64>, Option<i64>) = conn
@@ -1715,12 +1731,12 @@ mod tests {
             .unwrap();
         assert_eq!(auto_host, "false");
 
-        // Re-running apply_migrations_to_conn at v22 is idempotent
+        // Re-running apply_migrations_to_conn at latest version is idempotent
         apply_migrations_to_conn(&conn).unwrap();
         let version_after: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version_after, 22);
+        assert_eq!(version_after, MIGRATIONS.len() as i64);
     }
 
     #[test]
@@ -1762,13 +1778,13 @@ mod tests {
         )
         .unwrap();
 
-        // Apply migrations 15..=22
+        // Apply migrations 15..=23
         apply_migrations_to_conn(&conn).unwrap();
 
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 22);
+        assert_eq!(version, MIGRATIONS.len() as i64);
 
         // Relay URL upgraded to Iroh 1.4 EU endpoint
         let relay_url: String = conn

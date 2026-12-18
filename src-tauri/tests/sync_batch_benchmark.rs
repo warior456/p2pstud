@@ -43,10 +43,13 @@ fn seed_local_blobs(db: &Database, count: usize) {
 }
 
 fn build_catalog_dump(count: usize, sender_peer_id: &str) -> Vec<BlobRecord> {
+    let owners: Vec<String> = (0..5)
+        .map(|_| SecretKey::generate().public().to_string())
+        .collect();
     (0..count)
         .map(|i| {
             let hash = make_hex_hash(100_000 + i);
-            let owner = format!("remote_owner_{}", i % 5);
+            let owner = owners[i % owners.len()].clone();
             let delete_votes = if i % 4 == 0 {
                 vec![sender_peer_id.to_string()]
             } else {
@@ -166,7 +169,8 @@ fn migration_0021_creates_name_index_on_fresh_and_existing_databases() {
 
 #[test]
 fn benchmark_500_record_catalog_dump_batched_vs_unbatched() {
-    let sender = "bench_peer_sender_01";
+    let sender = SecretKey::generate().public().to_string();
+    let sender = sender.as_str();
 
     // Post-fix batched run on 2,000 seeded rows + 500 incoming CatalogDump records
     let dir_batched = TempDir::new().unwrap();
@@ -570,7 +574,8 @@ fn batch_catalog_enforces_500_per_owner_uncached_cap() {
     let dir = TempDir::new().unwrap();
     let db = Database::open(&dir.path().join("p2pstud.db")).unwrap();
 
-    let single_owner = "flooding_owner_node";
+    let single_owner = SecretKey::generate().public().to_string();
+    let single_owner = single_owner.as_str();
     let records: Vec<BlobRecord> = (0..520)
         .map(|i| BlobRecord {
             hash: make_hex_hash(500_000 + i),
