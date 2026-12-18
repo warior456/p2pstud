@@ -336,13 +336,13 @@ fn batch_ingestion_matches_single_record_helpers_state() {
         // Blocked blob
         block_blob(db, &h_blocked, Some("blocked")).unwrap();
 
-        // Legitimate tombstone for h_legit_tomb (signed by owner_a)
+        // Legitimate tombstone for h_legit_tomb (signed by owner_a, recorded locally)
         let legit_t = DeletionTombstone::create_signed(h_legit_tomb.clone(), owner_a.clone(), now - 60, &owner_a_sk);
-        assert!(record_deletion_tombstone(db, &legit_t).unwrap());
+        assert!(p2pstud_lib::storage::blob_tracker::record_deletion_tombstone_local(db, &legit_t).unwrap());
 
-        // Unauthorized preemptive tombstone for h_unauth_tomb (signed by attacker, file actually owned by owner_b)
+        // Preemptive remote tombstone for an unknown hash must be rejected
         let unauth_t = DeletionTombstone::create_signed(h_unauth_tomb.clone(), attacker.clone(), now - 60, &attacker_sk);
-        assert!(record_deletion_tombstone(db, &unauth_t).unwrap());
+        assert!(!record_deletion_tombstone(db, &unauth_t).unwrap());
 
         // Existing blob occupying "occupied.pdf"
         upsert_blob(db, &h_existing_occupied, Some("occupied.pdf"), 100, false, Some(&owner_b)).unwrap();
