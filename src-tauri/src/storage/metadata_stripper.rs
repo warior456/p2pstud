@@ -3,11 +3,16 @@
 
 use std::path::Path;
 
+/// Minimum number of leading bytes required to reliably detect all supported strippable image
+/// formats (JPEG = 2, PNG = 8, WebP = 12).
+pub const IMAGE_MAGIC_HEADER_LEN: usize = 12;
+
 /// Detect if `data` starts with JPEG (`FF D8`), PNG (`89 50 4E 47 0D 0A 1A 0A`), or WebP (`RIFF....WEBP`) magic bytes.
 pub fn is_strippable_image_magic(data: &[u8]) -> bool {
     let is_jpeg = data.len() >= 2 && data[0] == 0xFF && data[1] == 0xD8;
     let is_png = data.len() >= 8 && &data[0..8] == b"\x89PNG\r\n\x1a\n";
-    let is_webp = data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP";
+    let is_webp =
+        data.len() >= IMAGE_MAGIC_HEADER_LEN && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP";
     is_jpeg || is_png || is_webp
 }
 
@@ -378,5 +383,27 @@ mod tests {
         assert!(!stripped.windows(8).any(|w| w == b"XMPDATA!"));
         // VP8X EXIF/XMP flags cleared
         assert_eq!(stripped[20] & 0x0C, 0);
+    }
+
+    #[test]
+    fn test_is_strippable_image_magic_header_len_and_edge_cases() {
+        assert_eq!(IMAGE_MAGIC_HEADER_LEN, 12);
+
+        // Short and non-image inputs never panic and return false
+        assert!(!is_strippable_image_magic(&[]));
+        assert!(!is_strippable_image_magic(&[0xFF]));
+        assert!(!is_strippable_image_magic(b"RIFF\x24\x00\x00\x00")); // 8-byte WebP prefix is insufficient
+        assert!(!is_strippable_image_magic(b"RIFF\x24\x00\x00\x00WAVE"));
+        assert!(!is_strippable_image_magic(b"hello"));
+
+        // Supported image magic headers
+        assert!(is_strippable_image_magic(&[0xFF, 0xD8]));
+        assert!(is_strippable_image_magic(b"\x89PNG\r\n\x1a\n"));
+        assert!(is_strippable_image_magic(b"RIFF\x24\x00\x00\x00WEBP"));
+
+        // Malformed WebP with valid 12-byte magic header fails closed in strip_metadata_strict
+        let malformed_webp = b"RIFF\xFF\x00\x00\x00WEBPtruncated";
+        assert!(is_strippable_image_magic(&malformed_webp[..IMAGE_MAGIC_HEADER_LEN]));
+        assert!(strip_metadata_strict(malformed_webp).is_err());
     }
 }
