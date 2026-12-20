@@ -253,9 +253,26 @@ pub fn get_rule_for_ssid(db: &Database, ssid: &str) -> Result<Option<NetworkProf
     }
 }
 
-/// Check if an SSID has an explicit classification rule stored in the database.
+/// Check if an SSID matches the automatic campus / metered mobile hotspot heuristic.
+pub fn is_auto_campus_ssid(ssid: &str) -> bool {
+    let lower = ssid.to_lowercase();
+    lower.contains("eduroam")
+        || lower.contains("campus")
+        || lower.contains("kuleuven")
+        || lower.contains("kotnet")
+        || lower.contains("student")
+        || lower.contains("associatie")
+        || lower.contains("hotspot")
+        || lower.contains("iphone")
+        || lower.contains("androidap")
+        || lower.contains("mobile")
+        || lower.contains("tether")
+}
+
+/// Check if an SSID is classified either via the automatic campus heuristic or an explicit
+/// rule stored in the database.
 pub fn is_ssid_classified(db: &Database, ssid: &str) -> bool {
-    get_rule_for_ssid(db, ssid).unwrap_or(None).is_some()
+    is_auto_campus_ssid(ssid) || get_rule_for_ssid(db, ssid).unwrap_or(None).is_some()
 }
 
 /// Resolve the active profile based on manual override or detected SSID.
@@ -275,20 +292,8 @@ pub fn resolve_network_profile(
     }
 
     if let Some(ssid) = current_ssid {
-        let lower = ssid.to_lowercase();
         // Automatic campus heuristic for university and metered mobile hotspot networks
-        if lower.contains("eduroam")
-            || lower.contains("campus")
-            || lower.contains("kuleuven")
-            || lower.contains("kotnet")
-            || lower.contains("student")
-            || lower.contains("associatie")
-            || lower.contains("hotspot")
-            || lower.contains("iphone")
-            || lower.contains("androidap")
-            || lower.contains("mobile")
-            || lower.contains("tether")
-        {
+        if is_auto_campus_ssid(ssid) {
             set_campus_stealth_flag(true);
             return (NetworkProfile::Campus, None);
         }
@@ -675,8 +680,8 @@ pub fn spawn_network_profile_monitor(
                 }
 
                 if let Some(ref ssid) = current_ssid {
-                    // Check if unrecognized
-                    if let Ok(None) = get_rule_for_ssid(&db, ssid) {
+                    // Check if unrecognized (not auto-classified as campus and no explicit DB rule)
+                    if !is_ssid_classified(&db, ssid) {
                         #[derive(Clone, Serialize)]
                         struct NewSsidPayload {
                             ssid: String,
@@ -885,5 +890,70 @@ mod tests {
 
         db.set_setting("battery_mode", "normal").unwrap();
         assert_eq!(get_battery_mode(&db), BatteryMode::Normal);
+    }
+
+    #[test]
+    fn test_campus_2_4_ssids_seeded_and_classified() {
+        let (_dir, db) = make_test_db();
+
+        for ssid in ["eduroam", "eduroam-2.4", "campusroam", "campusroam-2.4"] {
+            assert_eq!(
+                get_rule_for_ssid(&db, ssid).unwrap(),
+                Some(NetworkProfile::Campus),
+                "Expected {ssid} to be seeded as campus"
+            );
+            assert!(
+                is_auto_campus_ssid(ssid),
+                "Expected {ssid} to match auto campus heuristic"
+            );
+            assert!(
+                is_ssid_classified(&db, ssid),
+                "Expected {ssid} to be classified"
+            );
+            assert_eq!(
+                resolve_network_profile(&db, Some(ssid)),
+                (NetworkProfile::Campus, None)
+            );
+        }
+    }
+
+    #[test]
+    fn test_auto_campus_heuristic_classification_case_variants_and_deleted_rows() {
+        let (_dir, db) = make_test_db();
+
+        // Case variants and other campus substrings are classified without explicit DB rows
+        for ssid in ["Eduroam-2.4", "CAMPUSROAM-2.4", "kuleuven", "KULeuven-Guest"] {
+            assert!(is_auto_campus_ssid(ssid));
+            assert!(is_ssid_classified(&db, ssid));
+            assert_eq!(
+                resolve_network_profile(&db, Some(ssid)),
+                (NetworkProfile::Campus, None)
+            );
+        }
+
+        // Deleting an explicit campus row still keeps it classified via the substring heuristic
+        delete_ssid_rule_db(&db, "eduroam-2.4").unwrap();
+        assert_eq!(get_rule_for_ssid(&db, "eduroam-2.4").unwrap(), None);
+        assert!(is_ssid_classified(&db, "eduroam-2.4"));
+        assert_eq!(
+            resolve_network_profile(&db, Some("eduroam-2.4")),
+            (NetworkProfile::Campus, None)
+        );
+
+        // Unrecognized home SSID must remain unclassified and fail closed to Campus (AUDIT-12)
+        assert!(!is_auto_campus_ssid("Home_Living_Room_5G"));
+        assert!(!is_ssid_classified(&db, "Home_Living_Room_5G"));
+        assert_eq!(
+            resolve_network_profile(&db, Some("Home_Living_Room_5G")),
+            (NetworkProfile::Campus, None)
+        );
+
+        // Once explicitly saved as trusted, it becomes classified and resolves to Trusted
+        save_ssid_rule(&db, "Home_Living_Room_5G", "trusted").unwrap();
+        assert!(is_ssid_classified(&db, "Home_Living_Room_5G"));
+        assert_eq!(
+            resolve_network_profile(&db, Some("Home_Living_Room_5G")),
+            (NetworkProfile::Trusted, None)
+        );
     }
 }

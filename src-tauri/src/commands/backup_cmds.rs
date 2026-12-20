@@ -2144,6 +2144,22 @@ mod tests {
             crate::p2p::network_profile::resolve_network_profile(&db, Some("eduroam")),
             (crate::p2p::network_profile::NetworkProfile::Campus, None)
         );
+        for default_ssid in ["eduroam", "eduroam-2.4", "campusroam", "campusroam-2.4"] {
+            assert!(
+                rules
+                    .iter()
+                    .any(|r| r.ssid == default_ssid && r.profile == "campus"),
+                "Expected default campus rule for {default_ssid} after backup restore: {rules:?}"
+            );
+            assert!(crate::p2p::network_profile::is_ssid_classified(
+                &db,
+                default_ssid
+            ));
+            assert_eq!(
+                crate::p2p::network_profile::resolve_network_profile(&db, Some(default_ssid)),
+                (crate::p2p::network_profile::NetworkProfile::Campus, None)
+            );
+        }
     }
 
     #[test]
