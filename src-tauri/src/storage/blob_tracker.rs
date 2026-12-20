@@ -908,7 +908,10 @@ pub fn upsert_remote_catalog_blob(
 /// Bounded per-authenticated-sender uncached catalog insert quota (1-hour sliding window).
 /// Prevents a single rogue peer rotating freshly generated Ed25519 `owner_node_id` keypairs from
 /// exhausting `MAX_UNCACHED_TOTAL = 5000` and starving legitimate peers (Track 6 follow-up).
-const MAX_UNCACHED_PER_SENDER_PER_HOUR: u32 = 500;
+/// Total hourly cap (600) reserves 100 slots of live `FileAdded` headroom above the 500-entry
+/// bulk sync cap (`MAX_BULK_UNCACHED_PER_SENDER_PER_HOUR` == `SYNC_BATCH_LIMIT`).
+const MAX_UNCACHED_PER_SENDER_PER_HOUR: u32 = 600;
+const MAX_BULK_UNCACHED_PER_SENDER_PER_HOUR: u32 = 500;
 const SENDER_CATALOG_WINDOW_SECS: i64 = 3600;
 const MAX_TRACKED_CATALOG_SENDERS: usize = 4096;
 
@@ -924,6 +927,7 @@ fn check_and_consume_sender_uncached_quota(
     map: &mut std::collections::HashMap<String, (i64, u32)>,
     canon_sender: &str,
     now: i64,
+    is_bulk: bool,
 ) -> bool {
     if map.len() >= 1024 {
         map.retain(|_, (started, _)| now.saturating_sub(*started) < SENDER_CATALOG_WINDOW_SECS);
@@ -935,18 +939,23 @@ fn check_and_consume_sender_uncached_quota(
     if now.saturating_sub(entry.0) >= SENDER_CATALOG_WINDOW_SECS {
         *entry = (now, 0);
     }
-    if entry.1 >= MAX_UNCACHED_PER_SENDER_PER_HOUR {
+    let cap = if is_bulk {
+        MAX_BULK_UNCACHED_PER_SENDER_PER_HOUR
+    } else {
+        MAX_UNCACHED_PER_SENDER_PER_HOUR
+    };
+    if entry.1 >= cap {
         return false;
     }
     entry.1 += 1;
     true
 }
 
-fn allow_sender_uncached_insert(canon_sender: &str, now: i64) -> bool {
+fn allow_sender_uncached_insert(canon_sender: &str, now: i64, is_bulk: bool) -> bool {
     let Ok(mut guard) = sender_uncached_quota_map().lock() else {
         return false;
     };
-    check_and_consume_sender_uncached_quota(&mut guard, canon_sender, now)
+    check_and_consume_sender_uncached_quota(&mut guard, canon_sender, now, is_bulk)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1095,7 +1104,7 @@ fn upsert_blob_internal(
 
         let owner_uncached: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM local_blobs WHERE owner_node_id = ?1 AND (written_at IS NULL OR written_at = 0)",
+                "SELECT COUNT(*) FROM local_blobs WHERE LOWER(TRIM(owner_node_id)) = ?1 AND (written_at IS NULL OR written_at = 0)",
                 params![&effective_owner],
                 |r| r.get(0),
             )
@@ -1125,7 +1134,7 @@ fn upsert_blob_internal(
             return Ok(());
         }
 
-        if !allow_sender_uncached_insert(&effective_sender, now) {
+        if !allow_sender_uncached_insert(&effective_sender, now, false) {
             tracing::warn!(
                 sender = %effective_sender,
                 "Rejected remote catalog insert: per-sender hourly uncached quota reached"
@@ -1464,7 +1473,7 @@ pub fn ingest_remote_catalog_batch(
                 // Per-owner uncached insert cap (AUDIT-29)
                 let owner_uncached: i64 = tx
                     .prepare_cached(
-                        "SELECT COUNT(*) FROM local_blobs WHERE owner_node_id = ?1 AND (written_at IS NULL OR written_at = 0)",
+                        "SELECT COUNT(*) FROM local_blobs WHERE LOWER(TRIM(owner_node_id)) = ?1 AND (written_at IS NULL OR written_at = 0)",
                     )?
                     .query_row(params![&effective_owner], |r| r.get(0))
                     .unwrap_or(0);
@@ -1493,7 +1502,7 @@ pub fn ingest_remote_catalog_batch(
                     break 'upsert_guard None;
                 }
 
-                if !allow_sender_uncached_insert(&effective_sender, now) {
+                if !allow_sender_uncached_insert(&effective_sender, now, true) {
                     tracing::warn!(
                         sender = %effective_sender,
                         "Rejected remote catalog insert: per-sender hourly uncached quota reached"
@@ -4631,17 +4640,141 @@ mod tests {
     fn todo_sender_uncached_quota_blocks_key_rotation_flood() {
         let mut map = std::collections::HashMap::new();
         let now = 1_700_000_000i64;
-        for _ in 0..MAX_UNCACHED_PER_SENDER_PER_HOUR {
-            assert!(check_and_consume_sender_uncached_quota(&mut map, "sender-a", now));
+
+        // A full bulk catalog dump (500 entries) consumes the bulk cap without consuming live headroom.
+        for _ in 0..MAX_BULK_UNCACHED_PER_SENDER_PER_HOUR {
+            assert!(check_and_consume_sender_uncached_quota(&mut map, "sender-a", now, true));
         }
-        assert!(!check_and_consume_sender_uncached_quota(&mut map, "sender-a", now));
-        // Independent peer still has its own quota.
-        assert!(check_and_consume_sender_uncached_quota(&mut map, "sender-b", now));
-        // Window expiry resets quota cleanly.
+        // Further bulk inserts are blocked at the bulk cap.
+        assert!(!check_and_consume_sender_uncached_quota(&mut map, "sender-a", now, true));
+
+        // Live FileAdded inserts still succeed in the reserved headroom up to the hourly cap.
+        let live_headroom = MAX_UNCACHED_PER_SENDER_PER_HOUR - MAX_BULK_UNCACHED_PER_SENDER_PER_HOUR;
+        assert!(live_headroom > 0);
+        for _ in 0..live_headroom {
+            assert!(check_and_consume_sender_uncached_quota(&mut map, "sender-a", now, false));
+        }
+        // Once the hourly cap is reached, live inserts are blocked too.
+        assert!(!check_and_consume_sender_uncached_quota(&mut map, "sender-a", now, false));
+
+        // Independent peer still has its own bulk and live quota.
+        assert!(check_and_consume_sender_uncached_quota(&mut map, "sender-b", now, true));
+        assert!(check_and_consume_sender_uncached_quota(&mut map, "sender-b", now, false));
+
+        // Window expiry resets quota cleanly for both bulk and live inserts.
         assert!(check_and_consume_sender_uncached_quota(
             &mut map,
             "sender-a",
-            now + SENDER_CATALOG_WINDOW_SECS
+            now + SENDER_CATALOG_WINDOW_SECS,
+            true
         ));
+        assert!(check_and_consume_sender_uncached_quota(
+            &mut map,
+            "sender-a",
+            now + SENDER_CATALOG_WINDOW_SECS,
+            false
+        ));
+    }
+
+    #[test]
+    fn remote_catalog_owner_cap_counts_mixed_case_and_padded_legacy_rows() {
+        let owner_id = iroh::SecretKey::generate().public().to_string();
+        let sender_id = iroh::SecretKey::generate().public().to_string();
+        let upper_padded = format!("  {}  ", owner_id.to_ascii_uppercase());
+        let mixed_padded = format!(
+            " {}{} ",
+            owner_id[..16].to_ascii_uppercase(),
+            &owner_id[16..]
+        );
+
+        let seed_legacy_rows = |db: &Database, base_idx: usize, count: i64| {
+            let conn = db.lock();
+            for i in 0..count {
+                let legacy_owner = if i % 2 == 0 {
+                    upper_padded.as_str()
+                } else {
+                    mixed_padded.as_str()
+                };
+                let hash = make_test_blob_hash(base_idx + i as usize);
+                conn.execute(
+                    "INSERT INTO local_blobs(hash, name, size_bytes, last_accessed_at, is_pinned, owner_node_id, written_at)
+                     VALUES(?1, ?2, 128, 1, 0, ?3, 0)",
+                    params![hash, format!("Legacy/file_{i}.pdf"), legacy_owner],
+                )
+                .unwrap();
+            }
+        };
+
+        // 1. Live single-record path (upsert_remote_catalog_blob -> upsert_blob_internal)
+        let (_dir1, db1) = make_db();
+        seed_legacy_rows(&db1, 60_000, MAX_UNCACHED_PER_OWNER - 1);
+
+        let live_ok_hash = make_test_blob_hash(61_000);
+        let live_blocked_hash = make_test_blob_hash(61_001);
+        upsert_remote_catalog_blob(
+            &db1,
+            &live_ok_hash,
+            Some("Legacy/live_ok.pdf"),
+            256,
+            Some(&owner_id),
+            Some(&sender_id),
+        )
+        .unwrap();
+        upsert_remote_catalog_blob(
+            &db1,
+            &live_blocked_hash,
+            Some("Legacy/live_blocked.pdf"),
+            256,
+            Some(&owner_id),
+            Some(&sender_id),
+        )
+        .unwrap();
+
+        assert!(
+            get_blob(&db1, &live_ok_hash).unwrap().is_some(),
+            "500th uncached row for owner should be accepted"
+        );
+        assert!(
+            get_blob(&db1, &live_blocked_hash).unwrap().is_none(),
+            "501st uncached row must be rejected when legacy mixed-case/padded rows already count toward MAX_UNCACHED_PER_OWNER"
+        );
+        assert_eq!(count_uncached_rows(&db1), MAX_UNCACHED_PER_OWNER);
+
+        // 2. Bulk batch ingestion path (ingest_remote_catalog_batch)
+        let (_dir2, db2) = make_db();
+        let sender_id_2 = iroh::SecretKey::generate().public().to_string();
+        seed_legacy_rows(&db2, 70_000, MAX_UNCACHED_PER_OWNER - 1);
+
+        let batch_ok_hash = make_test_blob_hash(71_000);
+        let batch_blocked_hash = make_test_blob_hash(71_001);
+        let batch = vec![
+            BlobRecord {
+                hash: batch_ok_hash.clone(),
+                name: Some("Legacy/batch_ok.pdf".to_string()),
+                size_bytes: 256,
+                owner_node_id: Some(owner_id.clone()),
+                is_cached: false,
+                ..Default::default()
+            },
+            BlobRecord {
+                hash: batch_blocked_hash.clone(),
+                name: Some("Legacy/batch_blocked.pdf".to_string()),
+                size_bytes: 256,
+                owner_node_id: Some(owner_id.clone()),
+                is_cached: false,
+                ..Default::default()
+            },
+        ];
+        ingest_remote_catalog_batch(&db2, batch, Some(&sender_id_2)).unwrap();
+
+        assert!(
+            get_blob(&db2, &batch_ok_hash).unwrap().is_some(),
+            "500th uncached row in batch for owner should be accepted"
+        );
+        assert!(
+            get_blob(&db2, &batch_blocked_hash).unwrap().is_none(),
+            "501st uncached row in batch must be rejected when legacy mixed-case/padded rows already count toward MAX_UNCACHED_PER_OWNER"
+        );
+        assert_eq!(count_uncached_rows(&db2), MAX_UNCACHED_PER_OWNER);
     }
 }
