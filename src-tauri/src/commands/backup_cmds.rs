@@ -162,6 +162,29 @@ pub(crate) async fn export_app_backup_impl(
     Ok(dest.to_string_lossy().to_string())
 }
 
+/// Re-apply locally preserved `blocked_blobs` entries after restoring a backup database
+/// and remove any restored `local_blobs` catalog rows matching those blocked hashes.
+fn restore_preserved_blocked_blobs(
+    db: &Database,
+    preserved_blocked: &[crate::storage::blob_tracker::BlockedBlobRecord],
+) -> rusqlite::Result<()> {
+    if preserved_blocked.is_empty() {
+        return Ok(());
+    }
+    let conn = db.lock();
+    for entry in preserved_blocked {
+        conn.execute(
+            "INSERT OR IGNORE INTO blocked_blobs(hash, blocked_at, reason) VALUES (?1, ?2, ?3)",
+            rusqlite::params![entry.hash, entry.blocked_at, entry.reason],
+        )?;
+        conn.execute(
+            "DELETE FROM local_blobs WHERE hash = ?1",
+            rusqlite::params![entry.hash],
+        )?;
+    }
+    Ok(())
+}
+
 /// Restore database and identity from a previously exported backup archive.
 /// SECURITY (AUDIT-51): Runs blocking ZIP/DB I/O in `spawn_blocking`, enforces ZIP compression ratio
 /// and symlink checks, validates `iroh_secret.key` is strictly 32 bytes with restricted permissions,
@@ -172,15 +195,23 @@ pub async fn restore_app_backup(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| sanitize_ipc_error("Resolve app data directory", e))?;
+    restore_app_backup_impl(&state, data_dir, file_path).await
+}
+
+pub(crate) async fn restore_app_backup_impl(
+    state: &AppState,
+    data_dir: PathBuf,
+    file_path: String,
+) -> Result<String, String> {
     // SECURITY (AUDIT-09): Backup archive to restore must come from the native open dialog.
     if !state.consume_approved_read_path(&file_path) {
         return Err("Security restriction: Backup file path must be selected via the native file picker.".to_string());
     }
 
-    let data_dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| sanitize_ipc_error("Resolve app data directory", e))?;
     let db = state.db.clone();
     let active_db_path = db.get_network_db_path(&db.active_network_secret());
 
@@ -308,20 +339,8 @@ pub async fn restore_app_backup(
         // Snapshot local blocklist entries so restoring a backup cannot silently unblock
         // files the user previously marked as harmful/unwanted (schema: hash, blocked_at, reason).
         // Fail closed on SQL error instead of silently continuing with an empty snapshot.
-        let preserved_blocked: Vec<(String, i64, Option<String>)> = {
-            let conn = db.lock();
-            let mut stmt = conn
-                .prepare("SELECT hash, blocked_at, reason FROM blocked_blobs")
-                .map_err(|e| sanitize_ipc_error("Preserve local blocklist before restore", e))?;
-            let rows = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                .map_err(|e| sanitize_ipc_error("Preserve local blocklist before restore", e))?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row.map_err(|e| sanitize_ipc_error("Preserve local blocklist before restore", e))?);
-            }
-            out
-        };
+        let preserved_blocked = crate::storage::blob_tracker::list_blocked_blobs_detailed(&db)
+            .map_err(|e| sanitize_ipc_error("Preserve local blocklist before restore", e))?;
 
         {
             // Verify SQLite integrity of restored database before applying
@@ -349,15 +368,8 @@ pub async fn restore_app_backup(
             // and re-apply previously blocked hashes.
             db.ensure_migrations_current()
                 .map_err(|e| sanitize_ipc_error("Migrate restored database", e))?;
-            if !preserved_blocked.is_empty() {
-                let conn = db.lock();
-                for (hash, blocked_at, reason) in &preserved_blocked {
-                    let _ = conn.execute(
-                        "INSERT OR IGNORE INTO blocked_blobs(hash, blocked_at, reason) VALUES (?1, ?2, ?3)",
-                        rusqlite::params![hash, blocked_at, reason],
-                    );
-                }
-            }
+            restore_preserved_blocked_blobs(&db, &preserved_blocked)
+                .map_err(|e| sanitize_ipc_error("Restore local blocklist after backup restore", e))?;
         }
 
         if let Some(mut key_data) = key_bytes {
@@ -2508,5 +2520,143 @@ mod tests {
         assert!(can_stream_large_export("recording.mp4", large));
         assert!(can_stream_large_export("lecture_book.pdf", large));
         assert!(can_stream_large_export("dataset.bin", large));
+    }
+
+    #[tokio::test]
+    async fn restore_app_backup_preserves_blocked_blobs_and_cleans_local_catalog() {
+        let (state, dir) = AppState::new_for_test().await;
+
+        let hash_with_reason = "a".repeat(64);
+        let hash_without_reason = "b".repeat(64);
+        let hash_duplicate = "c".repeat(64);
+
+        // Seed local blocked_blobs entries that must survive backup restoration.
+        {
+            let conn = state.db.lock();
+            conn.execute(
+                "INSERT INTO blocked_blobs(hash, blocked_at, reason) VALUES (?1, ?2, ?3)",
+                rusqlite::params![&hash_with_reason, 1_700_000_001i64, Some("malicious payload")],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO blocked_blobs(hash, blocked_at, reason) VALUES (?1, ?2, ?3)",
+                rusqlite::params![&hash_without_reason, 1_700_000_002i64, Option::<&str>::None],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO blocked_blobs(hash, blocked_at, reason) VALUES (?1, ?2, ?3)",
+                rusqlite::params![&hash_duplicate, 1_700_000_003i64, Some("local reason")],
+            )
+            .unwrap();
+        }
+
+        // Build a backup SQLite database in its own isolated temp directory with:
+        // - no entries for hash_with_reason or hash_without_reason in blocked_blobs
+        // - an existing blocked_blobs row for hash_duplicate (to test INSERT OR IGNORE)
+        // - a local_blobs catalog row for hash_with_reason (which should be purged on restore)
+        let backup_src_dir = TempDir::new().unwrap();
+        let backup_db_file = {
+            let backup_db = Database::open(backup_src_dir.path()).unwrap();
+            {
+                let conn = backup_db.lock();
+                conn.execute(
+                    "INSERT INTO blocked_blobs(hash, blocked_at, reason) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![&hash_duplicate, 1_700_000_999i64, Some("backup reason")],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO local_blobs(hash, size_bytes, name, is_pinned, last_accessed_at, written_at)
+                     VALUES (?1, 128, 'blocked_file.pdf', 0, 1700000100, 1700000100)",
+                    rusqlite::params![&hash_with_reason],
+                )
+                .unwrap();
+                let _ = conn.execute_batch("PRAGMA wal_checkpoint(FULL);");
+            }
+            backup_db.get_network_db_path(&backup_db.active_network_secret())
+        };
+
+        // Package the backup DB as p2pstud.db inside a backup ZIP archive.
+        let backup_zip_path = dir.path().join("restore_blocklist_test.zip");
+        {
+            let zip_file = std::fs::File::create(&backup_zip_path).unwrap();
+            let mut zip = ZipWriter::new(zip_file);
+            let options =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            zip.start_file("p2pstud.db", options).unwrap();
+            let db_bytes = std::fs::read(&backup_db_file).unwrap();
+            zip.write_all(&db_bytes).unwrap();
+            zip.finish().unwrap();
+        }
+
+        let backup_zip_str = backup_zip_path.to_string_lossy().to_string();
+        state.approve_read_path(&backup_zip_str);
+
+        restore_app_backup_impl(&state, state.data_dir.clone(), backup_zip_str)
+            .await
+            .expect("backup restore should succeed");
+
+        let blocked = crate::storage::blob_tracker::list_blocked_blobs_detailed(&state.db)
+            .expect("list_blocked_blobs_detailed should succeed");
+        assert_eq!(blocked.len(), 3, "all three blocked hashes must be present");
+
+        let rec_with_reason = blocked
+            .iter()
+            .find(|r| r.hash == hash_with_reason)
+            .expect("hash_with_reason must survive restore");
+        assert_eq!(rec_with_reason.blocked_at, 1_700_000_001);
+        assert_eq!(rec_with_reason.reason.as_deref(), Some("malicious payload"));
+
+        let rec_without_reason = blocked
+            .iter()
+            .find(|r| r.hash == hash_without_reason)
+            .expect("hash_without_reason must survive restore");
+        assert_eq!(rec_without_reason.blocked_at, 1_700_000_002);
+        assert_eq!(rec_without_reason.reason, None);
+
+        let rec_duplicate = blocked
+            .iter()
+            .find(|r| r.hash == hash_duplicate)
+            .expect("hash_duplicate must remain blocked without PK conflict");
+        assert_eq!(rec_duplicate.blocked_at, 1_700_000_999);
+        assert_eq!(rec_duplicate.reason.as_deref(), Some("backup reason"));
+
+        // Restored local_blobs entry for a preserved blocked hash must be cleaned up.
+        let catalog_count: i64 = state
+            .db
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM local_blobs WHERE hash = ?1",
+                rusqlite::params![&hash_with_reason],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            catalog_count, 0,
+            "blocked hash must be removed from restored local_blobs catalog"
+        );
+    }
+
+    #[test]
+    fn restore_preserved_blocked_blobs_propagates_sql_errors() {
+        let dir = TempDir::new().unwrap();
+        let db = Database::open(&dir.path().join("broken_blocklist.db")).unwrap();
+
+        // Drop blocked_blobs to force a SQL error on re-insert.
+        db.lock()
+            .execute_batch("DROP TABLE blocked_blobs;")
+            .unwrap();
+
+        let records = vec![crate::storage::blob_tracker::BlockedBlobRecord {
+            hash: "d".repeat(64),
+            blocked_at: 1_700_000_123,
+            reason: Some("test error propagation".to_string()),
+        }];
+
+        let err = restore_preserved_blocked_blobs(&db, &records)
+            .expect_err("SQL error must be propagated instead of discarded");
+        assert!(
+            err.to_string().contains("no such table"),
+            "expected missing table error, got: {err}"
+        );
     }
 }
