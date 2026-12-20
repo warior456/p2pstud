@@ -7,6 +7,9 @@ use std::path::Path;
 /// formats (JPEG = 2, PNG = 8, WebP = 12).
 pub const IMAGE_MAGIC_HEADER_LEN: usize = 12;
 
+/// Maximum payload size (100 MB) that may be buffered in memory for strict image metadata stripping.
+pub const MAX_STRIPPABLE_IMAGE_BYTES: u64 = 100 * 1024 * 1024;
+
 /// Detect if `data` starts with JPEG (`FF D8`), PNG (`89 50 4E 47 0D 0A 1A 0A`), or WebP (`RIFF....WEBP`) magic bytes.
 pub fn is_strippable_image_magic(data: &[u8]) -> bool {
     let is_jpeg = data.len() >= 2 && data[0] == 0xFF && data[1] == 0xD8;

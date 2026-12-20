@@ -993,7 +993,8 @@ pub(crate) async fn export_file_impl(
         .and_then(|n| n.to_str())
         .unwrap_or_default();
 
-    if crate::commands::backup_cmds::can_stream_large_export(target_name, blob_size) {
+    let mut use_buffered = !crate::commands::backup_cmds::can_stream_large_export(target_name, blob_size);
+    if !use_buffered {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut reader = store.blobs().reader(parsed_hash);
         let mut header = [0u8; 4096];
@@ -1010,37 +1011,49 @@ pub(crate) async fn export_file_impl(
         if is_executable_masquerading_as_doc(&target, &header[..header_len]) {
             return Err("Security alert: This file claims to be a document or image, but contains executable binary headers (masquerading attack). Export blocked.".to_string());
         }
-        let mut out_file = tokio::fs::File::create(&target)
-            .await
-            .map_err(|e| sanitize_ipc_error("Write exported file", e))?;
-        if header_len > 0 {
+        if !crate::commands::backup_cmds::can_stream_export_header(&header[..header_len]) {
+            let actual_size = crate::storage::hosting_worker::get_cached_blob_size(&store, &parsed_hash)
+                .await
+                .unwrap_or(blob_size)
+                .max(blob_size);
+            if actual_size > crate::storage::metadata_stripper::MAX_STRIPPABLE_IMAGE_BYTES {
+                return Err("Image exceeds 100 MB metadata-stripping safety limit.".to_string());
+            }
+            use_buffered = true;
+        } else {
+            let mut out_file = tokio::fs::File::create(&target)
+                .await
+                .map_err(|e| sanitize_ipc_error("Write exported file", e))?;
+            if header_len > 0 {
+                out_file
+                    .write_all(&header[..header_len])
+                    .await
+                    .map_err(|e| sanitize_ipc_error("Write exported file", e))?;
+            }
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                let n = match reader.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) => {
+                        drop(out_file);
+                        let _ = tokio::fs::remove_file(&target).await;
+                        return Err(sanitize_ipc_error("Read cached blob stream", e));
+                    }
+                };
+                if let Err(e) = out_file.write_all(&buf[..n]).await {
+                    drop(out_file);
+                    let _ = tokio::fs::remove_file(&target).await;
+                    return Err(sanitize_ipc_error("Write exported file", e));
+                }
+            }
             out_file
-                .write_all(&header[..header_len])
+                .flush()
                 .await
                 .map_err(|e| sanitize_ipc_error("Write exported file", e))?;
         }
-        let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            let n = match reader.read(&mut buf).await {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) => {
-                    drop(out_file);
-                    let _ = tokio::fs::remove_file(&target).await;
-                    return Err(sanitize_ipc_error("Read cached blob stream", e));
-                }
-            };
-            if let Err(e) = out_file.write_all(&buf[..n]).await {
-                drop(out_file);
-                let _ = tokio::fs::remove_file(&target).await;
-                return Err(sanitize_ipc_error("Write exported file", e));
-            }
-        }
-        out_file
-            .flush()
-            .await
-            .map_err(|e| sanitize_ipc_error("Write exported file", e))?;
-    } else {
+    }
+    if use_buffered {
         let data = store
             .blobs()
             .get_bytes(parsed_hash)
@@ -2465,8 +2478,7 @@ pub async fn upload_file_path(
                 crate::storage::metadata_stripper::is_strippable_image_magic(&header_buf[..header_len]);
 
             let (add_result, final_size_bytes) = if is_strippable_image {
-                const MAX_STRIPPABLE_IMAGE_BYTES: u64 = 100 * 1024 * 1024; // 100 MB
-                if size_bytes > MAX_STRIPPABLE_IMAGE_BYTES {
+                if size_bytes > crate::storage::metadata_stripper::MAX_STRIPPABLE_IMAGE_BYTES {
                     return Err(UploadIngestError::Direct("Image exceeds 100 MB metadata-stripping safety limit.".to_string()));
                 }
                 let raw_bytes = tokio::fs::read(&path_buf)
@@ -3869,5 +3881,159 @@ mod tests {
 
         let err = read_magic_header_from_reader(&mut FailingReader).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn export_file_large_renamed_images_strip_metadata_and_enforce_cap() {
+        let (state, dir) = AppState::new_for_test().await;
+        let downloads_dir = dir.path().join("downloads");
+        std::fs::create_dir_all(&downloads_dir).unwrap();
+        let store = state.store.read().await.as_ref().unwrap().clone();
+        let large_size = 80 * 1024 * 1024;
+        let oversized = 105 * 1024 * 1024;
+
+        let seed_with_reported_size = |name: &str, content: &[u8], reported_size: u64| {
+            let store = store.clone();
+            let db = state.db.clone();
+            let name = name.to_string();
+            let bytes = bytes::Bytes::copy_from_slice(content);
+            async move {
+                let tag = store.blobs().add_bytes(bytes).await.unwrap();
+                let hash = tag.hash.to_hex().to_string();
+                crate::storage::blob_tracker::upsert_blob(
+                    &db,
+                    &hash,
+                    Some(&name),
+                    reported_size,
+                    false,
+                    None,
+                )
+                .unwrap();
+                hash
+            }
+        };
+
+        // 1. Large renamed JPEG falls back to buffered stripping and removes EXIF.
+        let jpeg = minimal_jpeg_with_exif();
+        let jpeg_hash = seed_with_reported_size("renamed_jpeg.bin", &jpeg, large_size).await;
+        export_file_impl(
+            &state,
+            jpeg_hash,
+            "renamed_jpeg.bin".to_string(),
+            Some(&downloads_dir),
+        )
+        .await
+        .unwrap();
+        let out_jpeg = std::fs::read(downloads_dir.join("renamed_jpeg.bin")).unwrap();
+        assert!(out_jpeg.starts_with(&[0xFF, 0xD8]));
+        assert!(out_jpeg.ends_with(&[0xFF, 0xD9]));
+        assert!(!out_jpeg.windows(17).any(|w| w == b"CAMERA_GPS_SECRET"));
+
+        // 2. Large renamed PNG falls back to buffered stripping and removes tEXt.
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let make_png_chunk = |ctype: &[u8; 4], data: &[u8]| -> Vec<u8> {
+            let mut c = Vec::new();
+            c.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            c.extend_from_slice(ctype);
+            c.extend_from_slice(data);
+            c.extend_from_slice(&[0, 0, 0, 0]);
+            c
+        };
+        png.extend_from_slice(&make_png_chunk(b"IHDR", &[0; 13]));
+        png.extend_from_slice(&make_png_chunk(b"tEXt", b"Author\0StudentTag"));
+        png.extend_from_slice(&make_png_chunk(b"IDAT", b"PIXELDATA"));
+        png.extend_from_slice(&make_png_chunk(b"IEND", &[]));
+        let png_hash = seed_with_reported_size("renamed_png.dat", &png, large_size).await;
+        export_file_impl(
+            &state,
+            png_hash,
+            "renamed_png.dat".to_string(),
+            Some(&downloads_dir),
+        )
+        .await
+        .unwrap();
+        let out_png = std::fs::read(downloads_dir.join("renamed_png.dat")).unwrap();
+        assert!(out_png.windows(9).any(|w| w == b"PIXELDATA"));
+        assert!(!out_png.windows(10).any(|w| w == b"StudentTag"));
+
+        // 3. Large renamed WebP falls back to buffered stripping and removes EXIF/XMP.
+        let mut webp_body = Vec::new();
+        webp_body.extend_from_slice(b"WEBP");
+        webp_body.extend_from_slice(b"VP8X");
+        webp_body.extend_from_slice(&10u32.to_le_bytes());
+        webp_body.extend_from_slice(&[0x0C, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        webp_body.extend_from_slice(b"EXIF");
+        webp_body.extend_from_slice(&8u32.to_le_bytes());
+        webp_body.extend_from_slice(b"GPSDATA!");
+        webp_body.extend_from_slice(b"XMP ");
+        webp_body.extend_from_slice(&8u32.to_le_bytes());
+        webp_body.extend_from_slice(b"XMPDATA!");
+        webp_body.extend_from_slice(b"VP8 ");
+        webp_body.extend_from_slice(&4u32.to_le_bytes());
+        webp_body.extend_from_slice(b"PIXL");
+        let mut webp = Vec::new();
+        webp.extend_from_slice(b"RIFF");
+        webp.extend_from_slice(&(webp_body.len() as u32).to_le_bytes());
+        webp.extend_from_slice(&webp_body);
+        let webp_hash = seed_with_reported_size("renamed_webp.mp4", &webp, large_size).await;
+        export_file_impl(
+            &state,
+            webp_hash,
+            "renamed_webp.mp4".to_string(),
+            Some(&downloads_dir),
+        )
+        .await
+        .unwrap();
+        let out_webp = std::fs::read(downloads_dir.join("renamed_webp.mp4")).unwrap();
+        assert!(out_webp.windows(4).any(|w| w == b"PIXL"));
+        assert!(!out_webp.windows(8).any(|w| w == b"GPSDATA!"));
+        assert!(!out_webp.windows(8).any(|w| w == b"XMPDATA!"));
+
+        // 4. Oversized (>100 MB) renamed image fails closed and creates no output file.
+        let oversized_hash = seed_with_reported_size("oversized.bin", &jpeg, oversized).await;
+        let oversized_err = export_file_impl(
+            &state,
+            oversized_hash,
+            "oversized.bin".to_string(),
+            Some(&downloads_dir),
+        )
+        .await
+        .unwrap_err();
+        assert!(oversized_err.contains("100 MB"));
+        assert!(!downloads_dir.join("oversized.bin").exists());
+
+        // 5. Malformed large renamed image fails closed and creates no output file.
+        let malformed_hash = seed_with_reported_size(
+            "malformed.bin",
+            &[0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0xFF],
+            large_size,
+        )
+        .await;
+        assert!(export_file_impl(
+            &state,
+            malformed_hash,
+            "malformed.bin".to_string(),
+            Some(&downloads_dir),
+        )
+        .await
+        .is_err());
+        assert!(!downloads_dir.join("malformed.bin").exists());
+
+        // 6. Large non-image blob still streams cleanly to disk.
+        let video_bytes = b"\x00\x00\x00\x18ftypmp42STREAMED_VIDEO_PAYLOAD";
+        let video_hash = seed_with_reported_size("recording.mp4", video_bytes, large_size).await;
+        export_file_impl(
+            &state,
+            video_hash,
+            "recording.mp4".to_string(),
+            Some(&downloads_dir),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read(downloads_dir.join("recording.mp4")).unwrap(),
+            video_bytes
+        );
     }
 }

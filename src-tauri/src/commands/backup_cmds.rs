@@ -603,16 +603,29 @@ pub(crate) async fn export_folder_zip_impl(
         };
 
         if let Ok(hash) = blob.hash.parse::<iroh_blobs::Hash>() {
-            if can_stream_large_export(&safe_zip_entry, blob.size_bytes) {
+            let mut use_buffered = !can_stream_large_export(&safe_zip_entry, blob.size_bytes);
+            if !use_buffered {
                 let mut reader = store.blobs().reader(hash);
                 let mut header = [0u8; 4096];
                 let mut header_len = 0usize;
+                let mut header_read_failed = false;
                 while header_len < header.len() {
                     match tokio::io::AsyncReadExt::read(&mut reader, &mut header[header_len..]).await {
                         Ok(0) => break,
                         Ok(n) => header_len += n,
-                        Err(_) => break,
+                        Err(e) => {
+                            tracing::warn!(
+                                entry = %safe_zip_entry,
+                                error = %e,
+                                "Skipping entry after header read failure during streamed folder ZIP export"
+                            );
+                            header_read_failed = true;
+                            break;
+                        }
                     }
+                }
+                if header_read_failed {
+                    continue;
                 }
                 if header_len > 0 {
                     if crate::commands::file_cmds::is_executable_masquerading_as_doc(
@@ -625,81 +638,104 @@ pub(crate) async fn export_folder_zip_impl(
                         );
                         continue;
                     }
-                    let zip_ref = zip.clone();
-                    let entry_name = safe_zip_entry.clone();
-                    let hdr = header[..header_len].to_vec();
-                    tokio::task::spawn_blocking(move || -> Result<(), String> {
-                        let mut guard = zip_ref.lock().map_err(|_| "ZIP writer lock poisoned".to_string())?;
-                        let z = guard.as_mut().ok_or_else(|| "ZIP writer already finalized".to_string())?;
-                        z.start_file(&entry_name, options)
-                            .map_err(|e| sanitize_ipc_error("Add entry to ZIP", e))?;
-                        z.write_all(&hdr)
-                            .map_err(|e| sanitize_ipc_error("Write entry to ZIP", e))?;
-                        Ok(())
-                    })
-                    .await
-                    .map_err(|e| sanitize_ipc_error("ZIP write worker", e))??;
-
-                    let mut chunk = vec![0u8; 64 * 1024];
-                    loop {
-                        let n = match tokio::io::AsyncReadExt::read(&mut reader, &mut chunk).await {
-                            Ok(0) => break,
-                            Ok(n) => n,
-                            Err(e) => return Err(sanitize_ipc_error("Read cached blob stream", e)),
-                        };
-                        let data = chunk[..n].to_vec();
+                    if !can_stream_export_header(&header[..header_len]) {
+                        let actual_size = crate::storage::hosting_worker::get_cached_blob_size(
+                            &store, &hash,
+                        )
+                        .await
+                        .unwrap_or(blob.size_bytes)
+                        .max(blob.size_bytes);
+                        if actual_size
+                            > crate::storage::metadata_stripper::MAX_STRIPPABLE_IMAGE_BYTES
+                        {
+                            tracing::warn!(
+                                entry = %safe_zip_entry,
+                                size_bytes = actual_size,
+                                "Skipping oversized image exceeding 100 MB metadata-stripping safety limit during folder ZIP export"
+                            );
+                            continue;
+                        }
+                        use_buffered = true;
+                    } else {
                         let zip_ref = zip.clone();
+                        let entry_name = safe_zip_entry.clone();
+                        let hdr = header[..header_len].to_vec();
                         tokio::task::spawn_blocking(move || -> Result<(), String> {
                             let mut guard = zip_ref.lock().map_err(|_| "ZIP writer lock poisoned".to_string())?;
                             let z = guard.as_mut().ok_or_else(|| "ZIP writer already finalized".to_string())?;
-                            z.write_all(&data)
+                            z.start_file(&entry_name, options)
+                                .map_err(|e| sanitize_ipc_error("Add entry to ZIP", e))?;
+                            z.write_all(&hdr)
+                                .map_err(|e| sanitize_ipc_error("Write entry to ZIP", e))?;
+                            Ok(())
+                        })
+                        .await
+                        .map_err(|e| sanitize_ipc_error("ZIP write worker", e))??;
+
+                        let mut chunk = vec![0u8; 64 * 1024];
+                        loop {
+                            let n = match tokio::io::AsyncReadExt::read(&mut reader, &mut chunk).await {
+                                Ok(0) => break,
+                                Ok(n) => n,
+                                Err(e) => return Err(sanitize_ipc_error("Read cached blob stream", e)),
+                            };
+                            let data = chunk[..n].to_vec();
+                            let zip_ref = zip.clone();
+                            tokio::task::spawn_blocking(move || -> Result<(), String> {
+                                let mut guard = zip_ref.lock().map_err(|_| "ZIP writer lock poisoned".to_string())?;
+                                let z = guard.as_mut().ok_or_else(|| "ZIP writer already finalized".to_string())?;
+                                z.write_all(&data)
+                                    .map_err(|e| sanitize_ipc_error("Write entry to ZIP", e))?;
+                                Ok(())
+                            })
+                            .await
+                            .map_err(|e| sanitize_ipc_error("ZIP write worker", e))??;
+                        }
+                    }
+                }
+            }
+            if use_buffered {
+                if let Ok(data_bytes) = store.blobs().get_bytes(hash).await {
+                    if !data_bytes.is_empty() {
+                        // SECURITY (TRACK-5): Fail closed on masquerading executables/macros and
+                        // strictly strip EXIF/GPS/XMP metadata on batch folder ZIP exports.
+                        if crate::commands::file_cmds::is_executable_masquerading_as_doc(
+                            Path::new(&safe_zip_entry),
+                            &data_bytes,
+                        ) {
+                            tracing::warn!(
+                                entry = %safe_zip_entry,
+                                "Skipping masquerading executable/macro file during folder ZIP export"
+                            );
+                            continue;
+                        }
+                        let safe_bytes = match crate::storage::metadata_stripper::strip_metadata_strict(
+                            &data_bytes,
+                        ) {
+                            Ok(b) => b,
+                            Err(e) => {
+                                tracing::warn!(
+                                    entry = %safe_zip_entry,
+                                    error = %e,
+                                    "Skipping malformed image failing EXIF stripping during folder ZIP export"
+                                );
+                                continue;
+                            }
+                        };
+                        let zip_ref = zip.clone();
+                        let entry_name = safe_zip_entry.clone();
+                        tokio::task::spawn_blocking(move || -> Result<(), String> {
+                            let mut guard = zip_ref.lock().map_err(|_| "ZIP writer lock poisoned".to_string())?;
+                            let z = guard.as_mut().ok_or_else(|| "ZIP writer already finalized".to_string())?;
+                            z.start_file(&entry_name, options)
+                                .map_err(|e| sanitize_ipc_error("Add entry to ZIP", e))?;
+                            z.write_all(&safe_bytes)
                                 .map_err(|e| sanitize_ipc_error("Write entry to ZIP", e))?;
                             Ok(())
                         })
                         .await
                         .map_err(|e| sanitize_ipc_error("ZIP write worker", e))??;
                     }
-                }
-            } else if let Ok(data_bytes) = store.blobs().get_bytes(hash).await {
-                if !data_bytes.is_empty() {
-                    // SECURITY (TRACK-5): Fail closed on masquerading executables/macros and
-                    // strictly strip EXIF/GPS/XMP metadata on batch folder ZIP exports.
-                    if crate::commands::file_cmds::is_executable_masquerading_as_doc(
-                        Path::new(&safe_zip_entry),
-                        &data_bytes,
-                    ) {
-                        tracing::warn!(
-                            entry = %safe_zip_entry,
-                            "Skipping masquerading executable/macro file during folder ZIP export"
-                        );
-                        continue;
-                    }
-                    let safe_bytes = match crate::storage::metadata_stripper::strip_metadata_strict(
-                        &data_bytes,
-                    ) {
-                        Ok(b) => b,
-                        Err(e) => {
-                            tracing::warn!(
-                                entry = %safe_zip_entry,
-                                error = %e,
-                                "Skipping malformed image failing EXIF stripping during folder ZIP export"
-                            );
-                            continue;
-                        }
-                    };
-                    let zip_ref = zip.clone();
-                    let entry_name = safe_zip_entry.clone();
-                    tokio::task::spawn_blocking(move || -> Result<(), String> {
-                        let mut guard = zip_ref.lock().map_err(|_| "ZIP writer lock poisoned".to_string())?;
-                        let z = guard.as_mut().ok_or_else(|| "ZIP writer already finalized".to_string())?;
-                        z.start_file(&entry_name, options)
-                            .map_err(|e| sanitize_ipc_error("Add entry to ZIP", e))?;
-                        z.write_all(&safe_bytes)
-                            .map_err(|e| sanitize_ipc_error("Write entry to ZIP", e))?;
-                        Ok(())
-                    })
-                    .await
-                    .map_err(|e| sanitize_ipc_error("ZIP write worker", e))??;
                 }
             }
         }
@@ -780,6 +816,12 @@ pub(crate) fn can_stream_large_export(name: &str, size_bytes: u64) -> bool {
             | "zip" | "docx" | "docm" | "xlsx" | "xlsm" | "pptx" | "pptm"
             | "odt" | "ods" | "odp" | "odg" | "odf"
     )
+}
+
+/// Returns true if the leading bytes of a large export do NOT match a strippable image format
+/// (JPEG, PNG, or WebP), allowing callers to stream the blob without bypassing EXIF/XMP stripping.
+pub(crate) fn can_stream_export_header(header: &[u8]) -> bool {
+    !crate::storage::metadata_stripper::is_strippable_image_magic(header)
 }
 
 /// Read an HTTP response body strictly capped at `max_bytes` (returns `Err` if exceeded).
@@ -2508,5 +2550,147 @@ mod tests {
         assert!(can_stream_large_export("recording.mp4", large));
         assert!(can_stream_large_export("lecture_book.pdf", large));
         assert!(can_stream_large_export("dataset.bin", large));
+
+        // Magic-byte header guard blocks streaming for renamed JPEG, PNG, and WebP payloads.
+        assert!(!can_stream_export_header(&[0xFF, 0xD8, 0xFF, 0xE1]));
+        assert!(!can_stream_export_header(b"\x89PNG\r\n\x1a\n\x00\x00"));
+        assert!(!can_stream_export_header(b"RIFF\x24\x00\x00\x00WEBP"));
+
+        // Non-image headers remain eligible for chunked streaming.
+        assert!(can_stream_export_header(b"%PDF-1.7\n"));
+        assert!(can_stream_export_header(b"\x00\x00\x00\x18ftypmp42"));
+        assert!(can_stream_export_header(b"RIFF\x24\x00\x00\x00WAVE"));
+    }
+
+    #[tokio::test]
+    async fn export_folder_zip_large_renamed_images_fall_back_to_buffered_stripping() {
+        let (state, dir) = AppState::new_for_test().await;
+        let store = state.store.read().await.as_ref().unwrap().clone();
+        let large_size = 80 * 1024 * 1024;
+        let oversized = 105 * 1024 * 1024;
+
+        let mut jpeg = Vec::new();
+        jpeg.extend_from_slice(&[0xFF, 0xD8]);
+        let exif_payload = b"Exif\0\0CAMERA_GPS_MARKER";
+        let seg_len = (exif_payload.len() + 2) as u16;
+        jpeg.extend_from_slice(&[0xFF, 0xE1]);
+        jpeg.extend_from_slice(&seg_len.to_be_bytes());
+        jpeg.extend_from_slice(exif_payload);
+        jpeg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00]);
+        jpeg.extend_from_slice(&[0x00, 0xFF, 0xD9]);
+
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let make_png_chunk = |ctype: &[u8; 4], data: &[u8]| -> Vec<u8> {
+            let mut c = Vec::new();
+            c.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            c.extend_from_slice(ctype);
+            c.extend_from_slice(data);
+            c.extend_from_slice(&[0, 0, 0, 0]);
+            c
+        };
+        png.extend_from_slice(&make_png_chunk(b"IHDR", &[0; 13]));
+        png.extend_from_slice(&make_png_chunk(b"tEXt", b"Author\0StudentTag"));
+        png.extend_from_slice(&make_png_chunk(b"IDAT", b"PIXELDATA"));
+        png.extend_from_slice(&make_png_chunk(b"IEND", &[]));
+
+        let mut webp_body = Vec::new();
+        webp_body.extend_from_slice(b"WEBP");
+        webp_body.extend_from_slice(b"VP8X");
+        webp_body.extend_from_slice(&10u32.to_le_bytes());
+        webp_body.extend_from_slice(&[0x0C, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        webp_body.extend_from_slice(b"EXIF");
+        webp_body.extend_from_slice(&8u32.to_le_bytes());
+        webp_body.extend_from_slice(b"GPSDATA!");
+        webp_body.extend_from_slice(b"XMP ");
+        webp_body.extend_from_slice(&8u32.to_le_bytes());
+        webp_body.extend_from_slice(b"XMPDATA!");
+        webp_body.extend_from_slice(b"VP8 ");
+        webp_body.extend_from_slice(&4u32.to_le_bytes());
+        webp_body.extend_from_slice(b"PIXL");
+        let mut webp = Vec::new();
+        webp.extend_from_slice(b"RIFF");
+        webp.extend_from_slice(&(webp_body.len() as u32).to_le_bytes());
+        webp.extend_from_slice(&webp_body);
+
+        let mut oversized_jpeg = Vec::new();
+        oversized_jpeg.extend_from_slice(&[0xFF, 0xD8]);
+        let oversized_exif = b"Exif\0\0OVERSIZED_GPS_MARKER";
+        let oversized_seg_len = (oversized_exif.len() + 2) as u16;
+        oversized_jpeg.extend_from_slice(&[0xFF, 0xE1]);
+        oversized_jpeg.extend_from_slice(&oversized_seg_len.to_be_bytes());
+        oversized_jpeg.extend_from_slice(oversized_exif);
+        oversized_jpeg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00]);
+        oversized_jpeg.extend_from_slice(&[0x00, 0xFF, 0xD9]);
+
+        let malformed_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0xFF];
+        let video_bytes = b"\x00\x00\x00\x18ftypmp42STREAMED_VIDEO_PAYLOAD".to_vec();
+
+        // Seed blobs with >64 MB catalog sizes so can_stream_large_export returns true.
+        for (name, bytes, reported_size) in [
+            ("course/renamed_jpeg.bin", jpeg, large_size),
+            ("course/renamed_png.dat", png, large_size),
+            ("course/renamed_webp.mp4", webp, large_size),
+            ("course/oversized_jpeg.bin", oversized_jpeg, oversized),
+            ("course/malformed_jpeg.bin", malformed_jpeg, large_size),
+            ("course/lecture_video.mp4", video_bytes.clone(), large_size),
+        ] {
+            let tag = store
+                .blobs()
+                .add_bytes(bytes::Bytes::from(bytes))
+                .await
+                .unwrap();
+            let hash = tag.hash.to_hex().to_string();
+            crate::storage::blob_tracker::upsert_blob(
+                &state.db,
+                &hash,
+                Some(name),
+                reported_size,
+                false,
+                None,
+            )
+            .unwrap();
+        }
+
+        let zip_path = dir.path().join("course-export.zip");
+        let zip_path_str = zip_path.to_string_lossy().to_string();
+        state.approve_write_path(&zip_path_str);
+        export_folder_zip_impl(&state, "course".to_string(), zip_path_str, None, None)
+            .await
+            .unwrap();
+
+        let zip_file = std::fs::File::open(&zip_path).unwrap();
+        let mut archive = zip::ZipArchive::new(zip_file).unwrap();
+        assert_eq!(archive.len(), 4);
+        assert!(archive.by_name("oversized_jpeg.bin").is_err());
+        assert!(archive.by_name("malformed_jpeg.bin").is_err());
+
+        let mut out_jpeg = Vec::new();
+        std::io::Read::read_to_end(&mut archive.by_name("renamed_jpeg.bin").unwrap(), &mut out_jpeg)
+            .unwrap();
+        assert!(out_jpeg.starts_with(&[0xFF, 0xD8]));
+        assert!(out_jpeg.ends_with(&[0xFF, 0xD9]));
+        assert!(!out_jpeg.windows(17).any(|w| w == b"CAMERA_GPS_MARKER"));
+
+        let mut out_png = Vec::new();
+        std::io::Read::read_to_end(&mut archive.by_name("renamed_png.dat").unwrap(), &mut out_png)
+            .unwrap();
+        assert!(out_png.windows(9).any(|w| w == b"PIXELDATA"));
+        assert!(!out_png.windows(10).any(|w| w == b"StudentTag"));
+
+        let mut out_webp = Vec::new();
+        std::io::Read::read_to_end(&mut archive.by_name("renamed_webp.mp4").unwrap(), &mut out_webp)
+            .unwrap();
+        assert!(out_webp.windows(4).any(|w| w == b"PIXL"));
+        assert!(!out_webp.windows(8).any(|w| w == b"GPSDATA!"));
+        assert!(!out_webp.windows(8).any(|w| w == b"XMPDATA!"));
+
+        let mut out_video = Vec::new();
+        std::io::Read::read_to_end(
+            &mut archive.by_name("lecture_video.mp4").unwrap(),
+            &mut out_video,
+        )
+        .unwrap();
+        assert_eq!(out_video, video_bytes);
     }
 }
