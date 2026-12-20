@@ -33,7 +33,110 @@ struct NtfyPollLine {
     message: Option<String>,
 }
 
+pub(crate) const CHANNEL_RENDEZVOUS_V3: &str = "p2pstud-rendezvous-v3";
+pub(crate) const CHANNEL_LAN_V3: &str = "p2pstud-lan-v3";
+/// Sunset gate for legacy v2/v1 open-swarm announcement signatures (`<= v0.1.65` compatibility).
+/// Disabled as of `v0.1.66`: all open and private swarm announcements require v3 channel-separated
+/// length-prefixed Ed25519 signatures.
+pub(crate) const ALLOW_LEGACY_OPEN_SIGNATURES: bool = false;
+
+const DIAL_FAIL_BACKOFF_TTL: Duration = Duration::from_secs(120);
+const MAX_DIAL_FAIL_BACKOFF_ENTRIES: usize = 512;
+
+fn dial_fail_backoff_map(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>> {
+    static MAP: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    > = std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn backoff_key(topic: &str, canonical_peer: &str) -> String {
+    format!("{topic}:{canonical_peer}")
+}
+
+fn is_peer_in_dial_backoff_at(
+    map: &std::collections::HashMap<String, std::time::Instant>,
+    key: &str,
+    now: std::time::Instant,
+) -> bool {
+    map.get(key)
+        .is_some_and(|failed_at| now.saturating_duration_since(*failed_at) < DIAL_FAIL_BACKOFF_TTL)
+}
+
+fn record_dial_failure_at(
+    map: &mut std::collections::HashMap<String, std::time::Instant>,
+    key: String,
+    now: std::time::Instant,
+) {
+    map.retain(|_, failed_at| now.saturating_duration_since(*failed_at) < DIAL_FAIL_BACKOFF_TTL);
+    if !map.contains_key(&key) && map.len() >= MAX_DIAL_FAIL_BACKOFF_ENTRIES {
+        // Refuse to evict actively backed-off peers so a Sybil flood cannot reset existing penalties.
+        return;
+    }
+    map.insert(key, now);
+}
+
+fn is_peer_in_dial_backoff(topic: &str, canonical_peer: &str) -> bool {
+    let Ok(guard) = dial_fail_backoff_map().lock() else {
+        return false;
+    };
+    let key = backoff_key(topic, canonical_peer);
+    is_peer_in_dial_backoff_at(&guard, &key, std::time::Instant::now())
+}
+
+fn record_dial_failure(topic: &str, canonical_peer: &str) {
+    if let Ok(mut guard) = dial_fail_backoff_map().lock() {
+        record_dial_failure_at(
+            &mut guard,
+            backoff_key(topic, canonical_peer),
+            std::time::Instant::now(),
+        );
+    }
+}
+
+fn clear_dial_failure(topic: &str, canonical_peer: &str) {
+    if let Ok(mut guard) = dial_fail_backoff_map().lock() {
+        guard.remove(&backoff_key(topic, canonical_peer));
+    }
+}
+
+fn build_announcement_signing_bytes(
+    channel: &str,
+    topic: &str,
+    node_id: &str,
+    ticket: &str,
+    timestamp: u64,
+) -> Vec<u8> {
+    let mut buf = Vec::new();
+    for field in [channel, topic, node_id, ticket] {
+        buf.extend_from_slice(&(field.len() as u32).to_be_bytes());
+        buf.extend_from_slice(field.as_bytes());
+    }
+    buf.extend_from_slice(&timestamp.to_be_bytes());
+    buf
+}
+
 impl RendezvousAnnouncement {
+    /// Create and cryptographically sign an announcement with length-prefixed channel/topic separation (VULN-03).
+    pub fn sign_for_channel(
+        channel: &str,
+        node_id: String,
+        ticket: String,
+        timestamp: u64,
+        topic: &str,
+        secret_key: &SecretKey,
+    ) -> Self {
+        let payload = build_announcement_signing_bytes(channel, topic, &node_id, &ticket, timestamp);
+        let sig = secret_key.sign(&payload);
+        Self {
+            node_id,
+            ticket,
+            timestamp,
+            signature: hex::encode(sig.to_bytes()),
+        }
+    }
+
     /// Create and cryptographically sign a rendezvous announcement with explicit domain/topic separation (AUDIT-60).
     pub fn sign_for_topic(
         node_id: String,
@@ -42,15 +145,7 @@ impl RendezvousAnnouncement {
         topic: &str,
         secret_key: &SecretKey,
     ) -> Self {
-        let payload = format!("p2pstud-rendezvous-v2:{topic}:{node_id}:{ticket}:{timestamp}");
-        let sig = secret_key.sign(payload.as_bytes());
-        let signature = hex::encode(sig.to_bytes());
-        Self {
-            node_id,
-            ticket,
-            timestamp,
-            signature,
-        }
+        Self::sign_for_channel(CHANNEL_RENDEZVOUS_V3, node_id, ticket, timestamp, topic, secret_key)
     }
 
     /// Create and cryptographically sign a rendezvous announcement (default domain).
@@ -58,9 +153,14 @@ impl RendezvousAnnouncement {
         Self::sign_for_topic(node_id, ticket, timestamp, "default", secret_key)
     }
 
-    /// Verify the Ed25519 signature of the announcing node bound to `topic` (VULN-04, AUDIT-60).
-    /// Also accepts legacy v1 signature format ONLY when `allow_legacy_open_v1` is true (public open swarm).
-    pub fn verify_for_topic_compat(&self, topic: &str, allow_legacy_open_v1: bool) -> bool {
+    /// Verify the Ed25519 signature using length-prefixed channel/topic separation (VULN-03).
+    /// Legacy v2/v1 formats are accepted ONLY when `allow_legacy_open` is true (public open swarm).
+    pub fn verify_for_channel(
+        &self,
+        channel: &str,
+        topic: &str,
+        allow_legacy_open: bool,
+    ) -> bool {
         let Ok(pk) = self.node_id.parse::<iroh::PublicKey>() else {
             return false;
         };
@@ -73,21 +173,39 @@ impl RendezvousAnnouncement {
         let mut arr = [0u8; 64];
         arr.copy_from_slice(&sig_bytes);
         let sig = iroh::Signature::from_bytes(&arr);
-        let payload_v2 = format!(
-            "p2pstud-rendezvous-v2:{}:{}:{}:{}",
-            topic, self.node_id, self.ticket, self.timestamp
+
+        let payload_v3 = build_announcement_signing_bytes(
+            channel,
+            topic,
+            &self.node_id,
+            &self.ticket,
+            self.timestamp,
         );
-        if pk.verify(payload_v2.as_bytes(), &sig).is_ok() {
+        if pk.verify(&payload_v3, &sig).is_ok() {
             return true;
         }
-        if allow_legacy_open_v1 {
+
+        if allow_legacy_open {
+            let payload_v2 = format!(
+                "p2pstud-rendezvous-v2:{}:{}:{}:{}",
+                topic, self.node_id, self.ticket, self.timestamp
+            );
+            if pk.verify(payload_v2.as_bytes(), &sig).is_ok() {
+                return true;
+            }
             let payload_v1 = format!("{}:{}:{}", self.node_id, self.ticket, self.timestamp);
             return pk.verify(payload_v1.as_bytes(), &sig).is_ok();
         }
         false
     }
 
-    /// Verify the Ed25519 signature of the announcing node bound to `topic` (strict v2).
+    /// Verify the Ed25519 signature of the announcing node bound to `topic` (VULN-04, AUDIT-60).
+    /// Also accepts legacy v2/v1 signature format ONLY when `allow_legacy_open_v1` is true (public open swarm).
+    pub fn verify_for_topic_compat(&self, topic: &str, allow_legacy_open_v1: bool) -> bool {
+        self.verify_for_channel(CHANNEL_RENDEZVOUS_V3, topic, allow_legacy_open_v1)
+    }
+
+    /// Verify the Ed25519 signature of the announcing node bound to `topic` (strict v3).
     pub fn verify_for_topic(&self, topic: &str) -> bool {
         self.verify_for_topic_compat(topic, false)
     }
@@ -98,19 +216,68 @@ impl RendezvousAnnouncement {
     }
 }
 
-/// Derive stretched encryption and MAC keys from the swarm secret using iterated BLAKE3 KDF (AUDIT-42).
-fn derive_ticket_keys(secret: &str) -> ([u8; 32], [u8; 32]) {
+/// Derive and cache a memory-hard Argon2id master key for private swarm passphrases.
+///
+/// Keyed by a domain-separated BLAKE3 digest so the plaintext passphrase is never retained
+/// in static memory, serialized with a single-flight mutex to avoid duplicate 64 MiB Argon2id
+/// allocations on concurrent cache misses, and zeroizes replaced master keys.
+fn derive_swarm_master_key(secret: &str) -> [u8; 32] {
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<([u8; 32], [u8; 32])>> = Mutex::new(None);
+    static DERIVE_GUARD: Mutex<()> = Mutex::new(());
+
     let clean = secret.trim();
-    let mut state = blake3::derive_key("p2pstud-ticket-kdf-v2", clean.as_bytes());
-    // Iterated key stretching raises offline dictionary brute-force cost on weak passphrases.
-    for round in 0u32..4096 {
-        let mut h = blake3::Hasher::new_keyed(&state);
-        h.update(&round.to_le_bytes());
-        h.update(clean.as_bytes());
-        state = *h.finalize().as_bytes();
+    if clean.is_empty() {
+        return blake3::derive_key("p2pstud-open-master-v3", b"open");
     }
-    let enc_key = blake3::derive_key("p2pstud-ticket-enc-v2", &state);
-    let mac_key = blake3::derive_key("p2pstud-ticket-mac-v2", &state);
+    let cache_id = blake3::derive_key("p2pstud-swarm-cache-id-v3", clean.as_bytes());
+    if let Ok(guard) = CACHE.lock() {
+        if let Some((cached_id, key)) = guard.as_ref() {
+            if *cached_id == cache_id {
+                return *key;
+            }
+        }
+    }
+
+    let _flight = DERIVE_GUARD.lock();
+    if let Ok(guard) = CACHE.lock() {
+        if let Some((cached_id, key)) = guard.as_ref() {
+            if *cached_id == cache_id {
+                return *key;
+            }
+        }
+    }
+
+    let params = argon2::Params::new(65_536, 3, 4, Some(32)).expect("valid argon2 params");
+    let kdf = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+    let mut master = [0u8; 32];
+    kdf.hash_password_into(clean.as_bytes(), b"p2pstud-swarm-kdf-salt-v3", &mut master)
+        .expect("argon2id derivation");
+    if let Ok(mut guard) = CACHE.lock() {
+        if let Some((_, mut prev_key)) = guard.take() {
+            crate::p2p::identity::zeroize_bytes(&mut prev_key);
+        }
+        *guard = Some((cache_id, master));
+    }
+    master
+}
+
+/// Async-safe wrapper around `derive_rendezvous_topic` that offloads private Argon2id derivation
+/// to Tokio's blocking thread pool.
+pub async fn derive_rendezvous_topic_async(swarm_secret: String) -> String {
+    if swarm_secret.trim().is_empty() {
+        return derive_rendezvous_topic("");
+    }
+    tokio::task::spawn_blocking(move || derive_rendezvous_topic(&swarm_secret))
+        .await
+        .unwrap_or_else(|_| derive_rendezvous_topic(""))
+}
+
+/// Derive encryption and MAC keys from the swarm master key (VULN-01).
+fn derive_ticket_keys(secret: &str) -> ([u8; 32], [u8; 32]) {
+    let master = derive_swarm_master_key(secret);
+    let enc_key = blake3::derive_key("p2pstud-ticket-enc-v3", &master);
+    let mac_key = blake3::derive_key("p2pstud-ticket-mac-v3", &master);
     (enc_key, mac_key)
 }
 
@@ -209,14 +376,13 @@ pub fn deobfuscate_ticket(encoded: &str, secret: &str) -> Option<String> {
 /// to students who possess that exact passphrase.
 pub fn derive_rendezvous_topic(swarm_secret: &str) -> String {
     let clean = swarm_secret.trim();
-    let input = if clean.is_empty() {
-        "p2pstud-open-swarm-topic-v1".to_string()
+    let bytes = if clean.is_empty() {
+        *iroh_blobs::Hash::new(b"p2pstud-open-swarm-topic-v1").as_bytes()
     } else {
-        format!("p2pstud-private-swarm-v1:{clean}")
+        let master = derive_swarm_master_key(clean);
+        blake3::derive_key("p2pstud-private-topic-v3", &master)
     };
-
-    let hash = iroh_blobs::Hash::new(input.as_bytes());
-    let hex = hash.to_hex();
+    let hex = hex::encode(bytes);
     // Valid topic name for HTTPS rendezvous: alphanumeric with prefix
     format!("p2pstud-{}", &hex[..24])
 }
@@ -247,12 +413,46 @@ pub fn get_active_peer_count(db: &Database, our_node_id: &str) -> usize {
     (count.max(0) as usize).max(in_memory)
 }
 
-/// Build a hardened HTTP client for rendezvous calls with redirects disabled.
+/// DNS resolver that rejects any hostname resolving to a restricted/private IP (VULN-04).
+struct SafeDnsResolver;
+
+impl reqwest::dns::Resolve for SafeDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let host = name.as_str().to_string();
+            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 443))
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            if addrs.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("DNS resolution returned no addresses for '{host}'"),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            for addr in &addrs {
+                if crate::p2p::relay::is_restricted_ip(addr.ip()) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "DNS resolution for '{host}' returned restricted IP {}",
+                            addr.ip()
+                        ),
+                    )) as Box<dyn std::error::Error + Send + Sync>);
+                }
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+/// Build a hardened HTTP client for rendezvous calls with redirects disabled and DNS-rebinding protection.
 pub fn build_rendezvous_http_client(
     timeout: Duration,
 ) -> std::result::Result<reqwest::Client, reqwest::Error> {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(Arc::new(SafeDnsResolver))
         .timeout(timeout)
         .build()
 }
@@ -280,19 +480,29 @@ pub fn start_swarm_rendezvous(
         };
 
         let our_node_id = endpoint.id().to_string();
+        let mut consecutive_errors: u32 = 0;
 
         loop {
             // Adaptive interval: 15s when searching (0 peers), 60s when peers are connected
             let peer_count = get_active_peer_count(&db, &our_node_id);
-            let next_delay = if peer_count == 0 {
+            let base_delay = if peer_count == 0 {
                 Duration::from_secs(15)
             } else {
                 Duration::from_secs(60)
             };
 
-            if let Err(e) = run_rendezvous_cycle(&client, &endpoint, &secret_key, &db, &store).await {
-                tracing::debug!("Swarm rendezvous cycle notice: {e}");
-            }
+            let next_delay = match run_rendezvous_cycle(&client, &endpoint, &secret_key, &db, &store).await {
+                Ok(()) => {
+                    consecutive_errors = 0;
+                    base_delay
+                }
+                Err(e) => {
+                    consecutive_errors = consecutive_errors.saturating_add(1);
+                    let backoff_secs = (15u64.saturating_mul(1u64 << consecutive_errors.min(4))).min(300);
+                    tracing::debug!(consecutive_errors, backoff_secs, "Swarm rendezvous cycle notice: {e}");
+                    Duration::from_secs(backoff_secs)
+                }
+            };
 
             tokio::time::sleep(next_delay).await;
         }
@@ -312,21 +522,178 @@ pub fn is_valid_announcement_timestamp(ts: u64, now: u64) -> bool {
         && ts <= now.saturating_add(MAX_ANNOUNCEMENT_FUTURE_SKEW_SECS)
 }
 
-/// Read an HTTP response body up to `max_bytes` to prevent memory exhaustion (AUDIT-19).
+/// Keep the newest `max_bytes` tail of an HTTP response body (AUDIT-19, VULN-02).
+///
+/// ntfy's `/json?since=3m&poll=1` streams oldest-first, newest-last. Stopping at the first
+/// `max_bytes` lets a large stale flood drop the newest legitimate announcements before `.rev()`.
+/// Using a rolling tail buffer capped at `max_bytes` bounds RAM while retaining the newest lines.
+fn append_rolling_tail(buf: &mut Vec<u8>, chunk: &[u8], max_bytes: usize, truncated: &mut bool) {
+    if max_bytes == 0 || chunk.is_empty() {
+        return;
+    }
+    if chunk.len() >= max_bytes {
+        buf.clear();
+        buf.extend_from_slice(&chunk[chunk.len() - max_bytes..]);
+        *truncated = true;
+        return;
+    }
+    let overflow = (buf.len() + chunk.len()).saturating_sub(max_bytes);
+    if overflow > 0 {
+        buf.drain(..overflow);
+        *truncated = true;
+    }
+    buf.extend_from_slice(chunk);
+}
+
+fn finalize_rolling_tail(buf: Vec<u8>, truncated: bool) -> String {
+    let slice = if truncated {
+        match buf.iter().position(|&b| b == b'\n') {
+            Some(pos) => &buf[pos + 1..],
+            None => &buf[..],
+        }
+    } else {
+        &buf[..]
+    };
+    String::from_utf8_lossy(slice).into_owned()
+}
+
 async fn read_response_text_capped(mut resp: reqwest::Response, max_bytes: usize) -> String {
     let mut buf = Vec::new();
+    let mut truncated = false;
+    // Cap total bytes drained from a malicious infinite HTTP stream at 4x max_bytes.
+    let hard_read_limit = max_bytes.saturating_mul(4);
+    let mut total_read = 0usize;
     while let Ok(Some(chunk)) = resp.chunk().await {
-        let remaining = max_bytes.saturating_sub(buf.len());
+        let remaining = hard_read_limit.saturating_sub(total_read);
         if remaining == 0 {
+            truncated = true;
             break;
         }
-        let take = chunk.len().min(remaining);
-        buf.extend_from_slice(&chunk[..take]);
-        if buf.len() >= max_bytes {
+        let slice = &chunk[..chunk.len().min(remaining)];
+        total_read += slice.len();
+        append_rolling_tail(&mut buf, slice, max_bytes, &mut truncated);
+        if total_read >= hard_read_limit {
             break;
         }
     }
-    String::from_utf8_lossy(&buf).into_owned()
+    finalize_rolling_tail(buf, truncated)
+}
+
+/// Build the wire payload for a rendezvous announcement.
+/// On private swarms, keep `ticket` raw inside the JSON so the single outer `v2:` AEAD envelope
+/// protects the entire announcement without double-hex-encoding past ntfy's 4096-byte limit.
+fn build_rendezvous_wire_payload(
+    our_node_id: String,
+    our_ticket: &str,
+    now: u64,
+    topic: &str,
+    secret: &str,
+    secret_key: &SecretKey,
+) -> Result<String> {
+    let is_open_swarm = secret.trim().is_empty();
+    let inner_ticket = if is_open_swarm {
+        obfuscate_ticket(our_ticket, secret)
+    } else {
+        our_ticket.to_string()
+    };
+    let announcement =
+        RendezvousAnnouncement::sign_for_topic(our_node_id, inner_ticket, now, topic, secret_key);
+    let raw_payload = serde_json::to_string(&announcement)?;
+    if is_open_swarm {
+        Ok(raw_payload)
+    } else {
+        Ok(obfuscate_ticket(&raw_payload, secret))
+    }
+}
+
+/// Decode and authenticate an incoming rendezvous poll message line.
+/// On private swarms, accepts raw inner tickets (authenticated by the outer `v2:` AEAD envelope)
+/// as well as legacy inner `v2:` tickets for compatibility with `v0.1.66` peers.
+fn decode_rendezvous_announcement(
+    msg_str: &str,
+    secret: &str,
+    topic: &str,
+) -> Option<(RendezvousAnnouncement, String)> {
+    let is_open_swarm = secret.trim().is_empty();
+    let decrypted_msg;
+    let json_str = if is_open_swarm {
+        msg_str
+    } else {
+        let plain = deobfuscate_ticket(msg_str, secret)?;
+        decrypted_msg = plain;
+        decrypted_msg.as_str()
+    };
+    let peer: RendezvousAnnouncement = serde_json::from_str(json_str).ok()?;
+    let allow_legacy = is_open_swarm && ALLOW_LEGACY_OPEN_SIGNATURES;
+    if !peer.verify_for_channel(CHANNEL_RENDEZVOUS_V3, topic, allow_legacy) {
+        return None;
+    }
+    let ticket_str = if is_open_swarm || peer.ticket.starts_with("v2:") {
+        deobfuscate_ticket(&peer.ticket, secret)?
+    } else {
+        peer.ticket.clone()
+    };
+    Some((peer, ticket_str))
+}
+
+/// Reservoir-sample up to `limit` unique peers from an ntfy poll response (newest-first) so
+/// neither oldest-first stale floods nor 32-Sybil fresh floods can eclipse legitimate peers.
+fn select_poll_peers_for_dial(
+    text: &str,
+    secret: &str,
+    topic: &str,
+    our_node_id: &str,
+    now: u64,
+    seen_peers: &mut HashSet<String>,
+    max_candidates: usize,
+) -> Vec<(String, String)> {
+    use rand::RngExt;
+    let mut reservoir: Vec<(String, String)> = Vec::new();
+    let mut rng = rand::rng();
+    let mut eligible_seen = 0usize;
+
+    for line in text.lines().rev() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(poll_line) = serde_json::from_str::<NtfyPollLine>(line) else {
+            continue;
+        };
+        if poll_line.event.as_deref() != Some("message") {
+            continue;
+        }
+        let Some(msg_str) = poll_line.message.as_deref() else {
+            continue;
+        };
+        let Some((peer, ticket_str)) = decode_rendezvous_announcement(msg_str, secret, topic) else {
+            continue;
+        };
+        if crate::storage::db::is_matching_node_id(&peer.node_id, our_node_id)
+            || !is_valid_announcement_timestamp(peer.timestamp, now)
+        {
+            continue;
+        }
+        let canonical_peer = crate::storage::db::to_canonical_node_id(&peer.node_id);
+        if is_peer_in_dial_backoff(topic, &canonical_peer) {
+            continue;
+        }
+        // Ticket has already been decoded & signature verified before claiming a seen_peers slot.
+        if !seen_peers.insert(canonical_peer) {
+            continue;
+        }
+
+        eligible_seen += 1;
+        if reservoir.len() < max_candidates {
+            reservoir.push((ticket_str, peer.node_id));
+        } else {
+            let j = rng.random_range(0..eligible_seen);
+            if j < max_candidates {
+                reservoir[j] = (ticket_str, peer.node_id);
+            }
+        }
+    }
+    reservoir
 }
 
 pub const DEFAULT_RENDEZVOUS_SERVERS: &[&str] = &[
@@ -357,31 +724,35 @@ pub async fn run_rendezvous_cycle(
         _ => DEFAULT_RENDEZVOUS_SERVERS.to_vec(),
     };
 
-    // 2. Derive topic name from current swarm secret
+    // 2. Derive topic name and build signed/encrypted announcement off Tokio worker threads (VULN-01, VULN-03).
     let secret = db
         .get_setting("network_secret")
         .unwrap_or_default()
         .unwrap_or_default();
-    let topic = derive_rendezvous_topic(&secret);
-
-    // 3. Prepare our signed & authenticated-encrypted announcement (VULN-04, AUDIT-42, AUDIT-60)
     let our_node_id = endpoint.id().to_string();
     let our_addr = crate::p2p::network_profile::get_sanitized_our_addr(endpoint, db);
     let our_ticket = iroh_tickets::endpoint::EndpointTicket::new(our_addr).to_string();
-    let masked_ticket = obfuscate_ticket(&our_ticket, &secret);
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
 
-    let announcement = RendezvousAnnouncement::sign_for_topic(
-        our_node_id.clone(),
-        masked_ticket,
-        now,
-        &topic,
-        secret_key,
-    );
-    let payload = serde_json::to_string(&announcement)?;
+    let secret_prep = secret.clone();
+    let node_id_prep = our_node_id.clone();
+    let sk_prep = secret_key.clone();
+    let (topic, payload) = tokio::task::spawn_blocking(move || -> Result<(String, String)> {
+        let topic = derive_rendezvous_topic(&secret_prep);
+        let payload = build_rendezvous_wire_payload(
+            node_id_prep,
+            &our_ticket,
+            now,
+            &topic,
+            &secret_prep,
+            &sk_prep,
+        )?;
+        Ok((topic, payload))
+    })
+    .await??;
 
     let mut dials_attempted = 0usize;
     let mut seen_peers: HashSet<String> = HashSet::new();
@@ -409,54 +780,28 @@ pub async fn run_rendezvous_cycle(
                 if let Ok(poll_resp) = client.get(&poll_url).send().await {
                     if poll_resp.status().is_success() {
                         let text = read_response_text_capped(poll_resp, MAX_RENDEZVOUS_POLL_BYTES).await;
-                        let mut peers_to_dial: Vec<(String, String)> = Vec::new();
-                        for line in text.lines() {
-                            if dials_attempted + peers_to_dial.len() >= MAX_DIALS_PER_CYCLE {
-                                break;
-                            }
-                            let line = line.trim();
-                            if line.is_empty() {
-                                continue;
-                            }
-
-                            // Each line from ntfy is a JSON object with { event, message, time, ... }
-                            if let Ok(poll_line) = serde_json::from_str::<NtfyPollLine>(line) {
-                                if poll_line.event.as_deref() != Some("message") {
-                                    continue;
-                                }
-                                if let Some(msg_str) = poll_line.message.as_deref() {
-                                    if let Ok(peer) = serde_json::from_str::<RendezvousAnnouncement>(msg_str) {
-                                        if peer.node_id != our_node_id
-                                            && is_valid_announcement_timestamp(peer.timestamp, now)
-                                        {
-                                            // SECURITY (AUDIT-31 & AUDIT-60): Verify cryptographic signature bound to
-                                            // `topic` BEFORE inserting into `seen_peers` so forged announcements cannot
-                                            // eclipse legitimate peers in the same poll cycle.
-                                            let is_open_swarm = secret.trim().is_empty();
-                                            if !peer.verify_for_topic_compat(&topic, is_open_swarm) {
-                                                tracing::warn!(peer = %peer.node_id, "Rejected rendezvous announcement with invalid signature");
-                                                continue;
-                                            }
-
-                                            // AUDIT-19: Deduplicate verified peer.node_id per cycle so one peer
-                                            // cannot eclipse all MAX_DIALS_PER_CYCLE slots.
-                                            let canonical_peer = crate::storage::db::to_canonical_node_id(&peer.node_id);
-                                            if !seen_peers.insert(canonical_peer) {
-                                                continue;
-                                            }
-
-                                            // SECURITY (AUDIT-42): Decrypt and authenticate ticket; reject unauthenticated
-                                            // tickets rather than falling back to raw plaintext.
-                                            let Some(ticket_str) = deobfuscate_ticket(&peer.ticket, &secret) else {
-                                                tracing::warn!(peer = %peer.node_id, "Rejected rendezvous announcement with invalid/unauthenticated ticket");
-                                                continue;
-                                            };
-
-                                            peers_to_dial.push((ticket_str, peer.node_id));
-                                        }
-                                    }
-                                }
-                            }
+                        let secret_poll = secret.clone();
+                        let topic_poll = topic.clone();
+                        let our_id_poll = our_node_id.clone();
+                        let (mut peers_to_dial, updated_seen) = tokio::task::spawn_blocking(move || {
+                            let candidates = select_poll_peers_for_dial(
+                                &text,
+                                &secret_poll,
+                                &topic_poll,
+                                &our_id_poll,
+                                now,
+                                &mut seen_peers,
+                                32,
+                            );
+                            (candidates, seen_peers)
+                        })
+                        .await?;
+                        seen_peers = updated_seen;
+                        let remaining_slots = MAX_DIALS_PER_CYCLE.saturating_sub(dials_attempted);
+                        if peers_to_dial.len() > remaining_slots {
+                            use rand::seq::SliceRandom;
+                            peers_to_dial.shuffle(&mut rand::rng());
+                            peers_to_dial.truncate(remaining_slots);
                         }
 
                         dials_attempted += peers_to_dial.len();
@@ -464,6 +809,7 @@ pub async fn run_rendezvous_cycle(
                             let ep = endpoint.clone();
                             let db_clone = db.clone();
                             let store_clone = store.clone();
+                            let dial_topic = topic.clone();
                             crate::p2p::sync::run_bounded_concurrent(
                                 peers_to_dial,
                                 MAX_DIALS_PER_CYCLE,
@@ -472,13 +818,15 @@ pub async fn run_rendezvous_cycle(
                                     let ep = ep.clone();
                                     let db_clone = db_clone.clone();
                                     let store_clone = store_clone.clone();
+                                    let dial_topic = dial_topic.clone();
                                     async move {
-                                        connect_and_sync_discovered_peer(
+                                        connect_and_sync_discovered_peer_on_topic(
                                             &ep,
                                             &db_clone,
                                             &store_clone,
                                             &ticket_str,
                                             &node_id,
+                                            Some(&dial_topic),
                                         )
                                         .await;
                                     }
@@ -514,9 +862,26 @@ pub(crate) async fn connect_and_sync_discovered_peer(
     ticket_str: &str,
     node_id_str: &str,
 ) {
+    connect_and_sync_discovered_peer_on_topic(endpoint, db, store, ticket_str, node_id_str, None)
+        .await;
+}
+
+pub(crate) async fn connect_and_sync_discovered_peer_on_topic(
+    endpoint: &Endpoint,
+    db: &Arc<Database>,
+    store: &iroh_blobs::store::fs::FsStore,
+    ticket_str: &str,
+    node_id_str: &str,
+    topic_opt: Option<&str>,
+) {
+    let canonical_peer = crate::storage::db::to_canonical_node_id(node_id_str);
+    let backoff_topic = topic_opt.unwrap_or("lan");
     let expected_id = match node_id_str.parse::<EndpointId>() {
         Ok(id) => id,
-        Err(_) => return,
+        Err(_) => {
+            record_dial_failure(backoff_topic, &canonical_peer);
+            return;
+        }
     };
 
     let raw_addr = if let Ok(ticket) = ticket_str.parse::<iroh_tickets::endpoint::EndpointTicket>() {
@@ -528,6 +893,7 @@ pub(crate) async fn connect_and_sync_discovered_peer(
                 ticket_id = %addr.id,
                 "Rejected discovered peer ticket whose EndpointId does not match signed node_id"
             );
+            record_dial_failure(backoff_topic, &canonical_peer);
             return;
         }
         addr
@@ -542,19 +908,24 @@ pub(crate) async fn connect_and_sync_discovered_peer(
     );
 
     // Connect using swarm sync ALPN with shared cooldown and in-flight deduplication
-    if let Ok(PeerSyncOutcome::Synced) =
-        sync_catalog_with_peer_if_due(endpoint, db, Some(store), addr.clone()).await
-    {
-        tracing::info!(peer = %node_id_str, "Successfully auto-connected to peer via swarm rendezvous!");
-        // Warm up blobs connection in background for fast file transfers (bounded by timeout, AUDIT-32)
-        let bg_ep = endpoint.clone();
-        tokio::spawn(async move {
-            let _ = tokio::time::timeout(
-                Duration::from_secs(10),
-                bg_ep.connect(addr, iroh_blobs::ALPN),
-            )
-            .await;
-        });
+    match sync_catalog_with_peer_if_due(endpoint, db, Some(store), addr.clone()).await {
+        Ok(PeerSyncOutcome::Synced) => {
+            clear_dial_failure(backoff_topic, &canonical_peer);
+            tracing::info!(peer = %node_id_str, "Successfully auto-connected to peer via swarm rendezvous!");
+            // Warm up blobs connection in background for fast file transfers (bounded by timeout, AUDIT-32)
+            let bg_ep = endpoint.clone();
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    bg_ep.connect(addr, iroh_blobs::ALPN),
+                )
+                .await;
+            });
+        }
+        Ok(PeerSyncOutcome::SkippedCooldown | PeerSyncOutcome::SkippedInFlight) => {}
+        Err(_) => {
+            record_dial_failure(backoff_topic, &canonical_peer);
+        }
     }
 }
 
@@ -944,5 +1315,279 @@ mod tests {
             let msg = parsed.message.as_deref().unwrap_or_default();
             assert!(serde_json::from_str::<RendezvousAnnouncement>(msg).is_err());
         }
+    }
+
+    #[test]
+    fn vuln_01_argon2id_master_key_open_bypass_and_private_topic_changes() {
+        // Open swarm bypasses Argon2id and keeps v1 open topic hash.
+        let expected_open_hex = iroh_blobs::Hash::new(b"p2pstud-open-swarm-topic-v1").to_hex();
+        assert_eq!(
+            derive_rendezvous_topic(""),
+            format!("p2pstud-{}", &expected_open_hex[..24])
+        );
+
+        // Private swarm uses Argon2id-derived topic (differs from legacy v1 blake3 hash).
+        let secret = "course-group-2026";
+        let legacy_priv_hex =
+            iroh_blobs::Hash::new(format!("p2pstud-private-swarm-v1:{secret}").as_bytes()).to_hex();
+        let legacy_topic = format!("p2pstud-{}", &legacy_priv_hex[..24]);
+        let v3_topic = derive_rendezvous_topic(secret);
+        assert_ne!(v3_topic, legacy_topic);
+        assert!(v3_topic.starts_with("p2pstud-"));
+        assert_eq!(v3_topic.len(), 32);
+
+        // Ticket encryption using cached Argon2id master key round-trips cleanly.
+        let ct = obfuscate_ticket("ticket-v3-payload", secret);
+        assert_eq!(
+            deobfuscate_ticket(&ct, secret).as_deref(),
+            Some("ticket-v3-payload")
+        );
+    }
+
+    #[test]
+    fn vuln_02_dial_failure_backoff_ttl_cap_and_eviction() {
+        let t0 = std::time::Instant::now();
+        let mut map = std::collections::HashMap::new();
+
+        let key_bad = backoff_key("topic-a", "peer-bad");
+        record_dial_failure_at(&mut map, key_bad.clone(), t0);
+        assert!(is_peer_in_dial_backoff_at(&map, &key_bad, t0));
+        assert!(is_peer_in_dial_backoff_at(
+            &map,
+            &key_bad,
+            t0 + Duration::from_secs(119)
+        ));
+        assert!(!is_peer_in_dial_backoff_at(
+            &map,
+            &key_bad,
+            t0 + Duration::from_secs(120)
+        ));
+
+        // Different topic has independent backoff key.
+        assert!(!is_peer_in_dial_backoff_at(
+            &map,
+            &backoff_key("topic-b", "peer-bad"),
+            t0
+        ));
+
+        // Fill up to MAX_DIAL_FAIL_BACKOFF_ENTRIES with active entries: existing active backoff
+        // is NOT evicted by a flood of new failing peers.
+        for i in 0..MAX_DIAL_FAIL_BACKOFF_ENTRIES + 20 {
+            record_dial_failure_at(
+                &mut map,
+                backoff_key("topic-a", &format!("active-{i}")),
+                t0 + Duration::from_secs(10),
+            );
+        }
+        assert_eq!(map.len(), MAX_DIAL_FAIL_BACKOFF_ENTRIES);
+        assert!(map.contains_key(&key_bad));
+
+        // Inserting after expiry evicts expired entries cleanly.
+        let key_fresh = backoff_key("topic-a", "fresh-peer");
+        record_dial_failure_at(&mut map, key_fresh.clone(), t0 + Duration::from_secs(140));
+        assert_eq!(map.len(), 1);
+        assert!(map.contains_key(&key_fresh));
+    }
+
+    #[test]
+    fn todo_rolling_tail_buffer_preserves_newest_lines_after_flood() {
+        let mut buf = Vec::new();
+        let mut truncated = false;
+        let stale_chunk = format!("{}\n", "X".repeat(200));
+        for _ in 0..10 {
+            append_rolling_tail(&mut buf, stale_chunk.as_bytes(), 256, &mut truncated);
+        }
+        let fresh = "{\"event\":\"message\",\"message\":\"fresh\"}\n";
+        append_rolling_tail(&mut buf, fresh.as_bytes(), 256, &mut truncated);
+        let result = finalize_rolling_tail(buf, truncated);
+        assert!(result.ends_with(fresh));
+        assert!(result.lines().all(|l| l.starts_with("{\"event\"") || l.starts_with('X')));
+        // Truncated leading partial line must be dropped so first line is complete.
+        let first = result.lines().next().unwrap();
+        assert!(first == "X".repeat(200) || first == fresh.trim_end());
+    }
+
+    #[test]
+    fn todo_private_wire_payload_avoids_double_hex_and_accepts_legacy_inner_v2() {
+        let key = SecretKey::generate();
+        let node_id = key.public().to_string();
+        let secret = "course-group-2026";
+        let topic = derive_rendezvous_topic(secret);
+        let now = 1_700_000_000u64;
+        // Large ticket that would exceed ntfy's 4096-byte limit under double-hex encoding.
+        let large_ticket = format!("endpoint{}", "a".repeat(900));
+
+        let wire = build_rendezvous_wire_payload(
+            node_id.clone(),
+            &large_ticket,
+            now,
+            &topic,
+            secret,
+            &key,
+        )
+        .unwrap();
+        assert!(wire.starts_with("v2:"));
+        assert!(!wire.contains(&node_id));
+        assert!(
+            wire.len() < 4096,
+            "single-layer private envelope must fit under ntfy 4096-byte limit (got {})",
+            wire.len()
+        );
+
+        let (decoded, restored_ticket) =
+            decode_rendezvous_announcement(&wire, secret, &topic).expect("must decode");
+        assert_eq!(decoded.node_id, node_id);
+        assert_eq!(restored_ticket, large_ticket);
+
+        // Legacy v0.1.66 private payload with inner v2: ticket remains accepted.
+        let inner_v2 = obfuscate_ticket("legacy-inner-ticket", secret);
+        let legacy_ann =
+            RendezvousAnnouncement::sign_for_topic(node_id, inner_v2, now, &topic, &key);
+        let legacy_wire =
+            obfuscate_ticket(&serde_json::to_string(&legacy_ann).unwrap(), secret);
+        let (_, restored_legacy) =
+            decode_rendezvous_announcement(&legacy_wire, secret, &topic).expect("must decode legacy");
+        assert_eq!(restored_legacy, "legacy-inner-ticket");
+    }
+
+    #[test]
+    fn open_swarm_rejects_legacy_v2_and_v1_signatures() {
+        let key = SecretKey::generate();
+        let node_id = key.public().to_string();
+        let open_topic = derive_rendezvous_topic("");
+        let now = 1_700_000_000u64;
+        let masked_ticket = obfuscate_ticket("open-ticket", "");
+
+        // Legacy v2 signature on open swarm must be rejected when ALLOW_LEGACY_OPEN_SIGNATURES is false.
+        let v2_payload = format!("p2pstud-rendezvous-v2:{open_topic}:{node_id}:{masked_ticket}:{now}");
+        let v2_ann = RendezvousAnnouncement {
+            node_id: node_id.clone(),
+            ticket: masked_ticket.clone(),
+            timestamp: now,
+            signature: hex::encode(key.sign(v2_payload.as_bytes()).to_bytes()),
+        };
+        let v2_json = serde_json::to_string(&v2_ann).unwrap();
+        assert!(decode_rendezvous_announcement(&v2_json, "", &open_topic).is_none());
+
+        // Legacy v1 signature on open swarm must also be rejected.
+        let v1_ann = make_legacy_v1_announcement(&key, &masked_ticket, now);
+        let v1_json = serde_json::to_string(&v1_ann).unwrap();
+        assert!(decode_rendezvous_announcement(&v1_json, "", &open_topic).is_none());
+
+        // Valid v3 channel-separated signature on open swarm succeeds.
+        let v3_ann = RendezvousAnnouncement::sign_for_topic(
+            node_id,
+            masked_ticket,
+            now,
+            &open_topic,
+            &key,
+        );
+        let v3_json = serde_json::to_string(&v3_ann).unwrap();
+        let (_, restored) =
+            decode_rendezvous_announcement(&v3_json, "", &open_topic).expect("v3 must succeed");
+        assert_eq!(restored, "open-ticket");
+    }
+
+    #[test]
+    fn todo_select_poll_peers_reservoir_caps_and_deduplicates_before_sampling() {
+        let now = 1_700_000_000u64;
+        let open_topic = derive_rendezvous_topic("");
+        let our_sk = SecretKey::generate();
+        let our_id = our_sk.public().to_string();
+
+        let mut lines = Vec::new();
+        for i in 0..60 {
+            let sk = SecretKey::generate();
+            let nid = sk.public().to_string();
+            let ticket = obfuscate_ticket(&format!("t-{i}"), "");
+            let ann = RendezvousAnnouncement::sign_for_topic(nid, ticket, now, &open_topic, &sk);
+            let msg = serde_json::to_string(&ann).unwrap();
+            lines.push(
+                serde_json::json!({"event": "message", "message": msg}).to_string(),
+            );
+        }
+        // Add self announcement (case-insensitive / canonical check) and an invalid signature.
+        let self_ann = RendezvousAnnouncement::sign_for_topic(
+            our_id.clone(),
+            obfuscate_ticket("self", ""),
+            now,
+            &open_topic,
+            &our_sk,
+        );
+        lines.push(
+            serde_json::json!({"event": "message", "message": serde_json::to_string(&self_ann).unwrap()})
+                .to_string(),
+        );
+        let mut forged = self_ann.clone();
+        forged.node_id = SecretKey::generate().public().to_string();
+        lines.push(
+            serde_json::json!({"event": "message", "message": serde_json::to_string(&forged).unwrap()})
+                .to_string(),
+        );
+
+        let text = lines.join("\n");
+        let mut seen = HashSet::new();
+        let picked = select_poll_peers_for_dial(&text, "", &open_topic, &our_id, now, &mut seen, 32);
+        assert_eq!(picked.len(), 32);
+        assert!(picked.iter().all(|(_, id)| id != &our_id));
+        assert_eq!(seen.len(), 60);
+    }
+
+    #[test]
+    fn vuln_03_channel_separated_length_prefixed_signing_and_envelope_roundtrip() {
+        // Length-prefixing prevents concatenation/delimiter ambiguity.
+        let b1 = build_announcement_signing_bytes("ch", "a:b", "c", "t", 1);
+        let b2 = build_announcement_signing_bytes("ch", "a", "b:c", "t", 1);
+        assert_ne!(b1, b2);
+
+        let key = SecretKey::generate();
+        let node_id = key.public().to_string();
+        let secret = "my-secret-passphrase";
+        let topic = derive_rendezvous_topic(secret);
+        let masked_ticket = obfuscate_ticket("endpoint-ticket-123", secret);
+
+        // Rendezvous announcement rejected on LAN channel and vice versa.
+        let wan_ann = RendezvousAnnouncement::sign_for_channel(
+            CHANNEL_RENDEZVOUS_V3,
+            node_id.clone(),
+            masked_ticket.clone(),
+            1_700_000_000,
+            &topic,
+            &key,
+        );
+        assert!(wan_ann.verify_for_channel(CHANNEL_RENDEZVOUS_V3, &topic, false));
+        assert!(!wan_ann.verify_for_channel(CHANNEL_LAN_V3, &topic, false));
+        assert!(!wan_ann.verify_for_channel(CHANNEL_LAN_V3, &topic, true));
+
+        let lan_ann = RendezvousAnnouncement::sign_for_channel(
+            CHANNEL_LAN_V3,
+            node_id.clone(),
+            masked_ticket,
+            1_700_000_000,
+            &topic,
+            &key,
+        );
+        assert!(lan_ann.verify_for_channel(CHANNEL_LAN_V3, &topic, false));
+        assert!(!lan_ann.verify_for_channel(CHANNEL_RENDEZVOUS_V3, &topic, false));
+        assert!(!lan_ann.verify_for_channel(CHANNEL_RENDEZVOUS_V3, &topic, true));
+
+        // Full private envelope hides node_id from cleartext and decrypts back cleanly.
+        let raw_json = serde_json::to_string(&wan_ann).unwrap();
+        let envelope = obfuscate_ticket(&raw_json, secret);
+        assert!(envelope.starts_with("v2:"));
+        assert!(!envelope.contains(&node_id));
+        assert_eq!(deobfuscate_ticket(&envelope, "wrong-secret"), None);
+        let decrypted = deobfuscate_ticket(&envelope, secret).unwrap();
+        let parsed: RendezvousAnnouncement = serde_json::from_str(&decrypted).unwrap();
+        assert_eq!(parsed, wan_ann);
+    }
+
+    #[tokio::test]
+    async fn vuln_04_safe_dns_resolver_rejects_localhost_resolving_to_loopback() {
+        use reqwest::dns::Resolve;
+        let resolver = SafeDnsResolver;
+        let name: reqwest::dns::Name = "localhost".parse().unwrap();
+        let res = resolver.resolve(name).await;
+        assert!(res.is_err(), "SafeDnsResolver must reject localhost resolving to loopback");
     }
 }

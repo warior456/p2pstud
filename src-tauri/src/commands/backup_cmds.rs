@@ -10,6 +10,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use zip::write::SimpleFileOptions;
 use zip::ZipWriter;
 
+use crate::commands::sanitize_ipc_error;
 use crate::storage::hosting_worker::is_blob_cached;
 use crate::storage::db::Database;
 use crate::AppState;
@@ -78,14 +79,22 @@ pub async fn pick_backup_restore_dialog(state: State<'_, AppState>) -> Result<Op
     }
 }
 
-/// Create a secure backup ZIP of identity and SQLite database only (no large blobs).
-/// SECURITY (AUDIT-39): Requires native save-dialog approval for ALL paths (including relative paths)
-/// and resolves the active network database dynamically via `get_network_db_path`.
+/// Create a secure backup ZIP of the SQLite catalog database only (no large blobs, and
+/// NEVER exports the raw unencrypted `iroh_secret.key` private identity key).
+/// SECURITY (AUDIT-39, TRACK-7): Requires native save-dialog approval for ALL paths,
+/// excludes unencrypted private keys, and streams `p2pstud.db` in 64 KB chunks.
 #[tauri::command]
 pub async fn export_app_backup(
     dest_path: String,
-    app: AppHandle,
+    _app: AppHandle,
     state: State<'_, AppState>,
+) -> Result<String, String> {
+    export_app_backup_impl(&state, dest_path).await
+}
+
+pub(crate) async fn export_app_backup_impl(
+    state: &AppState,
+    dest_path: String,
 ) -> Result<String, String> {
     if dest_path.contains('\0') {
         return Err("Invalid destination path: contains null byte".to_string());
@@ -98,59 +107,56 @@ pub async fn export_app_backup(
         return Err("Security restriction: Backup destination path must be selected via the native save dialog.".to_string());
     }
 
-    let data_dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("Failed to resolve app data dir: {e}"))?;
-
-    let key_path = data_dir.join("iroh_secret.key");
     let active_secret = state.db.active_network_secret();
     let db_path = state.db.get_network_db_path(&active_secret);
 
-    if !db_path.exists() {
-        return Err("Active workspace database file not found".to_string());
-    }
-
     let dest = PathBuf::from(&dest_path);
-
-    if let Some(parent) = dest.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-
-    // 1. Checkpoint WAL to flush pending writes
-    {
-        let conn = state.db.lock();
-        let _ = conn.execute_batch("PRAGMA wal_checkpoint(FULL);");
-    }
-
     let dest_clone = dest.clone();
+    let db_for_checkpoint = state.db.clone();
+
     tokio::task::spawn_blocking(move || -> Result<(), String> {
-        let file = File::create(&dest_clone).map_err(|e| format!("Failed to create backup ZIP file: {e}"))?;
+        if !db_path.exists() {
+            return Err("Active workspace database file not found".to_string());
+        }
+        if let Some(parent) = dest_clone.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+
+        // 1. Checkpoint WAL to flush pending writes before streaming DB file
+        {
+            let conn = db_for_checkpoint.lock();
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(FULL);");
+        }
+
+        let file = File::create(&dest_clone)
+            .map_err(|e| sanitize_ipc_error("Create backup archive", e))?;
         let mut zip = ZipWriter::new(file);
         let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
 
-        if key_path.exists() {
-            let key_data = std::fs::read(&key_path)
-                .map_err(|e| format!("Failed to read iroh_secret.key: {e}"))?;
-            zip.start_file("iroh_secret.key", options)
-                .map_err(|e| format!("Failed to write key to ZIP: {e}"))?;
-            zip.write_all(&key_data)
-                .map_err(|e| format!("Failed to write key content to ZIP: {e}"))?;
+        // SECURITY (TRACK-7): Never export raw unencrypted `iroh_secret.key` into portable backups.
+        // Stream `p2pstud.db` in bounded 64 KB chunks to stay well within the 120 MB RAM budget.
+        let mut db_file = File::open(&db_path)
+            .map_err(|e| sanitize_ipc_error("Open catalog database for backup", e))?;
+        zip.start_file("p2pstud.db", options)
+            .map_err(|e| sanitize_ipc_error("Write catalog database to backup", e))?;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = db_file
+                .read(&mut buf)
+                .map_err(|e| sanitize_ipc_error("Read catalog database for backup", e))?;
+            if n == 0 {
+                break;
+            }
+            zip.write_all(&buf[..n])
+                .map_err(|e| sanitize_ipc_error("Write catalog database to backup", e))?;
         }
 
-        let db_data = std::fs::read(&db_path)
-            .map_err(|e| format!("Failed to read p2pstud.db: {e}"))?;
-        zip.start_file("p2pstud.db", options)
-            .map_err(|e| format!("Failed to write DB to ZIP: {e}"))?;
-        zip.write_all(&db_data)
-            .map_err(|e| format!("Failed to write DB content to ZIP: {e}"))?;
-
         zip.finish()
-            .map_err(|e| format!("Failed to finalize backup ZIP: {e}"))?;
+            .map_err(|e| sanitize_ipc_error("Finalize backup archive", e))?;
         Ok(())
     })
     .await
-    .map_err(|e| format!("Backup worker failed: {e}"))??;
+    .map_err(|e| sanitize_ipc_error("Export backup archive", e))??;
 
     tracing::info!(dest = %dest.display(), "Exported app backup archive successfully");
     Ok(dest.to_string_lossy().to_string())
@@ -174,22 +180,22 @@ pub async fn restore_app_backup(
     let data_dir = app
         .path()
         .app_data_dir()
-        .map_err(|e| format!("Failed to resolve app data dir: {e}"))?;
+        .map_err(|e| sanitize_ipc_error("Resolve app data directory", e))?;
     let db = state.db.clone();
     let active_db_path = db.get_network_db_path(&db.active_network_secret());
 
     tokio::task::spawn_blocking(move || -> Result<(), String> {
         let path = Path::new(&file_path);
         if !path.exists() || !path.is_file() {
-            return Err(format!("Backup file '{file_path}' does not exist"));
+            return Err("Selected backup file does not exist".to_string());
         }
 
-        let file = File::open(path).map_err(|e| format!("Cannot open backup file: {e}"))?;
+        let file = File::open(path).map_err(|e| sanitize_ipc_error("Open backup file", e))?;
         let mut archive = zip::ZipArchive::new(file)
-            .map_err(|e| format!("Invalid backup ZIP archive: {e}"))?;
+            .map_err(|e| sanitize_ipc_error("Read backup ZIP archive", e))?;
 
         let mut found_db = false;
-        let mut db_bytes: Option<Vec<u8>> = None;
+        let mut staging_tmp: Option<tempfile::NamedTempFile> = None;
         let mut key_bytes: Option<Vec<u8>> = None;
 
         const MAX_BACKUP_DB_BYTES: u64 = 512 * 1024 * 1024; // 512 MB
@@ -197,8 +203,10 @@ pub async fn restore_app_backup(
         const MAX_BACKUP_ZIP_RATIO: u64 = 100;
 
         for i in 0..archive.len().min(100) {
-            let mut entry = archive.by_index(i).map_err(|e| format!("Corrupt entry {i}: {e}"))?;
-            if entry.is_symlink() {
+            let mut entry = archive
+                .by_index(i)
+                .map_err(|e| sanitize_ipc_error("Read backup archive entry", e))?;
+            if crate::commands::file_cmds::is_zip_entry_symlink(&entry) {
                 return Err("Invalid backup archive: symlink entries are not permitted".to_string());
             }
             let entry_name = match entry.name() {
@@ -212,38 +220,82 @@ pub async fn restore_app_backup(
                     return Err("Invalid backup archive: duplicate 'p2pstud.db' entry detected".to_string());
                 }
                 found_db = true;
-                let mut buf = Vec::new();
-                (&mut entry)
-                    .take(MAX_BACKUP_DB_BYTES + 1)
-                    .read_to_end(&mut buf)
-                    .map_err(|e| format!("Failed reading p2pstud.db: {e}"))?;
-                let actual_len = buf.len() as u64;
-                if actual_len > MAX_BACKUP_DB_BYTES {
-                    return Err("Backup archive 'p2pstud.db' exceeds maximum safe size (512 MB)".to_string());
-                }
-                if actual_len > 1024 * 1024
-                    && (compressed_size == 0 || actual_len / compressed_size > MAX_BACKUP_ZIP_RATIO)
+                // Stream directly into an exclusive private tempfile (0o600 / current-user ACL)
+                // in 64 KB chunks instead of a predictable filename or buffering 512 MB in RAM.
+                let mut tmp = tempfile::Builder::new()
+                    .prefix(".p2pstud_restore.")
+                    .suffix(".tmp")
+                    .tempfile_in(&data_dir)
+                    .map_err(|e| sanitize_ipc_error("Stage restored database", e))?;
+                #[cfg(unix)]
                 {
-                    return Err("Backup archive 'p2pstud.db' exceeded safe compression ratio (zip bomb guard)".to_string());
+                    use std::os::unix::fs::PermissionsExt;
+                    tmp.as_file()
+                        .set_permissions(std::fs::Permissions::from_mode(0o600))
+                        .map_err(|e| sanitize_ipc_error("Secure restored database staging file", e))?;
                 }
-                db_bytes = Some(buf);
+                #[cfg(windows)]
+                {
+                    crate::p2p::identity::restrict_file_to_current_user(tmp.path())
+                        .map_err(|e| sanitize_ipc_error("Secure restored database staging file", e))?;
+                }
+                let mut bounded = crate::commands::file_cmds::BoundedRatioReader::new(
+                    &mut entry,
+                    MAX_BACKUP_DB_BYTES,
+                    compressed_size,
+                    MAX_BACKUP_ZIP_RATIO,
+                    1024 * 1024,
+                );
+                let mut buf = [0u8; 64 * 1024];
+                loop {
+                    let n = bounded
+                        .read(&mut buf)
+                        .map_err(|e| sanitize_ipc_error("Read backup database entry", e))?;
+                    if n == 0 {
+                        break;
+                    }
+                    tmp.as_file_mut()
+                        .write_all(&buf[..n])
+                        .map_err(|e| sanitize_ipc_error("Stage restored database", e))?;
+                }
+                tmp.as_file_mut()
+                    .flush()
+                    .and_then(|_| tmp.as_file().sync_all())
+                    .map_err(|e| sanitize_ipc_error("Stage restored database", e))?;
+                staging_tmp = Some(tmp);
             } else if entry_name == "iroh_secret.key" {
                 if key_bytes.is_some() {
+                    if let Some(ref mut kb) = key_bytes {
+                        crate::p2p::identity::zeroize_bytes(kb);
+                    }
                     return Err("Invalid backup archive: duplicate 'iroh_secret.key' entry detected".to_string());
                 }
                 let mut buf = Vec::new();
-                (&mut entry)
+                if let Err(e) = (&mut entry)
                     .take(MAX_BACKUP_KEY_BYTES + 1)
                     .read_to_end(&mut buf)
-                    .map_err(|e| format!("Failed reading iroh_secret.key: {e}"))?;
+                {
+                    crate::p2p::identity::zeroize_bytes(&mut buf);
+                    return Err(sanitize_ipc_error("Read backup identity key", e));
+                }
                 if buf.len() != 32 {
+                    crate::p2p::identity::zeroize_bytes(&mut buf);
                     return Err("Invalid backup archive: 'iroh_secret.key' must be exactly 32 bytes".to_string());
                 }
                 key_bytes = Some(buf);
             }
         }
 
-        if !found_db || db_bytes.is_none() {
+        let Some(staging_tmp) = staging_tmp else {
+            if let Some(ref mut kb) = key_bytes {
+                crate::p2p::identity::zeroize_bytes(kb);
+            }
+            return Err("Invalid backup archive: missing 'p2pstud.db' catalog database".to_string());
+        };
+        if !found_db {
+            if let Some(ref mut kb) = key_bytes {
+                crate::p2p::identity::zeroize_bytes(kb);
+            }
             return Err("Invalid backup archive: missing 'p2pstud.db' catalog database".to_string());
         }
 
@@ -254,94 +306,104 @@ pub async fn restore_app_backup(
         }
 
         // Snapshot local blocklist entries so restoring a backup cannot silently unblock
-        // files the user previously marked as harmful/unwanted.
-        let preserved_blocked: Vec<(String, Option<String>, i64)> = {
+        // files the user previously marked as harmful/unwanted (schema: hash, blocked_at, reason).
+        // Fail closed on SQL error instead of silently continuing with an empty snapshot.
+        let preserved_blocked: Vec<(String, i64, Option<String>)> = {
             let conn = db.lock();
-            let mut rows_out = Vec::new();
-            if let Ok(mut stmt) = conn.prepare("SELECT hash, file_name, blocked_at FROM blocked_blobs") {
-                if let Ok(rows) = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))) {
-                    for row in rows.flatten() {
-                        rows_out.push(row);
-                    }
-                }
+            let mut stmt = conn
+                .prepare("SELECT hash, blocked_at, reason FROM blocked_blobs")
+                .map_err(|e| sanitize_ipc_error("Preserve local blocklist before restore", e))?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .map_err(|e| sanitize_ipc_error("Preserve local blocklist before restore", e))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| sanitize_ipc_error("Preserve local blocklist before restore", e))?);
             }
-            rows_out
+            out
         };
 
-        if let Some(db_data) = db_bytes {
-            let temp_staging_path = data_dir.join("p2pstud_restore_staging.tmp");
-            std::fs::write(&temp_staging_path, &db_data)
-                .map_err(|e| format!("Failed to stage restored p2pstud.db: {e}"))?;
-
+        {
             // Verify SQLite integrity of restored database before applying
             {
-                let staging_conn = rusqlite::Connection::open(&temp_staging_path)
-                    .map_err(|e| format!("Invalid restored SQLite database: {e}"))?;
+                let staging_conn = rusqlite::Connection::open(staging_tmp.path())
+                    .map_err(|e| sanitize_ipc_error("Open restored SQLite database", e))?;
                 let integrity: String = staging_conn
                     .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
-                    .map_err(|e| format!("Failed running integrity check on restored database: {e}"))?;
+                    .map_err(|e| sanitize_ipc_error("Verify restored database integrity", e))?;
                 if integrity != "ok" {
-                    let _ = std::fs::remove_file(&temp_staging_path);
-                    return Err(format!("Restored database integrity check failed: {integrity}"));
+                    return Err("Restored database failed integrity check".to_string());
                 }
 
                 // Safely apply using SQLite online backup API into active connection
                 let mut target_conn = db.lock();
                 let backup = rusqlite::backup::Backup::new(&staging_conn, &mut target_conn)
-                    .map_err(|e| format!("Failed initializing SQLite backup restore: {e}"))?;
+                    .map_err(|e| sanitize_ipc_error("Initialize database restore", e))?;
                 backup
                     .run_to_completion(10, std::time::Duration::from_millis(10), None)
-                    .map_err(|e| format!("Failed copying restored database pages: {e}"))?;
+                    .map_err(|e| sanitize_ipc_error("Apply restored database pages", e))?;
             }
-            let _ = std::fs::remove_file(&temp_staging_path);
+            drop(staging_tmp);
 
             // Apply any pending schema migrations on the restored database immediately
             // and re-apply previously blocked hashes.
             db.ensure_migrations_current()
-                .map_err(|e| format!("Failed migrating restored database: {e}"))?;
+                .map_err(|e| sanitize_ipc_error("Migrate restored database", e))?;
             if !preserved_blocked.is_empty() {
                 let conn = db.lock();
-                for (hash, file_name, blocked_at) in &preserved_blocked {
+                for (hash, blocked_at, reason) in &preserved_blocked {
                     let _ = conn.execute(
-                        "INSERT OR IGNORE INTO blocked_blobs(hash, file_name, blocked_at) VALUES (?1, ?2, ?3)",
-                        rusqlite::params![hash, file_name, blocked_at],
+                        "INSERT OR IGNORE INTO blocked_blobs(hash, blocked_at, reason) VALUES (?1, ?2, ?3)",
+                        rusqlite::params![hash, blocked_at, reason],
                     );
                 }
             }
         }
 
-        if let Some(key_data) = key_bytes {
+        if let Some(mut key_data) = key_bytes {
             let current_key_path = data_dir.join("iroh_secret.key");
-            let tmp_key_path = data_dir.join("iroh_secret.restore.tmp");
+            let mut tmp_key = match tempfile::Builder::new()
+                .prefix(".iroh_secret_restore.")
+                .suffix(".tmp")
+                .tempfile_in(&data_dir)
+            {
+                Ok(t) => t,
+                Err(e) => {
+                    crate::p2p::identity::zeroize_bytes(&mut key_data);
+                    return Err(sanitize_ipc_error("Create restored identity key", e));
+                }
+            };
             #[cfg(unix)]
             {
-                use std::os::unix::fs::OpenOptionsExt;
-                let mut f = std::fs::OpenOptions::new()
-                    .create(true)
-                    .truncate(true)
-                    .write(true)
-                    .mode(0o600)
-                    .open(&tmp_key_path)
-                    .map_err(|e| format!("Failed to create restored key file: {e}"))?;
-                f.write_all(&key_data)
-                    .map_err(|e| format!("Failed to write restored iroh_secret.key: {e}"))?;
+                use std::os::unix::fs::PermissionsExt;
+                if let Err(e) = tmp_key
+                    .as_file()
+                    .set_permissions(std::fs::Permissions::from_mode(0o600))
+                {
+                    crate::p2p::identity::zeroize_bytes(&mut key_data);
+                    return Err(sanitize_ipc_error("Secure restored identity key", e));
+                }
             }
-            #[cfg(not(unix))]
+            #[cfg(windows)]
             {
-                std::fs::OpenOptions::new()
-                    .create(true)
-                    .truncate(true)
-                    .write(true)
-                    .open(&tmp_key_path)
-                    .map_err(|e| format!("Failed to create restored key file: {e}"))?;
-                #[cfg(windows)]
-                crate::p2p::identity::restrict_file_to_current_user(&tmp_key_path)
-                    .map_err(|e| format!("Failed to restrict restored key ACL: {e}"))?;
-                std::fs::write(&tmp_key_path, &key_data)
-                    .map_err(|e| format!("Failed to write restored iroh_secret.key: {e}"))?;
+                if let Err(e) = crate::p2p::identity::restrict_file_to_current_user(tmp_key.path()) {
+                    crate::p2p::identity::zeroize_bytes(&mut key_data);
+                    return Err(sanitize_ipc_error("Restrict restored identity key permissions", e));
+                }
             }
-            std::fs::rename(&tmp_key_path, &current_key_path)
-                .map_err(|e| format!("Failed to install restored iroh_secret.key: {e}"))?;
+            let write_res = tmp_key
+                .as_file_mut()
+                .write_all(&key_data)
+                .and_then(|_| tmp_key.as_file().sync_all());
+            crate::p2p::identity::zeroize_bytes(&mut key_data);
+            write_res.map_err(|e| sanitize_ipc_error("Write restored identity key", e))?;
+            tmp_key
+                .persist(&current_key_path)
+                .map_err(|e| sanitize_ipc_error("Install restored identity key", e.error))?;
+            #[cfg(unix)]
+            if let Ok(dir) = std::fs::File::open(&data_dir) {
+                let _ = dir.sync_all();
+            }
         }
 
         // SECURITY (AUDIT-03, AUDIT-51): Strip untrusted updater, stealth, relay, auto-host,
@@ -350,7 +412,7 @@ pub async fn restore_app_backup(
         Ok(())
     })
     .await
-    .map_err(|e| format!("Restore worker failed: {e}"))??;
+    .map_err(|e| sanitize_ipc_error("Restore backup archive", e))??;
 
     tracing::info!("Workspace backup successfully restored");
     Ok("Backup restored successfully. Please restart the application to reload the restored catalog and identity.".to_string())
@@ -393,7 +455,7 @@ pub async fn export_folder_zip_preflight(
     };
 
     let blobs = crate::storage::blob_tracker::list_all_blobs(&state.db)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| sanitize_ipc_error("Read folder catalog", e))?;
 
     let folder_blobs: Vec<_> = blobs
         .into_iter()
@@ -478,7 +540,7 @@ pub(crate) async fn export_folder_zip_impl(
     };
 
     let blobs = crate::storage::blob_tracker::list_all_blobs(&state.db)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| sanitize_ipc_error("Read folder catalog", e))?;
 
     let folder_blobs: Vec<_> = blobs
         .into_iter()
@@ -505,19 +567,21 @@ pub(crate) async fn export_folder_zip_impl(
         }
         PathBuf::from(&dest_path)
     } else {
-        let file_name = Path::new(&dest_path)
-            .file_name()
-            .unwrap_or_else(|| std::ffi::OsStr::new("folder-export.zip"));
-        downloads_dir
+        // SECURITY (TRACK-3): Sanitize relative dest_path via sanitize_virtual_path + safe_join_new
+        // to reject Windows ADS (::$DATA), trailing dots/spaces, reserved device names, and Bidi overrides.
+        let clean_rel = crate::storage::path_utils::sanitize_virtual_path(&dest_path)
+            .map_err(|e| format!("Invalid relative destination path: {e}"))?;
+        let base_dir = downloads_dir
             .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(file_name)
+            .unwrap_or_else(|| PathBuf::from("."));
+        crate::storage::path_utils::safe_join_new(&base_dir, &clean_rel)
+            .map_err(|e| format!("Invalid relative destination path: {e}"))?
     };
     if let Some(parent) = dest.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
 
-    let file = File::create(&dest).map_err(|e| format!("Failed to create export ZIP: {e}"))?;
+    let file = File::create(&dest).map_err(|e| sanitize_ipc_error("Create export ZIP", e))?;
     let zip = std::sync::Arc::new(std::sync::Mutex::new(Some(ZipWriter::new(file))));
     let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
 
@@ -539,21 +603,103 @@ pub(crate) async fn export_folder_zip_impl(
         };
 
         if let Ok(hash) = blob.hash.parse::<iroh_blobs::Hash>() {
-            if let Ok(data_bytes) = store.blobs().get_bytes(hash).await {
+            if can_stream_large_export(&safe_zip_entry, blob.size_bytes) {
+                let mut reader = store.blobs().reader(hash);
+                let mut header = [0u8; 4096];
+                let mut header_len = 0usize;
+                while header_len < header.len() {
+                    match tokio::io::AsyncReadExt::read(&mut reader, &mut header[header_len..]).await {
+                        Ok(0) => break,
+                        Ok(n) => header_len += n,
+                        Err(_) => break,
+                    }
+                }
+                if header_len > 0 {
+                    if crate::commands::file_cmds::is_executable_masquerading_as_doc(
+                        Path::new(&safe_zip_entry),
+                        &header[..header_len],
+                    ) {
+                        tracing::warn!(
+                            entry = %safe_zip_entry,
+                            "Skipping masquerading executable file during streamed folder ZIP export"
+                        );
+                        continue;
+                    }
+                    let zip_ref = zip.clone();
+                    let entry_name = safe_zip_entry.clone();
+                    let hdr = header[..header_len].to_vec();
+                    tokio::task::spawn_blocking(move || -> Result<(), String> {
+                        let mut guard = zip_ref.lock().map_err(|_| "ZIP writer lock poisoned".to_string())?;
+                        let z = guard.as_mut().ok_or_else(|| "ZIP writer already finalized".to_string())?;
+                        z.start_file(&entry_name, options)
+                            .map_err(|e| sanitize_ipc_error("Add entry to ZIP", e))?;
+                        z.write_all(&hdr)
+                            .map_err(|e| sanitize_ipc_error("Write entry to ZIP", e))?;
+                        Ok(())
+                    })
+                    .await
+                    .map_err(|e| sanitize_ipc_error("ZIP write worker", e))??;
+
+                    let mut chunk = vec![0u8; 64 * 1024];
+                    loop {
+                        let n = match tokio::io::AsyncReadExt::read(&mut reader, &mut chunk).await {
+                            Ok(0) => break,
+                            Ok(n) => n,
+                            Err(e) => return Err(sanitize_ipc_error("Read cached blob stream", e)),
+                        };
+                        let data = chunk[..n].to_vec();
+                        let zip_ref = zip.clone();
+                        tokio::task::spawn_blocking(move || -> Result<(), String> {
+                            let mut guard = zip_ref.lock().map_err(|_| "ZIP writer lock poisoned".to_string())?;
+                            let z = guard.as_mut().ok_or_else(|| "ZIP writer already finalized".to_string())?;
+                            z.write_all(&data)
+                                .map_err(|e| sanitize_ipc_error("Write entry to ZIP", e))?;
+                            Ok(())
+                        })
+                        .await
+                        .map_err(|e| sanitize_ipc_error("ZIP write worker", e))??;
+                    }
+                }
+            } else if let Ok(data_bytes) = store.blobs().get_bytes(hash).await {
                 if !data_bytes.is_empty() {
+                    // SECURITY (TRACK-5): Fail closed on masquerading executables/macros and
+                    // strictly strip EXIF/GPS/XMP metadata on batch folder ZIP exports.
+                    if crate::commands::file_cmds::is_executable_masquerading_as_doc(
+                        Path::new(&safe_zip_entry),
+                        &data_bytes,
+                    ) {
+                        tracing::warn!(
+                            entry = %safe_zip_entry,
+                            "Skipping masquerading executable/macro file during folder ZIP export"
+                        );
+                        continue;
+                    }
+                    let safe_bytes = match crate::storage::metadata_stripper::strip_metadata_strict(
+                        &data_bytes,
+                    ) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            tracing::warn!(
+                                entry = %safe_zip_entry,
+                                error = %e,
+                                "Skipping malformed image failing EXIF stripping during folder ZIP export"
+                            );
+                            continue;
+                        }
+                    };
                     let zip_ref = zip.clone();
                     let entry_name = safe_zip_entry.clone();
                     tokio::task::spawn_blocking(move || -> Result<(), String> {
                         let mut guard = zip_ref.lock().map_err(|_| "ZIP writer lock poisoned".to_string())?;
                         let z = guard.as_mut().ok_or_else(|| "ZIP writer already finalized".to_string())?;
                         z.start_file(&entry_name, options)
-                            .map_err(|e| format!("Failed to add '{entry_name}' to ZIP: {e}"))?;
-                        z.write_all(&data_bytes)
-                            .map_err(|e| format!("Failed to write content for '{entry_name}': {e}"))?;
+                            .map_err(|e| sanitize_ipc_error("Add entry to ZIP", e))?;
+                        z.write_all(&safe_bytes)
+                            .map_err(|e| sanitize_ipc_error("Write entry to ZIP", e))?;
                         Ok(())
                     })
                     .await
-                    .map_err(|e| format!("ZIP write worker failed: {e}"))??;
+                    .map_err(|e| sanitize_ipc_error("ZIP write worker", e))??;
                 }
             }
         }
@@ -615,6 +761,46 @@ fn is_version_newer(candidate: &str, current: &str) -> bool {
 }
 
 /// Forget any staged installer reference so stale "installer ready" banners disappear.
+/// Returns true if a blob is large enough (> 64 MB) and its file extension is neither an image
+/// (requiring full-buffer EXIF stripping) nor a ZIP/OOXML/ODF archive (requiring macro inspection),
+/// so it can be streamed in 64 KB chunks without exceeding the memory budget.
+pub(crate) fn can_stream_large_export(name: &str, size_bytes: u64) -> bool {
+    const STREAM_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
+    if size_bytes <= STREAM_THRESHOLD_BYTES {
+        return false;
+    }
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    !matches!(
+        ext.as_str(),
+        "jpg" | "jpeg" | "png" | "webp" | "gif" | "tif" | "tiff"
+            | "zip" | "docx" | "docm" | "xlsx" | "xlsm" | "pptx" | "pptm"
+            | "odt" | "ods" | "odp" | "odg" | "odf"
+    )
+}
+
+/// Read an HTTP response body strictly capped at `max_bytes` (returns `Err` if exceeded).
+async fn read_response_bytes_capped(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| sanitize_ipc_error("Read release signature response", e))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err("Release signature exceeded maximum allowed size (1 KB).".to_string());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
 fn clear_staged_update_settings(db: &Database) {
     let _ = db.set_setting("update_pending", "false");
     let _ = db.delete_setting("update_installer_path");
@@ -623,27 +809,39 @@ fn clear_staged_update_settings(db: &Database) {
     let _ = db.delete_setting("update_installer_sha256");
 }
 
-/// Clear all updater, stealth, relay, auto-host, and custom storage path settings after restoring
-/// an untrusted backup (AUDIT-03, AUDIT-51).
+/// Strict allowlist of non-security settings that may survive a workspace backup restore (TRACK-7).
+const SAFE_RESTORED_SETTINGS: &[&str] = &[
+    "cache_limit_bytes",
+    "onboarding_complete",
+    "bandwidth_cap",
+    "warn_metered",
+];
+
+/// Strip all settings from a restored backup EXCEPT `SAFE_RESTORED_SETTINGS` (AUDIT-03, AUDIT-51, TRACK-7).
+/// Prevents a crafted backup from disabling Campus Stealth, enabling `auto_host_public_files`,
+/// injecting malicious `relay_url`/`rendezvous_url`/`bootstrap_peer`, overriding `custom_blob_dir`,
+/// or tampering with updater/battery/bandwidth/write-budget security controls.
 fn clear_all_untrusted_restored_settings(db: &Database) {
-    clear_staged_update_settings(db);
-    for key in [
-        "update_download_url",
-        "update_asset_name",
-        "update_asset_size",
-        "update_target_version",
-        "custom_blob_dir",
-        "relay_url",
-        "rendezvous_url",
-        "bootstrap_peer",
-        "auto_host_public_files",
-        "network_profile_override",
-    ] {
-        let _ = db.delete_setting(key);
+    {
+        let conn = db.lock();
+        let all_keys: Vec<String> = match conn.prepare("SELECT key FROM settings") {
+            Ok(mut stmt) => stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map(|rows| rows.flatten().collect())
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        for key in all_keys {
+            if !SAFE_RESTORED_SETTINGS.contains(&key.as_str()) {
+                let _ = conn.execute("DELETE FROM settings WHERE key = ?1", rusqlite::params![key]);
+            }
+        }
     }
-    // Re-align `settings.network_secret` with the active database's network secret so a crafted
-    // backup cannot silently redirect the node to another swarm or bypass `auto_host_public_files`.
+    clear_staged_update_settings(db);
+    // Re-align `settings.network_secret` with the active database's network secret and enforce
+    // safe defaults so a crafted backup cannot redirect the swarm or disable zero-trust guards.
     let _ = db.set_setting("network_secret", &db.active_network_secret());
+    let _ = db.set_setting("auto_host_public_files", "false");
     let _ = db.clear_network_ssid_rules();
     crate::p2p::network_profile::set_campus_stealth_flag(true);
     crate::p2p::network_profile::invalidate_ssid_cache();
@@ -739,9 +937,40 @@ fn verify_release_signature(
         .map_err(|_| "Cryptographic Ed25519 release signature verification failed!".to_string())
 }
 
-/// Minimal zero-dependency FIPS 180-4 SHA-256 streaming hasher for Windows `Get-FileHash`
-/// TOCTOU re-verification inside the updater script (AUDIT-24).
-fn sha256_file_streaming(path: &Path) -> Result<String, String> {
+/// Validate an updater executable/installer path before passing it via environment variables
+/// to a detached updater process (TRACK-7).
+/// Rejects empty paths, null bytes, control characters, Bidi overrides, and Unicode smart quotes
+/// (`\u{2018}`, `\u{2019}`, `\u{201C}`, `\u{201D}`).
+fn validate_updater_exec_path(path: &str) -> Result<(), String> {
+    if path.trim().is_empty() {
+        return Err("Updater path cannot be empty".to_string());
+    }
+    if path.contains('\0') {
+        return Err("Updater path contains null byte".to_string());
+    }
+    for c in path.chars() {
+        if c.is_control() {
+            return Err("Updater path contains forbidden control characters".to_string());
+        }
+        if crate::storage::path_utils::BIDI_CONTROL_CHARS.contains(&c) {
+            return Err("Updater path contains forbidden bidirectional formatting characters".to_string());
+        }
+        if matches!(c, '\u{2018}' | '\u{2019}' | '\u{201C}' | '\u{201D}') {
+            return Err("Updater path contains forbidden Unicode smart quote characters".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Minimal zero-dependency FIPS 180-4 SHA-256 streaming hasher for inline download verification
+/// and Windows `Get-FileHash` TOCTOU re-verification inside the updater script (AUDIT-24, TRACK-7).
+struct Sha256Hasher {
+    h: [u32; 8],
+    pending: Vec<u8>,
+    total_bytes: u64,
+}
+
+impl Sha256Hasher {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
         0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -752,11 +981,19 @@ fn sha256_file_streaming(path: &Path) -> Result<String, String> {
         0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
         0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
     ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-    ];
-    let compress = |h: &mut [u32; 8], block: &[u8; 64]| {
+
+    fn new() -> Self {
+        Self {
+            h: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+            ],
+            pending: Vec::with_capacity(128),
+            total_bytes: 0,
+        }
+    }
+
+    fn compress(h: &mut [u32; 8], block: &[u8; 64]) {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([block[i * 4], block[i * 4 + 1], block[i * 4 + 2], block[i * 4 + 3]]);
@@ -767,10 +1004,10 @@ fn sha256_file_streaming(path: &Path) -> Result<String, String> {
             w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
         }
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
-        for i in 0..64 {
+        for (&k, &wi) in Self::K.iter().zip(w.iter()) {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
-            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(k).wrapping_add(wi);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let t2 = s0.wrapping_add(maj);
@@ -780,38 +1017,62 @@ fn sha256_file_streaming(path: &Path) -> Result<String, String> {
         for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
             *slot = slot.wrapping_add(delta);
         }
-    };
+    }
 
+    fn update(&mut self, data: &[u8]) {
+        self.total_bytes = self.total_bytes.saturating_add(data.len() as u64);
+        let mut offset = 0;
+        if !self.pending.is_empty() {
+            let need = 64 - self.pending.len();
+            let take = need.min(data.len());
+            self.pending.extend_from_slice(&data[..take]);
+            offset += take;
+            if self.pending.len() == 64 {
+                let mut block = [0u8; 64];
+                block.copy_from_slice(&self.pending);
+                Self::compress(&mut self.h, &block);
+                self.pending.clear();
+            }
+        }
+        while offset + 64 <= data.len() {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&data[offset..offset + 64]);
+            Self::compress(&mut self.h, &block);
+            offset += 64;
+        }
+        if offset < data.len() {
+            self.pending.extend_from_slice(&data[offset..]);
+        }
+    }
+
+    fn finalize_upper_hex(mut self) -> String {
+        self.pending.push(0x80);
+        while (self.pending.len() % 64) != 56 {
+            self.pending.push(0x00);
+        }
+        self.pending.extend_from_slice(&(self.total_bytes.saturating_mul(8)).to_be_bytes());
+        for chunk in self.pending.chunks_exact(64) {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(chunk);
+            Self::compress(&mut self.h, &block);
+        }
+        self.h.iter().map(|v| format!("{v:08X}")).collect()
+    }
+}
+
+/// Stream a file through FIPS 180-4 SHA-256 and return its uppercase hex digest.
+fn sha256_file_streaming(path: &Path) -> Result<String, String> {
     let mut file = File::open(path).map_err(|e| format!("Failed reading '{}': {e}", path.display()))?;
+    let mut hasher = Sha256Hasher::new();
     let mut buf = vec![0u8; 64 * 1024];
-    let mut pending = Vec::with_capacity(128);
-    let mut total_bytes: u64 = 0;
-
     loop {
         let n = file.read(&mut buf).map_err(|e| format!("Failed reading '{}': {e}", path.display()))?;
         if n == 0 {
             break;
         }
-        total_bytes = total_bytes.saturating_add(n as u64);
-        pending.extend_from_slice(&buf[..n]);
-        while pending.len() >= 64 {
-            let mut block = [0u8; 64];
-            block.copy_from_slice(&pending[..64]);
-            compress(&mut h, &block);
-            pending.drain(..64);
-        }
+        hasher.update(&buf[..n]);
     }
-    pending.push(0x80);
-    while (pending.len() % 64) != 56 {
-        pending.push(0x00);
-    }
-    pending.extend_from_slice(&(total_bytes.saturating_mul(8)).to_be_bytes());
-    for chunk in pending.chunks_exact(64) {
-        let mut block = [0u8; 64];
-        block.copy_from_slice(chunk);
-        compress(&mut h, &block);
-    }
-    Ok(h.iter().map(|v| format!("{v:08X}")).collect())
+    Ok(hasher.finalize_upper_hex())
 }
 
 /// Stream a file through BLAKE3 and return its hex digest (matches `iroh_blobs::Hash`).
@@ -1170,7 +1431,7 @@ pub(crate) async fn download_app_update_impl(
     let download_url = state
         .db
         .get_setting("update_download_url")
-        .map_err(|e| e.to_string())?
+        .map_err(|e| sanitize_ipc_error("Read update settings", e))?
         .ok_or_else(|| "No update download URL found. Please check for updates first.".to_string())?;
 
     // Validate the stored URL before ever touching the network.
@@ -1179,7 +1440,7 @@ pub(crate) async fn download_app_update_impl(
     let raw_asset_name = state
         .db
         .get_setting("update_asset_name")
-        .map_err(|e| e.to_string())?
+        .map_err(|e| sanitize_ipc_error("Read update settings", e))?
         .unwrap_or_else(|| "p2pstud-update-installer.exe".to_string());
 
     let asset_name = sanitize_update_asset_name(&raw_asset_name)
@@ -1188,15 +1449,29 @@ pub(crate) async fn download_app_update_impl(
     let updates_dir = data_dir.join("updates");
     tokio::fs::create_dir_all(&updates_dir)
         .await
-        .map_err(|e| format!("Failed to create updates directory: {e}"))?;
+        .map_err(|e| sanitize_ipc_error("Create updates directory", e))?;
+    if crate::storage::path_utils::is_symlink_or_reparse_point(&updates_dir) {
+        return Err("Security restriction: updates directory must not be a symlink or reparse point.".to_string());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tokio::fs::set_permissions(&updates_dir, std::fs::Permissions::from_mode(0o700)).await;
+    }
 
     let dest_path = updates_dir.join(&asset_name);
+    let staging_path = updates_dir.join(format!("{asset_name}.part"));
+    if crate::storage::path_utils::is_symlink_or_reparse_point(&dest_path)
+        || crate::storage::path_utils::is_symlink_or_reparse_point(&staging_path)
+    {
+        return Err("Security restriction: updater target path must not be a symlink or reparse point.".to_string());
+    }
 
     // Drop installers left over from previous releases before writing the new one.
     if let Ok(mut entries) = tokio::fs::read_dir(&updates_dir).await {
         while let Ok(Some(entry)) = entries.next_entry().await {
             let path = entry.path();
-            if path.is_file() && path != dest_path {
+            if path.is_file() {
                 let _ = tokio::fs::remove_file(&path).await;
             }
         }
@@ -1219,7 +1494,7 @@ pub(crate) async fn download_app_update_impl(
         .timeout(std::time::Duration::from_secs(120))
         .redirect(redirect_policy)
         .build()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| sanitize_ipc_error("Initialize update HTTP client", e))?;
 
     tracing::info!(url = %validated_url, dest = %dest_path.display(), "Downloading application update installer");
 
@@ -1228,7 +1503,7 @@ pub(crate) async fn download_app_update_impl(
         .header("User-Agent", "p2pstud")
         .send()
         .await
-        .map_err(|e| format!("Failed to download update installer: {e}"))?;
+        .map_err(|e| sanitize_ipc_error("Download update installer", e))?;
 
     if !resp.status().is_success() {
         return Err(format!("Download failed with HTTP status: {}", resp.status()));
@@ -1242,11 +1517,44 @@ pub(crate) async fn download_app_update_impl(
     }
     let mut downloaded: u64 = 0;
 
+    // SECURITY (TRACK-7): Create a user-private staging file (`0o600` on Unix / current-user ACL
+    // on Windows) and stream-hash BLAKE3 + SHA-256 inline while downloading, verifying the Ed25519
+    // release signature BEFORE atomically renaming to `dest_path` (eliminates TOCTOU window).
     use tokio::io::AsyncWriteExt;
-    let mut dest_file = tokio::fs::File::create(&dest_path)
-        .await
-        .map_err(|e| format!("Failed to create update file: {e}"))?;
+    let mut dest_file = {
+        #[cfg(unix)]
+        {
+            let mut opts = tokio::fs::OpenOptions::new();
+            opts.create(true).truncate(true).write(true).mode(0o600);
+            opts.open(&staging_path)
+                .await
+                .map_err(|e| sanitize_ipc_error("Create update staging file", e))?
+        }
+        #[cfg(not(unix))]
+        {
+            let f = tokio::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&staging_path)
+                .await
+                .map_err(|e| sanitize_ipc_error("Create update staging file", e))?;
+            #[cfg(windows)]
+            {
+                let acl_path = staging_path.clone();
+                tokio::task::spawn_blocking(move || {
+                    crate::p2p::identity::restrict_file_to_current_user(&acl_path)
+                })
+                .await
+                .map_err(|e| sanitize_ipc_error("Secure update staging file", e))?
+                .map_err(|e| sanitize_ipc_error("Secure update staging file", e))?;
+            }
+            f
+        }
+    };
 
+    let mut blake3_hasher = blake3::Hasher::new();
+    let mut sha256_hasher = Sha256Hasher::new();
     let mut last_progress_pct = 0.0;
 
     if let Some(app) = app {
@@ -1263,19 +1571,21 @@ pub(crate) async fn download_app_update_impl(
     while let Some(chunk) = resp
         .chunk()
         .await
-        .map_err(|e| format!("Error downloading update chunk: {e}"))?
+        .map_err(|e| sanitize_ipc_error("Download update chunk", e))?
     {
         downloaded = downloaded.saturating_add(chunk.len() as u64);
         // SECURITY (AUDIT-53): Enforce hard maximum byte cap during streaming download
         if downloaded > MAX_UPDATE_INSTALLER_BYTES {
             drop(dest_file);
-            let _ = tokio::fs::remove_file(&dest_path).await;
+            let _ = tokio::fs::remove_file(&staging_path).await;
             return Err("Update download aborted: exceeded 250 MB safety limit".to_string());
         }
+        blake3_hasher.update(&chunk);
+        sha256_hasher.update(&chunk);
         dest_file
             .write_all(&chunk)
             .await
-            .map_err(|e| format!("Failed writing chunk to disk: {e}"))?;
+            .map_err(|e| sanitize_ipc_error("Write update chunk", e))?;
 
         let pct = if total_size > 0 {
             (downloaded as f64 / total_size as f64) * 100.0
@@ -1301,53 +1611,71 @@ pub(crate) async fn download_app_update_impl(
     dest_file
         .flush()
         .await
-        .map_err(|e| format!("Failed to flush update file: {e}"))?;
+        .map_err(|e| sanitize_ipc_error("Flush update file", e))?;
+    dest_file
+        .sync_all()
+        .await
+        .map_err(|e| sanitize_ipc_error("Sync update file", e))?;
     drop(dest_file);
 
-    // Hash on a blocking thread while streaming (BLAKE3 for Ed25519 signature + SHA-256 for Windows TOCTOU guard).
-    let hash_path = dest_path.clone();
-    let (hash, sha256_hex) = tokio::task::spawn_blocking(move || -> Result<(String, String), String> {
-        let b3 = hash_file_streaming(&hash_path)?;
-        let s256 = sha256_file_streaming(&hash_path)?;
-        Ok((b3, s256))
-    })
-    .await
-    .map_err(|e| format!("Installer verification worker failed: {e}"))??;
+    let hash = blake3_hasher.finalize().to_hex().to_string();
+    let sha256_hex = sha256_hasher.finalize_upper_hex();
 
     // SECURITY (AUDIT-22): Require cryptographic Ed25519 release signature verification
     // against the pinned publisher public key embedded in the binary (fail closed).
     let sig_url_str = format!("{validated_url}.sig");
     let sig_url = validate_update_download_url(&sig_url_str)?;
-    let sig_resp = client
+    let sig_resp = match client
         .get(sig_url)
         .header("User-Agent", "p2pstud")
         .send()
         .await
-        .map_err(|e| {
-            let _ = std::fs::remove_file(&dest_path);
-            format!("Failed to download release signature (.sig): {e}")
-        })?;
+    {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&staging_path).await;
+            clear_staged_update_settings(&state.db);
+            return Err(sanitize_ipc_error("Download release signature", e));
+        }
+    };
     if !sig_resp.status().is_success() {
-        let _ = tokio::fs::remove_file(&dest_path).await;
+        let _ = tokio::fs::remove_file(&staging_path).await;
         clear_staged_update_settings(&state.db);
         return Err(format!(
             "Security restriction: Release signature (.sig) missing (HTTP {}). Refusing unsigned update.",
             sig_resp.status()
         ));
     }
-    let sig_text = sig_resp
-        .text()
-        .await
-        .map_err(|e| {
-            let _ = std::fs::remove_file(&dest_path);
-            format!("Failed reading release signature: {e}")
-        })?;
+    const MAX_SIG_BYTES: usize = 1024;
+    let sig_bytes = match read_response_bytes_capped(sig_resp, MAX_SIG_BYTES).await {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&staging_path).await;
+            clear_staged_update_settings(&state.db);
+            return Err(e);
+        }
+    };
+    let sig_text = match String::from_utf8(sig_bytes) {
+        Ok(t) => t,
+        Err(_) => {
+            let _ = tokio::fs::remove_file(&staging_path).await;
+            clear_staged_update_settings(&state.db);
+            return Err("Security verification failed: release signature is not valid UTF-8.".to_string());
+        }
+    };
     let sig_hex = sig_text.trim().to_string();
 
     if let Err(e) = verify_release_signature(&asset_name, &hash, &sig_hex, pubkey_str) {
-        let _ = tokio::fs::remove_file(&dest_path).await;
+        let _ = tokio::fs::remove_file(&staging_path).await;
         clear_staged_update_settings(&state.db);
         return Err(format!("Security verification failed: {e}"));
+    }
+
+    // Atomically promote the verified private staging file to the final installer path.
+    if let Err(e) = tokio::fs::rename(&staging_path, &dest_path).await {
+        let _ = tokio::fs::remove_file(&staging_path).await;
+        clear_staged_update_settings(&state.db);
+        return Err(sanitize_ipc_error("Finalize verified update installer", e));
     }
 
     let _ = state.db.set_setting("update_installer_path", &dest_path.to_string_lossy());
@@ -1369,23 +1697,23 @@ pub async fn install_app_update(_app: AppHandle, state: State<'_, AppState>) -> 
     let installer_path_str = state
         .db
         .get_setting("update_installer_path")
-        .map_err(|e| e.to_string())?
+        .map_err(|e| sanitize_ipc_error("Read staged update settings", e))?
         .ok_or_else(|| "No downloaded update installer found.".to_string())?;
 
     let data_dir = _app
         .path()
         .app_data_dir()
-        .map_err(|e| format!("Failed to resolve app data dir: {e}"))?;
+        .map_err(|e| sanitize_ipc_error("Resolve app data directory", e))?;
     let updates_dir = data_dir.join("updates");
 
     let installer_path = PathBuf::from(&installer_path_str);
-    let canonical_installer = installer_path.canonicalize().map_err(|_| {
+    let canonical_installer = installer_path.canonicalize().map_err(|e| {
         clear_staged_update_settings(&state.db);
-        format!("Installer file not found at: {}", installer_path.display())
+        sanitize_ipc_error("Locate staged update installer", e)
     })?;
 
     let canonical_updates_dir = updates_dir.canonicalize().map_err(|e| {
-        format!("Updates directory cannot be resolved: {e}")
+        sanitize_ipc_error("Resolve updates directory", e)
     })?;
 
     // Security check 1: Path must be strictly within updates_dir
@@ -1400,14 +1728,14 @@ pub async fn install_app_update(_app: AppHandle, state: State<'_, AppState>) -> 
         let _ = std::fs::remove_file(&canonical_installer);
         return Err("Security restriction: Missing embedded release-signing public key; refusing to execute unverified installer.".to_string());
     };
-    let expected_hash = match state.db.get_setting("update_installer_hash").map_err(|e| e.to_string())? {
+    let expected_hash = match state.db.get_setting("update_installer_hash").map_err(|e| sanitize_ipc_error("Read update hash", e))? {
         Some(hash) if !hash.trim().is_empty() => hash,
         _ => {
             clear_staged_update_settings(&state.db);
             return Err("Missing verified hash for pending update; please check for updates again.".to_string());
         }
     };
-    let expected_sig = match state.db.get_setting("update_installer_sig").map_err(|e| e.to_string())? {
+    let expected_sig = match state.db.get_setting("update_installer_sig").map_err(|e| sanitize_ipc_error("Read update signature", e))? {
         Some(sig) if !sig.trim().is_empty() => sig,
         _ => {
             clear_staged_update_settings(&state.db);
@@ -1464,6 +1792,11 @@ pub async fn install_app_update(_app: AppHandle, state: State<'_, AppState>) -> 
             .trim_start_matches(r"\\?\")
             .to_string();
 
+        // SECURITY (TRACK-7): Reject control characters, Bidi overrides, and Unicode smart quotes
+        // on both installer and executable paths before passing them via environment variables.
+        validate_updater_exec_path(&clean_installer_str)?;
+        validate_updater_exec_path(&current_exe)?;
+
         // SECURITY (AUDIT-23 & AUDIT-24): Never interpolate file paths into PowerShell `-Command`.
         // Pass all paths and expected SHA-256 via environment variables and re-verify SHA-256
         // inside PowerShell immediately before execution to defeat TOCTOU swaps.
@@ -1479,7 +1812,8 @@ pub async fn install_app_update(_app: AppHandle, state: State<'_, AppState>) -> 
              $h = (Get-FileHash -LiteralPath $env:P2PSTUD_INSTALLER -Algorithm SHA256).Hash; \
              if ($h -ne $env:P2PSTUD_EXPECTED_SHA256) { Write-Host 'ABORT: Installer hash changed (TOCTOU detected)!' -ForegroundColor Red; exit 1 }; \
              Write-Host 'Applying MSI update silently...' -ForegroundColor Green; \
-             $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList '/i', $env:P2PSTUD_INSTALLER, '/quiet', '/norestart' -Wait -PassThru; \
+             $msiArg = '\"' + $env:P2PSTUD_INSTALLER + '\"'; \
+             $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList '/i', $msiArg, '/quiet', '/norestart' -Wait -PassThru; \
              Write-Host \"Installer finished with exit code $($proc.ExitCode).\" -ForegroundColor Cyan; \
              Remove-Item -LiteralPath $env:P2PSTUD_INSTALLER -Force -ErrorAction SilentlyContinue; \
              Start-Sleep -Milliseconds 800; \
@@ -1543,6 +1877,7 @@ pub async fn install_app_update(_app: AppHandle, state: State<'_, AppState>) -> 
 
         let spawn_res = std::process::Command::new("powershell.exe")
             .arg("-NoProfile")
+            .arg("-NonInteractive")
             .arg("-Command")
             .arg(script)
             .env("P2PSTUD_INSTALLER", &clean_installer_str)
@@ -1653,27 +1988,41 @@ pub async fn install_app_update(_app: AppHandle, state: State<'_, AppState>) -> 
 
     #[cfg(target_os = "linux")]
     {
+        use std::os::unix::fs::PermissionsExt;
         let current_exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("p2pstud"));
+        validate_updater_exec_path(&canonical_installer.to_string_lossy())?;
+        validate_updater_exec_path(&current_exe.to_string_lossy())?;
         let lower_installer = canonical_installer.to_string_lossy().to_lowercase();
         if lower_installer.ends_with(".appimage") {
-            let _ = std::process::Command::new("chmod")
-                .arg("+x")
-                .arg(&canonical_installer)
-                .status();
-            let _ = std::process::Command::new(&canonical_installer).spawn();
+            std::fs::set_permissions(&canonical_installer, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| sanitize_ipc_error("Set update installer permissions", e))?;
+            std::process::Command::new(&canonical_installer)
+                .spawn()
+                .map_err(|e| sanitize_ipc_error("Launch updated AppImage", e))?;
         } else if lower_installer.ends_with(".deb") {
-            let _ = std::process::Command::new("pkexec")
+            std::process::Command::new("pkexec")
                 .args(["dpkg", "-i"])
                 .arg(&canonical_installer)
-                .spawn();
+                .spawn()
+                .map_err(|e| sanitize_ipc_error("Launch DEB package installer", e))?;
         } else {
-            // Direct standalone binary replacement
-            let _ = std::process::Command::new("chmod")
-                .arg("+x")
-                .arg(&canonical_installer)
-                .status();
-            let _ = std::fs::copy(&canonical_installer, &current_exe);
-            let _ = std::process::Command::new(&current_exe).spawn();
+            // Direct standalone binary replacement with owner-only executable permissions (0o700)
+            std::fs::set_permissions(&canonical_installer, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| sanitize_ipc_error("Set update binary permissions", e))?;
+            let sibling_tmp = current_exe.with_extension("new");
+            std::fs::copy(&canonical_installer, &sibling_tmp)
+                .map_err(|e| sanitize_ipc_error("Stage updated binary next to executable", e))?;
+            if let Err(e) = std::fs::set_permissions(&sibling_tmp, std::fs::Permissions::from_mode(0o700)) {
+                let _ = std::fs::remove_file(&sibling_tmp);
+                return Err(sanitize_ipc_error("Set staged binary permissions", e));
+            }
+            if let Err(e) = std::fs::rename(&sibling_tmp, &current_exe) {
+                let _ = std::fs::remove_file(&sibling_tmp);
+                return Err(sanitize_ipc_error("Replace running binary (directory may be read-only)", e));
+            }
+            std::process::Command::new(&current_exe)
+                .spawn()
+                .map_err(|e| sanitize_ipc_error("Restart updated executable", e))?;
         }
         clear_staged_update_settings(&state.db);
         std::process::exit(0);
@@ -1708,7 +2057,10 @@ pub async fn confirm_app_exit(
     if install_update {
         install_app_update(app, state).await?;
     } else {
-        std::process::exit(0);
+        // Flush SQLite WAL and use Tauri's clean shutdown path so tray icon and WebView2
+        // child processes are torn down cleanly without leaving zombie processes.
+        let _ = state.db.checkpoint_wal();
+        app.exit(0);
     }
     Ok(())
 }
@@ -1850,7 +2202,7 @@ mod tests {
         )
         .unwrap();
 
-        // Reject traversal and null bytes.
+        // Reject traversal, null bytes, Windows ADS, reserved names, and Bidi overrides.
         assert!(export_folder_zip_impl(
             &state,
             "math101".to_string(),
@@ -1872,6 +2224,21 @@ mod tests {
         .await
         .unwrap_err()
         .contains("null byte"));
+
+        for unsafe_rel in ["evil.zip::$DATA", "CON.zip", "doc\u{202E}piz.zip"] {
+            assert!(
+                export_folder_zip_impl(
+                    &state,
+                    "math101".to_string(),
+                    unsafe_rel.to_string(),
+                    Some(dir.path()),
+                    None,
+                )
+                .await
+                .is_err(),
+                "should reject unsafe relative export name: {unsafe_rel}"
+            );
+        }
 
         // Reject unapproved absolute path.
         let abs_zip = dir.path().join("math101-export.zip");
@@ -1971,5 +2338,175 @@ mod tests {
             assert!(state.db.get_setting("update_installer_sig").unwrap().is_none());
             assert!(state.db.get_setting("update_installer_sha256").unwrap().is_none());
         }
+    }
+
+    #[test]
+    fn track7_validate_updater_exec_path_rejects_control_bidi_and_smart_quotes() {
+        assert!(validate_updater_exec_path(r"C:\Users\Student Name\AppData\Roaming\p2pstud\updates\p2pstud_0.1.66_x64-setup.exe").is_ok());
+        assert!(validate_updater_exec_path("/home/student/.local/share/p2pstud/updates/p2pstud.AppImage").is_ok());
+
+        for bad in [
+            "",
+            "   ",
+            "C:\\p2pstud\0.exe",
+            "C:\\p2pstud\n;calc.exe",
+            "C:\\p2pstud\r\n.exe",
+            "C:\\p2pstud\u{202E}exe.pdf",
+            "C:\\Users\\O\u{2018}Brien\\p2pstud.exe",
+            "C:\\Users\\O\u{2019}Brien\\p2pstud.exe",
+            "C:\\Users\\\u{201C}quoted\u{201D}\\p2pstud.exe",
+        ] {
+            assert!(
+                validate_updater_exec_path(bad).is_err(),
+                "must reject unsafe updater path: {bad:?}"
+            );
+        }
+
+        // Asset filename sanitizer must also reject smart quotes and path separators
+        for bad_asset in [
+            "p2pstud\u{2018}.exe",
+            "p2pstud\u{2019}.exe",
+            "p2pstud\u{201C}.exe",
+            "p2pstud\u{201D}.exe",
+            "../evil.exe",
+            "evil name.exe",
+        ] {
+            assert!(
+                sanitize_update_asset_name(bad_asset).is_none() || bad_asset == "../evil.exe",
+                "unexpected acceptance of {bad_asset:?}"
+            );
+        }
+        // Verify traversal asset name is reduced strictly to bare filename (no separators)
+        assert_eq!(sanitize_update_asset_name("../evil.exe").as_deref(), Some("evil.exe"));
+    }
+
+    #[test]
+    fn track7_sha256_streaming_hasher_matches_fips_vector_and_file_streaming() {
+        let mut h = Sha256Hasher::new();
+        h.update(b"abc");
+        assert_eq!(
+            h.finalize_upper_hex(),
+            "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"
+        );
+
+        // Multi-chunk streaming parity with sha256_file_streaming
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("sample.bin");
+        let payload: Vec<u8> = (0..150_000).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &payload).unwrap();
+
+        let mut incremental = Sha256Hasher::new();
+        for chunk in payload.chunks(4099) {
+            incremental.update(chunk);
+        }
+        let expected = sha256_file_streaming(&path).unwrap();
+        assert_eq!(incremental.finalize_upper_hex(), expected);
+    }
+
+    #[tokio::test]
+    async fn track7_export_app_backup_never_leaks_unencrypted_identity_key() {
+        let (state, dir) = AppState::new_for_test().await;
+        // Seed a fake Ed25519 private key in data_dir
+        std::fs::write(state.data_dir.join("iroh_secret.key"), [0xAAu8; 32]).unwrap();
+
+        let backup_zip = dir.path().join("workspace_backup.zip");
+        let backup_zip_str = backup_zip.to_string_lossy().to_string();
+        state.approve_write_path(&backup_zip_str);
+
+        export_app_backup_impl(&state, backup_zip_str)
+            .await
+            .expect("backup export should succeed");
+
+        let file = std::fs::File::open(&backup_zip).unwrap();
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+        let mut names = Vec::new();
+        for i in 0..archive.len() {
+            names.push(archive.by_index(i).unwrap().name().unwrap().to_string());
+        }
+        assert!(names.contains(&"p2pstud.db".to_string()), "backup must include p2pstud.db");
+        assert!(
+            !names.iter().any(|n| n.contains("iroh_secret")),
+            "backup must NEVER export unencrypted iroh_secret.key: {names:?}"
+        );
+    }
+
+    #[test]
+    fn track7_restore_settings_enforces_strict_allowlist() {
+        let dir = TempDir::new().unwrap();
+        let db = Database::open(&dir.path().join("allowlist.db")).unwrap();
+
+        // Safe allowlisted settings
+        db.set_setting("cache_limit_bytes", "2147483648").unwrap();
+        db.set_setting("warn_metered", "true").unwrap();
+
+        // Unsafe / unknown settings that must be stripped by allowlist
+        db.set_setting("full_mirror", "true").unwrap();
+        db.set_setting("auto_host_public_files", "true").unwrap();
+        db.set_setting("relay_url", "https://attacker.example/").unwrap();
+        db.set_setting("rendezvous_url", "https://attacker.example/").unwrap();
+        db.set_setting("campus_bandwidth_cap_bps", "999999999").unwrap();
+        db.set_setting("daily_write_budget_bytes", "999999999999").unwrap();
+        db.set_setting("battery_mode", "normal").unwrap();
+        db.set_setting("evil_future_setting", "bypass").unwrap();
+
+        clear_all_untrusted_restored_settings(&db);
+
+        // Safe settings preserved
+        assert_eq!(
+            db.get_setting("cache_limit_bytes").unwrap().as_deref(),
+            Some("2147483648")
+        );
+        assert_eq!(db.get_setting("warn_metered").unwrap().as_deref(), Some("true"));
+
+        // Unsafe / unknown settings stripped or forced to safe defaults
+        assert_eq!(
+            db.get_setting("auto_host_public_files").unwrap().as_deref(),
+            Some("false")
+        );
+        for key in [
+            "full_mirror",
+            "relay_url",
+            "rendezvous_url",
+            "campus_bandwidth_cap_bps",
+            "daily_write_budget_bytes",
+            "battery_mode",
+            "evil_future_setting",
+        ] {
+            assert!(
+                db.get_setting(key).unwrap().is_none(),
+                "untrusted setting '{key}' must be stripped by allowlist"
+            );
+        }
+    }
+
+    #[test]
+    fn todo_can_stream_large_export_protects_images_and_archives() {
+        let large = 80 * 1024 * 1024;
+        let small = 10 * 1024 * 1024;
+
+        // <= 64 MB always takes full buffer path (EXIF + masquerading + macro checks).
+        assert!(!can_stream_large_export("lecture.pdf", small));
+        assert!(!can_stream_large_export("dataset.bin", small));
+
+        // > 64 MB images and archives still take full buffer path for EXIF / macro checks.
+        for must_buffer in [
+            "photo.jpg",
+            "scan.PNG",
+            "shot.webp",
+            "slides.pptx",
+            "report.docx",
+            "bundle.zip",
+            "sheet.ods",
+        ] {
+            assert!(
+                !can_stream_large_export(must_buffer, large),
+                "{must_buffer} must not bypass full-buffer inspection"
+            );
+        }
+
+        // > 64 MB non-image/non-archive blobs stream cleanly in 64 KB chunks.
+        assert!(can_stream_large_export("recording.mp4", large));
+        assert!(can_stream_large_export("lecture_book.pdf", large));
+        assert!(can_stream_large_export("dataset.bin", large));
     }
 }

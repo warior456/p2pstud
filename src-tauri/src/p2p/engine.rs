@@ -217,14 +217,25 @@ impl ProtocolHandler for GuardedBlobsProtocol {
     ) -> impl Future<Output = std::result::Result<(), iroh::protocol::AcceptError>> + Send {
         let this = self.clone();
         async move {
-            let active_alpn = get_sync_alpn(&this.db);
+            let db_alpn = this.db.clone();
+            let active_alpn = tokio::task::spawn_blocking(move || get_sync_alpn(&db_alpn))
+                .await
+                .unwrap_or_default();
             if this.expected_alpn != active_alpn {
                 connection.close(4u32.into(), b"network_switched");
                 return Ok(());
             }
-            let paused_on_battery = this
-                .battery_pause_override
-                .unwrap_or_else(|| crate::p2p::network_profile::should_pause_on_battery(&this.db));
+            let paused_on_battery = match this.battery_pause_override {
+                Some(p) => p,
+                None => {
+                    let db_bat = this.db.clone();
+                    tokio::task::spawn_blocking(move || {
+                        crate::p2p::network_profile::should_pause_on_battery(&db_bat)
+                    })
+                    .await
+                    .unwrap_or(false)
+                }
+            };
             if paused_on_battery {
                 connection.close(1u32.into(), b"paused_on_battery");
                 return Ok(());
@@ -310,6 +321,13 @@ impl IrohEngine {
             .accept(new_alpn, sync_handler);
         self._router = Arc::new(router.spawn());
     }
+    /// Returns true if an error message indicates an incompatible legacy redb v2 file format.
+    fn is_legacy_redb_error(err_str: &str) -> bool {
+        err_str.contains("redb v2")
+            || err_str.contains("upgrade")
+            || err_str.contains("file format version")
+    }
+
     /// Load or rebuild the local redb BlobStore safely once.
     pub async fn load_store(blob_dir: &Path) -> Result<BlobStore> {
         std::fs::create_dir_all(blob_dir)?;
@@ -317,12 +335,25 @@ impl IrohEngine {
             Ok(s) => Ok(s),
             Err(e) => {
                 let err_str = e.to_string();
-                if err_str.contains("redb v2") || err_str.contains("migration") || err_str.contains("Database error") {
+                if Self::is_legacy_redb_error(&err_str) {
                     tracing::warn!("Incompatible legacy blob store index detected ({err_str}). Backing up legacy index and rebuilding redb store...");
                     let old_db = blob_dir.join("blobs.db");
                     if old_db.exists() {
-                        let backup = blob_dir.join("blobs.db.v2.bak");
-                        let _ = std::fs::rename(&old_db, &backup);
+                        let ts = crate::storage::blob_tracker::now_unix();
+                        let mut backup = blob_dir.join(format!("blobs.db.v2.{ts}.bak"));
+                        let mut suffix = 1u32;
+                        while backup.exists() && suffix < 1000 {
+                            backup = blob_dir.join(format!("blobs.db.v2.{ts}.{suffix}.bak"));
+                            suffix += 1;
+                        }
+                        if let Err(rename_err) = std::fs::rename(&old_db, &backup) {
+                            tracing::warn!(
+                                error = %rename_err,
+                                old_db = %old_db.display(),
+                                backup = %backup.display(),
+                                "Failed to back up legacy blob store index before rebuild"
+                            );
+                        }
                     }
                     Ok(BlobStore::load(blob_dir).await?)
                 } else {
@@ -442,10 +473,17 @@ impl IrohEngine {
         let bg_store = store.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 interval.tick().await;
 
-                if crate::p2p::network_profile::should_pause_on_battery(&bg_db) {
+                let db_bat = bg_db.clone();
+                let paused = tokio::task::spawn_blocking(move || {
+                    crate::p2p::network_profile::should_pause_on_battery(&db_bat)
+                })
+                .await
+                .unwrap_or(false);
+                if paused {
                     continue;
                 }
 
@@ -829,5 +867,17 @@ mod tests {
 
         crate::p2p::sync::clear_active_peers();
         Ok(())
+    }
+
+    #[test]
+    fn vuln_08_legacy_redb_error_match_is_narrow() {
+        assert!(IrohEngine::is_legacy_redb_error("incompatible redb v2 header"));
+        assert!(IrohEngine::is_legacy_redb_error("please upgrade database"));
+        assert!(IrohEngine::is_legacy_redb_error("unsupported file format version 1"));
+
+        // Generic DB errors and unrelated migrations must NOT wipe blobs.db
+        assert!(!IrohEngine::is_legacy_redb_error("Database error: disk full"));
+        assert!(!IrohEngine::is_legacy_redb_error("schema migration failed"));
+        assert!(!IrohEngine::is_legacy_redb_error("permission denied"));
     }
 }

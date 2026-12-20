@@ -5,6 +5,7 @@ use iroh::Watcher;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 
+use crate::commands::sanitize_ipc_error;
 use crate::storage::blob_tracker::{delete_blob, oldest_unpinned, total_bytes, total_pinned_bytes};
 use crate::AppState;
 
@@ -96,17 +97,17 @@ impl std::fmt::Debug for AppSettings {
 
 /// Core implementation of `get_storage_stats` (testable without `tauri::State`).
 pub async fn get_storage_stats_inner(state: &AppState) -> Result<StorageStats, String> {
-    let db_bytes = total_bytes(&state.db).map_err(|e| e.to_string())?;
+    let db_bytes = total_bytes(&state.db).map_err(|e| sanitize_ipc_error("Read storage stats", e))?;
     let blob_dir = state.db.resolve_blob_dir();
     let disk_bytes = state.disk_size_cache.get_or_trigger_refresh(blob_dir);
     // Reflect actual disk consumption so displayed cache matches Windows Explorer
     let used_bytes = disk_bytes.max(db_bytes);
-    let pinned_bytes = total_pinned_bytes(&state.db).map_err(|e| e.to_string())?;
+    let pinned_bytes = total_pinned_bytes(&state.db).map_err(|e| sanitize_ipc_error("Read pinned storage stats", e))?;
 
     let full_mirror = state
         .db
         .get_setting("full_mirror")
-        .map_err(|e| e.to_string())?
+        .map_err(|e| sanitize_ipc_error("Read full_mirror setting", e))?
         .unwrap_or_default()
         .eq_ignore_ascii_case("true");
 
@@ -116,7 +117,7 @@ pub async fn get_storage_stats_inner(state: &AppState) -> Result<StorageStats, S
         state
             .db
             .get_setting("cache_limit_bytes")
-            .map_err(|e| e.to_string())?
+            .map_err(|e| sanitize_ipc_error("Read cache_limit_bytes setting", e))?
             .unwrap_or_else(|| "5368709120".to_string())
             .parse()
             .unwrap_or(5_368_709_120)
@@ -179,13 +180,13 @@ pub async fn optimize_database_inner(
     db: std::sync::Arc<crate::storage::db::Database>,
 ) -> Result<u64, String> {
     tokio::task::spawn_blocking(move || {
-        db.checkpoint_wal().map_err(|e| e.to_string())?;
+        db.checkpoint_wal().map_err(|e| sanitize_ipc_error("Optimize database", e))?;
         let _ = db.vacuum_db();
         let (db_bytes, wal_bytes) = db.get_database_sizes();
         Ok(db_bytes + wal_bytes)
     })
     .await
-    .map_err(|e| format!("database optimization task failed: {e}"))?
+    .map_err(|e| sanitize_ipc_error("Optimize database", e))?
 }
 
 /// Checkpoint WAL, truncate temporary journals, and reclaim unused database storage.
@@ -204,13 +205,13 @@ pub(crate) async fn get_app_settings_impl(state: &AppState) -> Result<AppSetting
     let relay_url = state
         .db
         .get_setting("relay_url")
-        .map_err(|e| e.to_string())?
+        .map_err(|e| sanitize_ipc_error("Load application settings", e))?
         .unwrap_or_default();
 
     let cache_limit_bytes: u64 = state
         .db
         .get_setting("cache_limit_bytes")
-        .map_err(|e| e.to_string())?
+        .map_err(|e| sanitize_ipc_error("Load application settings", e))?
         .unwrap_or_else(|| "5368709120".to_string())
         .parse()
         .unwrap_or(5_368_709_120);
@@ -218,7 +219,7 @@ pub(crate) async fn get_app_settings_impl(state: &AppState) -> Result<AppSetting
     let full_mirror = state
         .db
         .get_setting("full_mirror")
-        .map_err(|e| e.to_string())?
+        .map_err(|e| sanitize_ipc_error("Load application settings", e))?
         .unwrap_or_default()
         .eq_ignore_ascii_case("true");
 
@@ -230,31 +231,31 @@ pub(crate) async fn get_app_settings_impl(state: &AppState) -> Result<AppSetting
     let network_secret = state
         .db
         .get_setting("network_secret")
-        .map_err(|e| e.to_string())?
+        .map_err(|e| sanitize_ipc_error("Load application settings", e))?
         .unwrap_or_default();
 
     let onboarding_complete = state
         .db
         .get_setting("onboarding_complete")
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| sanitize_ipc_error("Load application settings", e))?;
 
     let bandwidth_cap = state
         .db
         .get_setting("bandwidth_cap")
-        .map_err(|e| e.to_string())?
+        .map_err(|e| sanitize_ipc_error("Load application settings", e))?
         .unwrap_or_else(|| "512kb".to_string());
 
     let pause_on_battery = state
         .db
         .get_setting("pause_on_battery")
-        .map_err(|e| e.to_string())?
+        .map_err(|e| sanitize_ipc_error("Load application settings", e))?
         .map(|v| v.eq_ignore_ascii_case("true"))
         .unwrap_or(true);
 
     let battery_mode = state
         .db
         .get_setting("battery_mode")
-        .map_err(|e| e.to_string())?
+        .map_err(|e| sanitize_ipc_error("Load application settings", e))?
         .unwrap_or_else(|| {
             if pause_on_battery {
                 "pause".to_string()
@@ -266,14 +267,14 @@ pub(crate) async fn get_app_settings_impl(state: &AppState) -> Result<AppSetting
     let warn_metered = state
         .db
         .get_setting("warn_metered")
-        .map_err(|e| e.to_string())?
+        .map_err(|e| sanitize_ipc_error("Load application settings", e))?
         .map(|v| v.eq_ignore_ascii_case("true"))
         .unwrap_or(true);
 
     let auto_host_public_files = state
         .db
         .get_setting("auto_host_public_files")
-        .map_err(|e| e.to_string())?
+        .map_err(|e| sanitize_ipc_error("Load application settings", e))?
         .map(|v| v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
 
@@ -329,7 +330,7 @@ pub(crate) async fn update_app_settings_impl(
         state
             .db
             .switch_network(requested_secret)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| sanitize_ipc_error("Switch network database", e))?;
         let mut guard = state.engine.write().await;
         if let Some(engine) = guard.as_mut() {
             engine.update_network_alpn(state.db.clone());
@@ -339,7 +340,7 @@ pub(crate) async fn update_app_settings_impl(
     state
         .db
         .set_setting("relay_url", &valid_relay)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| sanitize_ipc_error("Save application settings", e))?;
 
     state
         .db
@@ -347,25 +348,25 @@ pub(crate) async fn update_app_settings_impl(
             "cache_limit_bytes",
             &settings.cache_limit_bytes.to_string(),
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| sanitize_ipc_error("Save application settings", e))?;
 
     state
         .db
         .set_setting("full_mirror", &settings.full_mirror.to_string())
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| sanitize_ipc_error("Save application settings", e))?;
 
     if let Some(ref ob) = settings.onboarding_complete {
         state
             .db
             .set_setting("onboarding_complete", ob.trim())
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| sanitize_ipc_error("Save application settings", e))?;
     }
 
     if let Some(ref cap) = settings.bandwidth_cap {
         state
             .db
             .set_setting("bandwidth_cap", cap.trim())
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| sanitize_ipc_error("Save application settings", e))?;
     }
 
     if let Some(ref mode) = settings.battery_mode {
@@ -373,21 +374,21 @@ pub(crate) async fn update_app_settings_impl(
         state
             .db
             .set_setting("battery_mode", normalized)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| sanitize_ipc_error("Save application settings", e))?;
     }
 
     if let Some(warn) = settings.warn_metered {
         state
             .db
             .set_setting("warn_metered", &warn.to_string())
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| sanitize_ipc_error("Save application settings", e))?;
     }
 
     if let Some(auto_host) = settings.auto_host_public_files {
         state
             .db
             .set_setting("auto_host_public_files", &auto_host.to_string())
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| sanitize_ipc_error("Save application settings", e))?;
     }
 
     tracing::info!(?settings, "Updated application settings");
@@ -403,7 +404,7 @@ pub async fn set_auto_host_public_files(
     state
         .db
         .set_setting("auto_host_public_files", &enabled.to_string())
-        .map_err(|e| e.to_string())
+        .map_err(|e| sanitize_ipc_error("Save auto-host setting", e))
 }
 
 /// Set background bandwidth limit (e.g. "128kb", "512kb", "2mb", "unlimited").
@@ -415,7 +416,7 @@ pub async fn set_bandwidth_cap(
     state
         .db
         .set_setting("bandwidth_cap", cap.trim())
-        .map_err(|e| e.to_string())
+        .map_err(|e| sanitize_ipc_error("Save bandwidth cap", e))
 }
 
 /// Validate and canonicalize a battery-mode string.
@@ -437,7 +438,7 @@ pub async fn set_battery_mode(mode: String, state: State<'_, AppState>) -> Resul
     state
         .db
         .set_setting("battery_mode", normalized)
-        .map_err(|e| e.to_string())
+        .map_err(|e| sanitize_ipc_error("Save battery mode", e))
 }
 
 /// Set warn metered connection setting.
@@ -449,7 +450,7 @@ pub async fn set_warn_metered(
     state
         .db
         .set_setting("warn_metered", &warn.to_string())
-        .map_err(|e| e.to_string())
+        .map_err(|e| sanitize_ipc_error("Save metered warning setting", e))
 }
 
 /// Update the P2P network secret / workspace passphrase and isolate its database.
@@ -460,7 +461,10 @@ pub async fn set_network_secret(
     app: AppHandle,
 ) -> Result<(), String> {
     let trimmed = secret.trim();
-    state.db.switch_network(trimmed).map_err(|e| e.to_string())?;
+    state
+        .db
+        .switch_network(trimmed)
+        .map_err(|e| sanitize_ipc_error("Switch network database", e))?;
 
     // Update running IrohEngine with newly derived ALPN and router handler
     {
@@ -486,13 +490,13 @@ pub async fn set_cache_limit(
         state
             .db
             .set_setting("full_mirror", &fm.to_string())
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| sanitize_ipc_error("Save full-mirror setting", e))?;
     }
     if let Some(val) = bytes {
         state
             .db
             .set_setting("cache_limit_bytes", &val.to_string())
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| sanitize_ipc_error("Save cache limit", e))?;
         tracing::info!(val, "Updated cache limit bytes");
     }
     Ok(())
@@ -504,7 +508,7 @@ pub async fn set_full_mirror(enabled: bool, state: State<'_, AppState>) -> Resul
     state
         .db
         .set_setting("full_mirror", &enabled.to_string())
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| sanitize_ipc_error("Save full-mirror setting", e))?;
     tracing::info!(enabled, "Toggled full mirror mode");
     Ok(())
 }
@@ -513,7 +517,8 @@ pub async fn set_full_mirror(enabled: bool, state: State<'_, AppState>) -> Resul
 /// SECURITY (AUDIT-53): Protects sole-seed files so purging cache never destroys the only copy in the swarm.
 #[tauri::command]
 pub async fn purge_unpinned_cache(state: State<'_, AppState>) -> Result<u64, String> {
-    let unpinned = oldest_unpinned(&state.db, 10_000).map_err(|e| e.to_string())?;
+    let unpinned = oldest_unpinned(&state.db, 10_000)
+        .map_err(|e| sanitize_ipc_error("Query unpinned cache", e))?;
     let engine = state
         .snapshot_engine()
         .await
@@ -568,14 +573,14 @@ pub async fn open_data_dir(app: tauri::AppHandle) -> Result<(), String> {
     let data_dir = app
         .path()
         .app_data_dir()
-        .map_err(|e| format!("failed to resolve app data dir: {e}"))?;
+        .map_err(|e| sanitize_ipc_error("Resolve app data directory", e))?;
 
     #[cfg(target_os = "windows")]
     {
         std::process::Command::new("explorer")
             .arg(data_dir)
             .spawn()
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| sanitize_ipc_error("Open data directory", e))?;
     }
 
     #[cfg(target_os = "macos")]
@@ -583,7 +588,7 @@ pub async fn open_data_dir(app: tauri::AppHandle) -> Result<(), String> {
         std::process::Command::new("open")
             .arg(data_dir)
             .spawn()
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| sanitize_ipc_error("Open data directory", e))?;
     }
 
     #[cfg(target_os = "linux")]
@@ -591,7 +596,7 @@ pub async fn open_data_dir(app: tauri::AppHandle) -> Result<(), String> {
         std::process::Command::new("xdg-open")
             .arg(data_dir)
             .spawn()
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| sanitize_ipc_error("Open data directory", e))?;
     }
 
     Ok(())
@@ -616,7 +621,10 @@ pub async fn get_setting(key: String, state: State<'_, AppState>) -> Result<Opti
     if !ALLOWED_READ_SETTINGS.contains(&key.as_str()) {
         return Err(format!("Access denied: setting '{key}' is not readable via generic IPC"));
     }
-    state.db.get_setting(&key).map_err(|e| e.to_string())
+    state
+        .db
+        .get_setting(&key)
+        .map_err(|e| sanitize_ipc_error("Read application setting", e))
 }
 
 /// Check if application is configured to start on PC startup.
@@ -624,7 +632,9 @@ pub async fn get_setting(key: String, state: State<'_, AppState>) -> Result<Opti
 #[tauri::command]
 pub async fn is_autostart_enabled(app: tauri::AppHandle) -> Result<bool, String> {
     use tauri_plugin_autostart::ManagerExt;
-    app.autolaunch().is_enabled().map_err(|e| e.to_string())
+    app.autolaunch()
+        .is_enabled()
+        .map_err(|e| sanitize_ipc_error("Check autostart setting", e))
 }
 
 /// Enable or disable application start on PC startup.
@@ -637,10 +647,14 @@ pub async fn set_autostart_enabled(
 ) -> Result<(), String> {
     use tauri_plugin_autostart::ManagerExt;
     if enabled {
-        app.autolaunch().enable().map_err(|e| e.to_string())?;
+        app.autolaunch()
+            .enable()
+            .map_err(|e| sanitize_ipc_error("Enable autostart", e))?;
         let _ = state.db.set_setting("autostart_enabled", "true");
     } else {
-        app.autolaunch().disable().map_err(|e| e.to_string())?;
+        app.autolaunch()
+            .disable()
+            .map_err(|e| sanitize_ipc_error("Disable autostart", e))?;
         let _ = state.db.set_setting("autostart_enabled", "false");
     }
     tracing::info!(enabled, "Updated autostart setting");
@@ -659,7 +673,10 @@ pub async fn get_cache_directory(
             return Ok(custom.trim().to_string());
         }
     }
-    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| sanitize_ipc_error("Resolve cache directory", e))?;
     Ok(data_dir.join("blobs").to_string_lossy().to_string())
 }
 
@@ -679,6 +696,148 @@ pub async fn pick_cache_directory(state: State<'_, AppState>) -> Result<Option<S
     }
 }
 
+/// Validate a user-selected custom cache directory path (AUDIT-34, TRACK-4).
+/// Normalizes with NFC, blocks null bytes, Bidi chars, UNC/SMB paths (including mixed slashes),
+/// `..` traversal, symlinks/reparse points on the target or any existing ancestor, and protected
+/// system or credential directories.
+pub(crate) fn validate_cache_directory_path(raw: &str) -> Result<std::path::PathBuf, String> {
+    use unicode_normalization::UnicodeNormalization;
+    let nfc: String = raw.trim().nfc().collect();
+    let trimmed = nfc.as_str();
+    if trimmed.contains('\0') {
+        return Err("Path contains null byte".to_string());
+    }
+    if trimmed
+        .chars()
+        .any(|c| crate::storage::path_utils::BIDI_CONTROL_CHARS.contains(&c) || c.is_control())
+    {
+        return Err("Path contains forbidden control or bidirectional characters".to_string());
+    }
+    // Reject Windows UNC / extended device paths (`\\server\share`, `\\?\...`, `//server/share`,
+    // and mixed-slash variants `\/server\share`, `/\server/share`) before touching the filesystem
+    // to prevent outbound SMB/Net-NTLMv2 leaks.
+    let slash_norm = trimmed.replace('\\', "/");
+    if slash_norm.starts_with("//") {
+        return Err(
+            "Security restriction: Network/UNC paths are not permitted for cache storage"
+                .to_string(),
+        );
+    }
+    let dir = std::path::PathBuf::from(trimmed);
+    if !dir.is_absolute() {
+        return Err("Custom cache directory must be an absolute path".to_string());
+    }
+    if dir
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(
+            "Directory traversal '..' is not permitted in cache directory path".to_string(),
+        );
+    }
+
+    let is_protected_path = |candidate: &str| -> bool {
+        let lower = candidate.to_ascii_lowercase().replace('\\', "/");
+        let lower_no_unc = lower.strip_prefix("//?/").unwrap_or(&lower);
+        let lower_trimmed = lower_no_unc.trim_end_matches('/');
+        let is_win_drive_root = lower_trimmed.len() == 2
+            && lower_trimmed.as_bytes()[0].is_ascii_alphabetic()
+            && lower_trimmed.as_bytes()[1] == b':';
+        let win_rel = if lower_trimmed.len() >= 3
+            && lower_trimmed.as_bytes()[0].is_ascii_alphabetic()
+            && lower_trimmed.as_bytes()[1] == b':'
+            && lower_trimmed.as_bytes()[2] == b'/'
+        {
+            &lower_trimmed[2..]
+        } else {
+            ""
+        };
+        const WIN_PROTECTED_SUBPATHS: &[&str] = &[
+            "/windows",
+            "/program files",
+            "/program files (x86)",
+            "/programdata",
+        ];
+        const PROTECTED_PREFIXES: &[&str] = &[
+            "/etc",
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/boot",
+            "/sys",
+            "/proc",
+            "/dev",
+            "/root",
+            "/system",
+            "/library",
+            "/var",
+            "/lib",
+        ];
+        if lower_trimmed.is_empty()
+            || is_win_drive_root
+            || (!win_rel.is_empty()
+                && WIN_PROTECTED_SUBPATHS
+                    .iter()
+                    .any(|p| win_rel == *p || win_rel.starts_with(&format!("{p}/"))))
+            || PROTECTED_PREFIXES
+                .iter()
+                .any(|p| lower_trimmed == *p || lower_trimmed.starts_with(&format!("{p}/")))
+            || lower_trimmed.contains("/.ssh")
+            || lower_trimmed.contains("/.gnupg")
+            || lower_trimmed.contains("/.aws")
+        {
+            return true;
+        }
+        if let Ok(sys_root) = std::env::var("SystemRoot") {
+            let sr = sys_root.to_ascii_lowercase().replace('\\', "/");
+            let sr_trimmed = sr.trim_end_matches('/');
+            if !sr_trimmed.is_empty()
+                && (lower_trimmed == sr_trimmed
+                    || lower_trimmed.starts_with(&format!("{sr_trimmed}/")))
+            {
+                return true;
+            }
+        }
+        false
+    };
+
+    if is_protected_path(trimmed) {
+        return Err(
+            "Refusing to use a protected system or credential directory for blob cache storage"
+                .to_string(),
+        );
+    }
+
+    // Walk every existing ancestor from root down to `dir` to reject symlinks/reparse points
+    // and verify the deepest existing canonical ancestor is not inside a protected system directory.
+    let mut cur = std::path::PathBuf::new();
+    let mut deepest_existing: Option<std::path::PathBuf> = None;
+    for comp in dir.components() {
+        cur.push(comp.as_os_str());
+        if crate::storage::path_utils::is_symlink_or_reparse_point(&cur) {
+            return Err(
+                "Security restriction: Symlinked cache directories are not permitted".to_string(),
+            );
+        }
+        if std::fs::symlink_metadata(&cur).is_ok() {
+            deepest_existing = Some(cur.clone());
+        }
+    }
+    if let Some(existing) = deepest_existing {
+        if let Ok(canonical) = existing.canonicalize() {
+            let canon_str = canonical.to_string_lossy();
+            if is_protected_path(&canon_str) {
+                return Err(
+                    "Refusing to use a protected system or credential directory for blob cache storage"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    Ok(dir)
+}
+
 /// Configure a custom storage location for cache and seeded files (e.g. secondary drive or external SSD).
 /// SECURITY (AUDIT-34): Requires native folder-picker approval, blocks UNC/network paths (preventing
 /// outbound SMB/NTLM credential leaks), blocks symlinks, and blocks subdirectories of protected system paths.
@@ -689,7 +848,10 @@ pub async fn set_cache_directory(
 ) -> Result<String, String> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
-        state.db.set_setting("custom_blob_dir", "").map_err(|e| e.to_string())?;
+        state
+            .db
+            .set_setting("custom_blob_dir", "")
+            .map_err(|e| sanitize_ipc_error("Reset cache directory", e))?;
         state.disk_size_cache.mark_dirty();
         tracing::info!("Reset cache storage directory to default");
         return Ok("default".to_string());
@@ -697,62 +859,23 @@ pub async fn set_cache_directory(
     if trimmed.contains('\0') {
         return Err("Path contains null byte".to_string());
     }
-    // Reject Windows UNC / extended device paths (`\\server\share`, `\\?\...`, `//server/share`)
-    // before touching the filesystem to prevent outbound SMB/Net-NTLMv2 leaks.
-    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
-        return Err("Security restriction: Network/UNC paths are not permitted for cache storage".to_string());
+    // Reject UNC paths before even checking the allowlist.
+    if trimmed.replace('\\', "/").starts_with("//") {
+        return Err(
+            "Security restriction: Network/UNC paths are not permitted for cache storage"
+                .to_string(),
+        );
     }
     if !state.consume_approved_write_path(trimmed) {
         return Err("Security restriction: Cache directory must be selected via the native folder picker.".to_string());
     }
-    let dir = std::path::PathBuf::from(trimmed);
-    if !dir.is_absolute() {
-        return Err("Custom cache directory must be an absolute path".to_string());
-    }
-    if dir
-        .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return Err("Directory traversal '..' is not permitted in cache directory path".to_string());
-    }
-    let lower = trimmed.to_ascii_lowercase().replace('\\', "/");
-    let lower_trimmed = lower.trim_end_matches('/');
-    const PROTECTED_PREFIXES: &[&str] = &[
-        "c:/windows",
-        "c:/program files",
-        "c:/programdata",
-        "/etc",
-        "/usr",
-        "/bin",
-        "/sbin",
-        "/boot",
-        "/sys",
-        "/proc",
-        "/dev",
-        "/system",
-        "/library",
-        "/var",
-        "/lib",
-    ];
-    let is_protected = lower_trimmed.is_empty()
-        || lower_trimmed == "c:"
-        || PROTECTED_PREFIXES
-            .iter()
-            .any(|p| lower_trimmed == *p || lower_trimmed.starts_with(&format!("{p}/")))
-        || lower_trimmed.contains("/.ssh")
-        || lower_trimmed.contains("/.gnupg")
-        || lower_trimmed.contains("/.aws");
-    if is_protected {
-        return Err("Refusing to use a protected system or credential directory for blob cache storage".to_string());
-    }
-    if let Ok(meta) = std::fs::symlink_metadata(&dir) {
-        if meta.file_type().is_symlink() {
-            return Err("Security restriction: Symlinked cache directories are not permitted".to_string());
-        }
-    }
+    let dir = validate_cache_directory_path(trimmed)?;
     std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("Cannot create or access directory {}: {}", dir.display(), e))?;
-    state.db.set_setting("custom_blob_dir", trimmed).map_err(|e| e.to_string())?;
+        .map_err(|e| sanitize_ipc_error("Create cache storage directory", e))?;
+    state
+        .db
+        .set_setting("custom_blob_dir", trimmed)
+        .map_err(|e| sanitize_ipc_error("Save cache storage directory", e))?;
     state.disk_size_cache.mark_dirty();
     tracing::info!(path = %trimmed, "Saved custom cache storage directory (will be used on next start)");
     Ok(trimmed.to_string())
@@ -765,7 +888,7 @@ pub async fn set_relay_url(relay_url: String, state: State<'_, AppState>) -> Res
     state
         .db
         .set_setting("relay_url", &valid_relay)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| sanitize_ipc_error("Save relay URL", e))?;
     tracing::info!(relay = %valid_relay, "Saved relay URL setting");
     Ok(())
 }
@@ -833,8 +956,8 @@ pub async fn clear_active_database(state: State<'_, AppState>, app: AppHandle) -
     let db = state.db.clone();
     tokio::task::spawn_blocking(move || db.clear_active_database())
         .await
-        .map_err(|e| format!("clear_active_database task failed: {e}"))?
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| sanitize_ipc_error("Clear active database", e))?
+        .map_err(|e| sanitize_ipc_error("Clear active database", e))?;
     state.disk_size_cache.mark_dirty();
     let _ = app.emit("network-database-switched", ());
     Ok(())
@@ -854,7 +977,10 @@ pub async fn hide_main_window(app: AppHandle) -> Result<(), String> {
 pub async fn list_network_databases(
     state: State<'_, AppState>,
 ) -> Result<Vec<crate::storage::db::NetworkDatabaseInfo>, String> {
-    state.db.list_network_databases().map_err(|e| e.to_string())
+    state
+        .db
+        .list_network_databases()
+        .map_err(|e| sanitize_ipc_error("List network databases", e))
 }
 
 /// Switch the active network database and isolate workspace files.
@@ -865,7 +991,10 @@ pub async fn switch_network_database(
     app: AppHandle,
 ) -> Result<(), String> {
     let trimmed = secret.trim();
-    state.db.switch_network(trimmed).map_err(|e| e.to_string())?;
+    state
+        .db
+        .switch_network(trimmed)
+        .map_err(|e| sanitize_ipc_error("Switch network database", e))?;
 
     // Update running IrohEngine with newly derived ALPN and router handler
     {
@@ -894,7 +1023,7 @@ pub async fn transfer_network_files(
     state
         .db
         .transfer_files_to_network(&source_secret, &target_secret, &our_node_id)
-        .map_err(|e| e.to_string())
+        .map_err(|e| sanitize_ipc_error("Transfer network files", e))
 }
 
 /// Delete a non-active network database.
@@ -903,7 +1032,10 @@ pub async fn delete_network_database(
     secret: String,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    state.db.delete_network_database(&secret).map_err(|e| e.to_string())
+    state
+        .db
+        .delete_network_database(&secret)
+        .map_err(|e| sanitize_ipc_error("Delete network database", e))
 }
 
 #[cfg(test)]
@@ -1050,5 +1182,44 @@ mod tests {
                 .as_deref(),
             Some("true")
         );
+    }
+
+    #[test]
+    fn track4_cache_directory_validation_blocks_unc_mixed_slashes_and_system_dirs() {
+        for bad in [
+            r"\\attacker\share\blobs",
+            "//attacker/share/blobs",
+            r"\/attacker\share\blobs",
+            r"/\attacker/share/blobs",
+            r"\\?\C:\Windows\Temp",
+            r"C:\Windows\System32",
+            r"C:\Program Files\App",
+            r"C:\Program Files (x86)\App",
+            r"D:\Program Files\App",
+            r"D:\ProgramData\App",
+            r"D:\",
+            r"C:\Users\alice\.ssh\blobs",
+            "/etc/p2pstud",
+            "/root/blobs",
+            "relative/path",
+            r"C:\data\..\Windows",
+        ] {
+            assert!(
+                validate_cache_directory_path(bad).is_err(),
+                "validate_cache_directory_path must reject: {bad}"
+            );
+        }
+
+        // Valid absolute temp directory is accepted
+        let tmp = tempfile::tempdir().unwrap();
+        let ok_path = tmp.path().join("custom_blobs");
+        assert!(validate_cache_directory_path(&ok_path.to_string_lossy()).is_ok());
+
+        // Defense-in-depth: Database::resolve_blob_dir ignores stored UNC or traversal custom_blob_dir
+        let db = crate::storage::db::Database::open(&tmp.path().join("p2pstud.db")).unwrap();
+        db.set_setting("custom_blob_dir", r"\\attacker\smb\leak").unwrap();
+        assert_eq!(db.resolve_blob_dir(), tmp.path().join("blobs"));
+        db.set_setting("custom_blob_dir", r"\/attacker\smb\leak").unwrap();
+        assert_eq!(db.resolve_blob_dir(), tmp.path().join("blobs"));
     }
 }

@@ -5,6 +5,35 @@ import { Save, CheckCircle2, Loader2 } from 'lucide-react';
 import { readFileBytes } from '../../utils/readFileBytes';
 import { FormField } from '../ui';
 
+// SECURITY (AUDIT-49, TRACK-3): Cap Markdown preview size to prevent synchronous parsing DoS.
+export const MAX_MARKDOWN_PREVIEW_CHARS = 250_000;
+
+const BLOCKED_LINK_SCHEMES = /^\s*(?:javascript|data|file|vbscript):/i;
+
+export function isDangerousLinkHref(href: string | null | undefined): boolean {
+  if (!href) return false;
+  return BLOCKED_LINK_SCHEMES.test(href) || !/^https?:/i.test(href.trim());
+}
+
+export function sanitizeMarkdownHtml(markdown: string): string {
+  const truncated =
+    markdown.length > MAX_MARKDOWN_PREVIEW_CHARS
+      ? `${markdown.slice(0, MAX_MARKDOWN_PREVIEW_CHARS)}\n\n---\n*(Preview truncated for performance — file exceeds 250 KB)*`
+      : markdown;
+  const raw = marked.parse(truncated, { async: false }) as string;
+  return DOMPurify.sanitize(raw, {
+    ALLOWED_TAGS: [
+      'b', 'i', 'em', 'strong', 'a', 'p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+      'ul', 'ol', 'li', 'code', 'pre', 'blockquote', 'hr', 'table', 'thead', 'tbody', 'tr', 'th', 'td', 'span', 'del',
+    ],
+    // AUDIT-14 & TRACK-3: Strip `class` and inline styles/event handlers; permit only `http(s):` URIs.
+    ALLOWED_ATTR: ['href', 'title'],
+    ALLOWED_URI_REGEXP: /^https?:/i,
+    FORBID_TAGS: ['img', 'iframe', 'object', 'embed', 'form', 'script', 'style', 'input'],
+    FORBID_ATTR: ['style', 'onerror', 'onload'],
+  });
+}
+
 interface MarkdownEditorProps {
   hash?: string;
   fileName?: string;
@@ -84,39 +113,29 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
 
   const isPlainText = Boolean(fileName?.toLowerCase().endsWith('.txt'));
 
-  // SECURITY (AUDIT-49): Memoize and cap Markdown preview size to prevent synchronous parsing DoS.
-  const MAX_MARKDOWN_PREVIEW_CHARS = 250_000;
+  // SECURITY (AUDIT-49, TRACK-3): Memoize and cap Markdown preview size to prevent synchronous parsing DoS.
   const renderedHtml = useMemo(() => {
     if (isPlainText) return '';
     try {
-      const truncated =
-        content.length > MAX_MARKDOWN_PREVIEW_CHARS
-          ? `${content.slice(0, MAX_MARKDOWN_PREVIEW_CHARS)}\n\n---\n*(Preview truncated for performance — file exceeds 250 KB)*`
-          : content;
-      const raw = marked.parse(truncated, { async: false }) as string;
-      return DOMPurify.sanitize(raw, {
-        ALLOWED_TAGS: [
-          'b', 'i', 'em', 'strong', 'a', 'p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
-          'ul', 'ol', 'li', 'code', 'pre', 'blockquote', 'hr', 'table', 'thead', 'tbody', 'tr', 'th', 'td', 'span', 'del'
-        ],
-        // AUDIT-14: Strip `class` attribute so peer-shared HTML cannot inject Tailwind
-        // viewport-overlay / phishing utility classes (e.g. `fixed inset-0 z-50`).
-        ALLOWED_ATTR: ['href', 'title'],
-        ALLOWED_URI_REGEXP: /^(?:(?:https?|mailto):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i,
-        FORBID_TAGS: ['img', 'iframe', 'object', 'embed', 'form', 'script', 'style', 'input'],
-      });
+      return sanitizeMarkdownHtml(content);
     } catch {
       return '<p>Error rendering markdown</p>';
     }
   }, [content, isPlainText]);
 
-  // AUDIT-14 & AUDIT-49: Intercept left-click, middle-click (auxclick), and context-menu
-  // on preview links so peer-shared markdown cannot navigate the WebView off-origin.
+  // AUDIT-14, AUDIT-49 & TRACK-3: Intercept left-click, middle-click (auxclick), and context-menu
+  // on preview links so peer-shared markdown can never navigate the WebView off-origin or trigger
+  // dangerous URI schemes (javascript:, data:, file:, vbscript:).
   const handlePreviewLinkEvent = (e: React.MouseEvent<HTMLDivElement>) => {
     const target = e.target as HTMLElement | null;
-    if (target?.closest('a')) {
+    const anchor = target?.closest('a');
+    if (anchor) {
       e.preventDefault();
       e.stopPropagation();
+      const href = anchor.getAttribute('href');
+      if (isDangerousLinkHref(href)) {
+        anchor.removeAttribute('href');
+      }
     }
   };
 

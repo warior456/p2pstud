@@ -684,7 +684,7 @@ impl CatalogSyncHandler {
                 hash,
                 voter_node_id,
             } => {
-                if !is_valid_blob_hash(&hash) {
+                if !is_valid_blob_hash(&hash) || get_blob(&self.db, &hash).ok().flatten().is_none() {
                     return Ok(None);
                 }
                 // SECURITY (AUDIT-04): Always pass canonical authenticated sender_peer_id, never the wire string
@@ -723,7 +723,7 @@ impl CatalogSyncHandler {
                 hash,
                 voter_node_id,
             } => {
-                if !is_valid_blob_hash(&hash) {
+                if !is_valid_blob_hash(&hash) || get_blob(&self.db, &hash).ok().flatten().is_none() {
                     return Ok(None);
                 }
                 if let Some(peer_id) = sender_peer_id.filter(|s| crate::storage::db::is_matching_node_id(s, &voter_node_id)) {
@@ -812,7 +812,7 @@ impl CatalogSyncHandler {
                 voter_node_id,
                 rating,
             } => {
-                if !is_valid_blob_hash(&hash) {
+                if !is_valid_blob_hash(&hash) || get_blob(&self.db, &hash).ok().flatten().is_none() {
                     return Ok(None);
                 }
                 if let Some(peer_id) = sender_peer_id.filter(|s| crate::storage::db::is_matching_node_id(s, &voter_node_id)) {
@@ -825,7 +825,7 @@ impl CatalogSyncHandler {
                 reporter_node_id,
                 reason,
             } => {
-                if !is_valid_blob_hash(&hash) {
+                if !is_valid_blob_hash(&hash) || get_blob(&self.db, &hash).ok().flatten().is_none() {
                     return Ok(None);
                 }
                 if let Some(peer_id) = sender_peer_id.filter(|s| crate::storage::db::is_matching_node_id(s, &reporter_node_id)) {
@@ -1118,7 +1118,16 @@ fn sync_stream_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
     SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(64)))
 }
 
-static ACTIVE_SWARM_PEERS: std::sync::RwLock<Vec<iroh::EndpointId>> = std::sync::RwLock::new(Vec::new());
+#[derive(Debug, Clone, Copy)]
+struct ActivePeerEntry {
+    peer_id: iroh::EndpointId,
+    /// True once this peer completed a catalog sync or outbound verified handshake.
+    /// Unsolicited incoming peers (`verified_sync == false`) cannot evict established peers.
+    verified_sync: bool,
+    last_seen: std::time::Instant,
+}
+
+static ACTIVE_SWARM_PEERS: std::sync::RwLock<Vec<ActivePeerEntry>> = std::sync::RwLock::new(Vec::new());
 
 /// Dedicated bounded LRU map of peers authenticated on the active swarm `sync_alpn`.
 /// Kept separate from `ACTIVE_SWARM_PEERS` (max 128 broadcast list) so transient broadcast
@@ -1192,21 +1201,69 @@ fn check_peer_sync_rate_limit(peer_id: iroh::EndpointId) -> bool {
     }
 }
 
-pub fn register_active_peer(peer_id: iroh::EndpointId) {
+fn register_active_peer_in(
+    entries: &mut Vec<ActivePeerEntry>,
+    peer_id: iroh::EndpointId,
+    verified_sync: bool,
+    now: std::time::Instant,
+) {
     const MAX_ACTIVE_SWARM_PEERS: usize = 128;
-    if let Ok(mut lock) = ACTIVE_SWARM_PEERS.write() {
-        if !lock.contains(&peer_id) {
-            if lock.len() >= MAX_ACTIVE_SWARM_PEERS {
-                lock.remove(0);
+    if let Some(existing) = entries.iter_mut().find(|e| e.peer_id == peer_id) {
+        existing.last_seen = now;
+        if verified_sync {
+            existing.verified_sync = true;
+        }
+        return;
+    }
+    if entries.len() >= MAX_ACTIVE_SWARM_PEERS {
+        // SECURITY (TRACK-6): Prefer evicting the stalest unverified peer so Sybil
+        // floods cannot evict established peers that have completed catalog syncs.
+        let unverified_victim = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| !e.verified_sync)
+            .min_by_key(|(_, e)| e.last_seen)
+            .map(|(idx, _)| idx);
+        if let Some(idx) = unverified_victim {
+            entries.remove(idx);
+        } else if verified_sync {
+            if let Some((idx, _)) = entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_seen)
+            {
+                entries.remove(idx);
             }
-            lock.push(peer_id);
+        } else {
+            // All 128 slots are held by established verified peers; reject unsolicited admission.
+            return;
         }
     }
+    entries.push(ActivePeerEntry {
+        peer_id,
+        verified_sync,
+        last_seen: now,
+    });
+}
+
+fn register_active_peer_with_tier(peer_id: iroh::EndpointId, verified_sync: bool) {
+    let now = std::time::Instant::now();
+    if let Ok(mut lock) = ACTIVE_SWARM_PEERS.write() {
+        register_active_peer_in(&mut lock, peer_id, verified_sync, now);
+    }
+}
+
+pub fn register_active_peer(peer_id: iroh::EndpointId) {
+    register_active_peer_with_tier(peer_id, false);
+}
+
+pub fn register_verified_active_peer(peer_id: iroh::EndpointId) {
+    register_active_peer_with_tier(peer_id, true);
 }
 
 pub fn unregister_active_peer(peer_id: iroh::EndpointId) {
     if let Ok(mut lock) = ACTIVE_SWARM_PEERS.write() {
-        lock.retain(|id| *id != peer_id);
+        lock.retain(|entry| entry.peer_id != peer_id);
     }
 }
 
@@ -1385,6 +1442,8 @@ pub fn record_peer_synced(peer_id: iroh::EndpointId) {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     lock.record_synced_at(peer_id, now);
+    drop(lock);
+    register_verified_active_peer(peer_id);
 }
 
 /// Fast non-mutating check whether a peer is currently eligible for a background sync.
@@ -1418,7 +1477,7 @@ pub fn is_authenticated_swarm_peer(peer_id: iroh::EndpointId) -> bool {
         }
     }
     if let Ok(lock) = ACTIVE_SWARM_PEERS.read() {
-        lock.contains(&peer_id)
+        lock.iter().any(|entry| entry.peer_id == peer_id)
     } else {
         false
     }
@@ -1528,7 +1587,7 @@ pub fn check_peer_blob_rate_limit(peer_id: iroh::EndpointId) -> bool {
 /// Retrieve all currently registered active peer endpoint IDs.
 pub fn get_active_peer_ids() -> Vec<iroh::EndpointId> {
     if let Ok(lock) = ACTIVE_SWARM_PEERS.read() {
-        lock.clone()
+        lock.iter().map(|entry| entry.peer_id).collect()
     } else {
         Vec::new()
     }
@@ -2071,13 +2130,7 @@ async fn broadcast_catalog_event_inner(
     };
 
     let alpn_vec = alpn.to_vec();
-    let peers: Vec<iroh::EndpointId> = {
-        if let Ok(lock) = ACTIVE_SWARM_PEERS.read() {
-            lock.clone()
-        } else {
-            Vec::new()
-        }
-    };
+    let peers: Vec<iroh::EndpointId> = get_active_peer_ids();
 
     // SECURITY (AUDIT-11, AUDIT-30): Use the atomic Campus Stealth flag rather than checking
     // local_addr.ip_addrs(), which still contains local bound socket IPs under AddrFilter::relay_only().
@@ -3980,5 +4033,105 @@ mod tests {
             crate::storage::blob_tracker::count_verified_receipts_for_seeder(&db, &seeder_id, 14).unwrap(),
             1
         );
+    }
+
+    #[test]
+    fn track6_sybil_flood_cannot_evict_verified_active_peers() {
+        let mut entries = Vec::new();
+        let base = std::time::Instant::now();
+
+        // Populate all 128 slots with established peers that completed catalog sync
+        let mut established = Vec::new();
+        for i in 0..128u64 {
+            let p = SecretKey::generate().public();
+            register_active_peer_in(&mut entries, p, true, base + std::time::Duration::from_millis(i));
+            established.push(p);
+        }
+        assert_eq!(entries.len(), 128);
+
+        // Flood 200 unsolicited Sybil peers (verified_sync = false)
+        let mut sybils = Vec::new();
+        for i in 0..200u64 {
+            let s = SecretKey::generate().public();
+            register_active_peer_in(
+                &mut entries,
+                s,
+                false,
+                base + std::time::Duration::from_secs(10) + std::time::Duration::from_millis(i),
+            );
+            sybils.push(s);
+        }
+
+        let active: Vec<iroh::EndpointId> = entries.iter().map(|e| e.peer_id).collect();
+        assert_eq!(active.len(), 128);
+        for p in &established {
+            assert!(
+                active.contains(p),
+                "Established verified peer must survive unsolicited Sybil flood"
+            );
+        }
+        for s in &sybils {
+            assert!(
+                !active.contains(s),
+                "Unsolicited Sybil peer must not evict established verified peers"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn track6_phantom_hash_governance_messages_ignored() {
+        let dir = TempDir::new().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("test.db")).unwrap());
+        let sender = SecretKey::generate().public().to_string();
+        let handler = CatalogSyncHandler::new(db.clone(), None, "local_node".to_string());
+        let phantom_hash = "9999999999999999999999999999999999999999999999999999999999999999";
+
+        handler
+            .handle_message(
+                SyncMessage::FileVoteDelete {
+                    hash: phantom_hash.to_string(),
+                    voter_node_id: sender.clone(),
+                },
+                Some(&sender),
+            )
+            .await
+            .unwrap();
+        handler
+            .handle_message(
+                SyncMessage::FileVoteKeep {
+                    hash: phantom_hash.to_string(),
+                    voter_node_id: sender.clone(),
+                },
+                Some(&sender),
+            )
+            .await
+            .unwrap();
+        handler
+            .handle_message(
+                SyncMessage::FileRated {
+                    hash: phantom_hash.to_string(),
+                    voter_node_id: sender.clone(),
+                    rating: 1,
+                },
+                Some(&sender),
+            )
+            .await
+            .unwrap();
+        handler
+            .handle_message(
+                SyncMessage::FileQuarantineReport {
+                    hash: phantom_hash.to_string(),
+                    reporter_node_id: sender.clone(),
+                    reason: Some("spam".to_string()),
+                },
+                Some(&sender),
+            )
+            .await
+            .unwrap();
+
+        assert!(crate::storage::blob_tracker::get_delete_votes(&db, phantom_hash).unwrap().is_empty());
+        assert!(crate::storage::blob_tracker::get_keep_votes(&db, phantom_hash).unwrap().is_empty());
+        assert_eq!(crate::storage::blob_tracker::get_file_ratings(&db, phantom_hash).unwrap(), (0, 0, 0));
+        assert_eq!(crate::storage::blob_tracker::get_quarantine_report_count(&db, phantom_hash).unwrap(), 0);
     }
 }

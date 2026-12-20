@@ -127,6 +127,32 @@ impl AppState {
     }
 }
 
+/// Validate whether a WebView navigation target URL is permitted.
+///
+/// SECURITY (AUDIT-14, AUDIT-47, TRACK-3):
+/// - Permits only Tauri custom protocol (`tauri:`), exact `about:blank`, and `http(s)://tauri.localhost`
+///   on its default port (`port().is_none()`).
+/// - In debug builds only, additionally permits the local Vite dev server (`localhost:5173` / `127.0.0.1:5173`).
+/// - Strictly blocks external origins, `file:`, `blob:`, `data:`, `javascript:`, `about:srcdoc`,
+///   non-default `tauri.localhost` ports, and all `localhost`/`127.0.0.1` URLs in release builds.
+pub(crate) fn is_navigation_url_allowed(url: &tauri::Url, is_debug: bool) -> bool {
+    match url.scheme() {
+        "tauri" => true,
+        "about" => url.as_str() == "about:blank",
+        "http" | "https" => {
+            let host = url.host_str().unwrap_or("");
+            if host == "tauri.localhost" && url.port().is_none() {
+                true
+            } else if is_debug {
+                (host == "localhost" || host == "127.0.0.1") && url.port() == Some(5173)
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // Initialise logging (respects RUST_LOG env var).
@@ -151,30 +177,11 @@ pub fn run() {
         ))
         // SECURITY (AUDIT-14, AUDIT-47): Block WebView navigations to external origins so untrusted
         // peer content (e.g. markdown links) can never redirect the app window off-origin.
-        // Release builds permit only `tauri:`/`about:` and `tauri.localhost` (no `blob:` or localhost).
+        // Release builds permit only `tauri:`, `about:blank`, and default-port `tauri.localhost`.
         .plugin(
             tauri::plugin::Builder::<tauri::Wry>::new("navigation-guard")
                 .on_navigation(|_window, url| {
-                    let allowed = match url.scheme() {
-                        "tauri" | "about" => true,
-                        "http" | "https" => {
-                            let host = url.host_str().unwrap_or("");
-                            if host == "tauri.localhost" {
-                                true
-                            } else {
-                                #[cfg(debug_assertions)]
-                                {
-                                    (host == "localhost" || host == "127.0.0.1")
-                                        && url.port() == Some(5173)
-                                }
-                                #[cfg(not(debug_assertions))]
-                                {
-                                    false
-                                }
-                            }
-                        }
-                        _ => false,
-                    };
+                    let allowed = is_navigation_url_allowed(url, cfg!(debug_assertions));
                     if !allowed {
                         tracing::warn!(url = %url, "Blocked off-origin WebView navigation");
                     }
@@ -370,8 +377,8 @@ pub fn run() {
                                     let hash_str = name.trim_end_matches(".data");
                                     if let Ok(parsed) = hash_str.parse::<iroh_blobs::Hash>() {
                                         if !storage::hosting_worker::is_blob_cached(&heal_store, &parsed).await {
-                                            if let Ok(bytes) = tokio::fs::read(&path).await {
-                                                let _ = heal_store.blobs().add_bytes(bytes).await;
+                                            // Stream from disk instead of loading multi-GB blobs into RAM (Track 8)
+                                            if heal_store.blobs().add_path(&path).await.is_ok() {
                                                 tracing::info!(hash = %hash_str, "Re-indexed existing disk blob into redb store");
                                             }
                                         }
@@ -400,8 +407,12 @@ pub fn run() {
                     for hash_str in candidate_hashes {
                         if let Ok(parsed) = hash_str.parse::<iroh_blobs::Hash>() {
                             let in_store = storage::hosting_worker::is_blob_cached(&heal_store, &parsed).await;
-                            let in_data_dir = heal_data_dir.join(format!("{hash_str}.data")).exists();
-                            let in_blob_dir = heal_blob_dir.join(format!("{hash_str}.data")).exists();
+                            let in_data_dir = tokio::fs::try_exists(heal_data_dir.join(format!("{hash_str}.data")))
+                                .await
+                                .unwrap_or(false);
+                            let in_blob_dir = tokio::fs::try_exists(heal_blob_dir.join(format!("{hash_str}.data")))
+                                .await
+                                .unwrap_or(false);
                             if !in_store && !in_data_dir && !in_blob_dir {
                                 let _ = storage::blob_tracker::mark_blob_remote(&heal_db, &hash_str);
                                 tracing::warn!(hash = %hash_str, "Reconciled ghost blob: content missing from disk/store, marked remote");
@@ -735,5 +746,47 @@ mod tests {
         );
 
         slow_io_task.await.unwrap();
+    }
+
+    #[test]
+    fn navigation_guard_blocks_external_dangerous_and_release_localhost_urls() {
+        let parse = |s: &str| tauri::Url::parse(s).expect("valid url");
+
+        // Allowed in both debug and release
+        for allowed in [
+            "tauri://localhost/index.html",
+            "http://tauri.localhost/",
+            "https://tauri.localhost/assets/app.js",
+            "about:blank",
+        ] {
+            let u = parse(allowed);
+            assert!(is_navigation_url_allowed(&u, false), "release should allow {allowed}");
+            assert!(is_navigation_url_allowed(&u, true), "debug should allow {allowed}");
+        }
+
+        // Dev server URLs allowed ONLY in debug, strictly blocked in release
+        for dev_url in ["http://localhost:5173/", "http://127.0.0.1:5173/index.html"] {
+            let u = parse(dev_url);
+            assert!(is_navigation_url_allowed(&u, true), "debug should allow {dev_url}");
+            assert!(!is_navigation_url_allowed(&u, false), "release MUST block {dev_url}");
+        }
+
+        // Strictly blocked in BOTH debug and release
+        for blocked in [
+            "https://evil.example/phish",
+            "http://evil.example/",
+            "file:///C:/Windows/win.ini",
+            "blob:http://tauri.localhost/1234-5678",
+            "data:text/html,<script>alert(1)</script>",
+            "javascript:alert(1)",
+            "about:srcdoc",
+            "http://tauri.localhost:8080/",
+            "http://localhost:8080/",
+            "http://127.0.0.1:8080/",
+        ] {
+            let u = parse(blocked);
+            assert!(!is_navigation_url_allowed(&u, false), "release MUST block {blocked}");
+            assert!(!is_navigation_url_allowed(&u, true), "debug MUST block {blocked}");
+        }
     }
 }

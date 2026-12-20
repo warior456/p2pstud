@@ -6,6 +6,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 
+use crate::commands::sanitize_ipc_error;
 use crate::p2p::sync::sync_catalog_with_peer;
 use crate::AppState;
 
@@ -41,14 +42,14 @@ pub(crate) async fn list_peers_impl(state: &AppState) -> Result<Vec<PeerInfo>, S
                     SELECT node_id AS peer_id, last_seen_at FROM peer_versions
                 ) WHERE peer_id != ?1 AND last_seen_at >= ?2",
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| sanitize_ipc_error("Query known peers", e))?;
         let thirty_mins_ago = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs() as i64 - 1800;
         let rows = stmt
             .query_map(rusqlite::params![&my_node_id, thirty_mins_ago], |r| r.get(0))
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| sanitize_ipc_error("Read known peers", e))?;
         rows.filter_map(|r| r.ok()).collect()
     };
 
@@ -109,7 +110,7 @@ pub(crate) async fn get_node_id_impl(state: &AppState) -> Result<String, String>
     }
     // Fallback: load deterministic Ed25519 secret key from local disk
     let secret_key = crate::p2p::identity::load_or_create_secret_key(&state.data_dir)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| sanitize_ipc_error("Load local node identity", e))?;
     Ok(secret_key.public().to_string())
 }
 
@@ -142,7 +143,8 @@ pub async fn get_node_addr(state: State<'_, AppState>) -> Result<String, String>
                 let _ = tokio::time::timeout(std::time::Duration::from_millis(500), engine.endpoint.online()).await;
             }
             let addr = crate::p2p::network_profile::get_sanitized_our_addr(&engine.endpoint, &state.db);
-            return serde_json::to_string(&addr).map_err(|e| e.to_string());
+            return serde_json::to_string(&addr)
+                .map_err(|e| sanitize_ipc_error("Serialize node address", e));
         }
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
@@ -183,8 +185,14 @@ pub fn parse_peer_address(input: &str, relay_url: Option<String>) -> Result<iroh
         let ep = endpoint_str.trim();
         if let Ok(socket) = ep.parse::<std::net::SocketAddr>() {
             addr = addr.with_ip_addr(socket);
-        } else if let Ok(relay) = ep.parse::<iroh::RelayUrl>() {
-            addr = addr.with_relay_url(relay);
+        } else {
+            crate::p2p::relay::validate_https_remote_url(ep)
+                .map_err(|_| "Invalid peer relay URL: must be a public HTTPS URL".to_string())?;
+            if let Ok(relay) = ep.parse::<iroh::RelayUrl>() {
+                addr = addr.with_relay_url(relay);
+            } else {
+                return Err("Invalid peer relay URL".to_string());
+            }
         }
         return Ok(addr);
     }
@@ -198,8 +206,12 @@ pub fn parse_peer_address(input: &str, relay_url: Option<String>) -> Result<iroh
     if let Some(r) = relay_url {
         let r_trimmed = r.trim();
         if !r_trimmed.is_empty() {
+            crate::p2p::relay::validate_https_remote_url(r_trimmed)
+                .map_err(|_| "Invalid peer relay URL: must be a public HTTPS URL".to_string())?;
             if let Ok(relay) = r_trimmed.parse::<iroh::RelayUrl>() {
                 addr = addr.with_relay_url(relay);
+            } else {
+                return Err("Invalid peer relay URL".to_string());
             }
         }
     }
@@ -235,7 +247,7 @@ pub async fn connect_peer(
     // Synchronize workspace catalog immediately using swarm sync ALPN
     sync_catalog_with_peer(&engine.endpoint, &state.db, Some(&engine.store), addr.clone())
         .await
-        .map_err(|e| format!("Connection to peer failed: {e}"))?;
+        .map_err(|e| sanitize_ipc_error("Connect to peer", e))?;
 
     // Save as bootstrap peer in settings so connection is restored on restart
     let _ = state.db.set_setting("bootstrap_peer", raw_input.trim());
@@ -302,7 +314,7 @@ pub async fn set_network_profile_override(
     state
         .db
         .set_setting("network_profile_override", &p)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| sanitize_ipc_error("Save network profile override", e))?;
     crate::p2p::network_profile::invalidate_ssid_cache();
 
     if let Some(engine) = state.snapshot_engine().await {
@@ -330,7 +342,8 @@ pub(crate) async fn add_ssid_rule_impl(
     ssid: String,
     profile: String,
 ) -> Result<(), String> {
-    crate::p2p::network_profile::save_ssid_rule(&state.db, &ssid, &profile).map_err(|e| e.to_string())?;
+    crate::p2p::network_profile::save_ssid_rule(&state.db, &ssid, &profile)
+        .map_err(|e| sanitize_ipc_error("Save SSID rule", e))?;
     crate::p2p::network_profile::invalidate_ssid_cache();
 
     if let Some(engine) = state.snapshot_engine().await {
@@ -354,7 +367,8 @@ pub async fn list_ssid_rules(
 pub(crate) async fn list_ssid_rules_impl(
     state: &AppState,
 ) -> Result<Vec<crate::p2p::network_profile::SsidRule>, String> {
-    crate::p2p::network_profile::list_all_ssid_rules(&state.db).map_err(|e| e.to_string())
+    crate::p2p::network_profile::list_all_ssid_rules(&state.db)
+        .map_err(|e| sanitize_ipc_error("List SSID rules", e))
 }
 
 /// Delete an SSID classification rule.
@@ -367,7 +381,8 @@ pub(crate) async fn delete_ssid_rule_impl(
     state: &AppState,
     ssid: String,
 ) -> Result<(), String> {
-    crate::p2p::network_profile::delete_ssid_rule_db(&state.db, &ssid).map_err(|e| e.to_string())?;
+    crate::p2p::network_profile::delete_ssid_rule_db(&state.db, &ssid)
+        .map_err(|e| sanitize_ipc_error("Delete SSID rule", e))?;
     crate::p2p::network_profile::invalidate_ssid_cache();
 
     if let Some(engine) = state.snapshot_engine().await {
@@ -437,7 +452,11 @@ pub async fn verify_single_peer_online(
                     app_version: my_version,
                 };
                 if let Ok(b) = serde_json::to_vec(&msg) {
-                    let _ = send.write_all(&b).await;
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(800),
+                        send.write_all(&b),
+                    )
+                    .await;
                     let _ = send.finish();
                 }
             }
@@ -531,7 +550,7 @@ pub async fn get_sole_seed_files(
     }
 
     crate::storage::blob_tracker::get_sole_seed_files(&state.db, &our_node_id)
-        .map_err(|e| e.to_string())
+        .map_err(|e| sanitize_ipc_error("Query sole-seed files", e))
 }
 
 /// Forcibly probe and sync the swarm catalog, verifying live peers and expiring offline peers.
@@ -710,7 +729,7 @@ pub async fn get_rendezvous_topic(state: State<'_, AppState>) -> Result<String, 
         .get_setting("network_secret")
         .unwrap_or_default()
         .unwrap_or_default();
-    Ok(crate::p2p::rendezvous::derive_rendezvous_topic(&secret))
+    Ok(crate::p2p::rendezvous::derive_rendezvous_topic_async(secret).await)
 }
 
 #[cfg(test)]
@@ -782,5 +801,35 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn parse_peer_address_rejects_insecure_and_private_relay_urls() {
+        let (state, _dir) = AppState::new_for_test().await;
+        let node_id = get_node_id_impl(&state).await.unwrap();
+
+        // Public HTTPS relay URL succeeds
+        assert!(parse_peer_address(
+            &node_id,
+            Some("https://euc1-1.relay.n0.iroh.link/".to_string())
+        )
+        .is_ok());
+
+        // Plaintext HTTP and loopback/private relay URLs must be rejected
+        for bad_relay in [
+            "http://euc1-1.relay.n0.iroh.link/",
+            "https://127.0.0.1:8080/",
+            "http://169.254.169.254/",
+            "https://localhost/",
+        ] {
+            assert!(
+                parse_peer_address(&node_id, Some(bad_relay.to_string())).is_err(),
+                "should reject relay_url={bad_relay}"
+            );
+            assert!(
+                parse_peer_address(&format!("{node_id}@{bad_relay}"), None).is_err(),
+                "should reject @relay={bad_relay}"
+            );
+        }
     }
 }

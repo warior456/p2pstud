@@ -10,7 +10,62 @@ pub const DEFAULT_RELAY_URL: &str = "https://euc1-1.relay.n0.iroh.link/";
 /// European primary public relay on Iroh 1.4 infrastructure.
 pub const EU_RELAY_URL: &str = "https://euc1-1.relay.n0.iroh.link/";
 
-/// Validate that a user-configured remote URL uses `https://` and does not target
+/// Returns true if `ip` belongs to a loopback, private, link-local, unspecified,
+/// broadcast, multicast, documentation, CGNAT, this-network, benchmark, ULA, or site-local range.
+pub fn is_restricted_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            let is_cgnat = o[0] == 100 && (o[1] & 0xc0) == 64;
+            let is_this_net = o[0] == 0;
+            let is_benchmark = o[0] == 198 && (o[1] == 18 || o[1] == 19);
+            let is_ietf_protocol = o[0] == 192 && o[1] == 0 && o[2] == 0;
+            let is_reserved_future = o[0] >= 240;
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || is_cgnat
+                || is_this_net
+                || is_benchmark
+                || is_ietf_protocol
+                || is_reserved_future
+        }
+        std::net::IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            let seg0 = segs[0];
+            let is_ula = (seg0 & 0xfe00) == 0xfc00;
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            let is_site_local = (seg0 & 0xffc0) == 0xfec0;
+            let is_doc_v6 = seg0 == 0x2001 && segs[1] == 0x0db8;
+            let is_teredo = seg0 == 0x2001 && segs[1] == 0x0000;
+            let is_6to4 = seg0 == 0x2002;
+            let is_nat64 = seg0 == 0x0064 && segs[1] == 0xff9b && segs[2..6].iter().all(|&s| s == 0);
+            if v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_ula
+                || is_link_local
+                || is_site_local
+                || is_doc_v6
+                || is_teredo
+                || is_6to4
+                || is_nat64
+            {
+                return true;
+            }
+            if let Some(v4) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
+                return is_restricted_ip(std::net::IpAddr::V4(v4));
+            }
+            false
+        }
+    }
+}
+
+/// Validate that a user-configured remote URL uses `https://` on port 443 and does not target
 /// loopback, link-local, RFC1918 private, CGNAT, or local-only hostnames (AUDIT-45).
 pub fn validate_https_remote_url(url_str: &str) -> anyhow::Result<url::Url> {
     let trimmed = url_str.trim();
@@ -19,6 +74,12 @@ pub fn validate_https_remote_url(url_str: &str) -> anyhow::Result<url::Url> {
 
     if parsed.scheme() != "https" {
         anyhow::bail!("URL must use https:// scheme (cleartext HTTP is not permitted)");
+    }
+
+    if let Some(port) = parsed.port() {
+        if port != 443 {
+            anyhow::bail!("URL port {} is not permitted (only port 443 is allowed)", port);
+        }
     }
 
     let Some(host) = parsed.host() else {
@@ -39,45 +100,13 @@ pub fn validate_https_remote_url(url_str: &str) -> anyhow::Result<url::Url> {
             }
         }
         url::Host::Ipv4(ip) => {
-            let octets = ip.octets();
-            let is_cgnat = octets[0] == 100 && (octets[1] & 0xc0) == 64;
-            if ip.is_loopback()
-                || ip.is_private()
-                || ip.is_link_local()
-                || ip.is_unspecified()
-                || ip.is_broadcast()
-                || ip.is_multicast()
-                || ip.is_documentation()
-                || is_cgnat
-            {
+            if is_restricted_ip(std::net::IpAddr::V4(ip)) {
                 anyhow::bail!("URL IPv4 host '{}' is a restricted/private address", ip);
             }
         }
         url::Host::Ipv6(ip) => {
-            let seg0 = ip.segments()[0];
-            let is_ula = (seg0 & 0xfe00) == 0xfc00;
-            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-            if ip.is_loopback()
-                || ip.is_unspecified()
-                || ip.is_multicast()
-                || is_ula
-                || is_link_local
-            {
+            if is_restricted_ip(std::net::IpAddr::V6(ip)) {
                 anyhow::bail!("URL IPv6 host '{}' is a restricted/private address", ip);
-            }
-            if let Some(v4) = ip.to_ipv4_mapped() {
-                let octets = v4.octets();
-                let is_cgnat = octets[0] == 100 && (octets[1] & 0xc0) == 64;
-                if v4.is_loopback()
-                    || v4.is_private()
-                    || v4.is_link_local()
-                    || v4.is_unspecified()
-                    || v4.is_broadcast()
-                    || v4.is_multicast()
-                    || is_cgnat
-                {
-                    anyhow::bail!("URL IPv4-mapped IPv6 host '{}' is restricted", ip);
-                }
             }
         }
     }
@@ -258,6 +287,50 @@ mod tests {
                 "expected fallback to RelayMode::Default for '{invalid}'"
             );
             assert_eq!(label, "Default Global Pool (Lowest Latency)");
+        }
+    }
+
+    #[test]
+    fn vuln_04_port_443_lock_and_expanded_ip_denylist() {
+        use std::net::IpAddr;
+
+        // Only port 443 allowed on https:// URLs.
+        assert!(validate_https_remote_url("https://euc1-1.relay.n0.iroh.link/").is_ok());
+        assert!(validate_https_remote_url("https://euc1-1.relay.n0.iroh.link:443/").is_ok());
+        assert!(validate_https_remote_url("https://euc1-1.relay.n0.iroh.link:8443/").is_err());
+        assert!(validate_https_remote_url("https://euc1-1.relay.n0.iroh.link:80/").is_err());
+        assert!(validate_https_remote_url("https://euc1-1.relay.n0.iroh.link:12345/").is_err());
+
+        // Expanded IPv4/IPv6 restricted ranges.
+        for blocked in [
+            "0.1.2.3",
+            "198.18.0.1",
+            "198.19.255.254",
+            "100.64.0.1",
+            "127.0.0.1",
+            "10.0.0.1",
+            "169.254.169.254",
+            "fec0::1",
+            "fc00::1",
+            "fe80::1",
+            "::ffff:198.18.0.1",
+            "::ffff:0.1.2.3",
+            "::ffff:100.64.0.5",
+            "192.0.0.1",
+            "240.0.0.1",
+            "2001:db8::1",
+            "2001:0000::1",
+            "2002:c0a8:0101::1",
+            "64:ff9b::127.0.0.1",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(is_restricted_ip(ip), "expected {blocked} to be restricted");
+        }
+
+        // Public IPv4/IPv6 remain allowed.
+        for allowed in ["1.1.1.1", "8.8.8.8", "198.17.255.254", "198.20.0.1", "2606:4700:4700::1111"] {
+            let ip: IpAddr = allowed.parse().unwrap();
+            assert!(!is_restricted_ip(ip), "expected {allowed} to be allowed");
         }
     }
 }

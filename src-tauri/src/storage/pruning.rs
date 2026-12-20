@@ -90,9 +90,13 @@ pub async fn run_lifecycle_pruning_pass(
             }
         }
 
-        // Physically remove files (.data, .obao4, etc.) from disk
+        // Physically remove files (.data, .obao4, etc.) from disk on a blocking thread
         let blob_dir = db.resolve_blob_dir();
-        crate::storage::path_utils::delete_blob_files_from_disk(&blob_dir, &hash_str);
+        let hash_owned = hash_str.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::storage::path_utils::delete_blob_files_from_disk(&blob_dir, &hash_owned);
+        })
+        .await;
 
         // Delete from SQLite
         if delete_blob(db, &hash_str).is_ok() {
@@ -130,6 +134,8 @@ pub fn spawn_lifecycle_pruning_worker(
         tokio::time::sleep(Duration::from_secs(jitter_secs)).await;
 
         let mut interval = tokio::time::interval(Duration::from_secs(86400));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut consecutive_errors: u32 = 0;
         loop {
             interval.tick().await;
 
@@ -139,12 +145,16 @@ pub fn spawn_lifecycle_pruning_worker(
             };
             match run_lifecycle_pruning_pass(&db, engine_opt.as_ref()).await {
                 Ok(purged) => {
+                    consecutive_errors = 0;
                     if !purged.is_empty() {
                         disk_size_cache.mark_dirty();
                     }
                 }
                 Err(err) => {
-                    tracing::warn!("Lifecycle pruning pass error: {err:#}");
+                    consecutive_errors = consecutive_errors.saturating_add(1);
+                    let backoff_secs = (10u64.saturating_mul(1u64 << consecutive_errors.min(5))).min(600);
+                    tracing::warn!(consecutive_errors, backoff_secs, "Lifecycle pruning pass error: {err:#}");
+                    tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
                 }
             }
         }
