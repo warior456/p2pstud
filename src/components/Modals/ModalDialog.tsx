@@ -23,7 +23,7 @@ export interface ModalDialogProps {
   descriptionId?: string;
   role?: 'dialog' | 'alertdialog';
   dismissible?: boolean;
-  initialFocusRef?: React.RefObject<HTMLElement>;
+  initialFocusRef?: React.RefObject<HTMLElement | null>;
   className?: string;
   backdropClassName?: string;
   children: React.ReactNode;

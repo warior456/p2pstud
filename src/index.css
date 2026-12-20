@@ -1,6 +1,22 @@
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
+@import "tailwindcss";
+
+@theme {
+  /* Brand palette */
+  --color-campus-50: #f0f9ff;
+  --color-campus-100: #e0f2fe;
+  --color-campus-500: #0ea5e9;
+  --color-campus-600: #0284c7;
+  --color-campus-700: #0369a1;
+  --color-campus-900: #0c4a6e;
+
+  /* Semantic WCAG 2.2 AA foreground & status tokens (light surfaces) */
+  --color-fg-muted: var(--fg-muted);
+  --color-fg-subtle: var(--fg-subtle);
+  --color-fg-icon: var(--fg-icon);
+  --color-status-info: var(--status-info);
+  --color-status-success: var(--status-success);
+  --color-status-warning: var(--status-warning);
+}
 
 :root {
   /* Semantic light-surface foreground and status contrast tokens (WCAG 2.2 AA) */
@@ -17,6 +33,14 @@
 }
 
 @layer base {
+  *,
+  ::after,
+  ::before,
+  ::backdrop,
+  ::file-selector-button {
+    border-color: var(--color-gray-200, currentcolor);
+  }
+
   :focus-visible {
     outline: 2px solid var(--focus-ring-color);
     outline-offset: 2px;

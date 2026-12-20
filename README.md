@@ -69,14 +69,14 @@ Once installed, open **p2pstud**—it minimizes to your system tray when closed 
 ## 🛠️ For Developers & Self-Hosters
 
 ### Tech Stack
-- **Desktop Shell**: Tauri v2 (Rust backend, React 18 + Vite + TypeScript frontend)
+- **Desktop Shell**: Tauri v2 (Rust backend, React 19 + Vite + TypeScript frontend)
 - **P2P Layer**: Embedded `iroh` 1.4, `iroh-blobs`, `iroh-relay`, `iroh-tickets` (EU relay default: `euc1-1.relay.n0.iroh.link`)
 - **Local DB**: Embedded SQLite (`rusqlite` with bundled SQLite)
-- **Frontend**: React 18, TailwindCSS, Lucide Icons, PDF.js, Marked, DOMPurify
+- **Frontend**: React 19, TailwindCSS v4, Lucide Icons, PDF.js, Marked, DOMPurify
 - **Anchor Daemon**: Standalone Rust binary with optional Docker Compose setup
 
 ### Prerequisites
-- [Node.js](https://nodejs.org/) (v20+)
+- [Node.js](https://nodejs.org/) (v22+)
 - [Rust](https://rustup.rs/) (v1.77+)
 - **Windows:** Visual Studio C++ Build Tools
 - **Linux:** WebKitGTK and AppIndicator system libraries:

@@ -6,7 +6,7 @@ globs: src/**
 # Frontend Rules (`src/**`)
 
 ## Stack & IPC
-- Stack is **React 18 + Vite + TypeScript + Tailwind CSS** (do not introduce Svelte or other frameworks).
+- Stack is **React 19 + Vite + TypeScript + Tailwind CSS** (do not introduce Svelte or other frameworks).
 - Communicate with the Rust backend exclusively via `@tauri-apps/api/core` `invoke` and `@tauri-apps/api/event` `listen` — never use `fetch()` or `XMLHttpRequest` to talk to Tauri.
 - Never hardcode filesystem paths; all paths come from Tauri IPC responses.
 - For files larger than 8 MB, always use the chunked `readFileBytes` helper (`src/utils/readFileBytes.ts`) listening to `file-chunk` / `file-chunk-done` events rather than a single monolithic IPC return.
