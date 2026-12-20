@@ -11,7 +11,7 @@ use iroh::SecretKey;
 const KEY_FILENAME: &str = "iroh_secret.key";
 
 /// Zeroize sensitive byte slices in memory before dropping (AUDIT-44).
-fn zeroize_bytes(buf: &mut [u8]) {
+pub(crate) fn zeroize_bytes(buf: &mut [u8]) {
     for b in buf.iter_mut() {
         // SAFETY: `b` is a valid, aligned, mutable reference within `buf`.
         unsafe { std::ptr::write_volatile(b, 0) };
@@ -59,54 +59,70 @@ pub fn load_or_create_secret_key(data_dir: &Path) -> Result<SecretKey> {
         let key = SecretKey::generate();
         let mut bytes = key.to_bytes();
 
-        // Write atomically via a temp file, then rename.
-        let tmp = key_path.with_extension("tmp");
+        // Write atomically via an exclusive randomized temp file with sync_all(), then persist.
+        use std::io::Write;
+        let mut tmp_file = tempfile::Builder::new()
+            .prefix(".iroh_secret.")
+            .suffix(".tmp")
+            .tempfile_in(data_dir)
+            .with_context(|| format!("creating secure temp key file in {}", data_dir.display()))?;
 
         #[cfg(unix)]
         {
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut file = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .mode(0o600)
-                .open(&tmp)
-                .with_context(|| format!("creating secure key file at {}", tmp.display()))?;
-            let write_res = file.write_all(&bytes);
-            zeroize_bytes(&mut bytes);
-            write_res.with_context(|| format!("writing secret key to {}", tmp.display()))?;
+            use std::os::unix::fs::PermissionsExt;
+            tmp_file
+                .as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o600))
+                .context("setting 0600 permissions on temp key file")?;
         }
 
-        #[cfg(not(unix))]
+        #[cfg(windows)]
         {
-            // AUDIT-44: Create empty temp file and restrict ACL BEFORE writing secret bytes
-            // to eliminate the TOCTOU window where inherited ACLs expose the key.
-            std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .open(&tmp)
-                .with_context(|| format!("creating secure temp key file at {}", tmp.display()))?;
-            #[cfg(windows)]
-            if let Err(e) = restrict_file_to_current_user(&tmp) {
+            // AUDIT-44: Restrict ACL BEFORE writing secret bytes to eliminate the TOCTOU window
+            // where inherited ACLs expose the key.
+            if let Err(e) = restrict_file_to_current_user(tmp_file.path()) {
                 zeroize_bytes(&mut bytes);
-                let _ = std::fs::remove_file(&tmp);
                 return Err(e);
             }
-            let write_res = std::fs::write(&tmp, &bytes);
-            zeroize_bytes(&mut bytes);
-            write_res.with_context(|| format!("writing secret key to {}", tmp.display()))?;
         }
 
-        std::fs::rename(&tmp, &key_path)
-            .with_context(|| format!("renaming temp key to {}", key_path.display()))?;
+        let write_res = tmp_file
+            .as_file_mut()
+            .write_all(&bytes)
+            .and_then(|_| tmp_file.as_file().sync_all());
+        zeroize_bytes(&mut bytes);
+        write_res.with_context(|| format!("writing secret key to {}", tmp_file.path().display()))?;
 
-        tracing::info!(
-            "Generated new node identity, saved to {}",
-            key_path.display()
-        );
-        Ok(key)
+        match tmp_file.persist_noclobber(&key_path) {
+            Ok(_) => {
+                #[cfg(unix)]
+                if let Ok(dir) = std::fs::File::open(data_dir) {
+                    let _ = dir.sync_all();
+                }
+                tracing::info!(
+                    "Generated new node identity, saved to {}",
+                    key_path.display()
+                );
+                Ok(key)
+            }
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Another process created `iroh_secret.key` concurrently; load it instead of overwriting.
+                let mut existing = std::fs::read(&key_path)
+                    .with_context(|| format!("reading concurrently created secret key from {}", key_path.display()))?;
+                if existing.len() != 32 {
+                    zeroize_bytes(&mut existing);
+                    anyhow::bail!("secret key file has wrong length — delete it to regenerate");
+                }
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&existing);
+                zeroize_bytes(&mut existing);
+                let loaded = SecretKey::from_bytes(&arr);
+                zeroize_bytes(&mut arr);
+                Ok(loaded)
+            }
+            Err(e) => Err(e.error)
+                .with_context(|| format!("persisting temp key to {}", key_path.display())),
+        }
     }
 }
 
@@ -214,5 +230,19 @@ mod tests {
         let parsed_hex = iroh::EndpointId::from_str(hex_str).unwrap();
         assert_eq!(parsed_b32, parsed_hex);
         println!("Both parsed to the exact same EndpointId: {:?}", parsed_b32);
+    }
+
+    #[test]
+    fn vuln_06_secret_key_creation_leaves_no_temp_files_and_persists_32_bytes() {
+        let dir = TempDir::new().unwrap();
+        let _key = load_or_create_secret_key(dir.path()).unwrap();
+        let key_path = dir.path().join("iroh_secret.key");
+        assert_eq!(std::fs::metadata(&key_path).unwrap().len(), 32);
+
+        let entries: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["iroh_secret.key".to_string()]);
     }
 }

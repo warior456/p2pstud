@@ -116,7 +116,11 @@ async fn enforce_post_download_quota(
             let _ = store.tags().delete(name.as_bytes()).await;
         }
         let blob_dir = db.resolve_blob_dir();
-        crate::storage::path_utils::delete_blob_files_from_disk(&blob_dir, &missing.hash);
+        let hash_owned = missing.hash.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::storage::path_utils::delete_blob_files_from_disk(&blob_dir, &hash_owned);
+        })
+        .await;
         return false;
     }
     true
@@ -350,6 +354,8 @@ pub fn spawn_hosting_worker(
 ) {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(HOSTING_CHECK_INTERVAL_SECS));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut consecutive_errors: u32 = 0;
         loop {
             interval.tick().await;
 
@@ -361,12 +367,16 @@ pub fn spawn_hosting_worker(
             if let Some(engine) = engine_opt {
                 match run_hosting_fill_pass(&db, &engine, Some(&bandwidth)).await {
                     Ok(downloaded) => {
+                        consecutive_errors = 0;
                         if downloaded > 0 {
                             disk_size_cache.mark_dirty();
                         }
                     }
                     Err(e) => {
-                        tracing::debug!("Hosting worker pass note: {:#}", e);
+                        consecutive_errors = consecutive_errors.saturating_add(1);
+                        let backoff_secs = (5u64.saturating_mul(1u64 << consecutive_errors.min(5))).min(300);
+                        tracing::debug!(consecutive_errors, backoff_secs, "Hosting worker pass note: {:#}", e);
+                        tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
                     }
                 }
             }

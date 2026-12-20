@@ -3,6 +3,7 @@
 
 use tauri::{AppHandle, Emitter, Manager, State};
 
+use crate::commands::sanitize_ipc_error;
 use crate::p2p::engine::IrohEngine;
 use crate::p2p::sync::{broadcast_catalog_event, SyncMessage};
 use crate::storage::blob_tracker::{
@@ -35,7 +36,7 @@ async fn resolve_upload_context(
         .ok_or_else(|| "Local storage is not ready yet. Please retry in a moment.".to_string())?;
 
     let key = crate::p2p::identity::load_or_create_secret_key(&state.data_dir)
-        .map_err(|e| format!("failed to load local identity: {e}"))?;
+        .map_err(|e| sanitize_ipc_error("Load local identity", e))?;
     Ok((store, key.public().to_string(), None))
 }
 
@@ -59,7 +60,7 @@ async fn resolve_identity_context(
     }
 
     let key = crate::p2p::identity::load_or_create_secret_key(&state.data_dir)
-        .map_err(|e| format!("failed to load local identity: {e}"))?;
+        .map_err(|e| sanitize_ipc_error("Load local identity", e))?;
     let node_id = key.public().to_string();
     Ok((node_id, None, key))
 }
@@ -229,7 +230,7 @@ where
     let now = crate::storage::blob_tracker::now_unix();
     publish_catalog_blob(&state.db, &engine, &hash, clean_name, size_bytes, &owner_node_id, now)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| sanitize_ipc_error("Publish uploaded file", e))?;
 
     let speed = compute_upload_speed_bps(size_bytes, start_time.elapsed().as_secs_f64());
     emit_import_progress(
@@ -256,7 +257,7 @@ pub async fn list_files(state: State<'_, AppState>) -> Result<Vec<BlobRecord>, S
     };
 
     let mut blobs = list_all_blobs_filtered_for_node(&state.db, true, my_node_id.as_deref())
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| sanitize_ipc_error("List workspace files", e))?;
 
     let maybe_store = match engine_opt {
         Some(engine) => Some(engine.store),
@@ -327,13 +328,13 @@ pub async fn list_files(state: State<'_, AppState>) -> Result<Vec<BlobRecord>, S
 /// Set a blob's pinned state (true = protect from eviction).
 #[tauri::command]
 pub async fn pin_file(hash: String, state: State<'_, AppState>) -> Result<(), String> {
-    set_pinned(&state.db, &hash, true).map_err(|e| e.to_string())
+    set_pinned(&state.db, &hash, true).map_err(|e| sanitize_ipc_error("Pin file", e))
 }
 
 /// Remove a blob's pinned protection.
 #[tauri::command]
 pub async fn unpin_file(hash: String, state: State<'_, AppState>) -> Result<(), String> {
-    set_pinned(&state.db, &hash, false).map_err(|e| e.to_string())
+    set_pinned(&state.db, &hash, false).map_err(|e| sanitize_ipc_error("Unpin file", e))
 }
 
 /// Block a file locally, immediately purging physical bytes from disk and preventing
@@ -345,7 +346,7 @@ pub async fn block_file(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     crate::storage::blob_tracker::block_blob(&state.db, &hash, reason.as_deref())
-        .map_err(|e| format!("failed to block file: {e}"))?;
+        .map_err(|e| sanitize_ipc_error("Block file", e))?;
 
     if let Some(store) = resolve_local_store(&state).await {
         let _ = store.tags().delete(hash.as_bytes()).await;
@@ -360,7 +361,7 @@ pub async fn block_file(
 #[tauri::command]
 pub async fn unblock_file(hash: String, state: State<'_, AppState>) -> Result<(), String> {
     crate::storage::blob_tracker::unblock_blob(&state.db, &hash)
-        .map_err(|e| format!("failed to unblock file: {e}"))
+        .map_err(|e| sanitize_ipc_error("Unblock file", e))
 }
 
 /// List all locally blocked file records with timestamps and reasons.
@@ -369,7 +370,7 @@ pub async fn list_blocked_files_detailed(
     state: State<'_, AppState>,
 ) -> Result<Vec<crate::storage::blob_tracker::BlockedBlobRecord>, String> {
     crate::storage::blob_tracker::list_blocked_blobs_detailed(&state.db)
-        .map_err(|e| format!("failed to list blocked files: {e}"))
+        .map_err(|e| sanitize_ipc_error("List blocked files", e))
 }
 
 fn check_read_file_access(db: &crate::storage::db::Database, hash: &str) -> Result<(), String> {
@@ -576,13 +577,16 @@ pub async fn save_note(
         return Ok(hash);
     }
 
-    // Verify the caller owns the existing file before replacing it.
-    let old = get_blob(&state.db, &hash).map_err(|e| e.to_string())?;
+    // Verify the caller owns the existing file before replacing it (fail-closed on missing owner).
+    let old = get_blob(&state.db, &hash).map_err(|e| sanitize_ipc_error("Lookup note metadata", e))?;
     if let Some(rec) = &old {
-        if let Some(owner) = rec.owner_node_id.as_deref() {
-            if !crate::storage::db::is_matching_node_id(owner, &owner_node_id) {
-                return Err("You can only edit notes that you own.".to_string());
-            }
+        let is_owner = rec
+            .owner_node_id
+            .as_deref()
+            .map(|owner| crate::storage::db::is_matching_node_id(owner, &owner_node_id))
+            .unwrap_or(false);
+        if !is_owner {
+            return Err("You can only edit notes that you own.".to_string());
         }
     }
 
@@ -598,7 +602,7 @@ pub async fn save_note(
                 &engine.secret_key,
             );
             crate::storage::blob_tracker::record_deletion_tombstone(&state.db, &tombstone)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| sanitize_ipc_error("Record note tombstone", e))?;
             let _ = store.tags().delete(hash.as_bytes()).await;
             broadcast_catalog_event(
                 &engine.endpoint,
@@ -615,7 +619,7 @@ pub async fn save_note(
 
     publish_catalog_blob(&state.db, &engine, &new_hash, &clean_name, size_bytes, &owner_node_id, now)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| sanitize_ipc_error("Publish saved note", e))?;
     state.disk_size_cache.mark_dirty();
 
     tracing::info!(old_hash = %hash, new_hash = %new_hash, name = %clean_name, "Saved note revision");
@@ -668,7 +672,7 @@ pub async fn delete_file(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     let blob = get_blob(&state.db, &hash)
-        .map_err(|e| e.to_string())?
+        .map_err(|e| sanitize_ipc_error("Lookup file for deletion", e))?
         .ok_or_else(|| format!("file '{hash}' not found in workspace"))?;
 
     let (my_node_id, engine, secret_key) = resolve_identity_context(&state).await?;
@@ -698,7 +702,7 @@ pub async fn delete_file(
 
     // 2. Record tombstone in SQLite (which removes local_blobs and purges physical disk files)
     crate::storage::blob_tracker::record_deletion_tombstone(&state.db, &tombstone)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| sanitize_ipc_error("Record deletion tombstone", e))?;
 
     // 3. Delete blob data tags from local Iroh store
     if let Some(store) = resolve_local_store(&state).await {
@@ -722,12 +726,13 @@ pub async fn vote_delete_file(
     state: State<'_, AppState>,
 ) -> Result<usize, String> {
     let _blob = get_blob(&state.db, &hash)
-        .map_err(|e| e.to_string())?
+        .map_err(|e| sanitize_ipc_error("Lookup file for delete vote", e))?
         .ok_or_else(|| format!("file '{hash}' not found in workspace"))?;
 
     let (my_node_id, engine, _) = resolve_identity_context(&state).await?;
 
-    let votes = cast_delete_vote(&state.db, &hash, &my_node_id).map_err(|e| e.to_string())?;
+    let votes = cast_delete_vote(&state.db, &hash, &my_node_id)
+        .map_err(|e| sanitize_ipc_error("Record delete vote", e))?;
 
     // Broadcast vote to all connected swarm peers
     broadcast_catalog_event_opt(
@@ -751,7 +756,8 @@ pub async fn unvote_delete_file(
 ) -> Result<usize, String> {
     let (my_node_id, engine, _) = resolve_identity_context(&state).await?;
 
-    let votes = remove_delete_vote(&state.db, &hash, &my_node_id).map_err(|e| e.to_string())?;
+    let votes = remove_delete_vote(&state.db, &hash, &my_node_id)
+        .map_err(|e| sanitize_ipc_error("Remove delete vote", e))?;
 
     // Broadcast unvote to all swarm peers
     broadcast_catalog_event_opt(
@@ -774,12 +780,13 @@ pub async fn vote_keep_file(
     state: State<'_, AppState>,
 ) -> Result<usize, String> {
     let _blob = get_blob(&state.db, &hash)
-        .map_err(|e| e.to_string())?
+        .map_err(|e| sanitize_ipc_error("Lookup file for keep vote", e))?
         .ok_or_else(|| format!("file '{hash}' not found in workspace"))?;
 
     let (my_node_id, engine, _) = resolve_identity_context(&state).await?;
 
-    let votes = cast_keep_vote(&state.db, &hash, &my_node_id).map_err(|e| e.to_string())?;
+    let votes = cast_keep_vote(&state.db, &hash, &my_node_id)
+        .map_err(|e| sanitize_ipc_error("Record keep vote", e))?;
 
     // Broadcast keep vote to all connected swarm peers
     broadcast_catalog_event_opt(
@@ -803,7 +810,8 @@ pub async fn unvote_keep_file(
 ) -> Result<usize, String> {
     let (my_node_id, engine, _) = resolve_identity_context(&state).await?;
 
-    let votes = remove_keep_vote(&state.db, &hash, &my_node_id).map_err(|e| e.to_string())?;
+    let votes = remove_keep_vote(&state.db, &hash, &my_node_id)
+        .map_err(|e| sanitize_ipc_error("Remove keep vote", e))?;
 
     // Broadcast unvote to all swarm peers
     broadcast_catalog_event_opt(
@@ -825,7 +833,8 @@ pub async fn evict_local_file(hash: String, state: State<'_, AppState>) -> Resul
     let (my_node_id, engine, _) = resolve_identity_context(&state).await?;
 
     // User requirement: "don't allow removing from disc if you're the only active seed"
-    let remote_seeds = get_seed_count(&state.db, &hash, Some(&my_node_id), false).map_err(|e| e.to_string())?;
+    let remote_seeds = get_seed_count(&state.db, &hash, Some(&my_node_id), false)
+        .map_err(|e| sanitize_ipc_error("Check remote seeds", e))?;
     if remote_seeds == 0 {
         return Err(
             "Cannot remove file from disk: You are the ONLY active seed in the swarm! Deleting your copy would permanently destroy this file for all students. Wait until another peer caches it, or vote to delete the file if it is no longer needed."
@@ -862,23 +871,24 @@ pub async fn move_file(
         .map_err(|e| format!("Invalid destination path: {e}"))?;
 
     let blob = get_blob(&state.db, &hash)
-        .map_err(|e| e.to_string())?
+        .map_err(|e| sanitize_ipc_error("Lookup file to move", e))?
         .ok_or_else(|| format!("file '{hash}' not found in workspace"))?;
 
     let (my_node_id, engine, _) = resolve_identity_context(&state).await?;
 
-    // SECURITY: Only the file's owner can move or rename it across the workspace
+    // SECURITY (TRACK-6): Only the file's owner can move or rename it (fail-closed on NULL owner).
     let is_owner = blob
         .owner_node_id
         .as_deref()
         .map(|o| crate::storage::db::is_matching_node_id(o, &my_node_id))
-        .unwrap_or(true);
+        .unwrap_or(false);
 
     if !is_owner {
         return Err("Permission denied: You can only move or rename files you uploaded. For community files, organize them into folders using bookmarks or local copies.".to_string());
     }
 
-    rename_blob(&state.db, &hash, &clean_path).map_err(|e| e.to_string())?;
+    rename_blob(&state.db, &hash, &clean_path)
+        .map_err(|e| sanitize_ipc_error("Move file", e))?;
 
     // Broadcast file moved event to connected peers
     broadcast_catalog_event_opt(
@@ -942,20 +952,11 @@ pub(crate) async fn export_file_impl(
         return Err("Security restriction: Exporting this file is blocked because it is on your local blocklist.".to_string());
     }
 
-    // Read from the running engine if available, otherwise the preloaded store.
-    let data = if let Some(store) = resolve_local_store(state).await {
-        store
-            .blobs()
-            .get_bytes(parsed_hash)
-            .await
-            .map(|b| b.to_vec())
-            .ok()
-    } else {
-        None
-    }
-    .ok_or_else(|| {
-        "File is not cached locally. Open or download it once before exporting.".to_string()
-    })?;
+    let store = resolve_local_store(state)
+        .await
+        .ok_or_else(|| {
+            "File is not cached locally. Open or download it once before exporting.".to_string()
+        })?;
 
     let requested = std::path::PathBuf::from(dest_path);
     let target = if requested.is_absolute() {
@@ -972,26 +973,90 @@ pub(crate) async fn export_file_impl(
         let downloads = downloads_dir
             .ok_or_else(|| "Failed to resolve Downloads folder".to_string())?;
         std::fs::create_dir_all(downloads)
-            .map_err(|e| format!("Failed to create Downloads folder: {e}"))?;
+            .map_err(|e| sanitize_ipc_error("Create Downloads folder", e))?;
         crate::storage::path_utils::safe_join_new(downloads, &clean_rel)
             .map_err(|e| format!("Invalid relative destination path: {e}"))?
     };
 
     if let Some(parent) = target.parent() {
         if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                format!("failed to create destination directory '{}': {e}", parent.display())
-            })?;
+            std::fs::create_dir_all(parent)
+                .map_err(|e| sanitize_ipc_error("Create destination directory", e))?;
         }
     }
 
-    if is_executable_masquerading_as_doc(&target, &data) {
-        return Err("Security alert: This file claims to be a document or image, but contains executable binary headers (masquerading attack). Export blocked.".to_string());
-    }
+    let blob_meta = get_blob(&state.db, &hash).ok().flatten();
+    let blob_size = blob_meta.as_ref().map(|b| b.size_bytes).unwrap_or(0);
+    let target_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
 
-    let safe_data = crate::storage::metadata_stripper::strip_metadata_strict(&data)?;
-    std::fs::write(&target, safe_data)
-        .map_err(|e| format!("failed to write destination file '{}': {e}", target.display()))?;
+    if crate::commands::backup_cmds::can_stream_large_export(target_name, blob_size) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut reader = store.blobs().reader(parsed_hash);
+        let mut header = [0u8; 4096];
+        let mut header_len = 0usize;
+        while header_len < header.len() {
+            match reader.read(&mut header[header_len..]).await {
+                Ok(0) => break,
+                Ok(n) => header_len += n,
+                Err(_) => {
+                    return Err("File is not cached locally. Open or download it once before exporting.".to_string());
+                }
+            }
+        }
+        if is_executable_masquerading_as_doc(&target, &header[..header_len]) {
+            return Err("Security alert: This file claims to be a document or image, but contains executable binary headers (masquerading attack). Export blocked.".to_string());
+        }
+        let mut out_file = tokio::fs::File::create(&target)
+            .await
+            .map_err(|e| sanitize_ipc_error("Write exported file", e))?;
+        if header_len > 0 {
+            out_file
+                .write_all(&header[..header_len])
+                .await
+                .map_err(|e| sanitize_ipc_error("Write exported file", e))?;
+        }
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = match reader.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) => {
+                    drop(out_file);
+                    let _ = tokio::fs::remove_file(&target).await;
+                    return Err(sanitize_ipc_error("Read cached blob stream", e));
+                }
+            };
+            if let Err(e) = out_file.write_all(&buf[..n]).await {
+                drop(out_file);
+                let _ = tokio::fs::remove_file(&target).await;
+                return Err(sanitize_ipc_error("Write exported file", e));
+            }
+        }
+        out_file
+            .flush()
+            .await
+            .map_err(|e| sanitize_ipc_error("Write exported file", e))?;
+    } else {
+        let data = store
+            .blobs()
+            .get_bytes(parsed_hash)
+            .await
+            .map(|b| b.to_vec())
+            .map_err(|_| {
+                "File is not cached locally. Open or download it once before exporting.".to_string()
+            })?;
+
+        if is_executable_masquerading_as_doc(&target, &data) {
+            return Err("Security alert: This file claims to be a document or image, but contains executable binary headers (masquerading attack). Export blocked.".to_string());
+        }
+
+        let safe_data = crate::storage::metadata_stripper::strip_metadata_strict(&data)?;
+        std::fs::write(&target, safe_data)
+            .map_err(|e| sanitize_ipc_error("Write exported file", e))?;
+    }
 
     // SECURITY (AUDIT-33): Attach Mark-of-the-Web; allow FAT32/exFAT USB drives that do not
     // support NTFS Alternate Data Streams while still failing closed on unexpected I/O errors.
@@ -1205,7 +1270,9 @@ async fn load_or_fetch_blob_bytes(state: &AppState, hash: &str) -> Result<Vec<u8
 /// Strips Bidi/control characters, forbidden filesystem characters, and trailing dots/spaces
 /// (preventing Windows CreateFileW extension & MotW bypasses, AUDIT-02).
 fn safe_file_name(raw: &str, fallback: &str) -> String {
-    let candidate = std::path::Path::new(raw.trim())
+    use unicode_normalization::UnicodeNormalization;
+    let nfc_raw: String = raw.trim().nfc().collect();
+    let candidate = std::path::Path::new(&nfc_raw)
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
@@ -1327,7 +1394,7 @@ pub(crate) async fn download_file_to_downloads_impl(
 
     let safe_data = crate::storage::metadata_stripper::strip_metadata_strict(&data)?;
     std::fs::write(&target, safe_data)
-        .map_err(|e| format!("Failed to save '{}': {e}", target.display()))?;
+        .map_err(|e| sanitize_ipc_error("Save downloaded file", e))?;
     if let Err(e) = attach_windows_zone_identifier_export(&target) {
         let _ = std::fs::remove_file(&target);
         return Err(format!("Security restriction: {e}. Downloaded file removed."));
@@ -1402,7 +1469,7 @@ fn is_dangerous_file_extension(path: &std::path::Path) -> bool {
 /// Check if file content contains executable/script/OLE2-macro binary headers
 /// masquerading under harmless document, image, or text extensions, or fails
 /// positive magic-byte verification for known structured formats (AUDIT-08).
-fn is_executable_masquerading_as_doc(path: &std::path::Path, data: &[u8]) -> bool {
+pub(crate) fn is_executable_masquerading_as_doc(path: &std::path::Path, data: &[u8]) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
     };
@@ -1612,7 +1679,7 @@ pub(crate) async fn open_file_with_default_app_impl(
     }
 
     std::fs::write(&target, data)
-        .map_err(|e| format!("Failed to write preview file '{}': {e}", target.display()))?;
+        .map_err(|e| sanitize_ipc_error("Write preview file", e))?;
     if let Err(e) = attach_windows_zone_identifier(&target) {
         let _ = std::fs::remove_file(&target);
         return Err(format!("Security restriction: {e}. Refusing to launch unmarked file."));
@@ -1733,11 +1800,81 @@ const MAX_ZIP_ENTRIES: usize = 10_000;
 const MAX_ZIP_ENTRY_SIZE: u64 = 500 * 1024 * 1024; // 500 MB limit per entry
 const MAX_TOTAL_UNCOMPRESSED: u64 = 5 * 1024 * 1024 * 1024; // 5 GB total limit
 const MAX_ZIP_RATIO: u64 = 100;
+const ZIP_RATIO_CHECK_THRESHOLD: u64 = 1024 * 1024; // Enforce ratio cap once entry exceeds 1 MB
+
+/// Streaming counting `Read` wrapper that enforces BOTH an absolute byte cap AND a
+/// decompression ratio cap on every `read()` call so spoofed ZIP headers cannot cause
+/// hundreds of megabytes to be buffered into RAM before rejection (TRACK-5).
+pub(crate) struct BoundedRatioReader<R> {
+    inner: R,
+    bytes_read: u64,
+    max_bytes: u64,
+    compressed_size: u64,
+    max_ratio: u64,
+    ratio_threshold: u64,
+}
+
+impl<R: std::io::Read> BoundedRatioReader<R> {
+    pub(crate) fn new(
+        inner: R,
+        max_bytes: u64,
+        compressed_size: u64,
+        max_ratio: u64,
+        ratio_threshold: u64,
+    ) -> Self {
+        Self {
+            inner,
+            bytes_read: 0,
+            max_bytes,
+            compressed_size,
+            max_ratio,
+            ratio_threshold,
+        }
+    }
+}
+
+impl<R: std::io::Read> std::io::Read for BoundedRatioReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n == 0 {
+            return Ok(0);
+        }
+        self.bytes_read = self.bytes_read.saturating_add(n as u64);
+        if self.bytes_read > self.max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "decompressed size exceeded {} byte limit (zip bomb protection)",
+                    self.max_bytes
+                ),
+            ));
+        }
+        if self.bytes_read > self.ratio_threshold
+            && (self.compressed_size == 0
+                || self.bytes_read / self.compressed_size > self.max_ratio)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "decompression ratio exceeded safe limit (zip bomb protection)",
+            ));
+        }
+        Ok(n)
+    }
+}
+
+/// Returns `true` if a ZIP entry is a symlink via either `is_symlink()` or POSIX `unix_mode` `0o120000`.
+pub(crate) fn is_zip_entry_symlink<R: std::io::Read>(entry: &zip::read::ZipFile<'_, R>) -> bool {
+    entry.is_symlink()
+        || entry
+            .unix_mode()
+            .map(|m| (m & 0o170000) == 0o120000)
+            .unwrap_or(false)
+}
 
 /// Validate actual decompressed byte size against compressed size to defeat spoofed headers
 /// and sub-10MB ratio bombs (AUDIT-15).
 fn validate_actual_zip_ratio(actual_bytes: u64, compressed_size: u64) -> Result<(), String> {
-    if actual_bytes > 1024 * 1024
+    if actual_bytes > ZIP_RATIO_CHECK_THRESHOLD
         && (compressed_size == 0 || actual_bytes / compressed_size > MAX_ZIP_RATIO)
     {
         return Err(
@@ -1911,8 +2048,8 @@ pub async fn import_zip_archive_internal<R: std::io::Read + std::io::Seek + Send
                         )),
                         Ok(n) => {
                             let entry_name = n.to_string();
-                            // SECURITY (AUDIT-53): Reject symlink entries inside ZIP archives
-                            if file.is_symlink() {
+                            // SECURITY (AUDIT-53, TRACK-5): Reject symlink entries (both is_symlink and unix_mode 0o120000)
+                            if is_zip_entry_symlink(&file) {
                                 ZipEntryExtractOutcome::Error(format!(
                                     "Skipped symlink entry '{entry_name}' in ZIP archive"
                                 ))
@@ -1943,7 +2080,8 @@ pub async fn import_zip_archive_internal<R: std::io::Read + std::io::Seek + Send
                                         "Invalid path for entry '{entry_name}': {e}"
                                     )),
                                     Ok(sanitized_path) => {
-                                        // Bounded read using std::io::Read::take(+1) capped by both entry limit and remaining global budget (AUDIT-15)
+                                        // Streaming counting reader enforces BOTH byte cap and ratio cap on every chunk
+                                        // without trusting ZIP header `size()` (AUDIT-15, TRACK-5).
                                         let remaining_budget = MAX_TOTAL_UNCOMPRESSED
                                             .saturating_sub(cur_total_extracted);
                                         let read_cap = MAX_ZIP_ENTRY_SIZE.min(remaining_budget);
@@ -1951,13 +2089,23 @@ pub async fn import_zip_archive_internal<R: std::io::Read + std::io::Seek + Send
                                         let mut file_bytes = Vec::with_capacity(
                                             (file.size().min(16 * 1024 * 1024)) as usize,
                                         );
-                                        if let Err(e) = (&mut file)
-                                            .take(read_cap.saturating_add(1))
-                                            .read_to_end(&mut file_bytes)
-                                        {
-                                            ZipEntryExtractOutcome::Error(format!(
-                                                "Failed reading bytes for entry '{sanitized_path}': {e}"
-                                            ))
+                                        let mut bounded = BoundedRatioReader::new(
+                                            &mut file,
+                                            read_cap,
+                                            entry_compressed_size,
+                                            MAX_ZIP_RATIO,
+                                            ZIP_RATIO_CHECK_THRESHOLD,
+                                        );
+                                        if let Err(e) = bounded.read_to_end(&mut file_bytes) {
+                                            if e.kind() == std::io::ErrorKind::InvalidData {
+                                                ZipEntryExtractOutcome::Abort(format!(
+                                                    "Entry '{sanitized_path}': {e}"
+                                                ))
+                                            } else {
+                                                ZipEntryExtractOutcome::Error(format!(
+                                                    "Failed reading bytes for entry '{sanitized_path}': {e}"
+                                                ))
+                                            }
                                         } else {
                                             let actual_entry_len = file_bytes.len() as u64;
                                             if actual_entry_len > MAX_ZIP_ENTRY_SIZE {
@@ -2238,12 +2386,12 @@ pub async fn import_zip_file(
         .unwrap_or_else(|| "Archive.zip".to_string());
     let archive = tokio::task::spawn_blocking(move || {
         let file = std::fs::File::open(&file_path)
-            .map_err(|e| format!("cannot open zip file '{file_path}': {e}"))?;
+            .map_err(|e| sanitize_ipc_error("Open ZIP archive", e))?;
         let reader = std::io::BufReader::new(file);
-        zip::ZipArchive::new(reader).map_err(|e| format!("invalid zip archive: {e}"))
+        zip::ZipArchive::new(reader).map_err(|e| sanitize_ipc_error("Read ZIP archive", e))
     })
     .await
-    .map_err(|e| format!("ZIP file open task failed: {e}"))??;
+    .map_err(|e| sanitize_ipc_error("Open ZIP archive", e))??;
     import_zip_archive_internal(archive, &archive_name, target_folder, &state, Some(&app)).await
 }
 
@@ -2260,9 +2408,9 @@ pub async fn upload_file_path(
         return Err("Security restriction: File path must be selected via the native file picker.".to_string());
     }
     let path = std::path::Path::new(&file_path);
-    let meta = std::fs::metadata(path).map_err(|e| format!("cannot stat file '{file_path}': {e}"))?;
+    let meta = std::fs::metadata(path).map_err(|e| sanitize_ipc_error("Inspect selected file", e))?;
     if !meta.is_file() {
-        return Err(format!("'{file_path}' is not a regular file"));
+        return Err("Selected path is not a regular file".to_string());
     }
     let size_bytes = meta.len();
 
@@ -2396,12 +2544,12 @@ pub async fn batch_move_files(
 
     for hash in hashes {
         if let Ok(Some(blob)) = get_blob(&state.db, &hash) {
-            // SECURITY: Only allow owner to move files
+            // SECURITY (TRACK-6): Only allow owner to move files (fail-closed on NULL owner).
             let is_owner = blob
                 .owner_node_id
                 .as_deref()
                 .map(|o| crate::storage::db::is_matching_node_id(o, &my_node_id))
-                .unwrap_or(true);
+                .unwrap_or(false);
 
             if !is_owner {
                 continue;
@@ -2447,7 +2595,7 @@ pub async fn rate_file(
     let my_id = engine.node_id().to_string();
 
     crate::storage::blob_tracker::rate_file(&state.db, &hash, &my_id, rating)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| sanitize_ipc_error("Rate file", e))?;
 
     broadcast_catalog_event(
         &engine.endpoint,
@@ -2468,7 +2616,8 @@ pub async fn toggle_star(
     hash: String,
     state: State<'_, AppState>,
 ) -> Result<bool, String> {
-    crate::storage::blob_tracker::toggle_star(&state.db, &hash).map_err(|e| e.to_string())
+    crate::storage::blob_tracker::toggle_star(&state.db, &hash)
+        .map_err(|e| sanitize_ipc_error("Toggle file bookmark", e))
 }
 
 /// Report a file as dangerous. Triggers emergency quarantine if 5 reports arrive in 1 hour.
@@ -2490,7 +2639,7 @@ pub async fn report_dangerous(
         &my_id,
         reason.as_deref(),
     )
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| sanitize_ipc_error("Submit security report", e))?;
 
     broadcast_catalog_event(
         &engine.endpoint,
@@ -2511,7 +2660,8 @@ pub async fn get_quarantine_info(
     hash: String,
     state: State<'_, AppState>,
 ) -> Result<crate::storage::blob_tracker::QuarantineInfo, String> {
-    crate::storage::blob_tracker::get_quarantine_info(&state.db, &hash).map_err(|e| e.to_string())
+    crate::storage::blob_tracker::get_quarantine_info(&state.db, &hash)
+        .map_err(|e| sanitize_ipc_error("Load quarantine details", e))
 }
 
 /// Create and persist a virtual folder, broadcasting it to the swarm.
@@ -2523,7 +2673,7 @@ pub async fn create_folder(
 ) -> Result<(), String> {
     let path = folder_path.or(virtual_path).ok_or("Missing folder path parameter")?;
     crate::storage::blob_tracker::create_virtual_folder(&state.db, &path)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| sanitize_ipc_error("Create folder", e))?;
 
     if let Some(engine) = state.snapshot_engine().await {
         broadcast_catalog_event(
@@ -2542,7 +2692,7 @@ pub async fn list_folders(
     state: State<'_, AppState>,
 ) -> Result<Vec<String>, String> {
     crate::storage::blob_tracker::list_virtual_folders(&state.db)
-        .map_err(|e| e.to_string())
+        .map_err(|e| sanitize_ipc_error("List folders", e))
 }
 
 /// Delete a virtual folder. If `recursive` is true, recursively removes all contained files,
@@ -2567,7 +2717,7 @@ pub async fn delete_folder(
             Some(&our_node_id),
             Some(&secret_key),
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| sanitize_ipc_error("Delete folder", e))?;
 
         // Prune raw blob storage tags for deleted hashes
         if let Some(engine) = engine_opt.as_ref() {
@@ -2604,7 +2754,7 @@ pub async fn delete_folder(
         state.disk_size_cache.mark_dirty();
     } else {
         crate::storage::blob_tracker::delete_virtual_folder(&state.db, &path)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| sanitize_ipc_error("Delete folder", e))?;
 
         if let Some(engine) = state.snapshot_engine().await {
             broadcast_catalog_event(
@@ -2850,6 +3000,96 @@ mod tests {
 
         // Total uncompressed overflow / > 5 GB rejected
         assert!(validate_zip_entry_bounds(2, 100 * 1024 * 1024, 50 * 1024 * 1024, MAX_TOTAL_UNCOMPRESSED).is_err());
+    }
+
+    #[test]
+    fn track5_bounded_ratio_reader_aborts_zip_bomb_during_streaming() {
+        use std::io::Read;
+
+        // Simulate a 4 MB all-zero stream with only 4 KB compressed size (~1000:1 ratio)
+        let payload = vec![0u8; 4 * 1024 * 1024];
+        let mut reader = BoundedRatioReader::new(
+            std::io::Cursor::new(payload),
+            MAX_ZIP_ENTRY_SIZE,
+            4096, // compressed_size = 4 KB
+            MAX_ZIP_RATIO,
+            ZIP_RATIO_CHECK_THRESHOLD,
+        );
+        let mut out = Vec::new();
+        let err = reader.read_to_end(&mut out).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(
+            err.to_string().contains("zip bomb protection"),
+            "unexpected error: {err}"
+        );
+        // Must have aborted shortly after crossing the 1 MB ratio threshold, NOT after reading 4 MB
+        assert!(
+            out.len() < 2 * 1024 * 1024,
+            "reader buffered too much data before aborting: {} bytes",
+            out.len()
+        );
+
+        // Normal ratio (2 MB decompressed from 1 MB compressed = 2:1) succeeds
+        let ok_payload = vec![0x42u8; 2 * 1024 * 1024];
+        let mut ok_reader = BoundedRatioReader::new(
+            std::io::Cursor::new(ok_payload),
+            MAX_ZIP_ENTRY_SIZE,
+            1024 * 1024,
+            MAX_ZIP_RATIO,
+            ZIP_RATIO_CHECK_THRESHOLD,
+        );
+        let mut ok_out = Vec::new();
+        ok_reader.read_to_end(&mut ok_out).unwrap();
+        assert_eq!(ok_out.len(), 2 * 1024 * 1024);
+    }
+
+    #[tokio::test]
+    async fn track5_import_zip_rejects_symlinks_and_streaming_zip_bomb() {
+        use std::io::Write;
+        let (state, _dir) = AppState::new_for_test().await;
+
+        // Build a ZIP containing:
+        // 1. A POSIX symlink entry (unix_mode 0o120777)
+        // 2. A high-ratio deflated bomb entry (2 MB of zeros -> ~2 KB compressed, ratio > 100:1)
+        // 3. A benign text file
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut buf);
+            let symlink_opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            z.add_symlink("evil_symlink.txt", "/etc/passwd", symlink_opts)
+                .unwrap();
+
+            let benign_opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            z.start_file("notes/safe.txt", benign_opts).unwrap();
+            z.write_all(b"safe lecture notes").unwrap();
+
+            let bomb_opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            z.start_file("bomb.bin", bomb_opts).unwrap();
+            z.write_all(&vec![0u8; 2 * 1024 * 1024]).unwrap();
+
+            z.finish().unwrap();
+        }
+
+        let archive = zip::ZipArchive::new(std::io::Cursor::new(buf.into_inner())).unwrap();
+        let summary = import_zip_archive_internal(archive, "test.zip", None, &state, None)
+            .await
+            .unwrap();
+
+        // Only notes/safe.txt should be imported; symlink skipped and bomb aborted
+        assert_eq!(summary.files_imported, 1);
+        assert!(
+            summary.errors.iter().any(|e| e.contains("symlink")),
+            "expected symlink rejection in errors: {:?}",
+            summary.errors
+        );
+        assert!(
+            summary.errors.iter().any(|e| e.contains("zip bomb protection")),
+            "expected zip bomb rejection in errors: {:?}",
+            summary.errors
+        );
     }
 
     fn make_test_state(data_dir: &Path) -> AppState {

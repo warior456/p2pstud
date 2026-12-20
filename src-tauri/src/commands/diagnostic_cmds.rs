@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, State};
 
 use crate::AppState;
 
@@ -40,11 +40,8 @@ pub async fn run_connection_doctor(
     let mut results = Vec::new();
     let mut advice = Vec::new();
 
-    // Helper to emit to both window and app handle for reliable delivery
+    // Helper to emit doctor events once via the app handle
     let emit_result = |res: &DoctorTestResult| {
-        if let Some(win) = app.get_webview_window("main") {
-            let _ = win.emit("doctor-test-result", res);
-        }
         let _ = app.emit("doctor-test-result", res);
     };
 
@@ -127,27 +124,53 @@ pub async fn run_connection_doctor(
 
     // 3. Relay over TCP port 443 (critical: this is the guaranteed sync path).
     // SECURITY (AUDIT-62): Do not mask blocked TCP 443 with a DNS-only lookup fallback.
-    let relay_url = crate::p2p::relay::EU_RELAY_URL;
+    let relay_url = state
+        .db
+        .get_setting("relay_url")
+        .ok()
+        .flatten()
+        .and_then(|u| crate::p2p::relay::parse_relay_url(&u).ok())
+        .map(|u| u.to_string())
+        .unwrap_or_else(|| crate::p2p::relay::EU_RELAY_URL.to_string());
+    let relay_host = url::Url::parse(&relay_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_else(|| "euc1-1.relay.n0.iroh.link".to_string());
     let relay_tcp_ok = {
-        let addr_str = "euc1-1.relay.n0.iroh.link:443";
+        let probe = async {
+            let addrs: Vec<std::net::SocketAddr> =
+                tokio::net::lookup_host((relay_host.as_str(), 443))
+                    .await
+                    .ok()?
+                    .collect();
+            if addrs.is_empty()
+                || addrs
+                    .iter()
+                    .any(|a| crate::p2p::relay::is_restricted_ip(a.ip()))
+            {
+                return None;
+            }
+            for addr in addrs {
+                if tokio::net::TcpStream::connect(addr).await.is_ok() {
+                    return Some(());
+                }
+            }
+            None
+        };
         matches!(
-            tokio::time::timeout(
-                Duration::from_millis(2500),
-                tokio::net::TcpStream::connect(addr_str),
-            )
-            .await,
-            Ok(Ok(_stream))
+            tokio::time::timeout(Duration::from_millis(2500), probe).await,
+            Ok(Some(()))
         )
     };
 
     let relay_detail = if relay_tcp_ok {
         match relay_urls.first() {
             Some(active) => format!("Reached relay {active} over TCP 443 — this is the encrypted sync fallback."),
-            None => format!("Reached Western Europe relay at {relay_url} over TCP 443."),
+            None => format!("Reached relay at {relay_url} over TCP 443."),
         }
     } else {
         format!(
-            "Cannot reach the Western Europe relay at {relay_url} over TCP 443. Syncing will fail until port 443 is allowed."
+            "Cannot reach relay at {relay_url} over TCP 443 (blocked or resolved to a restricted address). Syncing will fail until port 443 is allowed."
         )
     };
 
@@ -222,9 +245,6 @@ pub async fn run_connection_doctor(
     let complete_payload = DoctorComplete {
         advice: advice.clone(),
     };
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.emit("doctor-complete", &complete_payload);
-    }
     let _ = app.emit("doctor-complete", &complete_payload);
 
     Ok(DoctorReport { results, advice })

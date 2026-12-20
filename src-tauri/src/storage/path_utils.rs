@@ -18,26 +18,123 @@ fn strip_unc_prefix(path: PathBuf) -> PathBuf {
     path
 }
 
-/// Join `base` with `user_input` and verify the result stays within `base`.
-/// Returns an error on any path traversal attempt (e.g., "../../../etc/passwd").
-pub fn safe_join(base: &Path, user_input: &str) -> Result<PathBuf> {
-    // Reject null bytes — they would truncate paths on C-backed syscalls.
-    if user_input.contains('\0') {
+/// Windows DOS reserved device names (with or without extensions).
+const WINDOWS_RESERVED_NAMES: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL",
+    "COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+    "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+/// Returns `true` if `path` exists as a symlink or (on Windows) an NTFS reparse point / junction,
+/// including **dangling** symlinks whose target does not exist (`symlink_metadata` does not follow links).
+pub(crate) fn is_symlink_or_reparse_point(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Validate a relative filesystem sub-path after NFC Unicode normalization.
+/// Rejects null bytes, Bidi/RTLO chars, control chars, UNC/device prefixes, absolute paths,
+/// double slashes, colons/ADS (`::$DATA`), `..`/`.` segments, trailing dots or spaces,
+/// and Windows DOS reserved names (with or without extensions).
+fn validate_relative_fs_input(user_input: &str) -> Result<Vec<String>> {
+    let nfc: String = user_input.nfc().collect();
+    if nfc.is_empty() {
+        bail!("path cannot be empty");
+    }
+    if nfc.contains('\0') {
         bail!("path contains null byte");
     }
+    if nfc.chars().any(|c| BIDI_CONTROL_CHARS.contains(&c)) {
+        bail!("path contains forbidden bidirectional formatting characters");
+    }
+    if nfc.chars().any(|c| c.is_control()) {
+        bail!("path contains forbidden control characters");
+    }
+    if nfc.contains(':') {
+        bail!("path contains forbidden colon / Windows ADS stream separator");
+    }
 
-    let joined = base.join(user_input);
+    let slash_norm = nfc.replace('\\', "/");
+    if slash_norm.starts_with("//") {
+        bail!("UNC or device paths are not permitted");
+    }
+    if slash_norm.starts_with('/') {
+        bail!("absolute paths are not permitted");
+    }
+    if slash_norm.contains("//") {
+        bail!("double slashes are not permitted in path");
+    }
 
-    // Canonicalize requires the path to exist on disk.
-    let canonical = strip_unc_prefix(
-        joined
-            .canonicalize()
-            .map_err(|e| anyhow::anyhow!("path does not exist or cannot be resolved: {e}"))?,
-    );
+    const FORBIDDEN_CHARS: &[char] = &['<', '>', ':', '"', '|', '?', '*'];
+    let mut segments = Vec::new();
+    for segment in slash_norm.split('/') {
+        if segment.is_empty() {
+            bail!("empty path component is not permitted");
+        }
+        if segment == "." || segment == ".." {
+            bail!("path traversal segment '{}' is not permitted", segment);
+        }
+        if segment.ends_with('.') || segment.ends_with(' ') {
+            bail!("path component '{}' has forbidden trailing dot or space", segment);
+        }
+        if segment.chars().any(|c| FORBIDDEN_CHARS.contains(&c)) {
+            bail!("path component '{}' contains forbidden characters", segment);
+        }
+        let stem = segment
+            .split('.')
+            .next()
+            .unwrap_or(segment)
+            .trim()
+            .to_ascii_uppercase();
+        if WINDOWS_RESERVED_NAMES.contains(&stem.as_str()) {
+            bail!("reserved Windows device name '{}' is not permitted", segment);
+        }
+        segments.push(segment.to_string());
+    }
+
+    Ok(segments)
+}
+
+/// Join `base` with `user_input` and verify the result stays within `base`.
+/// Returns an error on any path traversal, ADS, DOS reserved name, UNC path,
+/// trailing dot/space, Bidi override, or symlink/reparse-point attempt.
+pub fn safe_join(base: &Path, user_input: &str) -> Result<PathBuf> {
+    let segments = validate_relative_fs_input(user_input)?;
 
     let canonical_base = strip_unc_prefix(
         base.canonicalize()
             .map_err(|e| anyhow::anyhow!("base path cannot be resolved: {e}"))?,
+    );
+
+    // Walk every component from `canonical_base` and reject any symlink or reparse point.
+    let mut cur = canonical_base.clone();
+    for seg in &segments {
+        cur.push(seg);
+        if is_symlink_or_reparse_point(&cur) {
+            bail!(
+                "symlink/reparse-point escape detected at '{}'",
+                cur.display()
+            );
+        }
+    }
+
+    // Canonicalize requires the path to exist on disk.
+    let canonical = strip_unc_prefix(
+        cur.canonicalize()
+            .map_err(|e| anyhow::anyhow!("path does not exist or cannot be resolved: {e}"))?,
     );
 
     if !canonical.starts_with(&canonical_base) {
@@ -51,29 +148,11 @@ pub fn safe_join(base: &Path, user_input: &str) -> Result<PathBuf> {
 }
 
 /// Like `safe_join`, but for paths that may not yet exist on disk.
-/// Rejects null bytes, Bidi chars, Windows ADS (`:`), trailing dots/spaces,
-/// lexical traversal, and symlink/junction escapes on any existing ancestor (AUDIT-33).
+/// Normalizes with NFC and rejects null bytes, Bidi chars, UNC/device paths,
+/// Windows ADS (`:`), trailing dots/spaces, DOS reserved names, double slashes,
+/// `..` traversal, and live or dangling symlink/junction/reparse-point escapes (AUDIT-33).
 pub fn safe_join_new(base: &Path, user_input: &str) -> Result<PathBuf> {
-    if user_input.contains('\0') {
-        bail!("path contains null byte");
-    }
-    if user_input.chars().any(|c| BIDI_CONTROL_CHARS.contains(&c)) {
-        bail!("path contains forbidden bidirectional formatting characters");
-    }
-    if user_input.contains(':') {
-        bail!("path contains forbidden colon / Windows ADS stream separator");
-    }
-
-    // Reject trailing dots/spaces on any path segment (Windows CreateFileW strips them,
-    // which could bypass extension/masquerading checks — AUDIT-33).
-    for segment in user_input.split(['/', '\\']) {
-        if segment.is_empty() || segment == "." || segment == ".." {
-            continue;
-        }
-        if segment.ends_with('.') || segment.ends_with(' ') {
-            bail!("path component '{}' has forbidden trailing dot or space", segment);
-        }
-    }
+    let segments = validate_relative_fs_input(user_input)?;
 
     // The canonical base must exist (we only relax requirements for the child).
     let canonical_base = strip_unc_prefix(
@@ -81,9 +160,24 @@ pub fn safe_join_new(base: &Path, user_input: &str) -> Result<PathBuf> {
             .map_err(|e| anyhow::anyhow!("base path cannot be resolved: {e}"))?,
     );
 
-    let joined = canonical_base.join(user_input);
-    let normalized = normalize_path(&joined);
+    // Walk every segment from `canonical_base` down to the leaf, checking `symlink_metadata`
+    // so both live AND dangling symlinks/junctions are rejected before any file is created.
+    let mut cur = canonical_base.clone();
+    let mut deepest_existing = canonical_base.clone();
+    for seg in &segments {
+        cur.push(seg);
+        if is_symlink_or_reparse_point(&cur) {
+            bail!(
+                "symlink/reparse-point escape detected at '{}'",
+                cur.display()
+            );
+        }
+        if std::fs::symlink_metadata(&cur).is_ok() {
+            deepest_existing = cur.clone();
+        }
+    }
 
+    let normalized = normalize_path(&cur);
     if !normalized.starts_with(&canonical_base) {
         bail!(
             "path traversal attempt: '{}' is outside base '{}'",
@@ -92,28 +186,17 @@ pub fn safe_join_new(base: &Path, user_input: &str) -> Result<PathBuf> {
         );
     }
 
-    // SECURITY (AUDIT-33): Canonicalize the deepest existing ancestor to defeat
-    // symlink and NTFS junction escapes inside `base`.
-    let mut probe = normalized.as_path();
-    while !probe.exists() {
-        match probe.parent() {
-            Some(p) => probe = p,
-            None => break,
-        }
-    }
-    if probe.exists() {
-        let canonical_ancestor = strip_unc_prefix(
-            probe
-                .canonicalize()
-                .map_err(|e| anyhow::anyhow!("ancestor path cannot be resolved: {e}"))?,
+    let canonical_ancestor = strip_unc_prefix(
+        deepest_existing
+            .canonicalize()
+            .map_err(|e| anyhow::anyhow!("ancestor path cannot be resolved: {e}"))?,
+    );
+    if !canonical_ancestor.starts_with(&canonical_base) {
+        bail!(
+            "symlink/junction escape detected: '{}' resolves outside base '{}'",
+            canonical_ancestor.display(),
+            canonical_base.display()
         );
-        if !canonical_ancestor.starts_with(&canonical_base) {
-            bail!(
-                "symlink/junction escape detected: '{}' resolves outside base '{}'",
-                canonical_ancestor.display(),
-                canonical_base.display()
-            );
-        }
     }
 
     Ok(normalized)
@@ -154,15 +237,17 @@ pub const BIDI_CONTROL_CHARS: &[char] = &[
 /// does not contain directory traversal (`..`), null bytes, Windows drive prefixes,
 /// reserved device names, bidirectional overrides, or invalid filename characters.
 pub fn sanitize_virtual_path(raw: &str) -> Result<String> {
-    if raw.contains('\0') {
+    let nfc_raw: String = raw.nfc().collect();
+
+    if nfc_raw.contains('\0') {
         bail!("path contains null byte");
     }
 
-    if raw.chars().any(|c| BIDI_CONTROL_CHARS.contains(&c)) {
+    if nfc_raw.chars().any(|c| BIDI_CONTROL_CHARS.contains(&c)) {
         bail!("path contains forbidden bidirectional/override formatting characters");
     }
 
-    let trimmed = raw.trim();
+    let trimmed = nfc_raw.trim();
     if trimmed.is_empty() {
         bail!("path cannot be empty");
     }
@@ -174,6 +259,15 @@ pub fn sanitize_virtual_path(raw: &str) -> Result<String> {
 
     // Convert Windows backslashes to standard forward slashes
     let normalized = trimmed.replace('\\', "/");
+
+    // Reject UNC/device paths (`\\?\`, `\\.\`, `\\server\share`, `//server/share`) and double slashes
+    if normalized.starts_with("//") {
+        bail!("UNC or device paths not permitted");
+    }
+    if normalized.contains("//") {
+        bail!("double slashes not permitted in virtual path");
+    }
+
     let parts: Vec<&str> = normalized.split('/').filter(|p| !p.is_empty()).collect();
 
     if parts.is_empty() {
@@ -181,11 +275,6 @@ pub fn sanitize_virtual_path(raw: &str) -> Result<String> {
     }
 
     const FORBIDDEN_CHARS: &[char] = &['<', '>', ':', '"', '|', '?', '*'];
-    const RESERVED_NAMES: &[&str] = &[
-        "CON", "PRN", "AUX", "NUL",
-        "COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
-        "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-    ];
 
     let mut clean_parts = Vec::with_capacity(parts.len());
     for segment in &parts {
@@ -205,7 +294,7 @@ pub fn sanitize_virtual_path(raw: &str) -> Result<String> {
             bail!("invalid characters in path component '{seg}'");
         }
         let base_name = seg.split('.').next().unwrap_or(seg).trim().to_ascii_uppercase();
-        if RESERVED_NAMES.contains(&base_name.as_str()) {
+        if WINDOWS_RESERVED_NAMES.contains(&base_name.as_str()) {
             bail!("reserved system filename '{seg}' not permitted");
         }
         clean_parts.push(seg);
@@ -800,5 +889,89 @@ mod tests {
         assert!(normalize_virtual_path("COM0/notes.txt", &[]).is_err());
         assert!(normalize_virtual_path("CON .txt", &[]).is_err());
         assert!(normalize_virtual_path("folder/../escape.txt", &[]).is_err());
+    }
+
+    #[test]
+    fn track4_ads_dos_unc_double_slash_bidi_and_nfc_sanitization() {
+        let dir = TempDir::new().unwrap();
+        let existing = dir.path().join("notes.txt");
+        std::fs::write(&existing, b"hello").unwrap();
+
+        // Windows Alternate Data Streams (ADS) and colons
+        for ads in ["notes.txt::$DATA", "sub/doc.pdf:Zone.Identifier", "a:b"] {
+            assert!(safe_join(dir.path(), ads).is_err(), "safe_join must reject ADS: {ads}");
+            assert!(safe_join_new(dir.path(), ads).is_err(), "safe_join_new must reject ADS: {ads}");
+            assert!(sanitize_virtual_path(ads).is_err(), "sanitize_virtual_path must reject ADS: {ads}");
+        }
+
+        // Windows DOS reserved device names (with and without extensions)
+        for dos in ["CON", "PRN", "AUX", "NUL", "COM1", "COM9.txt", "LPT1.pdf", "LPT9", "sub/CON .txt"] {
+            assert!(safe_join(dir.path(), dos).is_err(), "safe_join must reject DOS name: {dos}");
+            assert!(safe_join_new(dir.path(), dos).is_err(), "safe_join_new must reject DOS name: {dos}");
+            assert!(sanitize_virtual_path(dos).is_err(), "sanitize_virtual_path must reject DOS name: {dos}");
+        }
+
+        // UNC / device paths and double slashes
+        for unc in [
+            r"\\?\C:\Windows\win.ini",
+            r"\\.\PhysicalDrive0",
+            r"\\attacker\share\payload.pdf",
+            "//attacker/share/payload.pdf",
+            r"\/attacker\share",
+            "folder//file.txt",
+            r"folder\\file.txt",
+        ] {
+            assert!(safe_join(dir.path(), unc).is_err(), "safe_join must reject UNC/double-slash: {unc}");
+            assert!(safe_join_new(dir.path(), unc).is_err(), "safe_join_new must reject UNC/double-slash: {unc}");
+            assert!(sanitize_virtual_path(unc).is_err(), "sanitize_virtual_path must reject UNC/double-slash: {unc}");
+        }
+
+        // Bidi/RTLO and trailing dots/spaces in safe_join / safe_join_new
+        for bad in ["notes.txt.", "notes.txt ", "sub./ok.txt", "doc\u{202E}fdp.exe", "doc\u{2066}x.txt"] {
+            assert!(safe_join(dir.path(), bad).is_err(), "safe_join must reject: {bad:?}");
+            assert!(safe_join_new(dir.path(), bad).is_err(), "safe_join_new must reject: {bad:?}");
+        }
+
+        // Unicode NFC normalization (NFD "cafe\u{0301}.pdf" -> NFC "caf\u{00E9}.pdf")
+        let nfd = "folder/cafe\u{0301}.pdf";
+        let nfc = "folder/caf\u{00E9}.pdf";
+        assert_eq!(sanitize_virtual_path(nfd).unwrap(), nfc);
+        let joined = safe_join_new(dir.path(), nfd).unwrap();
+        assert_eq!(joined.file_name().unwrap().to_string_lossy(), "caf\u{00E9}.pdf");
+    }
+
+    #[test]
+    fn track4_dangling_and_live_symlink_escape_rejected() {
+        let base_dir = TempDir::new().unwrap();
+        let outside_dir = TempDir::new().unwrap();
+        let outside_existing = outside_dir.path().join("secret.txt");
+        std::fs::write(&outside_existing, b"secret").unwrap();
+        let outside_nonexistent = outside_dir.path().join("does_not_exist_yet.txt");
+
+        let live_link = base_dir.path().join("live_link.txt");
+        let dangling_link = base_dir.path().join("dangling_link.txt");
+
+        #[cfg(unix)]
+        let created_links = std::os::unix::fs::symlink(&outside_existing, &live_link).is_ok()
+            && std::os::unix::fs::symlink(&outside_nonexistent, &dangling_link).is_ok();
+
+        #[cfg(windows)]
+        let created_links = std::os::windows::fs::symlink_file(&outside_existing, &live_link).is_ok()
+            && std::os::windows::fs::symlink_file(&outside_nonexistent, &dangling_link).is_ok();
+
+        if created_links {
+            assert!(
+                safe_join(base_dir.path(), "live_link.txt").is_err(),
+                "safe_join must reject live symlink"
+            );
+            assert!(
+                safe_join_new(base_dir.path(), "live_link.txt").is_err(),
+                "safe_join_new must reject live symlink"
+            );
+            assert!(
+                safe_join_new(base_dir.path(), "dangling_link.txt").is_err(),
+                "safe_join_new must reject dangling symlink pointing outside base"
+            );
+        }
     }
 }

@@ -25,6 +25,12 @@ const EVICTION_INTERVAL_SECS: u64 = 60;
 const EVICTION_HIGH_WATERMARK: f64 = 0.90;
 /// Fraction of quota that eviction drives usage down to.
 const EVICTION_LOW_WATERMARK: f64 = 0.80;
+/// Hard-cap fraction of quota at which the 24h dwell-time guard is relaxed
+/// to prevent permanent disk-reclamation deadlock.
+const EVICTION_EMERGENCY_WATERMARK: f64 = 0.95;
+/// Seed count threshold separating abundant files (evicted first by oldest LRU)
+/// from rare files.
+const ABUNDANT_SEED_THRESHOLD: usize = 3;
 
 /// Select and sort eviction candidates according to Step 35 rules:
 /// 1. Dwell time guard: Skip blobs written < 24h ago.
@@ -45,7 +51,7 @@ pub fn select_eviction_candidates_ext(
     now: i64,
     relax_dwell: bool,
 ) -> Result<Vec<BlobRecord>> {
-    let unpinned = oldest_unpinned_for_node(db, 200, local_node_id)?;
+    let unpinned = oldest_unpinned_for_node(db, 100_000, local_node_id)?;
     let mut eligible = Vec::new();
 
     for blob in unpinned {
@@ -65,12 +71,23 @@ pub fn select_eviction_candidates_ext(
         eligible.push(blob);
     }
 
-    // Rule 3: Sort by remote_seeds DESC, then last_accessed_at ASC
+    // Rule 3: Evict abundant files (seed_count >= 3) by oldest LRU first,
+    // then rare files (1..=2 remote seeds) by seed_count DESC, last_accessed_at ASC.
     eligible.sort_by(|blob_a, blob_b| {
-        blob_b
-            .seed_count
-            .cmp(&blob_a.seed_count)
-            .then_with(|| blob_a.last_accessed_at.cmp(&blob_b.last_accessed_at))
+        let a_abundant = blob_a.seed_count >= ABUNDANT_SEED_THRESHOLD;
+        let b_abundant = blob_b.seed_count >= ABUNDANT_SEED_THRESHOLD;
+        b_abundant
+            .cmp(&a_abundant)
+            .then_with(|| {
+                if a_abundant && b_abundant {
+                    blob_a.last_accessed_at.cmp(&blob_b.last_accessed_at)
+                } else {
+                    blob_b
+                        .seed_count
+                        .cmp(&blob_a.seed_count)
+                        .then_with(|| blob_a.last_accessed_at.cmp(&blob_b.last_accessed_at))
+                }
+            })
     });
 
     Ok(eligible)
@@ -179,17 +196,18 @@ pub async fn run_eviction_pass_with_cache(
         .unwrap()
         .as_secs() as i64;
     let my_node_id = engine.node_id().to_string();
-    let emergency_mark = (quota as f64 * 0.98) as u64;
+    let emergency_mark = (quota as f64 * EVICTION_EMERGENCY_WATERMARK) as u64;
 
     while used > low_mark {
         let relax_dwell = used >= emergency_mark;
-        let mut candidates = select_eviction_candidates_ext(db, Some(&my_node_id), now, relax_dwell)?;
-        if candidates.is_empty() && !relax_dwell {
-            // Emergency fallback: relax dwell guard if normal candidates are exhausted
-            candidates = select_eviction_candidates_ext(db, Some(&my_node_id), now, true)?;
-        }
+        let candidates = select_eviction_candidates_ext(db, Some(&my_node_id), now, relax_dwell)?;
         if candidates.is_empty() {
-            tracing::warn!("No eligible unpinned blobs left to evict (protected by dwell guard or sole-seed) but still above low watermark");
+            tracing::warn!(
+                used_bytes = used,
+                emergency_mark,
+                relax_dwell,
+                "No eligible unpinned blobs left to evict (protected by dwell guard or sole-seed) but still above low watermark"
+            );
             break;
         }
 
@@ -265,14 +283,17 @@ pub fn spawn_eviction_worker(
         let interval = Duration::from_secs(EVICTION_INTERVAL_SECS);
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut rx_open = true;
+        let mut consecutive_errors: u32 = 0;
 
         loop {
             tokio::select! {
                 _ = ticker.tick() => {}
-                msg = rx.recv() => {
+                msg = rx.recv(), if rx_open => {
                     if msg.is_none() {
-                        // Sender dropped — shut down.
-                        break;
+                        // Trigger sender was dropped; keep periodic eviction alive instead of exiting silently.
+                        rx_open = false;
+                        continue;
                     }
                 }
             }
@@ -285,10 +306,20 @@ pub fn spawn_eviction_worker(
                 continue; // Iroh not yet started
             };
 
-            if let Err(e) =
-                run_eviction_pass_with_cache(&db, &engine, Some(&disk_size_cache)).await
-            {
-                tracing::error!("Eviction worker error: {e:#}");
+            match run_eviction_pass_with_cache(&db, &engine, Some(&disk_size_cache)).await {
+                Ok(_) => {
+                    consecutive_errors = 0;
+                }
+                Err(e) => {
+                    consecutive_errors = consecutive_errors.saturating_add(1);
+                    let backoff_secs = (5u64.saturating_mul(1u64 << consecutive_errors.min(5))).min(300);
+                    tracing::error!(
+                        consecutive_errors,
+                        backoff_secs,
+                        "Eviction worker error: {e:#}"
+                    );
+                    tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                }
             }
         }
     });
@@ -469,6 +500,67 @@ mod tests {
         assert!(candidates.is_empty(), "Sole seed blob (0 remote seeds) must NEVER be evicted");
     }
 
+    #[test]
+    fn track4_abundant_files_evicted_by_oldest_lru_before_rare_and_emergency_relax_dwell() {
+        let (_dir, db) = make_db();
+        let now = 2_000_000i64;
+        let old_time = now - 100_000;
+
+        // Rare blob (1 seed, oldest LRU=50)
+        upsert_blob(&db, "rare_1", None, 500, false, None).unwrap();
+        // Abundant blob A (3 seeds, older LRU=100)
+        upsert_blob(&db, "abundant_old", None, 500, false, None).unwrap();
+        // Abundant blob B (5 seeds, newer LRU=900)
+        upsert_blob(&db, "abundant_new", None, 500, false, None).unwrap();
+        // Recent abundant blob (4 seeds, within 24h dwell guard)
+        upsert_blob(&db, "recent_abundant", None, 500, false, None).unwrap();
+
+        {
+            let conn = db.lock();
+            conn.execute(
+                "UPDATE local_blobs SET written_at = ?1, last_accessed_at = 50 WHERE hash = 'rare_1'",
+                rusqlite::params![old_time],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE local_blobs SET written_at = ?1, last_accessed_at = 100 WHERE hash = 'abundant_old'",
+                rusqlite::params![old_time],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE local_blobs SET written_at = ?1, last_accessed_at = 900 WHERE hash = 'abundant_new'",
+                rusqlite::params![old_time],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE local_blobs SET written_at = ?1, last_accessed_at = ?1 WHERE hash = 'recent_abundant'",
+                rusqlite::params![now - 60],
+            )
+            .unwrap();
+        }
+
+        crate::storage::blob_tracker::record_peer_seed(&db, "rare_1", "p1").unwrap();
+        for p in 1..=3 {
+            crate::storage::blob_tracker::record_peer_seed(&db, "abundant_old", &format!("p{p}")).unwrap();
+        }
+        for p in 1..=5 {
+            crate::storage::blob_tracker::record_peer_seed(&db, "abundant_new", &format!("p{p}")).unwrap();
+        }
+        for p in 1..=4 {
+            crate::storage::blob_tracker::record_peer_seed(&db, "recent_abundant", &format!("p{p}")).unwrap();
+        }
+
+        // Normal pass (relax_dwell = false): abundant oldest LRU first, then abundant newer, then rare; recent skipped.
+        let normal = select_eviction_candidates_ext(&db, Some("my_node"), now, false).unwrap();
+        let hashes: Vec<&str> = normal.iter().map(|b| b.hash.as_str()).collect();
+        assert_eq!(hashes, vec!["abundant_old", "abundant_new", "rare_1"]);
+
+        // Emergency pass (>= 95% hard cap -> relax_dwell = true): recent abundant blob is now eligible.
+        assert!((EVICTION_EMERGENCY_WATERMARK - 0.95).abs() < f64::EPSILON);
+        let emergency = select_eviction_candidates_ext(&db, Some("my_node"), now, true).unwrap();
+        assert!(emergency.iter().any(|b| b.hash == "recent_abundant"));
+    }
+
     #[tokio::test]
     async fn eviction_worker_releases_engine_lock_before_pass() {
         let (dir, db) = make_db();
@@ -503,5 +595,54 @@ mod tests {
             elapsed
         );
         drop(tx);
+    }
+
+    #[tokio::test]
+    async fn track8_concurrent_db_and_engine_locks_have_no_deadlock_cycle() {
+        let (dir, db) = make_db();
+        let store = IrohEngine::load_store(&dir.path().join("blobs"))
+            .await
+            .expect("load store");
+        let engine = IrohEngine::start_for_test(dir.path(), db.clone(), store)
+            .await
+            .expect("start test engine");
+        let engine_lock = Arc::new(tokio::sync::RwLock::new(Some(engine)));
+
+        // Drop the returned trigger handle immediately (mirrors lib.rs startup) and verify
+        // concurrent network switches + DB reads/writes complete without deadlock.
+        let _dropped_tx = spawn_eviction_worker(
+            db.clone(),
+            engine_lock.clone(),
+            Arc::new(DiskSizeCache::new()),
+        );
+        drop(_dropped_tx);
+
+        let mut tasks = Vec::new();
+        for i in 0..8 {
+            let db_c = db.clone();
+            let eng_c = engine_lock.clone();
+            tasks.push(tokio::spawn(async move {
+                for j in 0..5 {
+                    let secret = if (i + j) % 2 == 0 { "" } else { "test-cohort" };
+                    db_c.switch_network(secret).expect("switch_network");
+                    {
+                        let mut guard = eng_c.write().await;
+                        if let Some(e) = guard.as_mut() {
+                            e.update_network_alpn(db_c.clone());
+                        }
+                    }
+                    let _ = db_c.get_setting("network_secret");
+                    let _snap = eng_c.read().await.clone();
+                }
+            }));
+        }
+
+        tokio::time::timeout(Duration::from_secs(10), async move {
+            for t in tasks {
+                t.await.expect("task must not panic");
+            }
+        })
+        .await
+        .expect("concurrent engine_lock + db lock operations must not deadlock");
     }
 }

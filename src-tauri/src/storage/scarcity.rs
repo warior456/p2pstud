@@ -12,8 +12,7 @@ use tokio::sync::RwLock;
 use crate::p2p::bandwidth::BandwidthTracker;
 use crate::p2p::engine::IrohEngine;
 use crate::p2p::network_profile::{
-    detect_os_ssid, get_background_bandwidth_limit, is_current_lecture_hours,
-    resolve_network_profile,
+    get_background_bandwidth_limit, is_current_lecture_hours, resolve_network_profile,
 };
 use crate::storage::blob_tracker::{
     add_or_update_resume_queue, add_to_today_write_budget, get_today_write_budget,
@@ -186,7 +185,11 @@ async fn finalize_scarcity_download(
             let _ = store.tags().delete(name.as_bytes()).await;
         }
         let blob_dir = db.resolve_blob_dir();
-        crate::storage::path_utils::delete_blob_files_from_disk(&blob_dir, &target_blob.hash);
+        let hash_owned = target_blob.hash.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::storage::path_utils::delete_blob_files_from_disk(&blob_dir, &hash_owned);
+        })
+        .await;
         return false;
     }
     true
@@ -202,7 +205,9 @@ pub fn spawn_scarcity_worker(
 ) {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(SCARCITY_CHECK_INTERVAL_SECS));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last_eco_replication: Option<std::time::Instant> = None;
+        let mut consecutive_errors: u32 = 0;
 
         loop {
             interval.tick().await;
@@ -234,9 +239,19 @@ pub fn spawn_scarcity_worker(
             }
 
             // 1. Network Profile check: Always work, but throttle bandwidth during campus hours on campus networks
-            let ssid = detect_os_ssid();
-            let (profile, _) = resolve_network_profile(&db, ssid.as_deref());
-            let profile_cap = get_background_bandwidth_limit(&db, profile);
+            // Offload blocking OS SSID detection (`netsh`/`iwgetid`) to blocking pool (Track 8)
+            let db_for_profile = db.clone();
+            let (profile, profile_cap) = tokio::task::spawn_blocking(move || {
+                let ssid = crate::p2p::network_profile::get_cached_or_detect_ssid();
+                let (profile, _) = resolve_network_profile(&db_for_profile, ssid.as_deref());
+                let cap = get_background_bandwidth_limit(&db_for_profile, profile);
+                (profile, cap)
+            })
+            .await
+            .unwrap_or((
+                crate::p2p::network_profile::NetworkProfile::Campus,
+                Some(crate::p2p::network_profile::MAX_CAMPUS_BACKGROUND_BPS),
+            ));
             // Eco mode clamps the cap further to protect battery life.
             let bandwidth_cap = effective_bandwidth_cap(profile_cap, eco_mode);
             if let Some(cap) = bandwidth_cap {
@@ -253,7 +268,10 @@ pub fn spawn_scarcity_worker(
                 Ok(Some(blob)) => blob,
                 Ok(None) => continue,
                 Err(err) => {
-                    tracing::warn!("Error inspecting endangered blobs: {err:#}");
+                    consecutive_errors = consecutive_errors.saturating_add(1);
+                    let backoff_secs = (5u64.saturating_mul(1u64 << consecutive_errors.min(5))).min(300);
+                    tracing::warn!(consecutive_errors, backoff_secs, "Error inspecting endangered blobs: {err:#}");
+                    tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
                     continue;
                 }
             };
@@ -413,6 +431,7 @@ pub fn spawn_scarcity_worker(
                         },
                     );
 
+                    consecutive_errors = 0;
                     tracing::info!(
                         hash = %target_blob.hash,
                         name = ?target_blob.name,
@@ -420,7 +439,10 @@ pub fn spawn_scarcity_worker(
                     );
                 }
                 Err(e) => {
-                    tracing::warn!(hash = %target_blob.hash, "Scarcity replication failed: {e:#}");
+                    consecutive_errors = consecutive_errors.saturating_add(1);
+                    let backoff_secs = (5u64.saturating_mul(1u64 << consecutive_errors.min(5))).min(300);
+                    tracing::warn!(hash = %target_blob.hash, consecutive_errors, backoff_secs, "Scarcity replication failed: {e:#}");
+                    tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
                 }
             }
         }

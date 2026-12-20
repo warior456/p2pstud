@@ -78,7 +78,8 @@ Because `p2pstud` operates without requiring domain names or DNS control, anchor
 
 ## 4. Ticket Data Format
 
-The ticket is serialized as canonical CBOR or compact JSON before signing:
+The ticket MUST be serialized as length-prefixed canonical bytes with an explicit domain tag
+(`"p2pstud-groept-ticket-v1"`) before Ed25519 signing (never ambiguous JSON):
 
 ```rust
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -115,7 +116,10 @@ When two nodes connect over QUIC (ALPN `/p2pstud/sync/1/groept`):
 2. **Three-Point Verification Checklist:**
    - **Signature Check:** Is `ticket.signature` valid against the hardcoded `GROEPT_AUTHORITY_PUBLIC_KEY`?
    - **Key Binding Check:** Does `ticket.node_id` match the authenticated QUIC transport remote NodeId (`connection.remote_node_id()`)?
-   - **Expiration Check:** Is `SystemTime::now() < ticket.expires_at`?
+   - **Time & TTL Bounds Check:** Reject unless `ticket.issued_at <= now + 300`, `now < ticket.expires_at`,
+     and `ticket.expires_at - ticket.issued_at <= 31 * 86400` (max 31-day lifetime).
+   - **Sybil Governance Rule:** Community delete votes and quarantine reports MUST deduplicate by
+     `ticket.email_hash` (1 vote/report per student), and the Anchor MUST cap active tickets to at most 2 devices per `email_hash`.
 3. **Rejection:**
    - If any check fails, the local peer terminates the QUIC stream with error code `401 Unauthorized` (`ConnectionError::Reset`).
 
@@ -151,9 +155,11 @@ When two nodes connect over QUIC (ALPN `/p2pstud/sync/1/groept`):
    - Opens browser to Microsoft OAuth endpoint (`https://login.microsoftonline.com/common/oauth2/v2.0/authorize`).
    - Tenant resolution routes user to `login.kuleuven.be`.
 3. **Token Verification:**
+   - Verifies the cryptographic OAuth2 `state` parameter on the loopback callback to prevent CSRF/login-swap attacks.
    - Server verifies the JWT signature against Microsoft's public keys (`jwks_uri`).
    - Validates that claim `tid` matches the KU Leuven Azure tenant or `email` ends with `@student.kuleuven.be`.
-   - Signs and delivers the `GroepTMemberTicket` back to the app via custom scheme `p2pstud://auth?ticket=...`.
+   - Uses RFC 8252 ephemeral `http://127.0.0.1:<port>/callback` with PKCE (`S256`) and delivers the
+     ticket over the authenticated Iroh QUIC stream after verifying possession of `node_id`.
 
 ---
 
@@ -161,6 +167,8 @@ When two nodes connect over QUIC (ALPN `/p2pstud/sync/1/groept`):
 
 - **Signed CRL Broadcast (AUDIT-54):**
   - The Anchor node maintains a monotonically versioned Certificate Revocation List (CRL) of blacklisted `email_hash` or `node_id` entries, **cryptographically signed by the Authority Ed25519 key** (`version`, `issued_at`, `revoked_entries`, `signature_hex`).
+  - Each CRL MUST carry a `next_update` timestamp (e.g., `issued_at + 7 days`); peers with an expired CRL
+    must refresh from the Anchor or active peers before accepting high-privilege actions.
   - Peers verify the Authority signature and reject rollback to lower CRL `version` numbers before applying any revocation.
   - During routine swarm sync, the signed CRL is synced to all connected peers.
 - **Authority Key Rotation:**

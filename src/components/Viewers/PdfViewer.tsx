@@ -10,6 +10,53 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
   import.meta.url
 ).href;
 
+// SECURITY (AUDIT-49, TRACK-3): Cap PDF canvas dimensions and total pixel count (<= 16M px)
+// to prevent OOM crashes from crafted PDFs with enormous or malformed /MediaBox values.
+export const MAX_PDF_CANVAS_DIM = 4096;
+export const MAX_PDF_CANVAS_AREA = 16_000_000;
+
+export function computeClampedPdfScale(
+  baseWidth: number,
+  baseHeight: number,
+  requestedScale: number
+): { scale: number; width: number; height: number } | null {
+  if (
+    !Number.isFinite(baseWidth) ||
+    !Number.isFinite(baseHeight) ||
+    !Number.isFinite(requestedScale) ||
+    baseWidth <= 0 ||
+    baseHeight <= 0 ||
+    requestedScale <= 0
+  ) {
+    return null;
+  }
+
+  let effectiveScale = requestedScale;
+  let width = baseWidth;
+  let height = baseHeight;
+
+  if (width > MAX_PDF_CANVAS_DIM || height > MAX_PDF_CANVAS_DIM) {
+    const dimFactor = Math.min(MAX_PDF_CANVAS_DIM / width, MAX_PDF_CANVAS_DIM / height);
+    effectiveScale *= dimFactor;
+    width *= dimFactor;
+    height *= dimFactor;
+  }
+
+  const area = width * height;
+  if (area > MAX_PDF_CANVAS_AREA) {
+    const areaFactor = Math.sqrt(MAX_PDF_CANVAS_AREA / area);
+    effectiveScale *= areaFactor;
+    width *= areaFactor;
+    height *= areaFactor;
+  }
+
+  return {
+    scale: effectiveScale,
+    width: Math.max(1, Math.min(MAX_PDF_CANVAS_DIM, Math.floor(width))),
+    height: Math.max(1, Math.min(MAX_PDF_CANVAS_DIM, Math.floor(height))),
+  };
+}
+
 interface PdfViewerProps {
   data: Uint8Array | null;
   isLoading?: boolean;
@@ -121,27 +168,18 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({ data, isLoading = false, o
         const context = canvas.getContext('2d');
         if (!context) return;
 
-        // SECURITY (AUDIT-49): Clamp PDF canvas dimensions and total pixel area so a crafted
-        // PDF with an enormous /MediaBox cannot trigger multi-GB canvas OOM crashes.
-        const MAX_CANVAS_DIM = 4096;
-        const MAX_CANVAS_AREA = 16_000_000;
+        // SECURITY (AUDIT-49, TRACK-3): Clamp PDF canvas dimensions and total pixel area so a crafted
+        // PDF with an enormous or non-finite /MediaBox cannot trigger multi-GB canvas OOM crashes.
         const baseViewport = page.getViewport({ scale });
-        let effectiveScale = scale;
-        if (baseViewport.width > MAX_CANVAS_DIM || baseViewport.height > MAX_CANVAS_DIM) {
-          const dimFactor = Math.min(
-            MAX_CANVAS_DIM / Math.max(baseViewport.width, 1),
-            MAX_CANVAS_DIM / Math.max(baseViewport.height, 1),
-          );
-          effectiveScale *= dimFactor;
+        const clamped = computeClampedPdfScale(baseViewport.width, baseViewport.height, scale);
+        if (!clamped) {
+          setError('PDF page has invalid dimensions.');
+          return;
         }
-        let viewport = page.getViewport({ scale: effectiveScale });
-        const area = viewport.width * viewport.height;
-        if (area > MAX_CANVAS_AREA) {
-          effectiveScale *= Math.sqrt(MAX_CANVAS_AREA / area);
-          viewport = page.getViewport({ scale: effectiveScale });
-        }
-        const clampedWidth = Math.max(1, Math.floor(viewport.width));
-        const clampedHeight = Math.max(1, Math.floor(viewport.height));
+        const viewport =
+          clamped.scale === scale ? baseViewport : page.getViewport({ scale: clamped.scale });
+        const clampedWidth = clamped.width;
+        const clampedHeight = clamped.height;
         canvas.height = clampedHeight;
         canvas.width = clampedWidth;
         setPageDimensions({

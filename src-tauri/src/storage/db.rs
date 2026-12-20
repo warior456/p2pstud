@@ -713,17 +713,19 @@ impl Database {
             );
         }
 
-        // Atomically replace active connection and advance network_generation under the same lock
-        {
+        // Atomically replace active connection, advance network_generation, and update
+        // active_network_secret under a consistent lock order (`conn` -> `active_network_secret`),
+        // then finalize/close the old connection outside the locks.
+        let old_conn = {
             let mut conn_guard = self.conn.lock().unwrap();
-            *conn_guard = new_conn;
-            self.network_generation.fetch_add(1, Ordering::SeqCst);
-        }
-
-        {
             let mut secret_guard = self.active_network_secret.lock().unwrap();
+            let prev = std::mem::replace(&mut *conn_guard, new_conn);
             *secret_guard = trimmed.clone();
-        }
+            self.network_generation.fetch_add(1, Ordering::SeqCst);
+            prev
+        };
+        old_conn.flush_prepared_statement_cache();
+        let _ = old_conn.close();
 
         // Persist active network selection (AUDIT-59: private permissions)
         let active_txt = self.data_dir.join("active_network.txt");
@@ -1012,9 +1014,24 @@ impl Database {
     }
 
     /// Resolve the active blob storage directory (respecting custom_blob_dir setting).
+    /// Defense-in-depth: rejects UNC/SMB paths, null bytes, or `..` traversal in stored settings.
     pub fn resolve_blob_dir(&self) -> PathBuf {
         match self.get_setting("custom_blob_dir") {
-            Ok(Some(custom)) if !custom.trim().is_empty() => PathBuf::from(custom.trim()),
+            Ok(Some(custom)) => {
+                let trimmed = custom.trim();
+                let slash_norm = trimmed.replace('\\', "/");
+                let p = PathBuf::from(trimmed);
+                let unsafe_dir = trimmed.is_empty()
+                    || trimmed.contains('\0')
+                    || slash_norm.starts_with("//")
+                    || p.components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir));
+                if unsafe_dir {
+                    self.data_dir.join("blobs")
+                } else {
+                    p
+                }
+            }
             _ => self.data_dir.join("blobs"),
         }
     }
