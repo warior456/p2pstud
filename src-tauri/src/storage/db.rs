@@ -265,7 +265,23 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX IF NOT EXISTS idx_quarantine_reports_hash_reported
         ON quarantine_reports(hash, reported_at);
     "#,
-    // Migration 0023 — Seed 2.4 GHz campus SSIDs (eduroam-2.4, campusroam-2.4) as campus stealth rules
+    // Migration 0023 — Track remote catalog sender for per-sender and global uncached caps
+    r#"
+    CREATE TABLE IF NOT EXISTS catalog_entry_senders (
+        hash           TEXT PRIMARY KEY,
+        sender_peer_id TEXT NOT NULL
+    );
+    INSERT OR IGNORE INTO catalog_entry_senders(hash, sender_peer_id)
+        SELECT hash, owner_node_id
+        FROM local_blobs
+        WHERE (written_at IS NULL OR written_at = 0)
+          AND owner_node_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_catalog_entry_senders_peer
+        ON catalog_entry_senders(sender_peer_id);
+    CREATE INDEX IF NOT EXISTS idx_local_blobs_written_at
+        ON local_blobs(written_at);
+    "#,
+    // Migration 0024 — Seed 2.4 GHz campus SSIDs (eduroam-2.4, campusroam-2.4) as campus stealth rules
     r#"
     INSERT OR IGNORE INTO network_ssid_rules(ssid, profile, added_at)
         VALUES ('eduroam-2.4', 'campus', unixepoch());
@@ -2292,7 +2308,7 @@ mod tests {
     }
 
     #[test]
-    fn test_migration_0023_seeds_campus_2_4_ssids_on_fresh_upgrade_and_clear() {
+    fn test_migration_0024_seeds_campus_2_4_ssids_on_fresh_upgrade_and_clear() {
         // 1. Fresh DB seeds all four default campus SSIDs
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(&dir.path().join("fresh.db")).unwrap();
@@ -2352,13 +2368,13 @@ mod tests {
             }
         }
 
-        // 3. Incremental upgrade from user_version = 22 seeds missing 2.4 GHz rules and
+        // 3. Incremental upgrade from user_version = 23 seeds missing 2.4 GHz rules and
         //    preserves any existing custom rule via INSERT OR IGNORE
         let conn = Connection::open_in_memory().unwrap();
-        for sql in &MIGRATIONS[..22] {
+        for sql in &MIGRATIONS[..23] {
             conn.execute_batch(sql).unwrap();
         }
-        conn.execute_batch("PRAGMA user_version = 22;").unwrap();
+        conn.execute_batch("PRAGMA user_version = 23;").unwrap();
 
         // Simulate a user who already customized eduroam-2.4 before upgrading
         conn.execute(
@@ -2386,7 +2402,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             eduroam_24_profile, "trusted",
-            "Migration 0023 must preserve pre-existing custom rule via INSERT OR IGNORE"
+            "Migration 0024 must preserve pre-existing custom rule via INSERT OR IGNORE"
         );
 
         let campusroam_24_profile: String = conn

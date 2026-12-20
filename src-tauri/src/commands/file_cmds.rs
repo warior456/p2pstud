@@ -166,6 +166,7 @@ async fn publish_catalog_blob(
     Ok(record)
 }
 
+#[derive(Debug)]
 enum UploadIngestError {
     Direct(String),
     Store { message: String, total_bytes: u64 },
@@ -2395,6 +2396,34 @@ pub async fn import_zip_file(
     import_zip_archive_internal(archive, &archive_name, target_folder, &state, Some(&app)).await
 }
 
+/// Read up to `IMAGE_MAGIC_HEADER_LEN` bytes from `reader`, retrying on `ErrorKind::Interrupted`
+/// and terminating cleanly at EOF (`Ok(0)`). Returns an error on non-`Interrupted` I/O failures
+/// so callers fail closed instead of silently skipping metadata stripping.
+fn read_magic_header_from_reader<R: std::io::Read>(
+    reader: &mut R,
+) -> std::io::Result<([u8; crate::storage::metadata_stripper::IMAGE_MAGIC_HEADER_LEN], usize)> {
+    let mut header_buf = [0u8; crate::storage::metadata_stripper::IMAGE_MAGIC_HEADER_LEN];
+    let mut header_len = 0;
+    while header_len < header_buf.len() {
+        match reader.read(&mut header_buf[header_len..]) {
+            Ok(0) => break,
+            Ok(n) => header_len += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((header_buf, header_len))
+}
+
+fn read_magic_header_from_path(
+    path: &std::path::Path,
+) -> Result<([u8; crate::storage::metadata_stripper::IMAGE_MAGIC_HEADER_LEN], usize), UploadIngestError> {
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| UploadIngestError::Direct(format!("failed opening file: {e}")))?;
+    read_magic_header_from_reader(&mut file)
+        .map_err(|e| UploadIngestError::Direct(format!("failed reading file header: {e}")))
+}
+
 /// Upload a file directly from a disk path (supports multi-GB files without memory exhaustion).
 #[tauri::command]
 pub async fn upload_file_path(
@@ -2429,15 +2458,9 @@ pub async fn upload_file_path(
         true,
         "failed streaming file import",
         |store| async move {
-            // AUDIT-17: Inspect magic bytes (not file extension) so renamed JPEGs/PNGs are always stripped,
-            // fail closed on malformed images instead of falling back to raw bytes, and record stripped.len().
-            let mut header_buf = [0u8; 8];
-            let header_len = {
-                use std::io::Read;
-                let mut f = std::fs::File::open(&path_buf)
-                    .map_err(|e| UploadIngestError::Direct(format!("failed opening file: {e}")))?;
-                f.read(&mut header_buf).unwrap_or(0)
-            };
+            // AUDIT-17, AUDIT-58: Inspect magic bytes (not file extension) so renamed JPEGs/PNGs/WebPs are always stripped,
+            // fail closed on malformed images or header read errors instead of falling back to raw bytes, and record stripped.len().
+            let (header_buf, header_len) = read_magic_header_from_path(&path_buf)?;
             let is_strippable_image =
                 crate::storage::metadata_stripper::is_strippable_image_magic(&header_buf[..header_len]);
 
@@ -3722,5 +3745,129 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_read_magic_header_detects_webp_and_handles_short_and_malformed_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. Valid WebP with EXIF and XMP metadata chunks
+        let mut body = Vec::new();
+        body.extend_from_slice(b"WEBP");
+        body.extend_from_slice(b"VP8X");
+        body.extend_from_slice(&10u32.to_le_bytes());
+        body.extend_from_slice(&[0x0C, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        body.extend_from_slice(b"EXIF");
+        body.extend_from_slice(&16u32.to_le_bytes());
+        body.extend_from_slice(b"GPS_TEST_MARKER!");
+        body.extend_from_slice(b"XMP ");
+        body.extend_from_slice(&16u32.to_le_bytes());
+        body.extend_from_slice(b"XMP_TEST_MARKER!");
+        body.extend_from_slice(b"VP8 ");
+        body.extend_from_slice(&4u32.to_le_bytes());
+        body.extend_from_slice(b"PIXL");
+
+        let mut webp_bytes = Vec::new();
+        webp_bytes.extend_from_slice(b"RIFF");
+        webp_bytes.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        webp_bytes.extend_from_slice(&body);
+
+        let webp_path = dir.path().join("photo.bin");
+        std::fs::write(&webp_path, &webp_bytes).expect("write webp");
+
+        let (header_buf, header_len) =
+            read_magic_header_from_path(&webp_path).expect("read webp header");
+        assert_eq!(header_len, crate::storage::metadata_stripper::IMAGE_MAGIC_HEADER_LEN);
+        assert!(
+            crate::storage::metadata_stripper::is_strippable_image_magic(&header_buf[..header_len]),
+            "WebP magic must be detected before blob ingestion"
+        );
+        let stripped = crate::storage::metadata_stripper::strip_metadata_strict(&webp_bytes)
+            .expect("strip valid webp");
+        assert!(!stripped.windows(16).any(|w| w == b"GPS_TEST_MARKER!"));
+        assert!(!stripped.windows(16).any(|w| w == b"XMP_TEST_MARKER!"));
+        assert!(stripped.windows(4).any(|w| w == b"PIXL"));
+
+        // 2. Short files (< 12 bytes) terminate cleanly at EOF without UnexpectedEof
+        let empty_path = dir.path().join("empty.txt");
+        std::fs::write(&empty_path, b"").expect("write empty");
+        let (empty_buf, empty_len) = read_magic_header_from_path(&empty_path).expect("read empty");
+        assert_eq!(empty_len, 0);
+        assert!(!crate::storage::metadata_stripper::is_strippable_image_magic(&empty_buf[..empty_len]));
+
+        let short_path = dir.path().join("tiny.txt");
+        std::fs::write(&short_path, b"hi").expect("write short");
+        let (short_buf, short_len) = read_magic_header_from_path(&short_path).expect("read short");
+        assert_eq!(short_len, 2);
+        assert_eq!(&short_buf[..short_len], b"hi");
+        assert!(!crate::storage::metadata_stripper::is_strippable_image_magic(&short_buf[..short_len]));
+
+        // 3. Malformed WebP with valid 12-byte magic is detected and fails closed in strip_metadata_strict
+        let malformed_webp = b"RIFF\xFF\x00\x00\x00WEBPbad";
+        let malformed_path = dir.path().join("malformed.webp");
+        std::fs::write(&malformed_path, malformed_webp).expect("write malformed webp");
+        let (mal_buf, mal_len) =
+            read_magic_header_from_path(&malformed_path).expect("read malformed webp header");
+        assert_eq!(mal_len, crate::storage::metadata_stripper::IMAGE_MAGIC_HEADER_LEN);
+        assert!(crate::storage::metadata_stripper::is_strippable_image_magic(&mal_buf[..mal_len]));
+        assert!(crate::storage::metadata_stripper::strip_metadata_strict(malformed_webp).is_err());
+
+        // 4. Nonexistent path fails closed with UploadIngestError::Direct
+        let missing_path = dir.path().join("does_not_exist.webp");
+        assert!(matches!(
+            read_magic_header_from_path(&missing_path),
+            Err(UploadIngestError::Direct(_))
+        ));
+    }
+
+    #[test]
+    fn test_read_magic_header_from_reader_retries_partial_and_interrupted_and_fails_on_io_err() {
+        struct ChunkedInterruptedReader {
+            data: Vec<u8>,
+            pos: usize,
+            interrupt_next: bool,
+        }
+
+        impl std::io::Read for ChunkedInterruptedReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.interrupt_next {
+                    self.interrupt_next = false;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "simulated EINTR",
+                    ));
+                }
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                let take = (self.data.len() - self.pos).min(3).min(buf.len());
+                buf[..take].copy_from_slice(&self.data[self.pos..self.pos + take]);
+                self.pos += take;
+                self.interrupt_next = true;
+                Ok(take)
+            }
+        }
+
+        let mut reader = ChunkedInterruptedReader {
+            data: b"RIFF\x10\x00\x00\x00WEBPextra".to_vec(),
+            pos: 0,
+            interrupt_next: true,
+        };
+        let (buf, len) = read_magic_header_from_reader(&mut reader).expect("chunked webp header");
+        assert_eq!(len, crate::storage::metadata_stripper::IMAGE_MAGIC_HEADER_LEN);
+        assert!(crate::storage::metadata_stripper::is_strippable_image_magic(&buf[..len]));
+
+        struct FailingReader;
+        impl std::io::Read for FailingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "simulated I/O failure",
+                ))
+            }
+        }
+
+        let err = read_magic_header_from_reader(&mut FailingReader).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
     }
 }

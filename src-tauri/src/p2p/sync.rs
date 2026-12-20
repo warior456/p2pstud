@@ -61,6 +61,42 @@ fn sanitize_incoming_name(name: Option<&str>) -> Option<String> {
     name.and_then(|n| crate::storage::path_utils::sanitize_virtual_path(n).ok())
 }
 
+/// Normalize and validate `owner_node_id` on incoming remote catalog records.
+///
+/// - Valid non-empty `owner_node_id` values are canonicalized via `iroh::PublicKey`.
+/// - Omitted (`None` or empty) `owner_node_id` falls back to canonical `sender_peer_id`.
+/// - Records with invalid non-empty `owner_node_id` or no valid effective owner are dropped.
+fn normalize_remote_catalog_records(
+    records: Vec<BlobRecord>,
+    sender_peer_id: Option<&str>,
+) -> Vec<BlobRecord> {
+    let raw_sender = sender_peer_id.map(str::trim).filter(|s| !s.is_empty());
+    let canon_sender = match raw_sender {
+        Some(s) => match s.parse::<PublicKey>() {
+            Ok(pk) => Some(pk.to_string()),
+            Err(_) => return Vec::new(),
+        },
+        None => None,
+    };
+
+    records
+        .into_iter()
+        .filter_map(|mut r| {
+            let normalized_owner = match r
+                .owner_node_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw_owner) => raw_owner.parse::<PublicKey>().ok().map(|pk| pk.to_string()),
+                None => canon_sender.clone(),
+            }?;
+            r.owner_node_id = Some(normalized_owner);
+            Some(r)
+        })
+        .collect()
+}
+
 /// Catalog synchronization messages exchanged between peers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum SyncMessage {
@@ -291,7 +327,8 @@ async fn apply_compact_catalog_entries(
             .into_iter()
             .map(|e| e.into_legacy_blob_record(sender_id_for_record))
             .collect();
-        ingest_remote_catalog_batch(&db_clone, records, sender.as_deref())
+        let normalized = normalize_remote_catalog_records(records, sender.as_deref());
+        ingest_remote_catalog_batch(&db_clone, normalized, sender.as_deref())
     })
     .await;
 }
@@ -461,7 +498,8 @@ impl CatalogSyncHandler {
                 let db = self.db.clone();
                 let sender = sender_peer_id.map(str::to_string);
                 let _ = tokio::task::spawn_blocking(move || {
-                    ingest_remote_catalog_batch(&db, remote_records, sender.as_deref())
+                    let normalized = normalize_remote_catalog_records(remote_records, sender.as_deref());
+                    ingest_remote_catalog_batch(&db, normalized, sender.as_deref())
                 })
                 .await;
                 // Respond with our own catalog dump built from the lean SQL-limited query (capped to 500, AUDIT-07)
@@ -517,7 +555,14 @@ impl CatalogSyncHandler {
                 // SECURITY (AUDIT-28): Allow upsert_remote_catalog_blob to purge unauthorized tombstones.
                 // SECURITY (AUDIT-29): Bind FileAdded owner_node_id to authenticated sender_peer_id
                 // so a peer cannot spoof another user's identity on first insert.
-                let effective_owner = sender_peer_id.or(r.owner_node_id.as_deref());
+                let effective_owner_owned =
+                    crate::storage::blob_tracker::canonicalize_valid_public_key(sender_peer_id)
+                        .or_else(|| {
+                            crate::storage::blob_tracker::canonicalize_valid_public_key(
+                                r.owner_node_id.as_deref(),
+                            )
+                        });
+                let effective_owner = effective_owner_owned.as_deref();
                 let capped_size = r.size_bytes.min(10 * 1024 * 1024 * 1024);
                 let clean_name = sanitize_incoming_name(r.name.as_deref());
 
@@ -1968,7 +2013,9 @@ pub async fn sync_catalog_with_peer(
                 let db_clone = db.clone();
                 let peer_id_clone = peer_id_str.clone();
                 let _ = tokio::task::spawn_blocking(move || {
-                    ingest_remote_catalog_batch(&db_clone, remote_records, Some(&peer_id_clone))
+                    let normalized =
+                        normalize_remote_catalog_records(remote_records, Some(&peer_id_clone));
+                    ingest_remote_catalog_batch(&db_clone, normalized, Some(&peer_id_clone))
                 })
                 .await;
             }
@@ -2260,6 +2307,8 @@ mod tests {
             ).unwrap();
         }
 
+        let node_b_id = SecretKey::generate().public().to_string();
+
         // Incoming file created earlier at timestamp 1000 with same name "notes.pdf"
         let incoming_record = BlobRecord {
             hash: incoming_hash.to_string(),
@@ -2267,12 +2316,12 @@ mod tests {
             size_bytes: 600,
             last_accessed_at: 1000,
             is_pinned: false,
-            owner_node_id: Some("nodeB".to_string()),
+            owner_node_id: Some(node_b_id.clone()),
             catalog_first_seen_at: Some(1000),
             ..Default::default()
         };
 
-        let _ = handler.handle_message(SyncMessage::FileAdded(incoming_record), Some("nodeB_peer_id")).await;
+        let _ = handler.handle_message(SyncMessage::FileAdded(incoming_record), Some(&node_b_id)).await;
 
         // SECURITY (AUDIT-05): Existing local file keeps its original path; untrusted remote
         // peer cannot hijack or displace it by forging an older timestamp.
