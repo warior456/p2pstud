@@ -3335,7 +3335,7 @@ mod tests {
             now_unix(),
             &attacker_key,
         );
-        let accepted = ingest_remote_tombstones_batch(&db, vec![preemptive_batch]).unwrap();
+        let accepted = ingest_remote_tombstones_batch(&db, vec![preemptive_batch.clone()]).unwrap();
         assert!(accepted.is_empty(), "Batch remote tombstone for unknown hash must be rejected");
         assert!(!is_blob_tombstoned(&db, hash_batch).unwrap());
 
@@ -3358,8 +3358,57 @@ mod tests {
             Some(&owner_id),
         )
         .unwrap();
-        assert!(get_blob(&db, hash_single).unwrap().is_some());
-        assert!(get_blob(&db, hash_batch).unwrap().is_some());
+        let single_blob = get_blob(&db, hash_single)
+            .unwrap()
+            .expect("Synced single hash must exist in local_blobs catalog map");
+        let batch_blob = get_blob(&db, hash_batch)
+            .unwrap()
+            .expect("Synced batch hash must exist in local_blobs catalog map");
+        assert_eq!(single_blob.seed_count, 0, "Zero-seeder synced file must remain in catalog map");
+        assert_eq!(batch_blob.seed_count, 0, "Zero-seeder synced file must remain in catalog map");
+        assert!(!single_blob.is_cached, "Uncached synced file must remain in catalog map");
+        assert!(!batch_blob.is_cached, "Uncached synced file must remain in catalog map");
+
+        // Non-owner tombstones for synced entries must still be rejected.
+        assert!(
+            !record_deletion_tombstone(&db, &preemptive_single).unwrap(),
+            "Non-owner tombstone for synced catalog entry must be rejected"
+        );
+        let rejected_batch = ingest_remote_tombstones_batch(&db, vec![preemptive_batch]).unwrap();
+        assert!(
+            rejected_batch.is_empty(),
+            "Non-owner batch tombstone for synced catalog entry must be rejected"
+        );
+
+        // Legitimate owner tombstones for uncached, zero-seeder synced entries must be accepted.
+        let owner_tombstone_single = DeletionTombstone::create_signed(
+            hash_single.to_string(),
+            owner_id.clone(),
+            now_unix(),
+            &owner_key,
+        );
+        assert!(
+            record_deletion_tombstone(&db, &owner_tombstone_single).unwrap(),
+            "Owner tombstone for synced zero-seeder catalog entry must be accepted"
+        );
+        assert!(is_blob_tombstoned(&db, hash_single).unwrap());
+        assert!(get_blob(&db, hash_single).unwrap().is_none());
+
+        let owner_tombstone_batch = DeletionTombstone::create_signed(
+            hash_batch.to_string(),
+            owner_id.clone(),
+            now_unix(),
+            &owner_key,
+        );
+        let accepted_owner =
+            ingest_remote_tombstones_batch(&db, vec![owner_tombstone_batch]).unwrap();
+        assert_eq!(
+            accepted_owner,
+            vec![hash_batch.to_string()],
+            "Owner batch tombstone for synced zero-seeder catalog entry must be accepted"
+        );
+        assert!(is_blob_tombstoned(&db, hash_batch).unwrap());
+        assert!(get_blob(&db, hash_batch).unwrap().is_none());
     }
 
     #[test]
