@@ -392,8 +392,22 @@ impl AnchorRateLimiter {
             lock.retain(|_, (_, ts)| now.duration_since(*ts) <= self.window * 2);
         }
         if !lock.contains_key(&peer_id) && lock.len() >= Self::MAX_TRACKED_PEERS {
-            // Do not evict actively tracked rate-limited peers under a Sybil flood.
-            return false;
+            // Prune entries whose rate-limit window has already expired before evicting active peers.
+            lock.retain(|_, (_, ts)| now.duration_since(*ts) <= self.window);
+            if lock.len() >= Self::MAX_TRACKED_PEERS {
+                // Prefer evicting the oldest under-limit peer so single-request ephemeral floods
+                // cannot reset active rate-limit bans; fall back to the oldest entry overall when
+                // all tracked peers are throttled.
+                let evict_key = lock
+                    .iter()
+                    .filter(|(_, (count, _))| *count < self.max_per_window)
+                    .min_by_key(|(_, (_, ts))| *ts)
+                    .or_else(|| lock.iter().min_by_key(|(_, (_, ts))| *ts))
+                    .map(|(k, _)| *k);
+                if let Some(key) = evict_key {
+                    lock.remove(&key);
+                }
+            }
         }
 
         let entry = lock.entry(peer_id).or_insert((0, now));
@@ -932,20 +946,109 @@ mod tests {
     }
 
     #[test]
-    fn todo_anchor_rate_limiter_does_not_evict_active_entries_at_cap() {
+    fn anchor_rate_limiter_evicts_oldest_when_all_entries_throttled() {
         let limiter = AnchorRateLimiter::new(1, Duration::from_secs(60));
         let first = SecretKey::generate().public();
         assert!(limiter.check(first));
         assert!(!limiter.check(first));
 
-        for _ in 1..4096 {
+        // Ensure `first` has a strictly older timestamp than all subsequent entries.
+        std::thread::sleep(Duration::from_millis(2));
+
+        for _ in 1..AnchorRateLimiter::MAX_TRACKED_PEERS {
             let p = SecretKey::generate().public();
             assert!(limiter.check(p));
         }
-        // 4097th peer must be rejected rather than evicting `first`.
+
+        // All 4,096 entries are throttled (count == 1 == max_per_window).
+        // A 4,097th unseen peer must be admitted via LRU fallback while keeping the map bounded.
         let overflow = SecretKey::generate().public();
-        assert!(!limiter.check(overflow));
-        assert!(!limiter.check(first));
+        assert!(limiter.check(overflow));
+        assert_eq!(
+            limiter.entries.lock().unwrap().len(),
+            AnchorRateLimiter::MAX_TRACKED_PEERS
+        );
+        assert!(
+            !limiter.entries.lock().unwrap().contains_key(&first),
+            "oldest throttled entry should be evicted when all tracked entries are throttled"
+        );
+        // Evicted peer can be re-admitted on a subsequent connection.
+        assert!(limiter.check(first));
+    }
+
+    #[test]
+    fn anchor_rate_limiter_retains_throttled_peers_under_ephemeral_flood() {
+        let limiter = AnchorRateLimiter::new(2, Duration::from_secs(60));
+        let throttled = SecretKey::generate().public();
+        assert!(limiter.check(throttled));
+        assert!(limiter.check(throttled));
+        assert!(
+            !limiter.check(throttled),
+            "peer exceeding max_per_window must be throttled"
+        );
+
+        // Flood with more than MAX_TRACKED_PEERS unseen single-request ephemeral peers.
+        for i in 0..(AnchorRateLimiter::MAX_TRACKED_PEERS + 128) {
+            let ephemeral = SecretKey::generate().public();
+            assert!(
+                limiter.check(ephemeral),
+                "unseen peer {i} must be admitted without global lockout"
+            );
+        }
+
+        assert_eq!(
+            limiter.entries.lock().unwrap().len(),
+            AnchorRateLimiter::MAX_TRACKED_PEERS
+        );
+        assert!(
+            !limiter.check(throttled),
+            "throttled peer must remain rate-limited when under-limit ephemeral entries can be evicted"
+        );
+    }
+
+    #[test]
+    fn anchor_rate_limiter_prunes_expired_entries_before_eviction_at_cap() {
+        let window = Duration::from_secs(10);
+        let limiter = AnchorRateLimiter::new(2, window);
+        let now = Instant::now();
+
+        // Insert an entry that is older than `window` (10s) but newer than `2 * window` (20s),
+        // so the periodic >= 1024 sweep retains it while the at-cap prune removes it.
+        let expired = SecretKey::generate().public();
+        let active_under_limit = SecretKey::generate().public();
+        let active_throttled = SecretKey::generate().public();
+
+        {
+            let mut lock = limiter.entries.lock().unwrap();
+            let expired_ts = now
+                .checked_sub(Duration::from_secs(15))
+                .expect("instant subtraction for expired entry");
+            lock.insert(expired, (1, expired_ts));
+            lock.insert(active_under_limit, (1, now));
+            lock.insert(active_throttled, (2, now));
+            for _ in 3..AnchorRateLimiter::MAX_TRACKED_PEERS {
+                lock.insert(SecretKey::generate().public(), (1, now));
+            }
+            assert_eq!(lock.len(), AnchorRateLimiter::MAX_TRACKED_PEERS);
+        }
+
+        let overflow = SecretKey::generate().public();
+        assert!(limiter.check(overflow));
+
+        let lock = limiter.entries.lock().unwrap();
+        assert_eq!(lock.len(), AnchorRateLimiter::MAX_TRACKED_PEERS);
+        assert!(
+            !lock.contains_key(&expired),
+            "expired entry should be pruned at capacity before evicting active peers"
+        );
+        assert!(
+            lock.contains_key(&active_under_limit),
+            "active under-limit peer should be preserved when expired entries can be pruned"
+        );
+        assert!(
+            lock.contains_key(&active_throttled),
+            "active throttled peer should be preserved when expired entries can be pruned"
+        );
     }
 
     #[test]
