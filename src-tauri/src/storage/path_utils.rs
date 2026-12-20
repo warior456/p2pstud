@@ -31,18 +31,115 @@ pub(crate) fn is_symlink_or_reparse_point(path: &Path) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return false;
     };
-    if meta.file_type().is_symlink() {
-        return true;
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        if meta.file_type().is_symlink() {
             return true;
         }
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
     }
-    false
+}
+
+/// Returns `true` for Windows reparse tags that redirect filesystem paths
+/// (symlinks, directory junctions / mount points, and WSL symlinks), while
+/// allowing benign cloud or filesystem reparse attributes (e.g., OneDrive placeholders,
+/// Windows Container Isolation, NTFS deduplication).
+#[cfg(any(windows, test))]
+pub(crate) fn is_blocked_windows_reparse_tag(tag: u32) -> bool {
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+    const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+    const IO_REPARSE_TAG_LX_SYMLINK: u32 = 0xA000_001D;
+    matches!(
+        tag,
+        IO_REPARSE_TAG_MOUNT_POINT | IO_REPARSE_TAG_SYMLINK | IO_REPARSE_TAG_LX_SYMLINK
+    )
+}
+
+/// Returns `true` if `path` exists as a symlink or (on Windows) a link / mount-point reparse point
+/// (NTFS junction, symlink, or WSL symlink), while allowing benign cloud or filesystem reparse
+/// attributes (such as OneDrive placeholders or Windows Container Isolation) on ancestor directories.
+/// Like `is_symlink_or_reparse_point`, this uses `symlink_metadata` so dangling symlinks are detected.
+pub(crate) fn is_symlink_or_junction(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+    #[cfg(windows)]
+    {
+        if meta.file_type().is_symlink() {
+            return true;
+        }
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::fs::MetadataExt;
+
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+            while matches!(wide.last(), Some(&0x5C | &0x2F)) {
+                wide.pop();
+            }
+            // Drive roots (e.g. `C:\` -> `C:`) cannot be queried via `FindFirstFileW`.
+            if wide.is_empty() || wide.ends_with(&[b':' as u16]) {
+                return false;
+            }
+            wide.push(0);
+
+            #[repr(C)]
+            #[allow(dead_code)]
+            struct FileTime {
+                dw_low_date_time: u32,
+                dw_high_date_time: u32,
+            }
+
+            #[repr(C)]
+            #[allow(dead_code)]
+            struct Win32FindDataW {
+                dw_file_attributes: u32,
+                ft_creation_time: FileTime,
+                ft_last_access_time: FileTime,
+                ft_last_write_time: FileTime,
+                n_file_size_high: u32,
+                n_file_size_low: u32,
+                dw_reserved0: u32,
+                dw_reserved1: u32,
+                c_file_name: [u16; 260],
+                c_alternate_file_name: [u16; 14],
+            }
+
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn FindFirstFileW(
+                    lp_file_name: *const u16,
+                    lp_find_file_data: *mut Win32FindDataW,
+                ) -> isize;
+                fn FindClose(h_find_file: isize) -> i32;
+            }
+
+            const INVALID_HANDLE_VALUE: isize = -1;
+            let mut find_data = std::mem::MaybeUninit::<Win32FindDataW>::zeroed();
+            let handle = unsafe { FindFirstFileW(wide.as_ptr(), find_data.as_mut_ptr()) };
+            if handle == INVALID_HANDLE_VALUE {
+                // Fail closed if we cannot inspect a non-root reparse point's tag.
+                return true;
+            }
+            let reparse_tag = unsafe {
+                let data = find_data.assume_init();
+                FindClose(handle);
+                data.dw_reserved0
+            };
+            return is_blocked_windows_reparse_tag(reparse_tag);
+        }
+        false
+    }
 }
 
 /// Validate a relative filesystem sub-path after NFC Unicode normalization.
@@ -973,5 +1070,21 @@ mod tests {
                 "safe_join_new must reject dangling symlink pointing outside base"
             );
         }
+    }
+
+    #[test]
+    fn windows_reparse_tag_classification_blocks_links_and_allows_benign_tags() {
+        // Blocked: mount point / junction, NTFS symlink, WSL symlink
+        assert!(is_blocked_windows_reparse_tag(0xA000_0003));
+        assert!(is_blocked_windows_reparse_tag(0xA000_000C));
+        assert!(is_blocked_windows_reparse_tag(0xA000_001D));
+
+        // Allowed: OneDrive / Cloud Files placeholders, WCI, NTFS deduplication, ProjFS
+        assert!(!is_blocked_windows_reparse_tag(0x9000_001A));
+        assert!(!is_blocked_windows_reparse_tag(0x9000_101A));
+        assert!(!is_blocked_windows_reparse_tag(0x8000_0018));
+        assert!(!is_blocked_windows_reparse_tag(0x9000_1018));
+        assert!(!is_blocked_windows_reparse_tag(0x8000_0013));
+        assert!(!is_blocked_windows_reparse_tag(0x9000_001C));
     }
 }

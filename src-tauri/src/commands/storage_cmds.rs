@@ -696,9 +696,25 @@ pub async fn pick_cache_directory(state: State<'_, AppState>) -> Result<Option<S
     }
 }
 
+#[cfg(unix)]
+fn is_allowed_os_ancestor_symlink(path: &std::path::Path) -> bool {
+    let Ok(target) = std::fs::read_link(path) else {
+        return false;
+    };
+    let path_str = path.to_string_lossy();
+    let target_str = target.to_string_lossy();
+    let target_trimmed = target_str.trim_end_matches('/');
+    matches!(
+        (path_str.as_ref(), target_trimmed),
+        ("/var", "private/var" | "/private/var")
+            | ("/tmp", "private/tmp" | "/private/tmp")
+            | ("/home", "var/home" | "/var/home")
+    )
+}
+
 /// Validate a user-selected custom cache directory path (AUDIT-34, TRACK-4).
 /// Normalizes with NFC, blocks null bytes, Bidi chars, UNC/SMB paths (including mixed slashes),
-/// `..` traversal, symlinks/reparse points on the target or any existing ancestor, and protected
+/// `..` traversal, user symlinks/junctions on the target or non-OS ancestors, and protected
 /// system or credential directories.
 pub(crate) fn validate_cache_directory_path(raw: &str) -> Result<std::path::PathBuf, String> {
     use unicode_normalization::UnicodeNormalization;
@@ -736,10 +752,30 @@ pub(crate) fn validate_cache_directory_path(raw: &str) -> Result<std::path::Path
         );
     }
 
+    let is_canonical_unc = |candidate: &str| -> bool {
+        let lower = candidate.to_ascii_lowercase().replace('\\', "/");
+        if lower.starts_with("//?/unc/") {
+            return true;
+        }
+        if let Some(rest) = lower.strip_prefix("//?/") {
+            let bytes = rest.as_bytes();
+            let is_local_drive = bytes.len() >= 2
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':';
+            return !is_local_drive;
+        }
+        lower.starts_with("//")
+    };
+
     let is_protected_path = |candidate: &str| -> bool {
         let lower = candidate.to_ascii_lowercase().replace('\\', "/");
         let lower_no_unc = lower.strip_prefix("//?/").unwrap_or(&lower);
         let lower_trimmed = lower_no_unc.trim_end_matches('/');
+        let unix_check = if lower_trimmed.starts_with("/private/") {
+            &lower_trimmed["/private".len()..]
+        } else {
+            lower_trimmed
+        };
         let is_win_drive_root = lower_trimmed.len() == 2
             && lower_trimmed.as_bytes()[0].is_ascii_alphabetic()
             && lower_trimmed.as_bytes()[1] == b':';
@@ -773,15 +809,23 @@ pub(crate) fn validate_cache_directory_path(raw: &str) -> Result<std::path::Path
             "/var",
             "/lib",
         ];
+        const VAR_ALLOWED_SUBPREFIXES: &[&str] = &["/var/folders/", "/var/tmp/", "/var/home/"];
+        let is_var_exempt = VAR_ALLOWED_SUBPREFIXES
+            .iter()
+            .any(|allowed| unix_check.starts_with(allowed));
+        let matches_protected_prefix = PROTECTED_PREFIXES.iter().any(|p| {
+            if *p == "/var" && is_var_exempt {
+                return false;
+            }
+            unix_check == *p || unix_check.starts_with(&format!("{p}/"))
+        });
         if lower_trimmed.is_empty()
             || is_win_drive_root
             || (!win_rel.is_empty()
                 && WIN_PROTECTED_SUBPATHS
                     .iter()
                     .any(|p| win_rel == *p || win_rel.starts_with(&format!("{p}/"))))
-            || PROTECTED_PREFIXES
-                .iter()
-                .any(|p| lower_trimmed == *p || lower_trimmed.starts_with(&format!("{p}/")))
+            || matches_protected_prefix
             || lower_trimmed.contains("/.ssh")
             || lower_trimmed.contains("/.gnupg")
             || lower_trimmed.contains("/.aws")
@@ -808,30 +852,70 @@ pub(crate) fn validate_cache_directory_path(raw: &str) -> Result<std::path::Path
         );
     }
 
-    // Walk every existing ancestor from root down to `dir` to reject symlinks/reparse points
-    // and verify the deepest existing canonical ancestor is not inside a protected system directory.
+    // Walk every existing ancestor from root down to `dir` to reject symlinks/junctions
+    // (allowing only known OS-level ancestor symlinks on Unix) and verify the resolved
+    // canonical path is neither a UNC path nor inside a protected system directory.
+    let components: Vec<std::path::Component<'_>> = dir.components().collect();
     let mut cur = std::path::PathBuf::new();
-    let mut deepest_existing: Option<std::path::PathBuf> = None;
-    for comp in dir.components() {
+    let mut deepest_existing: Option<(std::path::PathBuf, usize)> = None;
+    for (idx, comp) in components.iter().enumerate() {
         cur.push(comp.as_os_str());
-        if crate::storage::path_utils::is_symlink_or_reparse_point(&cur) {
-            return Err(
-                "Security restriction: Symlinked cache directories are not permitted".to_string(),
-            );
-        }
-        if std::fs::symlink_metadata(&cur).is_ok() {
-            deepest_existing = Some(cur.clone());
-        }
-    }
-    if let Some(existing) = deepest_existing {
-        if let Ok(canonical) = existing.canonicalize() {
-            let canon_str = canonical.to_string_lossy();
-            if is_protected_path(&canon_str) {
+        let is_final = idx + 1 == components.len();
+        if crate::storage::path_utils::is_symlink_or_junction(&cur) {
+            let allowed_os_ancestor = {
+                #[cfg(unix)]
+                {
+                    !is_final && is_allowed_os_ancestor_symlink(&cur)
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = is_final;
+                    false
+                }
+            };
+            if !allowed_os_ancestor {
                 return Err(
-                    "Refusing to use a protected system or credential directory for blob cache storage"
+                    "Security restriction: Symlinked cache directories are not permitted"
                         .to_string(),
                 );
             }
+        }
+        if std::fs::symlink_metadata(&cur).is_ok() {
+            deepest_existing = Some((cur.clone(), idx));
+        }
+    }
+    if let Some((existing, existing_idx)) = deepest_existing {
+        let canonical = match existing.canonicalize() {
+            Ok(c) => c,
+            Err(_) if crate::storage::path_utils::is_symlink_or_junction(&existing) => {
+                return Err(
+                    "Security restriction: Symlinked cache directories are not permitted"
+                        .to_string(),
+                );
+            }
+            Err(e) => {
+                return Err(format!(
+                    "Unable to resolve cache directory ancestor path: {e}"
+                ));
+            }
+        };
+        let canon_str = canonical.to_string_lossy();
+        if is_canonical_unc(&canon_str) {
+            return Err(
+                "Security restriction: Network/UNC paths are not permitted for cache storage"
+                    .to_string(),
+            );
+        }
+        let mut resolved = canonical;
+        for comp in &components[existing_idx + 1..] {
+            resolved.push(comp.as_os_str());
+        }
+        let resolved_str = resolved.to_string_lossy();
+        if is_protected_path(&resolved_str) {
+            return Err(
+                "Refusing to use a protected system or credential directory for blob cache storage"
+                    .to_string(),
+            );
         }
     }
 
@@ -1200,6 +1284,16 @@ mod tests {
             r"D:\",
             r"C:\Users\alice\.ssh\blobs",
             "/etc/p2pstud",
+            "/private/etc",
+            "/private/etc/p2pstud",
+            "/var",
+            "/private/var",
+            "/var/log",
+            "/var/log/p2pstud",
+            "/private/var/log/p2pstud",
+            "/var/db/p2pstud",
+            "/var/root/blobs",
+            "/var/folders/ab/cd/.ssh/blobs",
             "/root/blobs",
             "relative/path",
             r"C:\data\..\Windows",
@@ -1210,10 +1304,14 @@ mod tests {
             );
         }
 
-        // Valid absolute temp directory is accepted
+        // Valid absolute temp directory is accepted (including macOS `/var/folders/...` and `/tmp/...`)
         let tmp = tempfile::tempdir().unwrap();
         let ok_path = tmp.path().join("custom_blobs");
-        assert!(validate_cache_directory_path(&ok_path.to_string_lossy()).is_ok());
+        assert!(
+            validate_cache_directory_path(&ok_path.to_string_lossy()).is_ok(),
+            "validate_cache_directory_path must accept tempdir child: {}",
+            ok_path.display()
+        );
 
         // Defense-in-depth: Database::resolve_blob_dir ignores stored UNC or traversal custom_blob_dir
         let db = crate::storage::db::Database::open(&tmp.path().join("p2pstud.db")).unwrap();
@@ -1221,5 +1319,71 @@ mod tests {
         assert_eq!(db.resolve_blob_dir(), tmp.path().join("blobs"));
         db.set_setting("custom_blob_dir", r"\/attacker\smb\leak").unwrap();
         assert_eq!(db.resolve_blob_dir(), tmp.path().join("blobs"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_directory_validation_allows_var_exempt_and_tmp_paths() {
+        for ok in [
+            "/var/folders/ab/cd/T/p2pstud_custom_blobs",
+            "/private/var/folders/ab/cd/T/p2pstud_custom_blobs",
+            "/var/tmp/p2pstud_custom_blobs",
+            "/private/var/tmp/p2pstud_custom_blobs",
+            "/var/home/alice/p2pstud_custom_blobs",
+            "/tmp/p2pstud_custom_blobs",
+        ] {
+            assert!(
+                validate_cache_directory_path(ok).is_ok(),
+                "validate_cache_directory_path must accept allowed Unix path: {ok}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_directory_validation_blocks_user_leaf_ancestor_and_dangling_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real_target = tmp.path().join("real_target");
+        std::fs::create_dir(&real_target).unwrap();
+
+        // User-created leaf symlink pointing to a valid directory
+        let leaf_link = tmp.path().join("leaf_link");
+        std::os::unix::fs::symlink(&real_target, &leaf_link).unwrap();
+        assert!(
+            validate_cache_directory_path(&leaf_link.to_string_lossy()).is_err(),
+            "leaf symlink must be rejected"
+        );
+
+        // User-created ancestor symlink pointing to a valid directory
+        let under_ancestor_link = leaf_link.join("custom_blobs");
+        assert!(
+            validate_cache_directory_path(&under_ancestor_link.to_string_lossy()).is_err(),
+            "non-OS ancestor symlink must be rejected"
+        );
+
+        // User-created symlink pointing to protected /etc
+        let etc_link = tmp.path().join("etc_link");
+        std::os::unix::fs::symlink("/etc", &etc_link).unwrap();
+        assert!(
+            validate_cache_directory_path(&etc_link.to_string_lossy()).is_err(),
+            "symlink to /etc must be rejected"
+        );
+        assert!(
+            validate_cache_directory_path(&etc_link.join("p2pstud").to_string_lossy()).is_err(),
+            "child of symlink to /etc must be rejected"
+        );
+
+        // Dangling symlink at leaf and as ancestor
+        let dangling_link = tmp.path().join("dangling_link");
+        std::os::unix::fs::symlink(tmp.path().join("does_not_exist"), &dangling_link).unwrap();
+        assert!(
+            validate_cache_directory_path(&dangling_link.to_string_lossy()).is_err(),
+            "dangling leaf symlink must be rejected"
+        );
+        assert!(
+            validate_cache_directory_path(&dangling_link.join("custom_blobs").to_string_lossy())
+                .is_err(),
+            "dangling ancestor symlink must be rejected"
+        );
     }
 }
