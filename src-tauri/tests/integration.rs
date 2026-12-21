@@ -448,6 +448,9 @@ mod integration {
 
     #[tokio::test]
     async fn two_nodes_private_swarm_mutual_auth_and_rejects_unauthenticated_peer() -> anyhow::Result<()> {
+        let _guard = serial_lock().lock().await;
+        clear_active_peers();
+
         let secret = "private-swarm-integration-2026";
 
         // Setup Node A (private swarm, Trusted profile so RelayMode::Disabled loopback IPs are retained)
@@ -549,6 +552,7 @@ mod integration {
             "Private catalog must NOT be transmitted to unauthenticated peer"
         );
 
+        clear_active_peers();
         Ok(())
     }
 }
