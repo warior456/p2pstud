@@ -226,7 +226,7 @@ pub(crate) async fn restore_app_backup_impl(
             .map_err(|e| sanitize_ipc_error("Read backup ZIP archive", e))?;
 
         let mut found_db = false;
-        let mut staging_tmp: Option<tempfile::NamedTempFile> = None;
+        let mut staging_tmp: Option<tempfile::TempPath> = None;
         let mut key_bytes: Option<Vec<u8>> = None;
 
         const MAX_BACKUP_DB_BYTES: u64 = 512 * 1024 * 1024; // 512 MB
@@ -293,7 +293,9 @@ pub(crate) async fn restore_app_backup_impl(
                     .flush()
                     .and_then(|_| tmp.as_file().sync_all())
                     .map_err(|e| sanitize_ipc_error("Stage restored database", e))?;
-                staging_tmp = Some(tmp);
+                // Close the File handle before SQLite opens the staged DB (avoids Windows sharing/locking conflicts)
+                // while retaining TempPath RAII cleanup on drop.
+                staging_tmp = Some(tmp.into_temp_path());
             } else if entry_name == "iroh_secret.key" {
                 if key_bytes.is_some() {
                     if let Some(ref mut kb) = key_bytes {
@@ -345,7 +347,7 @@ pub(crate) async fn restore_app_backup_impl(
         {
             // Verify SQLite integrity of restored database before applying
             {
-                let staging_conn = rusqlite::Connection::open(staging_tmp.path())
+                let staging_conn = rusqlite::Connection::open(&staging_tmp)
                     .map_err(|e| sanitize_ipc_error("Open restored SQLite database", e))?;
                 let integrity: String = staging_conn
                     .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
@@ -410,6 +412,7 @@ pub(crate) async fn restore_app_backup_impl(
             crate::p2p::identity::zeroize_bytes(&mut key_data);
             write_res.map_err(|e| sanitize_ipc_error("Write restored identity key", e))?;
             tmp_key
+                .into_temp_path()
                 .persist(&current_key_path)
                 .map_err(|e| sanitize_ipc_error("Install restored identity key", e.error))?;
             #[cfg(unix)]
@@ -1504,7 +1507,7 @@ pub(crate) async fn download_app_update_impl(
     tokio::fs::create_dir_all(&updates_dir)
         .await
         .map_err(|e| sanitize_ipc_error("Create updates directory", e))?;
-    if crate::storage::path_utils::is_symlink_or_reparse_point(&updates_dir) {
+    if crate::storage::path_utils::is_symlink_or_junction(&updates_dir) {
         return Err("Security restriction: updates directory must not be a symlink or reparse point.".to_string());
     }
     #[cfg(unix)]
@@ -1515,8 +1518,8 @@ pub(crate) async fn download_app_update_impl(
 
     let dest_path = updates_dir.join(&asset_name);
     let staging_path = updates_dir.join(format!("{asset_name}.part"));
-    if crate::storage::path_utils::is_symlink_or_reparse_point(&dest_path)
-        || crate::storage::path_utils::is_symlink_or_reparse_point(&staging_path)
+    if crate::storage::path_utils::is_symlink_or_junction(&dest_path)
+        || crate::storage::path_utils::is_symlink_or_junction(&staging_path)
     {
         return Err("Security restriction: updater target path must not be a symlink or reparse point.".to_string());
     }

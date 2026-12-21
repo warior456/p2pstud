@@ -448,6 +448,8 @@ mod integration {
 
     #[tokio::test]
     async fn two_nodes_private_swarm_mutual_auth_and_rejects_unauthenticated_peer() -> anyhow::Result<()> {
+        let _guard = serial_lock().lock().await;
+        clear_active_peers();
         let secret = "private-swarm-integration-2026";
 
         // Setup Node A (private swarm, Trusted profile so RelayMode::Disabled loopback IPs are retained)
@@ -493,7 +495,7 @@ mod integration {
             Some(store_a.clone()),
             endpoint_a.id().to_string(),
         ));
-        let _router_a = Router::builder(endpoint_a.clone())
+        let router_a = Router::builder(endpoint_a.clone())
             .accept(private_alpn.clone(), handler_a)
             .spawn();
 
@@ -526,7 +528,7 @@ mod integration {
             None,
             endpoint_e.id().to_string(),
         ));
-        let _router_e = Router::builder(endpoint_e.clone())
+        let router_e = Router::builder(endpoint_e.clone())
             .accept(private_alpn.clone(), handler_e)
             .spawn();
 
@@ -549,6 +551,10 @@ mod integration {
             "Private catalog must NOT be transmitted to unauthenticated peer"
         );
 
+        endpoint_b.close().await;
+        let _ = router_a.shutdown().await;
+        let _ = router_e.shutdown().await;
+        clear_active_peers();
         Ok(())
     }
 }

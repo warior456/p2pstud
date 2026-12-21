@@ -1097,8 +1097,13 @@ mod tests {
         }
     }
 
+    /// Serialize loopback tests that mutate process-global `p2pstud_lib::p2p::sync`
+    /// peer authentication state so parallel test threads do not clear each other's auth entries.
+    static ANCHOR_AUTH_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn private_workspace_rejects_unauthenticated_and_allows_authenticated_blob_fetch() -> Result<()> {
+        let _auth_guard = ANCHOR_AUTH_TEST_LOCK.lock().await;
         let secret = "private-anchor-test-secret";
 
         // Start headless anchor node with private workspace authentication enabled.
@@ -1238,6 +1243,7 @@ mod tests {
             other => panic!("expected NodeAnnounce reply, got {other:?}"),
         }
 
+        peer_ep.close().await;
         let _ = anchor_router.shutdown().await;
         Ok(())
     }
@@ -1293,12 +1299,14 @@ mod tests {
         .await??;
         assert_close_code(conn3, 3, b"rate_limited").await;
 
+        peer_ep.close().await;
         let _ = anchor_router.shutdown().await;
         Ok(())
     }
 
     #[tokio::test]
     async fn private_workspace_rate_limits_excess_authenticated_connections() -> Result<()> {
+        let _auth_guard = ANCHOR_AUTH_TEST_LOCK.lock().await;
         let secret = "rate-limit-private-ws";
         let anchor_dir = tempfile::TempDir::new()?;
         let anchor_store = BlobStore::load(&anchor_dir.path().join("blobs")).await?;
@@ -1346,6 +1354,7 @@ mod tests {
         .await??;
         assert_close_code(conn2, 3, b"rate_limited").await;
 
+        peer_ep.close().await;
         let _ = anchor_router.shutdown().await;
         Ok(())
     }

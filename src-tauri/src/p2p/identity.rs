@@ -93,7 +93,9 @@ pub fn load_or_create_secret_key(data_dir: &Path) -> Result<SecretKey> {
         zeroize_bytes(&mut bytes);
         write_res.with_context(|| format!("writing secret key to {}", tmp_file.path().display()))?;
 
-        match tmp_file.persist_noclobber(&key_path) {
+        // Close the file handle before persisting so Windows MoveFileExW never
+        // races with an open handle on the temp file.
+        match tmp_file.into_temp_path().persist_noclobber(&key_path) {
             Ok(_) => {
                 #[cfg(unix)]
                 if let Ok(dir) = std::fs::File::open(data_dir) {
@@ -126,6 +128,24 @@ pub fn load_or_create_secret_key(data_dir: &Path) -> Result<SecretKey> {
     }
 }
 
+/// Parse a Windows user SID from `whoami /user /fo csv /nh` stdout
+/// (e.g. `"DOMAIN\User","S-1-5-21-..."`) and format it for `icacls` (`*S-1-...`).
+#[cfg(any(windows, test))]
+fn parse_whoami_csv_sid(stdout: &str) -> Option<String> {
+    let first_line = stdout.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let sid = first_line.rsplit(',').next()?.trim().trim_matches('"');
+    if sid.starts_with("S-1-")
+        && sid.len() > 4
+        && sid
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b'-' || b == b'S')
+    {
+        Some(format!("*{sid}"))
+    } else {
+        None
+    }
+}
+
 /// On Windows, remove inherited ACEs and restrict the key file to the
 /// current user only using `%SystemRoot%\System32\icacls.exe` (AUDIT-44).
 #[cfg(windows)]
@@ -140,7 +160,10 @@ pub(crate) fn restrict_file_to_current_user(path: &std::path::Path) -> Result<()
     } else {
         std::env::current_dir().unwrap_or_default().join(path)
     };
-    let path_str = full_path.to_string_lossy();
+    let raw_path_str = full_path.to_string_lossy();
+    let path_str = raw_path_str
+        .strip_prefix(r"\\?\")
+        .unwrap_or(raw_path_str.as_ref());
 
     // Resolve absolute System32\icacls.exe to prevent PATH hijacking (AUDIT-44).
     let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
@@ -163,13 +186,7 @@ pub(crate) fn restrict_file_to_current_user(path: &std::path::Path) -> Result<()
                 return None;
             }
             let text = String::from_utf8_lossy(&out.stdout);
-            // Format: "DOMAIN\User","S-1-5-21-..."
-            let sid = text.trim().rsplit(',').next()?.trim().trim_matches('"');
-            if sid.starts_with("S-1-") {
-                Some(format!("*{sid}"))
-            } else {
-                None
-            }
+            parse_whoami_csv_sid(&text)
         })
         .or_else(|| {
             let user = std::env::var("USERNAME").or_else(|_| std::env::var("USER")).ok()?;
@@ -183,19 +200,26 @@ pub(crate) fn restrict_file_to_current_user(path: &std::path::Path) -> Result<()
         .context("cannot determine current user SID/name for file ACL restriction")?;
 
     // Remove inherited permissions and grant current user full control only.
-    let status = Command::new(&icacls_exe)
+    let output = Command::new(&icacls_exe)
         .args([
-            path_str.as_ref(),
+            path_str,
             "/inheritance:r", // remove inherited ACEs
             "/grant:r",
             &format!("{principal}:(F)"),
         ])
         .creation_flags(CREATE_NO_WINDOW)
-        .status()
+        .output()
         .context("running icacls to restrict secret key permissions")?;
 
-    if !status.success() {
-        anyhow::bail!("icacls failed with status {status}");
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        anyhow::bail!(
+            "icacls failed with status {} (stderr: {}, stdout: {})",
+            output.status,
+            stderr.trim(),
+            stdout.trim()
+        );
     }
     Ok(())
 }
@@ -244,5 +268,20 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(entries, vec!["iroh_secret.key".to_string()]);
+    }
+
+    #[test]
+    fn parse_whoami_csv_sid_extracts_valid_sid_and_rejects_malformed() {
+        assert_eq!(
+            parse_whoami_csv_sid("\"fv-az123\\runneradmin\",\"S-1-5-21-123456-7890-1001\"\r\n"),
+            Some("*S-1-5-21-123456-7890-1001".to_string())
+        );
+        assert_eq!(
+            parse_whoami_csv_sid("\r\n\"AzureAD\\Jane, Doe\",\"S-1-12-1-999-1000\"\r\n"),
+            Some("*S-1-12-1-999-1000".to_string())
+        );
+        assert_eq!(parse_whoami_csv_sid(""), None);
+        assert_eq!(parse_whoami_csv_sid("\"user\",\"not-a-sid\""), None);
+        assert_eq!(parse_whoami_csv_sid("\"user\",\"S-1-5-21;calc\""), None);
     }
 }

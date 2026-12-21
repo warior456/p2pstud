@@ -25,27 +25,6 @@ const WINDOWS_RESERVED_NAMES: &[&str] = &[
     "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
-/// Returns `true` if `path` exists as a symlink or (on Windows) an NTFS reparse point / junction,
-/// including **dangling** symlinks whose target does not exist (`symlink_metadata` does not follow links).
-pub(crate) fn is_symlink_or_reparse_point(path: &Path) -> bool {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return false;
-    };
-    #[cfg(not(windows))]
-    {
-        meta.file_type().is_symlink()
-    }
-    #[cfg(windows)]
-    {
-        if meta.file_type().is_symlink() {
-            return true;
-        }
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-    }
-}
-
 /// Returns `true` for Windows reparse tags that redirect filesystem paths
 /// (symlinks, directory junctions / mount points, and WSL symlinks), while
 /// allowing benign cloud or filesystem reparse attributes (e.g., OneDrive placeholders,
@@ -64,7 +43,7 @@ pub(crate) fn is_blocked_windows_reparse_tag(tag: u32) -> bool {
 /// Returns `true` if `path` exists as a symlink or (on Windows) a link / mount-point reparse point
 /// (NTFS junction, symlink, or WSL symlink), while allowing benign cloud or filesystem reparse
 /// attributes (such as OneDrive placeholders or Windows Container Isolation) on ancestor directories.
-/// Like `is_symlink_or_reparse_point`, this uses `symlink_metadata` so dangling symlinks are detected.
+/// Uses `symlink_metadata` so dangling symlinks are also detected.
 pub(crate) fn is_symlink_or_junction(path: &Path) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return false;
@@ -216,11 +195,11 @@ pub fn safe_join(base: &Path, user_input: &str) -> Result<PathBuf> {
             .map_err(|e| anyhow::anyhow!("base path cannot be resolved: {e}"))?,
     );
 
-    // Walk every component from `canonical_base` and reject any symlink or reparse point.
+    // Walk every component from `canonical_base` and reject any symlink or junction reparse point.
     let mut cur = canonical_base.clone();
     for seg in &segments {
         cur.push(seg);
-        if is_symlink_or_reparse_point(&cur) {
+        if is_symlink_or_junction(&cur) {
             bail!(
                 "symlink/reparse-point escape detected at '{}'",
                 cur.display()
@@ -263,7 +242,7 @@ pub fn safe_join_new(base: &Path, user_input: &str) -> Result<PathBuf> {
     let mut deepest_existing = canonical_base.clone();
     for seg in &segments {
         cur.push(seg);
-        if is_symlink_or_reparse_point(&cur) {
+        if is_symlink_or_junction(&cur) {
             bail!(
                 "symlink/reparse-point escape detected at '{}'",
                 cur.display()

@@ -1032,7 +1032,7 @@ impl Database {
         }
         tmp.write_all(content)?;
         tmp.as_file().sync_all()?;
-        tmp.persist(path).map_err(|e| e.error)?;
+        tmp.into_temp_path().persist(path).map_err(|e| e.error)?;
         Ok(())
     }
 
