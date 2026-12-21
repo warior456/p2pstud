@@ -108,10 +108,14 @@ jobs:
         run: npm run build
 
   rust:
-    name: Rust Workspace Check
+    name: Rust Workspace Test (${{ matrix.os }})
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -127,9 +131,10 @@ jobs:
           workspaces: 'src-tauri -> target'
 
       - name: Install Linux dependencies
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libssl-dev libayatana-appindicator3-dev librsvg2-dev
 
-      - name: Check Rust workspace with locked Cargo.lock
-        run: cargo check --locked --workspace
+      - name: Run Rust unit and loopback integration tests
+        run: cargo test --locked --workspace --features integration
