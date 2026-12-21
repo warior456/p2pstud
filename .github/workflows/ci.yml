@@ -137,4 +137,17 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libssl-dev libayatana-appindicator3-dev librsvg2-dev
 
       - name: Run Rust unit and loopback integration tests
-        run: cargo test --locked --workspace --features integration
+        shell: bash
+        run: |
+          set -o pipefail
+          set +e
+          cargo test --locked --workspace --features integration 2>&1 | tee cargo-test.log
+          rc=$?
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            summary=$(grep -E "FAILED|panicked at|thread '.*' panicked|error\[|error:|process didn't exit successfully|test result: FAILED" cargo-test.log | tail -n 40 | tr '\r\n' ' ' | cut -c1-3500)
+            echo "::error title=Cargo Test Failure (${RUNNER_OS})::${summary}"
+            tail_out=$(tail -n 40 cargo-test.log | tr '\r\n' ' ' | cut -c1-3500)
+            echo "::error title=Cargo Test Tail (${RUNNER_OS})::${tail_out}"
+            exit "$rc"
+          fi
