@@ -4,6 +4,19 @@ on:
   pull_request:
     branches:
       - main
+    paths:
+      - 'src/**'
+      - 'index.html'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'postcss.config.js'
+      - 'tsconfig.json'
+      - 'tsconfig.node.json'
+      - 'vite.config.ts'
+      - 'src-tauri/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/ci.yml'
   workflow_dispatch:
 
 concurrency:
@@ -14,8 +27,64 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    name: Detect Changed Areas
+    runs-on: ubuntu-22.04
+    outputs:
+      frontend: ${{ steps.filter.outputs.frontend }}
+      rust: ${{ steps.filter.outputs.rust }}
+    steps:
+      - name: Checkout repository
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Determine changed areas
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "frontend=true" >> "$GITHUB_OUTPUT"
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
+            CHANGED_FILES=$(git diff --name-only HEAD^1 HEAD)
+          else
+            CHANGED_FILES=$(git diff --name-only "${BASE_SHA}...HEAD")
+          fi
+
+          FRONTEND=false
+          RUST=false
+
+          while IFS= read -r file; do
+            case "$file" in
+              src/*|index.html|package.json|package-lock.json|postcss.config.js|tsconfig.json|tsconfig.node.json|vite.config.ts)
+                FRONTEND=true
+                ;;
+              src-tauri/*|Cargo.toml|Cargo.lock)
+                RUST=true
+                ;;
+              .github/workflows/ci.yml)
+                FRONTEND=true
+                RUST=true
+                ;;
+            esac
+          done <<< "$CHANGED_FILES"
+
+          echo "frontend=$FRONTEND" >> "$GITHUB_OUTPUT"
+          echo "rust=$RUST" >> "$GITHUB_OUTPUT"
+
   frontend:
     name: Frontend Test & Build
+    needs: changes
+    if: needs.changes.outputs.frontend == 'true'
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
@@ -40,6 +109,8 @@ jobs:
 
   rust:
     name: Rust Workspace Check
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
