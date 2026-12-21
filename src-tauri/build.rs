@@ -10,9 +10,15 @@ fn main() {
         if gnu_res.exists() {
             println!("cargo:rustc-link-arg={}", gnu_res.display());
         }
-        // On Windows MSVC, `tauri_build` emits `resource.lib` only for `bins`; link it for `tests` too.
+        // On Windows MSVC, `tauri_build` emits `resource.lib` only for `bins` via
+        // `cargo:rustc-link-arg-bins`. Link it for integration tests (`tests/*.rs`) via
+        // `rustc-link-arg-tests`, and expose `OUT_DIR` on the native library search path
+        // so `src/lib.rs`'s `#[cfg(test)] #[link(name = "resource", kind = "dylib")]`
+        // embeds the Common Controls v6 manifest in `p2pstud_lib` unit test binaries too
+        // without duplicating the resource on `[[bin]]` targets.
         let msvc_res = std::path::Path::new(&out_dir).join("resource.lib");
         if msvc_res.exists() {
+            println!("cargo:rustc-link-search=native={out_dir}");
             println!("cargo:rustc-link-arg-tests={}", msvc_res.display());
         }
 

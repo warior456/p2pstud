@@ -1,6 +1,15 @@
 // src-tauri/src/lib.rs
 // Tauri app setup: initialise shared state, register IPC commands, system tray, and background workers.
 
+// On Windows MSVC, `cargo:rustc-link-arg-bins` (from `tauri_build`) and `cargo:rustc-link-arg-tests`
+// (from `build.rs`) do not apply to the library unit-test binary (`p2pstud_lib-*.exe`). Linking the
+// compiled `resource.lib` under `cfg(test)` embeds the Common Controls v6 manifest required by
+// `rfd`/`TaskDialogIndirect` (preventing 0xc0000139 STATUS_ENTRYPOINT_NOT_FOUND) without
+// duplicating the resource in `[[bin]]` or integration-test targets.
+#[cfg(all(test, target_os = "windows", target_env = "msvc"))]
+#[link(name = "resource", kind = "dylib")]
+extern "C" {}
+
 pub mod commands;
 pub mod p2p;
 pub mod storage;
