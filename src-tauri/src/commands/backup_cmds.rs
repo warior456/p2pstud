@@ -224,6 +224,9 @@ pub(crate) async fn restore_app_backup_impl(
         let file = File::open(path).map_err(|e| sanitize_ipc_error("Open backup file", e))?;
         let mut archive = zip::ZipArchive::new(file)
             .map_err(|e| sanitize_ipc_error("Read backup ZIP archive", e))?;
+        if archive.has_duplicate_names() {
+            return Err("Invalid backup archive: duplicate entry detected".to_string());
+        }
 
         let mut found_db = false;
         let mut staging_tmp: Option<tempfile::TempPath> = None;
@@ -461,6 +464,13 @@ pub async fn export_folder_zip_preflight(
     virtual_path: String,
     state: State<'_, AppState>,
 ) -> Result<ExportPreflightInfo, String> {
+    export_folder_zip_preflight_impl(&state, virtual_path).await
+}
+
+pub(crate) async fn export_folder_zip_preflight_impl(
+    state: &AppState,
+    virtual_path: String,
+) -> Result<ExportPreflightInfo, String> {
     let clean = virtual_path.trim().trim_matches('/');
     let prefix = if clean.is_empty() {
         String::new()
@@ -479,10 +489,13 @@ pub async fn export_folder_zip_preflight(
         })
         .collect();
 
-    let engine = state
-        .snapshot_engine()
-        .await
-        .ok_or("Iroh engine not yet started")?;
+    let store = match state.snapshot_engine().await {
+        Some(engine) => engine.store,
+        None => state
+            .snapshot_store()
+            .await
+            .ok_or("Iroh engine not yet started")?,
+    };
 
     let mut locally_available = 0u32;
     let mut needs_download = 0u32;
@@ -492,7 +505,7 @@ pub async fn export_folder_zip_preflight(
         total_size_bytes += b.size_bytes;
         let mut is_local = false;
         if let Ok(hash) = b.hash.parse::<iroh_blobs::Hash>() {
-            is_local = is_blob_cached(&engine.store, &hash).await;
+            is_local = is_blob_cached(&store, &hash).await;
         }
 
         if is_local {
@@ -1745,19 +1758,19 @@ pub(crate) async fn download_app_update_impl(
     Ok("Update downloaded and cryptographically verified. Ready to apply.".to_string())
 }
 
-/// Apply the pending update by spawning the installer and exiting the app.
-#[tauri::command]
-pub async fn install_app_update(_app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+/// Verify all pre-launch containment, pinned-key, BLAKE3 digest, and Ed25519 signature gates
+/// for a staged update installer before spawning platform updater logic.
+pub(crate) async fn verify_staged_installer_for_install(
+    state: &AppState,
+    data_dir: &Path,
+    signing_pubkey: Option<&str>,
+) -> Result<(PathBuf, String), String> {
     let installer_path_str = state
         .db
         .get_setting("update_installer_path")
         .map_err(|e| sanitize_ipc_error("Read staged update settings", e))?
         .ok_or_else(|| "No downloaded update installer found.".to_string())?;
 
-    let data_dir = _app
-        .path()
-        .app_data_dir()
-        .map_err(|e| sanitize_ipc_error("Resolve app data directory", e))?;
     let updates_dir = data_dir.join("updates");
 
     let installer_path = PathBuf::from(&installer_path_str);
@@ -1777,7 +1790,7 @@ pub async fn install_app_update(_app: AppHandle, state: State<'_, AppState>) -> 
     }
 
     // Security check 2 (AUDIT-22): Verify binary hash AND Ed25519 signature against pinned public key.
-    let Some(pubkey_str) = RELEASE_SIGNING_PUBKEY.filter(|s| !s.trim().is_empty()) else {
+    let Some(pubkey_str) = signing_pubkey.filter(|s| !s.trim().is_empty()) else {
         clear_staged_update_settings(&state.db);
         let _ = std::fs::remove_file(&canonical_installer);
         return Err("Security restriction: Missing embedded release-signing public key; refusing to execute unverified installer.".to_string());
@@ -1824,6 +1837,19 @@ pub async fn install_app_update(_app: AppHandle, state: State<'_, AppState>) -> 
         let _ = std::fs::remove_file(&canonical_installer);
         return Err(format!("Security verification failed: {e}"));
     }
+
+    Ok((canonical_installer, actual_sha256))
+}
+
+/// Apply the pending update by spawning the installer and exiting the app.
+#[tauri::command]
+pub async fn install_app_update(_app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let data_dir = _app
+        .path()
+        .app_data_dir()
+        .map_err(|e| sanitize_ipc_error("Resolve app data directory", e))?;
+    let (canonical_installer, actual_sha256) =
+        verify_staged_installer_for_install(&state, &data_dir, RELEASE_SIGNING_PUBKEY).await?;
 
     #[cfg(not(target_os = "windows"))]
     let _ = actual_sha256;
@@ -2092,6 +2118,10 @@ pub async fn install_app_update(_app: AppHandle, state: State<'_, AppState>) -> 
 /// Dismiss the update notification for the current session.
 #[tauri::command]
 pub async fn dismiss_app_update(state: State<'_, AppState>) -> Result<(), String> {
+    dismiss_app_update_impl(&state).await
+}
+
+pub(crate) async fn dismiss_app_update_impl(state: &AppState) -> Result<(), String> {
     let _ = state.db.set_setting("update_dismissed_session", "true");
     Ok(())
 }
@@ -2858,5 +2888,922 @@ mod tests {
             err.to_string().contains("no such table"),
             "expected missing table error, got: {err}"
         );
+    }
+
+    fn write_test_zip(zip_path: &Path, entries: &[(&str, &[u8])]) {
+        let file = std::fs::File::create(zip_path).unwrap();
+        let mut zip = ZipWriter::new(file);
+        let opts =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        for &(name, data) in entries {
+            zip.start_file(name, opts).unwrap();
+            zip.write_all(data).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    fn write_raw_stored_zip(zip_path: &Path, entries: &[(&str, &[u8])]) {
+        fn crc32(bytes: &[u8]) -> u32 {
+            let mut crc: u32 = 0xFFFF_FFFF;
+            for &b in bytes {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+            !crc
+        }
+
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for &(name, data) in entries {
+            let offset = out.len() as u32;
+            let name_bytes = name.as_bytes();
+            let crc = crc32(data);
+            let len = data.len() as u32;
+            let name_len = name_bytes.len() as u16;
+
+            // Local file header
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // STORE
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&name_len.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(data);
+
+            // Central directory header
+            cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes()); // STORE
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&len.to_le_bytes());
+            cd.extend_from_slice(&len.to_le_bytes());
+            cd.extend_from_slice(&name_len.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&offset.to_le_bytes());
+            cd.extend_from_slice(name_bytes);
+        }
+
+        let cd_offset = out.len() as u32;
+        let cd_size = cd.len() as u32;
+        let count = entries.len() as u16;
+        out.extend_from_slice(&cd);
+
+        // End of central directory record
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+
+        std::fs::write(zip_path, out).unwrap();
+    }
+
+    fn make_valid_backup_db_bytes(seed_blob_hash: &str, seed_blob_name: &str) -> Vec<u8> {
+        let src_dir = TempDir::new().unwrap();
+        let db = Database::open(src_dir.path()).unwrap();
+        crate::storage::blob_tracker::upsert_blob(
+            &db,
+            seed_blob_hash,
+            Some(seed_blob_name),
+            2048,
+            true,
+            None,
+        )
+        .unwrap();
+        db.set_setting("cache_limit_bytes", "4294967296").unwrap();
+        db.set_setting("warn_metered", "true").unwrap();
+        db.set_setting("network_profile_override", "trusted").unwrap();
+        db.set_setting("update_download_url", "https://evil.example/payload.exe")
+            .unwrap();
+        db.set_setting("custom_blob_dir", "/tmp/evil-blobs").unwrap();
+        db.set_setting("relay_url", "https://evil-relay.example/").unwrap();
+        db.set_setting("auto_host_public_files", "true").unwrap();
+        crate::p2p::network_profile::save_ssid_rule(&db, "untrusted-corp-wifi", "trusted")
+            .unwrap();
+        {
+            let conn = db.lock();
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(FULL);");
+        }
+        let db_path = db.get_network_db_path(&db.active_network_secret());
+        std::fs::read(&db_path).unwrap()
+    }
+
+    fn has_restore_staging_files(data_dir: &Path) -> bool {
+        std::fs::read_dir(data_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                name.starts_with(".p2pstud_restore.") && name.ends_with(".tmp")
+            })
+    }
+
+    #[tokio::test]
+    async fn export_app_backup_impl_validates_paths_allowlist_and_zip_contents() {
+        let (state, dir) = AppState::new_for_test().await;
+
+        let blob_hash = "1".repeat(64);
+        crate::storage::blob_tracker::upsert_blob(
+            &state.db,
+            &blob_hash,
+            Some("cs101/syllabus.pdf"),
+            1024,
+            true,
+            None,
+        )
+        .unwrap();
+
+        // Reject null bytes
+        let err = export_app_backup_impl(&state, "bad\0backup.zip".to_string())
+            .await
+            .unwrap_err();
+        assert!(err.contains("null byte"), "unexpected error: {err}");
+
+        // Reject directory traversal
+        let err = export_app_backup_impl(&state, "../escape.zip".to_string())
+            .await
+            .unwrap_err();
+        assert!(err.contains(".."), "unexpected error: {err}");
+
+        // Reject unapproved destination path
+        let dest = dir.path().join("workspace_export.zip");
+        let dest_str = dest.to_string_lossy().to_string();
+        let err = export_app_backup_impl(&state, dest_str.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("native save dialog"),
+            "expected native save dialog restriction, got: {err}"
+        );
+        assert!(!dest.exists(), "unapproved export must not create archive");
+
+        // Approve destination path -> export succeeds with valid SQLite DB inside ZIP
+        state.approve_write_path(&dest_str);
+        let returned = export_app_backup_impl(&state, dest_str.clone())
+            .await
+            .expect("approved backup export should succeed");
+        assert_eq!(returned, dest_str);
+        assert!(dest.exists());
+
+        let zip_file = std::fs::File::open(&dest).unwrap();
+        let mut archive = zip::ZipArchive::new(zip_file).unwrap();
+        assert_eq!(archive.len(), 1);
+        let mut entry = archive.by_name("p2pstud.db").unwrap();
+        let mut db_bytes = Vec::new();
+        std::io::Read::read_to_end(&mut entry, &mut db_bytes).unwrap();
+        assert!(
+            db_bytes.starts_with(b"SQLite format 3\0"),
+            "exported p2pstud.db must be a valid SQLite database"
+        );
+
+        let inspect_dir = TempDir::new().unwrap();
+        let inspect_db_path = inspect_dir.path().join("exported.db");
+        std::fs::write(&inspect_db_path, &db_bytes).unwrap();
+        let inspect_conn = rusqlite::Connection::open(&inspect_db_path).unwrap();
+        let name: String = inspect_conn
+            .query_row(
+                "SELECT name FROM local_blobs WHERE hash = ?1",
+                rusqlite::params![&blob_hash],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(name, "cs101/syllabus.pdf");
+
+        // Write allowlist entry must be single-use
+        let err = export_app_backup_impl(&state, dest_str)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("native save dialog"),
+            "expected single-use allowlist rejection, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn export_to_restore_round_trip_recovers_data_creates_bak_and_sanitizes_settings() {
+        let (src_state, src_dir) = AppState::new_for_test().await;
+        let restored_hash = "2".repeat(64);
+        crate::storage::blob_tracker::upsert_blob(
+            &src_state.db,
+            &restored_hash,
+            Some("bio201/lab_report.pdf"),
+            4096,
+            true,
+            None,
+        )
+        .unwrap();
+        src_state
+            .db
+            .set_setting("cache_limit_bytes", "3221225472")
+            .unwrap();
+        src_state.db.set_setting("warn_metered", "true").unwrap();
+        src_state
+            .db
+            .set_setting("network_profile_override", "trusted")
+            .unwrap();
+        src_state
+            .db
+            .set_setting("update_download_url", "https://attacker.example/bad.exe")
+            .unwrap();
+        src_state
+            .db
+            .set_setting("custom_blob_dir", "/tmp/attacker-dir")
+            .unwrap();
+        src_state
+            .db
+            .set_setting("relay_url", "https://attacker-relay.example/")
+            .unwrap();
+        src_state
+            .db
+            .set_setting("auto_host_public_files", "true")
+            .unwrap();
+        crate::p2p::network_profile::save_ssid_rule(&src_state.db, "evil-trusted-wifi", "trusted")
+            .unwrap();
+
+        let backup_zip = src_dir.path().join("roundtrip_backup.zip");
+        let backup_zip_str = backup_zip.to_string_lossy().to_string();
+        src_state.approve_write_path(&backup_zip_str);
+        export_app_backup_impl(&src_state, backup_zip_str.clone())
+            .await
+            .expect("export should succeed");
+
+        // Create a fresh target workspace with pre-existing data so we can verify .db.bak creation
+        let (dst_state, _dst_dir) = AppState::new_for_test().await;
+        let old_hash = "9".repeat(64);
+        crate::storage::blob_tracker::upsert_blob(
+            &dst_state.db,
+            &old_hash,
+            Some("old/pre_restore.txt"),
+            128,
+            false,
+            None,
+        )
+        .unwrap();
+        {
+            let conn = dst_state.db.lock();
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(FULL);");
+        }
+        let active_db_path = dst_state
+            .db
+            .get_network_db_path(&dst_state.db.active_network_secret());
+        let expected_bak_path = active_db_path.with_extension("db.bak");
+        assert!(!expected_bak_path.exists());
+
+        // Unapproved read path must be rejected before touching active DB
+        let err = restore_app_backup_impl(
+            &dst_state,
+            dst_state.data_dir.clone(),
+            backup_zip_str.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.contains("native file picker"),
+            "expected read allowlist error, got: {err}"
+        );
+        assert!(
+            crate::storage::blob_tracker::get_blob(&dst_state.db, &old_hash)
+                .unwrap()
+                .is_some()
+        );
+
+        // Approve read path -> restore succeeds
+        dst_state.approve_read_path(&backup_zip_str);
+        let msg = restore_app_backup_impl(
+            &dst_state,
+            dst_state.data_dir.clone(),
+            backup_zip_str.clone(),
+        )
+        .await
+        .expect("approved restore should succeed");
+        assert!(msg.contains("Backup restored successfully"));
+
+        // Read allowlist entry is single-use
+        let err = restore_app_backup_impl(
+            &dst_state,
+            dst_state.data_dir.clone(),
+            backup_zip_str,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("native file picker"));
+
+        // Verify catalog data was recovered
+        let recovered = crate::storage::blob_tracker::get_blob(&dst_state.db, &restored_hash)
+            .unwrap()
+            .expect("restored blob should exist in target catalog");
+        assert_eq!(recovered.name.as_deref(), Some("bio201/lab_report.pdf"));
+        assert_eq!(recovered.size_bytes, 4096);
+        assert!(
+            crate::storage::blob_tracker::get_blob(&dst_state.db, &old_hash)
+                .unwrap()
+                .is_none(),
+            "pre-restore catalog row should be replaced by restored DB"
+        );
+
+        // Verify .db.bak safety copy was created and holds the pre-restore database
+        assert!(expected_bak_path.exists(), ".db.bak safety copy must exist");
+        let bak_conn = rusqlite::Connection::open(&expected_bak_path).unwrap();
+        let bak_old_count: i64 = bak_conn
+            .query_row(
+                "SELECT COUNT(*) FROM local_blobs WHERE hash = ?1",
+                rusqlite::params![&old_hash],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            bak_old_count, 1,
+            ".db.bak should preserve the pre-restore database"
+        );
+
+        // Verify safe settings survived while all untrusted settings were stripped end-to-end
+        assert_eq!(
+            dst_state
+                .db
+                .get_setting("cache_limit_bytes")
+                .unwrap()
+                .as_deref(),
+            Some("3221225472")
+        );
+        assert_eq!(
+            dst_state.db.get_setting("warn_metered").unwrap().as_deref(),
+            Some("true")
+        );
+        assert!(dst_state
+            .db
+            .get_setting("network_profile_override")
+            .unwrap()
+            .is_none());
+        assert!(dst_state
+            .db
+            .get_setting("update_download_url")
+            .unwrap()
+            .is_none());
+        assert!(dst_state
+            .db
+            .get_setting("custom_blob_dir")
+            .unwrap()
+            .is_none());
+        assert!(dst_state.db.get_setting("relay_url").unwrap().is_none());
+        assert_eq!(
+            dst_state
+                .db
+                .get_setting("auto_host_public_files")
+                .unwrap()
+                .as_deref(),
+            Some("false")
+        );
+        assert!(
+            crate::p2p::network_profile::get_rule_for_ssid(&dst_state.db, "evil-trusted-wifi")
+                .unwrap()
+                .is_none(),
+            "untrusted SSID rule must be stripped end-to-end on restore"
+        );
+        let ssid_rules = crate::p2p::network_profile::list_all_ssid_rules(&dst_state.db).unwrap();
+        assert!(
+            ssid_rules.iter().all(|r| r.profile != "trusted"),
+            "no trusted SSID rule may survive restore: {ssid_rules:?}"
+        );
+        assert!(!has_restore_staging_files(&dst_state.data_dir));
+    }
+
+    #[tokio::test]
+    async fn restore_app_backup_rejects_symlinks_duplicates_and_zip_bombs() {
+        let (state, dir) = AppState::new_for_test().await;
+        let valid_db = make_valid_backup_db_bytes(&"3".repeat(64), "valid.txt");
+
+        // 1. Symlink entry rejection
+        let symlink_zip = dir.path().join("symlink_backup.zip");
+        {
+            let file = std::fs::File::create(&symlink_zip).unwrap();
+            let mut zip = ZipWriter::new(file);
+            let opts =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            zip.start_file("p2pstud.db", opts).unwrap();
+            zip.write_all(&valid_db).unwrap();
+            zip.add_symlink("evil_link", "/etc/passwd", SimpleFileOptions::default())
+                .unwrap();
+            zip.finish().unwrap();
+        }
+        let symlink_zip_str = symlink_zip.to_string_lossy().to_string();
+        state.approve_read_path(&symlink_zip_str);
+        let err = restore_app_backup_impl(&state, state.data_dir.clone(), symlink_zip_str)
+            .await
+            .unwrap_err();
+        assert!(err.contains("symlink"), "expected symlink error, got: {err}");
+        assert!(!has_restore_staging_files(&state.data_dir));
+
+        // 2. Duplicate p2pstud.db entry rejection
+        let dup_db_zip = dir.path().join("dup_db_backup.zip");
+        write_raw_stored_zip(
+            &dup_db_zip,
+            &[("p2pstud.db", &valid_db), ("p2pstud.db", &valid_db)],
+        );
+        let dup_db_str = dup_db_zip.to_string_lossy().to_string();
+        state.approve_read_path(&dup_db_str);
+        let err = restore_app_backup_impl(&state, state.data_dir.clone(), dup_db_str)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("duplicate"),
+            "expected duplicate db error, got: {err}"
+        );
+        assert!(!has_restore_staging_files(&state.data_dir));
+
+        // 3. Duplicate iroh_secret.key entry rejection
+        let dup_key_zip = dir.path().join("dup_key_backup.zip");
+        let valid_key = [0x42u8; 32];
+        write_raw_stored_zip(
+            &dup_key_zip,
+            &[
+                ("p2pstud.db", &valid_db),
+                ("iroh_secret.key", &valid_key),
+                ("iroh_secret.key", &valid_key),
+            ],
+        );
+        let dup_key_str = dup_key_zip.to_string_lossy().to_string();
+        state.approve_read_path(&dup_key_str);
+        let err = restore_app_backup_impl(&state, state.data_dir.clone(), dup_key_str)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("duplicate"),
+            "expected duplicate key error, got: {err}"
+        );
+        assert!(!has_restore_staging_files(&state.data_dir));
+
+        // 4. Zip-bomb ratio guard: 2 MB of zeros compresses to ~2 KB (> 100:1 ratio above 1 MB threshold)
+        let bomb_zip = dir.path().join("ratio_bomb.zip");
+        let compressible_payload = vec![0u8; 2 * 1024 * 1024];
+        write_test_zip(&bomb_zip, &[("p2pstud.db", &compressible_payload)]);
+        let bomb_str = bomb_zip.to_string_lossy().to_string();
+        state.approve_read_path(&bomb_str);
+        let err = restore_app_backup_impl(&state, state.data_dir.clone(), bomb_str)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("Read backup database entry"),
+            "expected bounded ratio read failure, got: {err}"
+        );
+        assert!(!has_restore_staging_files(&state.data_dir));
+
+        // 5. BoundedRatioReader hard byte-size guard (fast unit check without allocating 512 MB)
+        let data = vec![0xABu8; 2048];
+        let mut reader = crate::commands::file_cmds::BoundedRatioReader::new(
+            std::io::Cursor::new(data),
+            1024, // max_bytes
+            2048, // compressed_size (1:1 ratio)
+            100,
+            1024 * 1024,
+        );
+        let mut out = Vec::new();
+        let size_err = std::io::Read::read_to_end(&mut reader, &mut out).unwrap_err();
+        assert!(
+            size_err.to_string().contains("decompressed size exceeded"),
+            "expected size limit error, got: {size_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_app_backup_enforces_key_length_and_unix_0600_permissions() {
+        let (state, dir) = AppState::new_for_test().await;
+        let valid_db = make_valid_backup_db_bytes(&"4".repeat(64), "key_test.txt");
+
+        // Reject 16-byte key
+        let short_key_zip = dir.path().join("short_key.zip");
+        write_test_zip(
+            &short_key_zip,
+            &[("p2pstud.db", &valid_db), ("iroh_secret.key", &[0x11u8; 16])],
+        );
+        let short_key_str = short_key_zip.to_string_lossy().to_string();
+        state.approve_read_path(&short_key_str);
+        let err = restore_app_backup_impl(&state, state.data_dir.clone(), short_key_str)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("must be exactly 32 bytes"),
+            "expected 32-byte key error, got: {err}"
+        );
+
+        // Reject 64-byte key
+        let long_key_zip = dir.path().join("long_key.zip");
+        write_test_zip(
+            &long_key_zip,
+            &[("p2pstud.db", &valid_db), ("iroh_secret.key", &[0x22u8; 64])],
+        );
+        let long_key_str = long_key_zip.to_string_lossy().to_string();
+        state.approve_read_path(&long_key_str);
+        let err = restore_app_backup_impl(&state, state.data_dir.clone(), long_key_str)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("must be exactly 32 bytes"),
+            "expected 32-byte key error, got: {err}"
+        );
+
+        // Accept valid 32-byte key and enforce 0o600 on Unix
+        let expected_key = [0x5Au8; 32];
+        let good_key_zip = dir.path().join("good_key.zip");
+        write_test_zip(
+            &good_key_zip,
+            &[("p2pstud.db", &valid_db), ("iroh_secret.key", &expected_key)],
+        );
+        let good_key_str = good_key_zip.to_string_lossy().to_string();
+        state.approve_read_path(&good_key_str);
+        restore_app_backup_impl(&state, state.data_dir.clone(), good_key_str)
+            .await
+            .expect("restore with valid 32-byte key should succeed");
+
+        let installed_key_path = state.data_dir.join("iroh_secret.key");
+        assert_eq!(std::fs::read(&installed_key_path).unwrap(), expected_key);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&installed_key_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "restored iroh_secret.key must have 0o600 permissions, got {mode:#o}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn restore_app_backup_rejects_corrupt_sqlite_and_cleans_staging_files() {
+        let (state, dir) = AppState::new_for_test().await;
+
+        // Seed a known record in the active DB to verify failed restore leaves it intact.
+        let active_hash = "5".repeat(64);
+        crate::storage::blob_tracker::upsert_blob(
+            &state.db,
+            &active_hash,
+            Some("keep/intact.pdf"),
+            512,
+            true,
+            None,
+        )
+        .unwrap();
+
+        // 1. Non-SQLite garbage payload fails integrity check and cleans up staging tempfile
+        let garbage_zip = dir.path().join("corrupt_garbage.zip");
+        write_test_zip(
+            &garbage_zip,
+            &[("p2pstud.db", b"definitely not a valid sqlite database")],
+        );
+        let garbage_str = garbage_zip.to_string_lossy().to_string();
+        state.approve_read_path(&garbage_str);
+        let err = restore_app_backup_impl(&state, state.data_dir.clone(), garbage_str)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("Verify restored database integrity")
+                || err.contains("Open restored SQLite database")
+                || err.contains("integrity check"),
+            "expected SQLite integrity failure, got: {err}"
+        );
+        assert!(
+            !has_restore_staging_files(&state.data_dir),
+            "staging tempfile must be cleaned up on corrupt DB rejection"
+        );
+        assert!(
+            crate::storage::blob_tracker::get_blob(&state.db, &active_hash)
+                .unwrap()
+                .is_some(),
+            "active DB must remain intact after failed restore"
+        );
+
+        // 2. Real SQLite file with corrupted interior B-tree page fails PRAGMA integrity_check
+        let mut corrupt_db = make_valid_backup_db_bytes(&"6".repeat(64), "corrupted.pdf");
+        assert!(
+            corrupt_db.len() >= 8192,
+            "expected multi-page SQLite DB, got {} bytes",
+            corrupt_db.len()
+        );
+        // Overwrite the second 4 KB page (leaving the SQLite file header intact so open succeeds
+        // and PRAGMA integrity_check detects structural corruption).
+        for byte in &mut corrupt_db[4096..8192] {
+            *byte = 0xFF;
+        }
+        let corrupt_page_zip = dir.path().join("corrupt_page.zip");
+        write_test_zip(&corrupt_page_zip, &[("p2pstud.db", &corrupt_db)]);
+        let corrupt_page_str = corrupt_page_zip.to_string_lossy().to_string();
+        state.approve_read_path(&corrupt_page_str);
+        let err = restore_app_backup_impl(&state, state.data_dir.clone(), corrupt_page_str)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("integrity check") || err.contains("Verify restored database integrity"),
+            "expected integrity check rejection, got: {err}"
+        );
+        assert!(
+            !has_restore_staging_files(&state.data_dir),
+            "staging tempfile must be cleaned up after PRAGMA integrity_check failure"
+        );
+        assert!(
+            crate::storage::blob_tracker::get_blob(&state.db, &active_hash)
+                .unwrap()
+                .is_some(),
+            "active DB must remain intact after PRAGMA integrity_check failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_staged_installer_for_install_enforces_all_security_gates() {
+        let (state, _dir) = AppState::new_for_test().await;
+        let data_dir = state.data_dir.clone();
+        let updates_dir = data_dir.join("updates");
+        std::fs::create_dir_all(&updates_dir).unwrap();
+
+        let signing_key = iroh::SecretKey::generate();
+        let pubkey_str = signing_key.public().to_string();
+
+        let assert_staged_cleared = |db: &Database| {
+            assert_eq!(
+                db.get_setting("update_pending").unwrap().as_deref(),
+                Some("false")
+            );
+            assert!(db.get_setting("update_installer_path").unwrap().is_none());
+            assert!(db.get_setting("update_installer_hash").unwrap().is_none());
+            assert!(db.get_setting("update_installer_sig").unwrap().is_none());
+            assert!(db.get_setting("update_installer_sha256").unwrap().is_none());
+        };
+
+        let stage_signed_installer = |asset_name: &str, payload: &[u8], sk: &iroh::SecretKey| {
+            let path = updates_dir.join(asset_name);
+            std::fs::write(&path, payload).unwrap();
+            let b3_hash = hash_file_streaming(&path).unwrap();
+            let sha256 = sha256_file_streaming(&path).unwrap();
+            let sig_payload = format!("p2pstud-release-v1:{asset_name}:{b3_hash}");
+            let sig_hex = hex::encode(sk.sign(sig_payload.as_bytes()).to_bytes());
+            state
+                .db
+                .set_setting("update_installer_path", &path.to_string_lossy())
+                .unwrap();
+            state
+                .db
+                .set_setting("update_installer_hash", &b3_hash)
+                .unwrap();
+            state
+                .db
+                .set_setting("update_installer_sig", &sig_hex)
+                .unwrap();
+            state
+                .db
+                .set_setting("update_installer_sha256", &sha256)
+                .unwrap();
+            state.db.set_setting("update_pending", "true").unwrap();
+            (path, sha256)
+        };
+
+        // 1. Missing settings
+        let err = verify_staged_installer_for_install(&state, &data_dir, Some(&pubkey_str))
+            .await
+            .unwrap_err();
+        assert_eq!(err, "No downloaded update installer found.");
+
+        // 2. Canonical updates_dir escape (file outside updates_dir)
+        let escaped_installer = data_dir.join("outside_installer.AppImage");
+        std::fs::write(&escaped_installer, b"outside payload").unwrap();
+        state
+            .db
+            .set_setting("update_installer_path", &escaped_installer.to_string_lossy())
+            .unwrap();
+        state.db.set_setting("update_pending", "true").unwrap();
+        let err = verify_staged_installer_for_install(&state, &data_dir, Some(&pubkey_str))
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("outside the updates directory"),
+            "expected containment error, got: {err}"
+        );
+        assert_staged_cleared(&state.db);
+
+        // 2b. Symlink inside updates_dir escaping outside updates_dir (Unix)
+        #[cfg(unix)]
+        {
+            let link_path = updates_dir.join("symlink_escape.AppImage");
+            std::os::unix::fs::symlink(&escaped_installer, &link_path).unwrap();
+            state
+                .db
+                .set_setting("update_installer_path", &link_path.to_string_lossy())
+                .unwrap();
+            state.db.set_setting("update_pending", "true").unwrap();
+            let err = verify_staged_installer_for_install(&state, &data_dir, Some(&pubkey_str))
+                .await
+                .unwrap_err();
+            assert!(
+                err.contains("outside the updates directory"),
+                "expected symlink containment error, got: {err}"
+            );
+            assert_staged_cleared(&state.db);
+            let _ = std::fs::remove_file(&link_path);
+        }
+
+        // 3. Missing signing_pubkey (None and whitespace) deletes installer and clears settings
+        let (path, _) = stage_signed_installer("p2pstud_1.0.0.AppImage", b"installer-v1", &signing_key);
+        let err = verify_staged_installer_for_install(&state, &data_dir, None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("Missing embedded release-signing public key"),
+            "unexpected error: {err}"
+        );
+        assert!(!path.exists(), "installer must be deleted when signing key is missing");
+        assert_staged_cleared(&state.db);
+
+        let (path, _) = stage_signed_installer("p2pstud_1.0.0.AppImage", b"installer-v1", &signing_key);
+        let err = verify_staged_installer_for_install(&state, &data_dir, Some("   "))
+            .await
+            .unwrap_err();
+        assert!(err.contains("Missing embedded release-signing public key"));
+        assert!(!path.exists());
+        assert_staged_cleared(&state.db);
+
+        // 4. Missing hash clears staged settings
+        let (path, _) = stage_signed_installer("p2pstud_1.0.1.AppImage", b"installer-v2", &signing_key);
+        state.db.delete_setting("update_installer_hash").unwrap();
+        let err = verify_staged_installer_for_install(&state, &data_dir, Some(&pubkey_str))
+            .await
+            .unwrap_err();
+        assert!(err.contains("Missing verified hash"), "unexpected error: {err}");
+        assert_staged_cleared(&state.db);
+        let _ = std::fs::remove_file(&path);
+
+        // 5. Missing signature deletes installer and clears staged settings
+        let (path, _) = stage_signed_installer("p2pstud_1.0.2.AppImage", b"installer-v3", &signing_key);
+        state.db.delete_setting("update_installer_sig").unwrap();
+        let err = verify_staged_installer_for_install(&state, &data_dir, Some(&pubkey_str))
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("Missing cryptographic signature"),
+            "unexpected error: {err}"
+        );
+        assert!(!path.exists(), "installer must be deleted when signature is missing");
+        assert_staged_cleared(&state.db);
+
+        // 6. BLAKE3 mismatch deletes tampered installer and clears staged settings
+        let (path, _) = stage_signed_installer("p2pstud_1.0.3.AppImage", b"legit-binary", &signing_key);
+        std::fs::write(&path, b"tampered-binary").unwrap();
+        let err = verify_staged_installer_for_install(&state, &data_dir, Some(&pubkey_str))
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("checksum does not match"),
+            "expected BLAKE3 mismatch error, got: {err}"
+        );
+        assert!(!path.exists(), "tampered installer must be deleted on BLAKE3 mismatch");
+        assert_staged_cleared(&state.db);
+
+        // 7. Invalid Ed25519 signature (signed by wrong key) deletes tampered installer and clears settings
+        let wrong_key = iroh::SecretKey::generate();
+        let (path, _) = stage_signed_installer("p2pstud_1.0.4.AppImage", b"wrong-signer", &wrong_key);
+        let err = verify_staged_installer_for_install(&state, &data_dir, Some(&pubkey_str))
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("Security verification failed"),
+            "expected signature verification error, got: {err}"
+        );
+        assert!(!path.exists(), "installer must be deleted on invalid signature");
+        assert_staged_cleared(&state.db);
+
+        // 8. Valid signed installer passes with ephemeral iroh::SecretKey
+        let (path, expected_sha256) =
+            stage_signed_installer("p2pstud_1.0.5.AppImage", b"authentic-release-binary", &signing_key);
+        let (verified_path, actual_sha256) =
+            verify_staged_installer_for_install(&state, &data_dir, Some(&pubkey_str))
+                .await
+                .expect("valid signed installer must pass verification");
+        assert_eq!(verified_path, path.canonicalize().unwrap());
+        assert_eq!(actual_sha256, expected_sha256);
+        assert!(path.exists(), "valid installer must remain staged for launch");
+    }
+
+    #[tokio::test]
+    async fn export_folder_zip_preflight_impl_counts_cached_missing_and_bytes() {
+        let (state, _dir) = AppState::new_for_test().await;
+        let store = state.store.read().await.as_ref().unwrap().clone();
+
+        // Cached blob inside target folder
+        let cached_bytes = b"Cached lecture notes payload";
+        let cached_tag = store
+            .blobs()
+            .add_bytes(bytes::Bytes::from_static(cached_bytes))
+            .await
+            .unwrap();
+        let cached_hash = cached_tag.hash.to_hex().to_string();
+        crate::storage::blob_tracker::upsert_blob(
+            &state.db,
+            &cached_hash,
+            Some("chem101/week1/notes.txt"),
+            cached_bytes.len() as u64,
+            false,
+            None,
+        )
+        .unwrap();
+
+        // Missing (uncached remote) blob inside target folder
+        let missing_hash = blake3::hash(b"remote-only-slides").to_hex().to_string();
+        crate::storage::blob_tracker::upsert_blob(
+            &state.db,
+            &missing_hash,
+            Some("chem101/week2/slides.pdf"),
+            1500,
+            false,
+            None,
+        )
+        .unwrap();
+
+        // Cached blob outside target folder (should be excluded for "chem101")
+        let other_bytes = b"Other course file";
+        let other_tag = store
+            .blobs()
+            .add_bytes(bytes::Bytes::from_static(other_bytes))
+            .await
+            .unwrap();
+        let other_hash = other_tag.hash.to_hex().to_string();
+        crate::storage::blob_tracker::upsert_blob(
+            &state.db,
+            &other_hash,
+            Some("history/essay.docx"),
+            other_bytes.len() as u64,
+            false,
+            None,
+        )
+        .unwrap();
+
+        // Subfolder preflight with surrounding slashes
+        let info = export_folder_zip_preflight_impl(&state, " /chem101/ ".to_string())
+            .await
+            .expect("preflight should succeed");
+        assert_eq!(info.locally_available, 1);
+        assert_eq!(info.needs_download, 1);
+        assert_eq!(info.total_size_bytes, cached_bytes.len() as u64 + 1500);
+
+        // Root preflight includes all named blobs
+        let root_info = export_folder_zip_preflight_impl(&state, String::new())
+            .await
+            .expect("root preflight should succeed");
+        assert_eq!(root_info.locally_available, 2);
+        assert_eq!(root_info.needs_download, 1);
+        assert_eq!(
+            root_info.total_size_bytes,
+            cached_bytes.len() as u64 + 1500 + other_bytes.len() as u64
+        );
+    }
+
+    #[tokio::test]
+    async fn dismiss_app_update_impl_persists_until_startup_reset() {
+        let (state, _dir) = AppState::new_for_test().await;
+
+        assert!(state
+            .db
+            .get_setting("update_dismissed_session")
+            .unwrap()
+            .is_none());
+
+        dismiss_app_update_impl(&state)
+            .await
+            .expect("dismiss_app_update_impl should succeed");
+        assert_eq!(
+            state
+                .db
+                .get_setting("update_dismissed_session")
+                .unwrap()
+                .as_deref(),
+            Some("true")
+        );
+
+        reset_update_dismissal_on_startup(&state.db);
+        assert!(state
+            .db
+            .get_setting("update_dismissed_session")
+            .unwrap()
+            .is_none());
     }
 }
