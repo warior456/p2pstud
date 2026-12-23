@@ -25,3 +25,9 @@ updates:
     schedule:
       interval: "weekly"
 
+  # Docker base images (docker/Dockerfile)
+  - package-ecosystem: "docker"
+    directory: "/docker"
+    schedule:
+      interval: "weekly"
+

@@ -137,7 +137,7 @@ jobs:
         shell: bash
         env:
           P2PSTUD_RELEASE_SIGNING_PUBKEY: ${{ vars.P2PSTUD_RELEASE_SIGNING_PUBKEY }}
-        run: npx tauri build --config '{"build":{"beforeBuildCommand":""}}'
+        run: npm run tauri -- build --config '{"build":{"beforeBuildCommand":""}}' -- --locked
 
       - name: Export Standalone Intermediary Binaries
         shell: bash

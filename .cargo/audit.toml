@@ -1,0 +1,7 @@
+# Configuration for `cargo audit` (https://github.com/rustsec/rustsec/tree/main/cargo-audit)
+#
+# Use `ignore` strictly for documented, unpatched upstream advisories or known
+# breaking upgrades tracked separately so unrelated PRs are not blocked.
+
+[advisories]
+ignore = []
