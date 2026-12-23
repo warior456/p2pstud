@@ -17,14 +17,6 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/ci.yml'
-  push:
-    branches:
-      - main
-    paths:
-      - 'src-tauri/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - '.github/workflows/ci.yml'
   workflow_dispatch:
 
 env:
@@ -59,11 +51,6 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
-          if [ "$EVENT_NAME" = "push" ]; then
-            echo "frontend=false" >> "$GITHUB_OUTPUT"
-            echo "rust=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
           if [ "$EVENT_NAME" != "pull_request" ]; then
             echo "frontend=true" >> "$GITHUB_OUTPUT"
             echo "rust=true" >> "$GITHUB_OUTPUT"
@@ -124,12 +111,16 @@ jobs:
         run: npm run build
 
   rust:
-    name: Rust Workspace Test (ubuntu-22.04)
+    name: Rust Workspace Test (${{ matrix.os }})
     needs: changes
-    if: needs.changes.outputs.rust == 'true' && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')
-    runs-on: ubuntu-22.04
+    if: needs.changes.outputs.rust == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest]
+    runs-on: ${{ matrix.os }}
     env:
-      RUSTFLAGS: -C link-arg=-fuse-ld=lld
+      RUSTFLAGS: ${{ matrix.os == 'ubuntu-22.04' && '-C link-arg=-fuse-ld=lld' || '' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -145,6 +136,7 @@ jobs:
           workspaces: 'src-tauri -> target'
 
       - name: Cache Linux apt packages
+        if: runner.os == 'Linux'
         uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: ${{ runner.temp }}/apt-cache
@@ -153,6 +145,7 @@ jobs:
             apt-cache-ci-ubuntu-22.04-
 
       - name: Install Linux dependencies
+        if: runner.os == 'Linux'
         run: |
           APT_CACHE_DIR="${{ runner.temp }}/apt-cache"
           mkdir -p "$APT_CACHE_DIR/partial"
@@ -164,47 +157,6 @@ jobs:
             lld libwebkit2gtk-4.1-dev build-essential curl wget file libssl-dev libayatana-appindicator3-dev librsvg2-dev
           sudo rm -f "$APT_CACHE_DIR/lock"
           sudo chmod -R a+rX "$APT_CACHE_DIR"
-
-      - name: Run Rust tests
-        shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-        run: |
-          set -o pipefail
-          set +e
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            cargo test --locked --workspace --features integration --config 'profile.test.package."*".opt-level=1' 2>&1 | tee cargo-test.log
-          else
-            cargo test --locked --workspace --config 'profile.test.package."*".opt-level=1' 2>&1 | tee cargo-test.log
-          fi
-          rc=$?
-          set -e
-          if [ "$rc" -ne 0 ]; then
-            summary=$(grep -E "FAILED|panicked at|thread '.*' panicked|error\[|error:|process didn't exit successfully|test result: FAILED" cargo-test.log | tail -n 40 | tr '\r\n' ' ' | cut -c1-3500)
-            echo "::error title=Cargo Test Failure (${RUNNER_OS})::${summary}"
-            tail_out=$(tail -n 40 cargo-test.log | tr '\r\n' ' ' | cut -c1-3500)
-            echo "::error title=Cargo Test Tail (${RUNNER_OS})::${tail_out}"
-            exit "$rc"
-          fi
-
-  rust-windows:
-    name: Rust Workspace Integration Test (windows-latest)
-    needs: changes
-    if: needs.changes.outputs.rust == 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
-    runs-on: windows-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-
-      - name: Rust Cache
-        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: 'src-tauri -> target'
 
       - name: Run Rust unit and loopback integration tests
         shell: bash
