@@ -70,18 +70,18 @@ jobs:
         run: npm run test -- --run
 
       - name: Run Rust unit and loopback integration tests
-        run: cargo test --workspace --features integration
+        run: cargo test --locked --workspace --features integration
 
       - name: Build frontend
         run: npm run build
 
       - name: Build Headless Anchor Binary
-        run: cargo build --release --bin anchor
+        run: cargo build --locked --release --bin anchor
 
       - name: Build Tauri Desktop Client
         env:
           P2PSTUD_RELEASE_SIGNING_PUBKEY: ${{ vars.P2PSTUD_RELEASE_SIGNING_PUBKEY }}
-        run: npx tauri build
+        run: npm run tauri -- build -- --locked
 
       - name: Export Standalone Intermediary Binaries
         shell: bash
