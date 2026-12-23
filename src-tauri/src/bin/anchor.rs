@@ -34,8 +34,9 @@ use tracing_subscriber::EnvFilter;
 // Reuse shared identity and private-swarm auth logic from the library crate.
 use p2pstud_lib::p2p::identity::load_or_create_secret_key;
 use p2pstud_lib::p2p::sync::{
-    compute_swarm_auth_mac, derive_sync_alpn, verify_swarm_auth_mac, SyncMessage,
-    DEFAULT_SYNC_ALPN,
+    check_swarm_auth_failure_backoff, compute_swarm_auth_mac_with_key, derive_swarm_auth_key,
+    derive_sync_alpn, record_swarm_auth_failure, verify_swarm_auth_mac_with_key, SyncMessage,
+    DEFAULT_SYNC_ALPN, SWARM_AUTH_TTL,
 };
 
 /// P2P Campus Workspace — headless anchor node
@@ -324,34 +325,56 @@ async fn start_relay_server(args: &Args) -> Result<Option<iroh_relay::server::Se
     Ok(Some(server))
 }
 
-/// Bounded LRU registry of peers that have completed private-workspace authentication
-/// on the anchor's derived sync ALPN.
-#[derive(Debug, Default)]
+/// Bounded LRU + TTL registry of peers that have completed private-workspace authentication
+/// on the anchor's sync ALPN (F-08).
+#[derive(Debug)]
 struct AnchorAuthState {
     peers: RwLock<HashMap<EndpointId, Instant>>,
+    ttl: Duration,
+}
+
+impl Default for AnchorAuthState {
+    fn default() -> Self {
+        Self::with_ttl(SWARM_AUTH_TTL)
+    }
 }
 
 impl AnchorAuthState {
     const MAX_AUTHENTICATED_PEERS: usize = 2048;
 
-    fn record_authenticated(&self, peer_id: EndpointId) {
-        if let Ok(mut lock) = self.peers.write() {
-            let now = Instant::now();
-            if !lock.contains_key(&peer_id) && lock.len() >= Self::MAX_AUTHENTICATED_PEERS {
-                if let Some(oldest) = lock.iter().min_by_key(|(_, ts)| **ts).map(|(k, _)| *k) {
-                    lock.remove(&oldest);
-                }
-            }
-            lock.insert(peer_id, now);
+    fn with_ttl(ttl: Duration) -> Self {
+        Self {
+            peers: RwLock::new(HashMap::new()),
+            ttl,
         }
     }
 
-    fn is_authenticated(&self, peer_id: EndpointId) -> bool {
-        match self.peers.read() {
-            Ok(lock) => lock.contains_key(&peer_id),
-            // Fail closed on poisoned lock.
-            Err(_) => false,
+    fn record_authenticated(&self, peer_id: EndpointId) {
+        self.record_authenticated_at(peer_id, Instant::now());
+    }
+
+    fn record_authenticated_at(&self, peer_id: EndpointId, ts: Instant) {
+        if let Ok(mut lock) = self.peers.write() {
+            let now = Instant::now();
+            lock.retain(|_, recorded| now.saturating_duration_since(*recorded) < self.ttl);
+            if !lock.contains_key(&peer_id) && lock.len() >= Self::MAX_AUTHENTICATED_PEERS {
+                if let Some(oldest) = lock.iter().min_by_key(|(_, recorded)| **recorded).map(|(k, _)| *k) {
+                    lock.remove(&oldest);
+                }
+            }
+            lock.insert(peer_id, ts);
         }
+    }
+
+    fn remaining_ttl(&self, peer_id: EndpointId) -> Option<Duration> {
+        let lock = self.peers.read().ok()?;
+        let &ts = lock.get(&peer_id)?;
+        let elapsed = Instant::now().saturating_duration_since(ts);
+        self.ttl.checked_sub(elapsed).filter(|d| !d.is_zero())
+    }
+
+    fn is_authenticated(&self, peer_id: EndpointId) -> bool {
+        self.remaining_ttl(peer_id).is_some()
     }
 }
 
@@ -457,16 +480,21 @@ impl ProtocolHandler for AnchorBlobsProtocol {
         let this = self.clone();
         async move {
             let remote_id = connection.remote_id();
-            if let Some(auth_state) = &this.auth_state {
-                if !auth_state.is_authenticated(remote_id) {
-                    tracing::warn!(
-                        remote = %remote_id,
-                        "Rejected unauthenticated blob request on private workspace anchor"
-                    );
-                    connection.close(2u32.into(), b"unauthorized_workspace_peer");
-                    return Ok(());
+            let remaining_auth_ttl = if let Some(auth_state) = &this.auth_state {
+                match auth_state.remaining_ttl(remote_id) {
+                    Some(ttl) => Some(ttl),
+                    None => {
+                        tracing::warn!(
+                            remote = %remote_id,
+                            "Rejected unauthenticated or expired blob request on private workspace anchor"
+                        );
+                        connection.close(2u32.into(), b"unauthorized_workspace_peer");
+                        return Ok(());
+                    }
                 }
-            }
+            } else {
+                None
+            };
             if !this.rate_limiter.check(remote_id) {
                 tracing::warn!(
                     remote = %remote_id,
@@ -483,18 +511,33 @@ impl ProtocolHandler for AnchorBlobsProtocol {
                 connection.close(5u32.into(), b"server_busy");
                 return Ok(());
             };
-            this.inner.accept(connection).await
+            // SECURITY (F-08): Evict long-lived multiplexed QUIC connections when credential TTL expires.
+            if let Some(ttl) = remaining_auth_ttl {
+                let conn_for_close = connection.clone();
+                tokio::select! {
+                    res = this.inner.accept(connection) => res,
+                    _ = tokio::time::sleep(ttl) => {
+                        tracing::info!(
+                            remote = %remote_id,
+                            "Closing anchor blob connection after workspace auth TTL expiry"
+                        );
+                        conn_for_close.close(6u32.into(), b"auth_expired");
+                        Ok(())
+                    }
+                }
+            } else {
+                this.inner.accept(connection).await
+            }
         }
     }
 }
 
-/// Lightweight private-workspace authentication handler mounted on the derived sync ALPN
-/// (`/p2pstud/sync/1/<16-hex>`). Interoperates with desktop peers calling
-/// `ensure_private_swarm_auth` (`SwarmAuthChallenge` -> `SwarmAuthResponse`) and
-/// `sync_catalog_with_peer` (subsequent `NodeAnnounce` after authentication).
+/// Lightweight private-workspace authentication handler mounted on the private sync ALPN
+/// (`/p2pstud/sync/2`). Precomputes the Argon2id-derived auth key once at startup (F-01)
+/// so incoming streams never block Tokio worker threads.
 #[derive(Debug, Clone)]
 struct AnchorWorkspaceAuthHandler {
-    workspace_secret: Arc<String>,
+    auth_key: [u8; 32],
     our_node_id: Arc<String>,
     auth_state: Arc<AnchorAuthState>,
     rate_limiter: Arc<AnchorRateLimiter>,
@@ -512,8 +555,9 @@ impl AnchorWorkspaceAuthHandler {
         auth_state: Arc<AnchorAuthState>,
         rate_limiter: Arc<AnchorRateLimiter>,
     ) -> Self {
+        let auth_key = derive_swarm_auth_key(&workspace_secret);
         Self {
-            workspace_secret: Arc::new(workspace_secret),
+            auth_key,
             our_node_id: Arc::new(our_node_id),
             auth_state,
             rate_limiter,
@@ -565,43 +609,55 @@ impl ProtocolHandler for AnchorWorkspaceAuthHandler {
                                 SyncMessage::SwarmAuthChallenge {
                                     nonce_hex,
                                     client_mac_hex,
-                                } => match hex::decode(&nonce_hex) {
-                                    Ok(nonce) if nonce.len() == 32 => {
-                                        if verify_swarm_auth_mac(
-                                            &handler.workspace_secret,
-                                            "client",
-                                            &peer_str,
-                                            &handler.our_node_id,
-                                            &nonce,
-                                            &client_mac_hex,
-                                        ) {
-                                            handler.auth_state.record_authenticated(remote_id);
-                                            let server_mac = compute_swarm_auth_mac(
-                                                &handler.workspace_secret,
-                                                "server",
-                                                &peer_str,
-                                                &handler.our_node_id,
-                                                &nonce,
-                                            );
-                                            Some(SyncMessage::SwarmAuthResponse {
-                                                server_mac_hex: hex::encode(server_mac),
-                                            })
-                                        } else {
-                                            tracing::warn!(
-                                                remote = %remote_id,
-                                                "Rejected private-workspace auth challenge with invalid client MAC"
-                                            );
-                                            None
-                                        }
-                                    }
-                                    _ => {
+                                } => {
+                                    if !check_swarm_auth_failure_backoff(remote_id) {
                                         tracing::warn!(
                                             remote = %remote_id,
-                                            "Rejected private-workspace auth challenge with invalid nonce"
+                                            "Rate-limited anchor workspace auth challenge after repeated failures"
                                         );
                                         None
+                                    } else {
+                                        match hex::decode(&nonce_hex) {
+                                            Ok(nonce) if nonce.len() == 32 => {
+                                                if verify_swarm_auth_mac_with_key(
+                                                    &handler.auth_key,
+                                                    "client",
+                                                    &peer_str,
+                                                    &handler.our_node_id,
+                                                    &nonce,
+                                                    &client_mac_hex,
+                                                ) {
+                                                    handler.auth_state.record_authenticated(remote_id);
+                                                    let server_mac = compute_swarm_auth_mac_with_key(
+                                                        &handler.auth_key,
+                                                        "server",
+                                                        &peer_str,
+                                                        &handler.our_node_id,
+                                                        &nonce,
+                                                    );
+                                                    Some(SyncMessage::SwarmAuthResponse {
+                                                        server_mac_hex: hex::encode(server_mac),
+                                                    })
+                                                } else {
+                                                    record_swarm_auth_failure(remote_id);
+                                                    tracing::warn!(
+                                                        remote = %remote_id,
+                                                        "Rejected private-workspace auth challenge with invalid client MAC"
+                                                    );
+                                                    None
+                                                }
+                                            }
+                                            _ => {
+                                                record_swarm_auth_failure(remote_id);
+                                                tracing::warn!(
+                                                    remote = %remote_id,
+                                                    "Rejected private-workspace auth challenge with invalid nonce"
+                                                );
+                                                None
+                                            }
+                                        }
                                     }
-                                },
+                                }
                                 SyncMessage::NodeAnnounce { .. } => {
                                     if handler.auth_state.is_authenticated(remote_id) {
                                         Some(SyncMessage::NodeAnnounce {
@@ -1347,6 +1403,53 @@ mod tests {
         assert_close_code(conn2, 3, b"rate_limited").await;
 
         let _ = anchor_router.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn f08_anchor_auth_ttl_expires_and_evicts_active_blob_connection() -> Result<()> {
+        let anchor_dir = tempfile::TempDir::new()?;
+        let anchor_store = BlobStore::load(&anchor_dir.path().join("blobs")).await?;
+        let anchor_ep = bind_loopback_endpoint(None).await?;
+        let anchor_addr = anchor_ep.addr();
+
+        let peer_ep = bind_loopback_endpoint(None).await?;
+        let peer_id = peer_ep.id();
+
+        let auth_state = Arc::new(AnchorAuthState::with_ttl(Duration::from_millis(200)));
+        auth_state.record_authenticated(peer_id);
+        assert!(auth_state.is_authenticated(peer_id));
+
+        let blobs = build_hardened_anchor_blobs_protocol(&anchor_store);
+        let rate_limiter = Arc::new(AnchorRateLimiter::default_limits());
+        let guarded_blobs = AnchorBlobsProtocol::new(blobs, Some(Arc::clone(&auth_state)), rate_limiter);
+        let router = Router::builder(anchor_ep)
+            .accept(iroh_blobs::ALPN, guarded_blobs)
+            .spawn();
+
+        // Active QUIC connection established while authenticated must be closed with code 6 ("auth_expired")
+        // once the peer's credential TTL expires (F-08).
+        let active_conn = tokio::time::timeout(
+            Duration::from_secs(10),
+            peer_ep.connect(anchor_addr.clone(), iroh_blobs::ALPN),
+        )
+        .await??;
+        assert_close_code(active_conn, 6, b"auth_expired").await;
+
+        assert!(
+            !auth_state.is_authenticated(peer_id),
+            "AnchorAuthState must expire peer after TTL"
+        );
+
+        // Subsequent connection after TTL expiry must be rejected with code 2 (unauthorized_workspace_peer)
+        let after_conn = tokio::time::timeout(
+            Duration::from_secs(10),
+            peer_ep.connect(anchor_addr, iroh_blobs::ALPN),
+        )
+        .await??;
+        assert_close_code(after_conn, 2, b"unauthorized_workspace_peer").await;
+
+        let _ = router.shutdown().await;
         Ok(())
     }
 }

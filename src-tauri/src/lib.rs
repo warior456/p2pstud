@@ -25,6 +25,62 @@ use crate::p2p::engine::IrohEngine;
 use crate::storage::db::Database;
 use crate::storage::path_utils::DiskSizeCache;
 
+/// Scoped native-dialog purpose tag for `AppState` single-use path approvals (F-10).
+/// Prevents a path approved for one dialog (e.g., normal file save) from being redirected
+/// by a compromised WebView into a different privileged IPC sink (e.g., `export_app_backup`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ApprovalPurpose {
+    ReadUploadFile,
+    ReadImportZip,
+    ReadBackupRestore,
+    WriteBackupExport,
+    WriteFolderExport,
+    WriteFileExport,
+    WriteCacheDir,
+}
+
+/// TTL for single-use native dialog path approvals (120 seconds, F-10).
+const PATH_APPROVAL_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Maximum number of concurrent pending path approvals before LRU eviction.
+const MAX_APPROVED_PATHS: usize = 1024;
+
+/// Normalize a filesystem path for purpose-scoped approval lookup:
+/// - Canonicalizes existing paths; for not-yet-existing save targets, canonicalizes the parent
+///   directory and joins the final filename component.
+/// - Strips Windows `\\?\` extended prefix and lowercases on Windows for consistent comparison.
+fn normalize_approval_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let path = std::path::Path::new(trimmed);
+    let resolved = if let Ok(canon) = std::fs::canonicalize(path) {
+        canon
+    } else if let (Some(parent), Some(file_name)) = (path.parent(), path.file_name()) {
+        if !parent.as_os_str().is_empty() {
+            if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+                canon_parent.join(file_name)
+            } else {
+                path.to_path_buf()
+            }
+        } else {
+            path.to_path_buf()
+        }
+    } else {
+        path.to_path_buf()
+    };
+    let s = resolved.to_string_lossy();
+    #[cfg(windows)]
+    {
+        s.trim_start_matches(r"\\?\").to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        s.into_owned()
+    }
+}
+
 /// Shared application state injected into every Tauri command via `tauri::State`.
 pub struct AppState {
     pub engine: Arc<RwLock<Option<IrohEngine>>>,
@@ -34,10 +90,10 @@ pub struct AppState {
     pub data_dir: std::path::PathBuf,
     /// Shared O(1) cache of the blob storage directory byte size.
     pub disk_size_cache: Arc<DiskSizeCache>,
-    /// Backend-only single-use allowlist of paths approved via native `rfd` open dialogs (AUDIT-09).
-    approved_read_paths: std::sync::Mutex<std::collections::HashSet<String>>,
-    /// Backend-only single-use allowlist of paths approved via native `rfd` save dialogs (AUDIT-09).
-    approved_write_paths: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Backend-only single-use allowlist of paths approved via native `rfd` dialogs,
+    /// scoped by `ApprovalPurpose`, canonicalized, and bounded by `PATH_APPROVAL_TTL` (AUDIT-09, F-10).
+    approved_paths:
+        std::sync::Mutex<std::collections::HashMap<(ApprovalPurpose, String), std::time::Instant>>,
 }
 
 impl AppState {
@@ -56,8 +112,7 @@ impl AppState {
             bandwidth,
             data_dir,
             disk_size_cache,
-            approved_read_paths: std::sync::Mutex::new(std::collections::HashSet::new()),
-            approved_write_paths: std::sync::Mutex::new(std::collections::HashSet::new()),
+            approved_paths: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -73,35 +128,59 @@ impl AppState {
         let guard = self.store.read().await;
         guard.clone()
     }
-    pub fn approve_read_path(&self, path: &str) {
-        if let Ok(mut set) = self.approved_read_paths.lock() {
-            if set.len() > 1024 {
-                set.clear();
+
+    fn insert_approved_path_at(
+        &self,
+        purpose: ApprovalPurpose,
+        path: &str,
+        approved_at: std::time::Instant,
+    ) {
+        let normalized = normalize_approval_path(path);
+        if normalized.is_empty() {
+            return;
+        }
+        if let Ok(mut map) = self.approved_paths.lock() {
+            let now = std::time::Instant::now();
+            map.retain(|_, ts| now.saturating_duration_since(*ts) <= PATH_APPROVAL_TTL);
+            let key = (purpose, normalized);
+            if !map.contains_key(&key) && map.len() >= MAX_APPROVED_PATHS {
+                if let Some(oldest_key) = map
+                    .iter()
+                    .min_by_key(|(_, ts)| **ts)
+                    .map(|(k, _)| k.clone())
+                {
+                    map.remove(&oldest_key);
+                }
             }
-            set.insert(path.trim().to_string());
+            map.insert(key, approved_at);
         }
     }
 
-    pub fn consume_approved_read_path(&self, path: &str) -> bool {
-        if let Ok(mut set) = self.approved_read_paths.lock() {
-            set.remove(path.trim())
-        } else {
-            false
-        }
+    pub fn approve_path_for(&self, purpose: ApprovalPurpose, path: &str) {
+        self.insert_approved_path_at(purpose, path, std::time::Instant::now());
     }
 
-    pub fn approve_write_path(&self, path: &str) {
-        if let Ok(mut set) = self.approved_write_paths.lock() {
-            if set.len() > 1024 {
-                set.clear();
-            }
-            set.insert(path.trim().to_string());
-        }
+    #[cfg(test)]
+    pub fn approve_path_for_at(
+        &self,
+        purpose: ApprovalPurpose,
+        path: &str,
+        approved_at: std::time::Instant,
+    ) {
+        self.insert_approved_path_at(purpose, path, approved_at);
     }
 
-    pub fn consume_approved_write_path(&self, path: &str) -> bool {
-        if let Ok(mut set) = self.approved_write_paths.lock() {
-            set.remove(path.trim())
+    pub fn consume_approved_path_for(&self, purpose: ApprovalPurpose, path: &str) -> bool {
+        let normalized = normalize_approval_path(path);
+        if normalized.is_empty() {
+            return false;
+        }
+        if let Ok(mut map) = self.approved_paths.lock() {
+            let now = std::time::Instant::now();
+            map.retain(|_, ts| now.saturating_duration_since(*ts) <= PATH_APPROVAL_TTL);
+            map.remove(&(purpose, normalized))
+                .map(|ts| now.saturating_duration_since(ts) <= PATH_APPROVAL_TTL)
+                .unwrap_or(false)
         } else {
             false
         }
@@ -129,8 +208,7 @@ impl AppState {
             bandwidth: Arc::new(BandwidthTracker::new()),
             data_dir,
             disk_size_cache: Arc::new(DiskSizeCache::new()),
-            approved_read_paths: std::sync::Mutex::new(std::collections::HashSet::new()),
-            approved_write_paths: std::sync::Mutex::new(std::collections::HashSet::new()),
+            approved_paths: std::sync::Mutex::new(std::collections::HashMap::new()),
         };
         (state, temp_dir)
     }

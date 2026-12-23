@@ -20,25 +20,27 @@ pub use crate::storage::blob_tracker::CompactCatalogEntry;
 use crate::storage::db::Database;
 
 pub const DEFAULT_SYNC_ALPN: &[u8] = b"/p2pstud/sync/1";
+/// Constant private-swarm sync ALPN (F-01): leaks zero passphrase-derived bits in cleartext TLS ClientHello.
+/// Private swarm isolation is enforced cryptographically via Argon2id-keyed `SwarmAuthChallenge`.
+pub const PRIVATE_SYNC_ALPN: &[u8] = b"/p2pstud/sync/2";
 pub const SYNC_ALPN: &[u8] = b"/p2pstud/sync/1";
 pub const SYNC_BATCH_LIMIT: usize = 500;
+/// Maximum lifetime of an authenticated private-swarm peer session before re-authentication is required (F-08).
+pub const SWARM_AUTH_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
 /// Compute the QUIC ALPN for catalog sync from a workspace/network secret string.
-/// If blank, uses DEFAULT_SYNC_ALPN.
-/// Otherwise derives a unique 16-hex ALPN suffix to isolate the swarm from other networks.
+/// If blank, uses `DEFAULT_SYNC_ALPN` (`/p2pstud/sync/1`).
+/// Otherwise returns the constant `PRIVATE_SYNC_ALPN` (`/p2pstud/sync/2`) so cleartext TLS
+/// `ClientHello` never exposes a passphrase hash oracle or correlates private study groups (F-01).
 pub fn derive_sync_alpn(secret: &str) -> Vec<u8> {
-    let trimmed = secret.trim();
-    if !trimmed.is_empty() {
-        let hash = iroh_blobs::Hash::new(format!("p2pstud-net-secret:{trimmed}").as_bytes());
-        let short = &hash.to_hex()[..16];
-        return format!("/p2pstud/sync/1/{short}").into_bytes();
+    if !secret.trim().is_empty() {
+        return PRIVATE_SYNC_ALPN.to_vec();
     }
     DEFAULT_SYNC_ALPN.to_vec()
 }
 
 /// Compute the QUIC ALPN for catalog sync based on the workspace secret.
-/// If no secret is configured, uses DEFAULT_SYNC_ALPN.
-/// If a secret is set, derives a unique 16-hex ALPN suffix to isolate the swarm from other networks.
+/// If no secret is configured, uses `DEFAULT_SYNC_ALPN`; otherwise `PRIVATE_SYNC_ALPN`.
 pub fn get_sync_alpn(db: &Database) -> Vec<u8> {
     if let Ok(Some(secret)) = db.get_setting("network_secret") {
         return derive_sync_alpn(&secret);
@@ -314,6 +316,7 @@ async fn load_sync_catalog_entries(
 
 async fn apply_compact_catalog_entries(
     db: &Arc<Database>,
+    expected_gen: u64,
     mut remote_entries: Vec<CompactCatalogEntry>,
     sender_peer_id: Option<&str>,
 ) {
@@ -328,13 +331,16 @@ async fn apply_compact_catalog_entries(
             .map(|e| e.into_legacy_blob_record(sender_id_for_record))
             .collect();
         let normalized = normalize_remote_catalog_records(records, sender.as_deref());
-        ingest_remote_catalog_batch(&db_clone, normalized, sender.as_deref())
+        db_clone.run_for_generation(expected_gen, || {
+            ingest_remote_catalog_batch(&db_clone, normalized, sender.as_deref())
+        })
     })
     .await;
 }
 
 async fn apply_remote_tombstones(
     db: &Arc<Database>,
+    expected_gen: u64,
     store: Option<&iroh_blobs::store::fs::FsStore>,
     mut remote_tombstones: Vec<DeletionTombstone>,
 ) -> usize {
@@ -342,11 +348,15 @@ async fn apply_remote_tombstones(
     remote_tombstones.truncate(SYNC_BATCH_LIMIT);
     let db_clone = db.clone();
     let accepted_hashes = tokio::task::spawn_blocking(move || {
-        ingest_remote_tombstones_batch(&db_clone, remote_tombstones)
+        db_clone
+            .run_for_generation(expected_gen, || {
+                ingest_remote_tombstones_batch(&db_clone, remote_tombstones)
+            })
+            .and_then(|res| res.ok())
     })
     .await
     .ok()
-    .and_then(|res| res.ok())
+    .flatten()
     .unwrap_or_default();
     let applied = accepted_hashes.len();
     if let Some(s) = store {
@@ -357,22 +367,29 @@ async fn apply_remote_tombstones(
     applied
 }
 
-/// Derive a dedicated 32-byte keyed-BLAKE3 authentication key from `network_secret`.
-fn derive_swarm_auth_key(secret: &str) -> [u8; 32] {
-    blake3::derive_key("p2pstud-swarm-auth-v1", secret.trim().as_bytes())
+/// Derive a dedicated 32-byte keyed-BLAKE3 authentication key from `network_secret`
+/// backed by the 64 MiB Argon2id swarm master key (F-01).
+pub fn derive_swarm_auth_key(secret: &str) -> [u8; 32] {
+    let master = crate::p2p::rendezvous::derive_swarm_master_key(secret.trim());
+    blake3::derive_key("p2pstud-swarm-auth-v3", &master)
 }
 
-/// Compute a keyed-BLAKE3 MAC bound to `role` ("client" | "server"), canonical client/server IDs,
-/// and the per-handshake nonce.
-pub fn compute_swarm_auth_mac(
-    secret: &str,
+/// Async-safe wrapper around `derive_swarm_auth_key` that offloads Argon2id to Tokio's
+/// blocking thread pool so async worker threads are never starved (F-01).
+pub async fn derive_swarm_auth_key_async(secret: String) -> [u8; 32] {
+    let master = crate::p2p::rendezvous::derive_swarm_master_key_async(secret).await;
+    blake3::derive_key("p2pstud-swarm-auth-v3", &master)
+}
+
+/// Compute a keyed-BLAKE3 MAC using a precomputed Argon2id-derived `auth_key` (zero KDF cost per stream).
+pub fn compute_swarm_auth_mac_with_key(
+    key: &[u8; 32],
     role: &str,
     client_id: &str,
     server_id: &str,
     nonce: &[u8],
 ) -> [u8; 32] {
-    let key = derive_swarm_auth_key(secret);
-    let mut hasher = blake3::Hasher::new_keyed(&key);
+    let mut hasher = blake3::Hasher::new_keyed(key);
     hasher.update(role.as_bytes());
     hasher.update(&[0u8]);
     hasher.update(crate::storage::db::to_canonical_node_id(client_id).as_bytes());
@@ -383,9 +400,9 @@ pub fn compute_swarm_auth_mac(
     *hasher.finalize().as_bytes()
 }
 
-/// Constant-time verification of a private-swarm authentication MAC.
-pub fn verify_swarm_auth_mac(
-    secret: &str,
+/// Constant-time verification of a private-swarm authentication MAC using a precomputed `auth_key`.
+pub fn verify_swarm_auth_mac_with_key(
+    key: &[u8; 32],
     role: &str,
     client_id: &str,
     server_id: &str,
@@ -401,18 +418,75 @@ pub fn verify_swarm_auth_mac(
     let mut expected_arr = [0u8; 32];
     expected_arr.copy_from_slice(&decoded);
     let expected = blake3::Hash::from_bytes(expected_arr);
-    let computed = blake3::Hash::from_bytes(compute_swarm_auth_mac(
-        secret, role, client_id, server_id, nonce,
+    let computed = blake3::Hash::from_bytes(compute_swarm_auth_mac_with_key(
+        key, role, client_id, server_id, nonce,
     ));
     computed == expected
 }
 
-/// Helper function to generate conflict-resolved filename preserving extension.
+/// Compute a keyed-BLAKE3 MAC bound to `role` ("client" | "server"), canonical client/server IDs,
+/// and the per-handshake nonce.
+pub fn compute_swarm_auth_mac(
+    secret: &str,
+    role: &str,
+    client_id: &str,
+    server_id: &str,
+    nonce: &[u8],
+) -> [u8; 32] {
+    let key = derive_swarm_auth_key(secret);
+    compute_swarm_auth_mac_with_key(&key, role, client_id, server_id, nonce)
+}
+
+/// Constant-time verification of a private-swarm authentication MAC.
+pub fn verify_swarm_auth_mac(
+    secret: &str,
+    role: &str,
+    client_id: &str,
+    server_id: &str,
+    nonce: &[u8],
+    mac_hex: &str,
+) -> bool {
+    let key = derive_swarm_auth_key(secret);
+    verify_swarm_auth_mac_with_key(&key, role, client_id, server_id, nonce, mac_hex)
+}
+
+/// Helper function to generate a conflict-resolved virtual path preserving extension and length bounds (F-06).
+/// Splits `.` strictly on the final filename component after the last `/`, ignores leading dotfiles
+/// (`.hidden`), and truncates the stem on a valid UTF-8 char boundary so the result fits within
+/// `MAX_VIRTUAL_PATH_CHARS` (256 chars).
 pub fn resolve_path_conflict(original_path: &str, short_id: &str) -> String {
-    if let Some((base, ext)) = original_path.rsplit_once('.') {
-        format!("{base} ({short_id}).{ext}")
+    const MAX_CHARS: usize = 256;
+    let (dir_prefix, file_name) = match original_path.rsplit_once('/') {
+        Some((dir, name)) => (Some(dir), name),
+        None => (None, original_path),
+    };
+
+    let (stem, ext_with_dot) = match file_name.rsplit_once('.') {
+        Some((base, ext)) if !base.is_empty() && !ext.is_empty() => (base, Some(ext)),
+        _ => (file_name, None),
+    };
+
+    let suffix = format!(" ({short_id})");
+    let dir_chars = dir_prefix.map(|d| d.chars().count() + 1).unwrap_or(0);
+    let ext_chars = ext_with_dot.map(|e| e.chars().count() + 1).unwrap_or(0);
+    let suffix_chars = suffix.chars().count();
+    let overhead = dir_chars + suffix_chars + ext_chars;
+
+    let truncated_stem: String = if overhead < MAX_CHARS {
+        let allowed_stem = (MAX_CHARS - overhead).max(1);
+        stem.chars().take(allowed_stem).collect()
     } else {
-        format!("{original_path} ({short_id})")
+        stem.chars().take(1).collect()
+    };
+
+    let new_file_name = match ext_with_dot {
+        Some(ext) => format!("{truncated_stem}{suffix}.{ext}"),
+        None => format!("{truncated_stem}{suffix}"),
+    };
+
+    match dir_prefix {
+        Some(dir) => format!("{dir}/{new_file_name}"),
+        None => new_file_name,
     }
 }
 
@@ -467,9 +541,20 @@ fn resolve_available_move_path(
     None
 }
 
-/// Return the canonical network/swarm domain string derived from the active sync ALPN (AUDIT-18).
+/// Return the canonical network/swarm domain string for cryptographic domain separation
+/// of deletion tombstones and seeding receipts (AUDIT-18, F-01).
+/// Never transmitted in cleartext TLS ClientHello; derives a unique per-swarm domain from
+/// the Argon2id master key when `network_secret` is configured.
 pub fn get_network_domain(db: &Database) -> String {
-    String::from_utf8_lossy(&get_sync_alpn(db)).into_owned()
+    if let Ok(Some(secret)) = db.get_setting("network_secret") {
+        let trimmed = secret.trim();
+        if !trimmed.is_empty() {
+            let master = crate::p2p::rendezvous::derive_swarm_master_key(trimmed);
+            let domain_bytes = blake3::derive_key("p2pstud-network-domain-v3", &master);
+            return format!("/p2pstud/domain/2/{}", &hex::encode(domain_bytes)[..32]);
+        }
+    }
+    "/p2pstud/sync/1".to_string()
 }
 
 pub fn create_receipt_payload(
@@ -527,42 +612,108 @@ pub struct CatalogSyncHandler {
     store: Option<iroh_blobs::store::fs::FsStore>,
     our_node_id: String,
     expected_alpn: Vec<u8>,
+    expected_gen: u64,
+    is_private: bool,
+    auth_key: Option<[u8; 32]>,
+    shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 impl CatalogSyncHandler {
     pub fn new(db: Arc<Database>, store: Option<iroh_blobs::store::fs::FsStore>, our_node_id: String) -> Self {
-        let expected_alpn = get_sync_alpn(&db);
+        let expected_gen = db.network_generation();
+        let secret = db
+            .get_setting("network_secret")
+            .unwrap_or_default()
+            .unwrap_or_default();
+        let trimmed = secret.trim();
+        let is_private = !trimmed.is_empty();
+        let expected_alpn = derive_sync_alpn(trimmed);
+        let auth_key = if is_private {
+            Some(derive_swarm_auth_key(trimmed))
+        } else {
+            None
+        };
         Self {
             db,
             store,
             our_node_id,
             expected_alpn,
+            expected_gen,
+            is_private,
+            auth_key,
+            shutdown_rx: None,
         }
+    }
+
+    pub fn new_with_precomputed(
+        db: Arc<Database>,
+        store: Option<iroh_blobs::store::fs::FsStore>,
+        our_node_id: String,
+        expected_gen: u64,
+        expected_alpn: Vec<u8>,
+        auth_key: Option<[u8; 32]>,
+    ) -> Self {
+        let is_private = auth_key.is_some();
+        Self {
+            db,
+            store,
+            our_node_id,
+            expected_alpn,
+            expected_gen,
+            is_private,
+            auth_key,
+            shutdown_rx: None,
+        }
+    }
+
+    pub fn with_shutdown_rx(mut self, shutdown_rx: tokio::sync::watch::Receiver<bool>) -> Self {
+        self.shutdown_rx = Some(shutdown_rx);
+        self
     }
 
     /// Process an incoming message and update local SQLite catalog.
     pub async fn handle_message(&self, msg: SyncMessage, sender_peer_id: Option<&str>) -> Result<Option<SyncMessage>> {
+        // SECURITY (F-03): Immediately reject any message belonging to a stale network generation
+        // so in-flight connections opened before a network switch can never mutate the new DB.
+        if self.db.network_generation() != self.expected_gen {
+            if matches!(msg, SyncMessage::SwarmAuthChallenge { .. }) {
+                anyhow::bail!("Network switched before SwarmAuthChallenge could complete");
+            }
+            return Ok(None);
+        }
+
         match msg {
             SyncMessage::CatalogDump(mut remote_records) => {
                 // SECURITY: Cap batch size to defend against memory exhaustion and SQLite write lockouts
                 remote_records.truncate(SYNC_BATCH_LIMIT);
                 let db = self.db.clone();
+                let expected_gen = self.expected_gen;
                 let sender = sender_peer_id.map(str::to_string);
-                let _ = tokio::task::spawn_blocking(move || {
+                let applied = tokio::task::spawn_blocking(move || {
                     let normalized = normalize_remote_catalog_records(remote_records, sender.as_deref());
-                    ingest_remote_catalog_batch(&db, normalized, sender.as_deref())
+                    db.run_for_generation(expected_gen, || {
+                        let _ = ingest_remote_catalog_batch(&db, normalized, sender.as_deref());
+                    })
+                    .is_some()
                 })
-                .await;
+                .await
+                .unwrap_or(false);
+                if !applied || self.db.network_generation() != self.expected_gen {
+                    return Ok(None);
+                }
                 // Respond with our own catalog dump built from the lean SQL-limited query (capped to 500, AUDIT-07)
                 let my_entries = load_sync_catalog_entries(&self.db, self.store.as_ref(), &self.our_node_id)
                     .await
                     .unwrap_or_default();
+                if self.db.network_generation() != self.expected_gen {
+                    return Ok(None);
+                }
                 let my_records: Vec<BlobRecord> = my_entries
                     .into_iter()
                     .map(|e| e.into_legacy_blob_record(&self.our_node_id))
                     .collect();
                 if let Some(peer_id) = sender_peer_id.and_then(|s| s.parse::<iroh::EndpointId>().ok()) {
-                    record_peer_synced(peer_id);
+                    record_peer_synced_for_gen(peer_id, self.expected_gen, &self.db);
                 }
                 Ok(Some(SyncMessage::CatalogDump(my_records)))
             }
@@ -573,14 +724,18 @@ impl CatalogSyncHandler {
                 let my_entries = load_sync_catalog_entries(&self.db, self.store.as_ref(), &self.our_node_id)
                     .await
                     .unwrap_or_default();
-                let my_tombstones = list_tombstones_limited(&self.db, SYNC_BATCH_LIMIT).unwrap_or_default();
+                let Some(my_tombstones) = self.db.run_for_generation(self.expected_gen, || {
+                    list_tombstones_limited(&self.db, SYNC_BATCH_LIMIT).unwrap_or_default()
+                }) else {
+                    return Ok(None);
+                };
                 let my_catalog_digest = compute_catalog_digest(&my_entries);
                 let my_tombstone_digest = compute_tombstone_digest(&my_tombstones);
                 let catalog_matches = my_catalog_digest == catalog_digest;
                 let tombstone_matches = my_tombstone_digest == tombstone_digest;
                 if catalog_matches && tombstone_matches {
                     if let Some(peer_id) = sender_peer_id.and_then(|s| s.parse::<iroh::EndpointId>().ok()) {
-                        record_peer_synced(peer_id);
+                        record_peer_synced_for_gen(peer_id, self.expected_gen, &self.db);
                     }
                 }
                 Ok(Some(SyncMessage::CatalogDigestReply {
@@ -590,12 +745,18 @@ impl CatalogSyncHandler {
             }
             SyncMessage::CatalogDigestReply { .. } => Ok(None),
             SyncMessage::CompactCatalogDump(remote_entries) => {
-                apply_compact_catalog_entries(&self.db, remote_entries, sender_peer_id).await;
+                apply_compact_catalog_entries(&self.db, self.expected_gen, remote_entries, sender_peer_id).await;
+                if self.db.network_generation() != self.expected_gen {
+                    return Ok(None);
+                }
                 let my_entries = load_sync_catalog_entries(&self.db, self.store.as_ref(), &self.our_node_id)
                     .await
                     .unwrap_or_default();
+                if self.db.network_generation() != self.expected_gen {
+                    return Ok(None);
+                }
                 if let Some(peer_id) = sender_peer_id.and_then(|s| s.parse::<iroh::EndpointId>().ok()) {
-                    record_peer_synced(peer_id);
+                    record_peer_synced_for_gen(peer_id, self.expected_gen, &self.db);
                 }
                 Ok(Some(SyncMessage::CompactCatalogDump(my_entries)))
             }
@@ -615,103 +776,95 @@ impl CatalogSyncHandler {
                         });
                 let effective_owner = effective_owner_owned.as_deref();
                 let capped_size = r.size_bytes.min(10 * 1024 * 1024 * 1024);
-                let clean_name = sanitize_incoming_name(r.name.as_deref());
+                let Some(target_name) = sanitize_incoming_name(r.name.as_deref()) else {
+                    return Ok(None);
+                };
 
-                if let Some(target_name) = clean_name.as_deref() {
-                    let existing: Option<String> = {
-                        let conn = self.db.lock();
-                        use rusqlite::OptionalExtension;
-                        conn.query_row(
-                            "SELECT hash FROM local_blobs WHERE name = ?1 LIMIT 1",
-                            rusqlite::params![target_name],
-                            |row| row.get(0),
-                        )
-                        .optional()
-                        .unwrap_or(None)
+                self.db.run_for_generation(self.expected_gen, || {
+                    // SECURITY (F-06): Resolve path collisions with bounded, sanitized candidates
+                    // so paths never exceed MAX_VIRTUAL_PATH_CHARS and never clobber existing entries.
+                    let Some(resolved_name) =
+                        resolve_available_move_path(&self.db, &r.hash, &target_name, sender_peer_id)
+                    else {
+                        tracing::warn!(
+                            hash = %r.hash,
+                            target_name = %target_name,
+                            sender = ?sender_peer_id,
+                            "Rejected FileAdded: destination path and conflict-resolved candidates are unavailable or invalid"
+                        );
+                        return;
                     };
 
-                    if let Some(local_hash) = existing {
-                        if local_hash != r.hash {
-                            // SECURITY (AUDIT-05): Never displace an existing local file's path
-                            // based on an untrusted remote timestamp. Rename the incoming entry instead.
-                            let sender_short = sender_peer_id
-                                .map(|s| &s[..8.min(s.len())])
-                                .unwrap_or("peer");
-                            let new_incoming_name = resolve_path_conflict(target_name, sender_short);
-                            let _ = upsert_remote_catalog_blob(
-                                &self.db,
-                                &r.hash,
-                                Some(&new_incoming_name),
-                                capped_size,
-                                effective_owner,
-                                sender_peer_id,
-                            );
-                        } else {
-                            let _ = upsert_remote_catalog_blob(
-                                &self.db,
-                                &r.hash,
-                                Some(target_name),
-                                capped_size,
-                                effective_owner,
-                                sender_peer_id,
-                            );
-                        }
-                    } else {
-                        let _ = upsert_remote_catalog_blob(
-                            &self.db,
-                            &r.hash,
-                            Some(target_name),
-                            capped_size,
-                            effective_owner,
-                            sender_peer_id,
+                    if let Err(err) = upsert_remote_catalog_blob(
+                        &self.db,
+                        &r.hash,
+                        Some(&resolved_name),
+                        capped_size,
+                        effective_owner,
+                        sender_peer_id,
+                    ) {
+                        tracing::warn!(
+                            hash = %r.hash,
+                            resolved_name = %resolved_name,
+                            error = %err,
+                            "Rejected FileAdded upsert; skipping vote/seed recording"
                         );
+                        return;
                     }
-                }
 
-                if let Some(peer_id) = sender_peer_id {
-                    for voter in r.delete_votes.into_iter().take(64) {
-                        if crate::storage::db::is_matching_node_id(peer_id, &voter) {
-                            let _ = cast_delete_vote(&self.db, &r.hash, peer_id);
-                            break;
-                        }
+                    // SECURITY (F-06): Only record votes and seeds when the blob actually exists
+                    // in local_blobs (rejects tombstoned/blocked/quota-rejected blobs).
+                    if get_blob(&self.db, &r.hash).ok().flatten().is_none() {
+                        return;
                     }
-                    for voter in r.keep_votes.into_iter().take(64) {
-                        if crate::storage::db::is_matching_node_id(peer_id, &voter) {
-                            let _ = cast_keep_vote(&self.db, &r.hash, peer_id);
-                            break;
+
+                    if let Some(peer_id) = sender_peer_id {
+                        for voter in r.delete_votes.into_iter().take(64) {
+                            if crate::storage::db::is_matching_node_id(peer_id, &voter) {
+                                let _ = cast_delete_vote(&self.db, &r.hash, peer_id);
+                                break;
+                            }
                         }
+                        for voter in r.keep_votes.into_iter().take(64) {
+                            if crate::storage::db::is_matching_node_id(peer_id, &voter) {
+                                let _ = cast_keep_vote(&self.db, &r.hash, peer_id);
+                                break;
+                            }
+                        }
+                        let _ = record_peer_seed(&self.db, &r.hash, peer_id);
                     }
-                    let _ = record_peer_seed(&self.db, &r.hash, peer_id);
-                }
+                });
                 Ok(None)
             }
             SyncMessage::FileDeleted { hash, deleter_node_id } => {
                 if !is_valid_blob_hash(&hash) {
                     return Ok(None);
                 }
-                // SECURITY: ONLY allow deletion if the deleter is the legitimate owner of the file!
-                // Non-owners CANNOT unilaterally delete files across peers; they must cast delete votes.
-                if let Ok(Some(blob)) = get_blob(&self.db, &hash) {
-                    let is_owner = blob
-                        .owner_node_id
-                        .as_deref()
-                        .map(|o| crate::storage::db::is_matching_node_id(o, &deleter_node_id))
-                        .unwrap_or(false);
-                    // SECURITY (AUDIT-60): Fail closed when sender_peer_id is None.
-                    let sender_matches = sender_peer_id
-                        .map(|s| crate::storage::db::is_matching_node_id(s, &deleter_node_id))
-                        .unwrap_or(false);
-                    if is_owner && sender_matches {
-                        let _ = delete_blob(&self.db, &hash);
-                    } else {
-                        tracing::warn!(
-                            hash = %hash,
-                            deleter = %deleter_node_id,
-                            sender = ?sender_peer_id,
-                            "Rejected unauthorized unilateral FileDeleted message from non-owner"
-                        );
+                self.db.run_for_generation(self.expected_gen, || {
+                    // SECURITY: ONLY allow deletion if the deleter is the legitimate owner of the file!
+                    // Non-owners CANNOT unilaterally delete files across peers; they must cast delete votes.
+                    if let Ok(Some(blob)) = get_blob(&self.db, &hash) {
+                        let is_owner = blob
+                            .owner_node_id
+                            .as_deref()
+                            .map(|o| crate::storage::db::is_matching_node_id(o, &deleter_node_id))
+                            .unwrap_or(false);
+                        // SECURITY (AUDIT-60): Fail closed when sender_peer_id is None.
+                        let sender_matches = sender_peer_id
+                            .map(|s| crate::storage::db::is_matching_node_id(s, &deleter_node_id))
+                            .unwrap_or(false);
+                        if is_owner && sender_matches {
+                            let _ = delete_blob(&self.db, &hash);
+                        } else {
+                            tracing::warn!(
+                                hash = %hash,
+                                deleter = %deleter_node_id,
+                                sender = ?sender_peer_id,
+                                "Rejected unauthorized unilateral FileDeleted message from non-owner"
+                            );
+                        }
                     }
-                }
+                });
                 Ok(None)
             }
             SyncMessage::FileDeletedTombstone(tombstone) => {
@@ -719,7 +872,14 @@ impl CatalogSyncHandler {
                     return Ok(None);
                 }
                 let hash_clone = tombstone.hash.clone();
-                if crate::storage::blob_tracker::record_deletion_tombstone(&self.db, &tombstone).unwrap_or(false) {
+                let recorded = self
+                    .db
+                    .run_for_generation(self.expected_gen, || {
+                        crate::storage::blob_tracker::record_deletion_tombstone(&self.db, &tombstone)
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+                if recorded {
                     if let Some(ref s) = self.store {
                         let _ = s.tags().delete(hash_clone.as_bytes()).await;
                     }
@@ -727,28 +887,37 @@ impl CatalogSyncHandler {
                 Ok(None)
             }
             SyncMessage::TombstoneDump(remote_tombstones) => {
-                let _ = apply_remote_tombstones(&self.db, self.store.as_ref(), remote_tombstones).await;
-                let my_tombstones = list_tombstones_limited(&self.db, SYNC_BATCH_LIMIT).unwrap_or_default();
+                let _ = apply_remote_tombstones(&self.db, self.expected_gen, self.store.as_ref(), remote_tombstones).await;
+                let Some(my_tombstones) = self.db.run_for_generation(self.expected_gen, || {
+                    list_tombstones_limited(&self.db, SYNC_BATCH_LIMIT).unwrap_or_default()
+                }) else {
+                    return Ok(None);
+                };
                 Ok(Some(SyncMessage::TombstoneDump(my_tombstones)))
             }
             SyncMessage::FileVoteDelete {
                 hash,
                 voter_node_id,
             } => {
-                if !is_valid_blob_hash(&hash) || get_blob(&self.db, &hash).ok().flatten().is_none() {
+                if !is_valid_blob_hash(&hash) {
                     return Ok(None);
                 }
-                // SECURITY (AUDIT-04): Always pass canonical authenticated sender_peer_id, never the wire string
-                if let Some(peer_id) = sender_peer_id.filter(|s| crate::storage::db::is_matching_node_id(s, &voter_node_id)) {
-                    let _ = cast_delete_vote(&self.db, &hash, peer_id);
-                } else {
-                    tracing::warn!(
-                        hash = %hash,
-                        voter = %voter_node_id,
-                        sender = ?sender_peer_id,
-                        "Rejected spoofed FileVoteDelete message"
-                    );
-                }
+                self.db.run_for_generation(self.expected_gen, || {
+                    if get_blob(&self.db, &hash).ok().flatten().is_none() {
+                        return;
+                    }
+                    // SECURITY (AUDIT-04): Always pass canonical authenticated sender_peer_id, never the wire string
+                    if let Some(peer_id) = sender_peer_id.filter(|s| crate::storage::db::is_matching_node_id(s, &voter_node_id)) {
+                        let _ = cast_delete_vote(&self.db, &hash, peer_id);
+                    } else {
+                        tracing::warn!(
+                            hash = %hash,
+                            voter = %voter_node_id,
+                            sender = ?sender_peer_id,
+                            "Rejected spoofed FileVoteDelete message"
+                        );
+                    }
+                });
                 Ok(None)
             }
             SyncMessage::FileUnvoteDelete {
@@ -758,35 +927,42 @@ impl CatalogSyncHandler {
                 if !is_valid_blob_hash(&hash) {
                     return Ok(None);
                 }
-                if let Some(peer_id) = sender_peer_id.filter(|s| crate::storage::db::is_matching_node_id(s, &voter_node_id)) {
-                    let _ = remove_delete_vote(&self.db, &hash, peer_id);
-                } else {
-                    tracing::warn!(
-                        hash = %hash,
-                        voter = %voter_node_id,
-                        sender = ?sender_peer_id,
-                        "Rejected spoofed FileUnvoteDelete message"
-                    );
-                }
+                self.db.run_for_generation(self.expected_gen, || {
+                    if let Some(peer_id) = sender_peer_id.filter(|s| crate::storage::db::is_matching_node_id(s, &voter_node_id)) {
+                        let _ = remove_delete_vote(&self.db, &hash, peer_id);
+                    } else {
+                        tracing::warn!(
+                            hash = %hash,
+                            voter = %voter_node_id,
+                            sender = ?sender_peer_id,
+                            "Rejected spoofed FileUnvoteDelete message"
+                        );
+                    }
+                });
                 Ok(None)
             }
             SyncMessage::FileVoteKeep {
                 hash,
                 voter_node_id,
             } => {
-                if !is_valid_blob_hash(&hash) || get_blob(&self.db, &hash).ok().flatten().is_none() {
+                if !is_valid_blob_hash(&hash) {
                     return Ok(None);
                 }
-                if let Some(peer_id) = sender_peer_id.filter(|s| crate::storage::db::is_matching_node_id(s, &voter_node_id)) {
-                    let _ = cast_keep_vote(&self.db, &hash, peer_id);
-                } else {
-                    tracing::warn!(
-                        hash = %hash,
-                        voter = %voter_node_id,
-                        sender = ?sender_peer_id,
-                        "Rejected spoofed FileVoteKeep message"
-                    );
-                }
+                self.db.run_for_generation(self.expected_gen, || {
+                    if get_blob(&self.db, &hash).ok().flatten().is_none() {
+                        return;
+                    }
+                    if let Some(peer_id) = sender_peer_id.filter(|s| crate::storage::db::is_matching_node_id(s, &voter_node_id)) {
+                        let _ = cast_keep_vote(&self.db, &hash, peer_id);
+                    } else {
+                        tracing::warn!(
+                            hash = %hash,
+                            voter = %voter_node_id,
+                            sender = ?sender_peer_id,
+                            "Rejected spoofed FileVoteKeep message"
+                        );
+                    }
+                });
                 Ok(None)
             }
             SyncMessage::FileUnvoteKeep {
@@ -796,94 +972,102 @@ impl CatalogSyncHandler {
                 if !is_valid_blob_hash(&hash) {
                     return Ok(None);
                 }
-                if let Some(peer_id) = sender_peer_id.filter(|s| crate::storage::db::is_matching_node_id(s, &voter_node_id)) {
-                    let _ = remove_keep_vote(&self.db, &hash, peer_id);
-                } else {
-                    tracing::warn!(
-                        hash = %hash,
-                        voter = %voter_node_id,
-                        sender = ?sender_peer_id,
-                        "Rejected spoofed FileUnvoteKeep message"
-                    );
-                }
+                self.db.run_for_generation(self.expected_gen, || {
+                    if let Some(peer_id) = sender_peer_id.filter(|s| crate::storage::db::is_matching_node_id(s, &voter_node_id)) {
+                        let _ = remove_keep_vote(&self.db, &hash, peer_id);
+                    } else {
+                        tracing::warn!(
+                            hash = %hash,
+                            voter = %voter_node_id,
+                            sender = ?sender_peer_id,
+                            "Rejected spoofed FileUnvoteKeep message"
+                        );
+                    }
+                });
                 Ok(None)
             }
             SyncMessage::FileMoved { hash, new_name } => {
                 if !is_valid_blob_hash(&hash) {
                     return Ok(None);
                 }
-                // SECURITY: Only the file's owner can move or rename it, and target path must be sanitized
-                if let Ok(Some(blob)) = get_blob(&self.db, &hash) {
-                    let is_owner = sender_peer_id
-                        .map(|s| {
-                            blob.owner_node_id
-                                .as_deref()
-                                .map(|o| crate::storage::db::is_matching_node_id(o, s))
-                                .unwrap_or(false)
-                        })
-                        .unwrap_or(false);
-                    if is_owner {
-                        if let Ok(clean_path) = crate::storage::path_utils::sanitize_virtual_path(&new_name) {
-                            if let Some(target_path) =
-                                resolve_available_move_path(&self.db, &hash, &clean_path, sender_peer_id)
-                            {
-                                if target_path != clean_path {
+                self.db.run_for_generation(self.expected_gen, || {
+                    // SECURITY: Only the file's owner can move or rename it, and target path must be sanitized
+                    if let Ok(Some(blob)) = get_blob(&self.db, &hash) {
+                        let is_owner = sender_peer_id
+                            .map(|s| {
+                                blob.owner_node_id
+                                    .as_deref()
+                                    .map(|o| crate::storage::db::is_matching_node_id(o, s))
+                                    .unwrap_or(false)
+                            })
+                            .unwrap_or(false);
+                        if is_owner {
+                            if let Ok(clean_path) = crate::storage::path_utils::sanitize_virtual_path(&new_name) {
+                                if let Some(target_path) =
+                                    resolve_available_move_path(&self.db, &hash, &clean_path, sender_peer_id)
+                                {
+                                    if target_path != clean_path {
+                                        tracing::warn!(
+                                            hash = %hash,
+                                            requested_path = %clean_path,
+                                            resolved_path = %target_path,
+                                            sender = ?sender_peer_id,
+                                            "Resolved path collision for incoming FileMoved"
+                                        );
+                                    }
+                                    if let Err(err) = rename_blob(&self.db, &hash, &target_path) {
+                                        tracing::warn!(
+                                            hash = %hash,
+                                            target_path = %target_path,
+                                            sender = ?sender_peer_id,
+                                            error = %err,
+                                            "Rejected colliding FileMoved"
+                                        );
+                                    }
+                                } else {
                                     tracing::warn!(
                                         hash = %hash,
                                         requested_path = %clean_path,
-                                        resolved_path = %target_path,
                                         sender = ?sender_peer_id,
-                                        "Resolved path collision for incoming FileMoved"
-                                    );
-                                }
-                                if let Err(err) = rename_blob(&self.db, &hash, &target_path) {
-                                    tracing::warn!(
-                                        hash = %hash,
-                                        target_path = %target_path,
-                                        sender = ?sender_peer_id,
-                                        error = %err,
-                                        "Rejected colliding FileMoved"
+                                        "Rejected FileMoved: destination path and conflict-resolved candidates are all occupied"
                                     );
                                 }
                             } else {
-                                tracing::warn!(
-                                    hash = %hash,
-                                    requested_path = %clean_path,
-                                    sender = ?sender_peer_id,
-                                    "Rejected FileMoved: destination path and conflict-resolved candidates are all occupied"
-                                );
+                                tracing::warn!(hash = %hash, new_name = %new_name, "Rejected FileMoved with invalid path");
                             }
                         } else {
-                            tracing::warn!(hash = %hash, new_name = %new_name, "Rejected FileMoved with invalid path");
+                            tracing::warn!(
+                                hash = %hash,
+                                sender = ?sender_peer_id,
+                                owner = ?blob.owner_node_id,
+                                "Rejected unauthorized FileMoved message from non-owner"
+                            );
                         }
-                    } else {
-                        tracing::warn!(
-                            hash = %hash,
-                            sender = ?sender_peer_id,
-                            owner = ?blob.owner_node_id,
-                            "Rejected unauthorized FileMoved message from non-owner"
-                        );
                     }
-                }
+                });
                 Ok(None)
             }
             SyncMessage::FileSeeded { hash, seeder_node_id } => {
                 if !is_valid_blob_hash(&hash) {
                     return Ok(None);
                 }
-                // SECURITY (AUDIT-06): Bind seeder identity strictly to authenticated QUIC peer
-                if let Some(peer_id) = sender_peer_id.filter(|s| crate::storage::db::is_matching_node_id(s, &seeder_node_id)) {
-                    let _ = record_peer_seed(&self.db, &hash, peer_id);
-                }
+                self.db.run_for_generation(self.expected_gen, || {
+                    // SECURITY (AUDIT-06): Bind seeder identity strictly to authenticated QUIC peer
+                    if let Some(peer_id) = sender_peer_id.filter(|s| crate::storage::db::is_matching_node_id(s, &seeder_node_id)) {
+                        let _ = record_peer_seed(&self.db, &hash, peer_id);
+                    }
+                });
                 Ok(None)
             }
             SyncMessage::FileUnseeded { hash, seeder_node_id } => {
                 if !is_valid_blob_hash(&hash) {
                     return Ok(None);
                 }
-                if let Some(peer_id) = sender_peer_id.filter(|s| crate::storage::db::is_matching_node_id(s, &seeder_node_id)) {
-                    let _ = remove_peer_seed(&self.db, &hash, peer_id);
-                }
+                self.db.run_for_generation(self.expected_gen, || {
+                    if let Some(peer_id) = sender_peer_id.filter(|s| crate::storage::db::is_matching_node_id(s, &seeder_node_id)) {
+                        let _ = remove_peer_seed(&self.db, &hash, peer_id);
+                    }
+                });
                 Ok(None)
             }
             SyncMessage::FileRated {
@@ -891,12 +1075,17 @@ impl CatalogSyncHandler {
                 voter_node_id,
                 rating,
             } => {
-                if !is_valid_blob_hash(&hash) || get_blob(&self.db, &hash).ok().flatten().is_none() {
+                if !is_valid_blob_hash(&hash) {
                     return Ok(None);
                 }
-                if let Some(peer_id) = sender_peer_id.filter(|s| crate::storage::db::is_matching_node_id(s, &voter_node_id)) {
-                    let _ = crate::storage::blob_tracker::rate_file(&self.db, &hash, peer_id, rating);
-                }
+                self.db.run_for_generation(self.expected_gen, || {
+                    if get_blob(&self.db, &hash).ok().flatten().is_none() {
+                        return;
+                    }
+                    if let Some(peer_id) = sender_peer_id.filter(|s| crate::storage::db::is_matching_node_id(s, &voter_node_id)) {
+                        let _ = crate::storage::blob_tracker::rate_file(&self.db, &hash, peer_id, rating);
+                    }
+                });
                 Ok(None)
             }
             SyncMessage::FileQuarantineReport {
@@ -904,17 +1093,22 @@ impl CatalogSyncHandler {
                 reporter_node_id,
                 reason,
             } => {
-                if !is_valid_blob_hash(&hash) || get_blob(&self.db, &hash).ok().flatten().is_none() {
+                if !is_valid_blob_hash(&hash) {
                     return Ok(None);
                 }
-                if let Some(peer_id) = sender_peer_id.filter(|s| crate::storage::db::is_matching_node_id(s, &reporter_node_id)) {
-                    let _ = crate::storage::blob_tracker::report_dangerous(
-                        &self.db,
-                        &hash,
-                        peer_id,
-                        reason.as_deref(),
-                    );
-                }
+                self.db.run_for_generation(self.expected_gen, || {
+                    if get_blob(&self.db, &hash).ok().flatten().is_none() {
+                        return;
+                    }
+                    if let Some(peer_id) = sender_peer_id.filter(|s| crate::storage::db::is_matching_node_id(s, &reporter_node_id)) {
+                        let _ = crate::storage::blob_tracker::report_dangerous(
+                            &self.db,
+                            &hash,
+                            peer_id,
+                            reason.as_deref(),
+                        );
+                    }
+                });
                 Ok(None)
             }
             SyncMessage::SeedingReceipt {
@@ -950,19 +1144,6 @@ impl CatalogSyncHandler {
                     return Ok(None);
                 }
 
-                // 2. Must exist in workspace catalog and bytes_transferred must not exceed actual blob size (AUDIT-18)
-                let Some(blob) = get_blob(&self.db, &hash).unwrap_or(None) else {
-                    return Ok(None);
-                };
-                if bytes_transferred == 0 || bytes_transferred > blob.size_bytes {
-                    tracing::warn!(
-                        bytes_transferred,
-                        blob_size = blob.size_bytes,
-                        "Discarded seeding receipt with invalid bytes_transferred"
-                    );
-                    return Ok(None);
-                }
-
                 // 3. Validate issued_at skew (no >5m future timestamps, no >14d stale receipts — AUDIT-18)
                 let now = crate::storage::blob_tracker::now_unix();
                 if issued_at > now.saturating_add(300) || issued_at < now.saturating_sub(14 * 86400) {
@@ -970,34 +1151,45 @@ impl CatalogSyncHandler {
                     return Ok(None);
                 }
 
-                // 4. Cryptographic signature check bound to active network domain (AUDIT-18)
-                let net_domain = get_network_domain(&self.db);
-                let payload = create_receipt_payload_for_network(
-                    &net_domain,
-                    &hash,
-                    &seeder_node_id,
-                    &recipient_node_id,
-                    bytes_transferred,
-                    issued_at,
-                );
-                if verify_receipt_signature(&recipient_node_id, &payload, &signature_hex) {
-                    let _ = crate::storage::blob_tracker::store_seeding_receipt(
-                        &self.db,
+                self.db.run_for_generation(self.expected_gen, || {
+                    // 2. Must exist in workspace catalog and bytes_transferred must not exceed actual blob size (AUDIT-18)
+                    let Some(blob) = get_blob(&self.db, &hash).unwrap_or(None) else {
+                        return;
+                    };
+                    if bytes_transferred == 0 || bytes_transferred > blob.size_bytes {
+                        tracing::warn!(
+                            bytes_transferred,
+                            blob_size = blob.size_bytes,
+                            "Discarded seeding receipt with invalid bytes_transferred"
+                        );
+                        return;
+                    }
+
+                    // 4. Cryptographic signature check bound to active network domain (AUDIT-18)
+                    let net_domain = get_network_domain(&self.db);
+                    let payload = create_receipt_payload_for_network(
+                        &net_domain,
                         &hash,
                         &seeder_node_id,
                         &recipient_node_id,
                         bytes_transferred,
                         issued_at,
-                        &signature_hex,
                     );
-                    tracing::info!(seeder = %seeder_node_id, recipient = %recipient_node_id, "Verified and stored bilateral seeding receipt");
-                } else {
-                    tracing::warn!("Discarded seeding receipt with invalid or cross-network signature");
-                }
-
-                // TODO(governance): When receipt-based governance is enforced, nodes with 0 verified receipts
-                // within 14 days will have no vote weight. For now, log this count alongside votes but do NOT
-                // reject votes based on receipt count.
+                    if verify_receipt_signature(&recipient_node_id, &payload, &signature_hex) {
+                        let _ = crate::storage::blob_tracker::store_seeding_receipt(
+                            &self.db,
+                            &hash,
+                            &seeder_node_id,
+                            &recipient_node_id,
+                            bytes_transferred,
+                            issued_at,
+                            &signature_hex,
+                        );
+                        tracing::info!(seeder = %seeder_node_id, recipient = %recipient_node_id, "Verified and stored bilateral seeding receipt");
+                    } else {
+                        tracing::warn!("Discarded seeding receipt with invalid or cross-network signature");
+                    }
+                });
 
                 Ok(None)
             }
@@ -1010,24 +1202,26 @@ impl CatalogSyncHandler {
                     tracing::warn!(path = %path, "Rejected FolderCreated without authenticated sender_peer_id");
                     return Ok(None);
                 };
-                if let Ok(clean) = crate::storage::path_utils::sanitize_virtual_path(&path) {
-                    if let Err(e) = crate::storage::blob_tracker::create_virtual_folder_with_limits(
-                        &self.db,
-                        &clean,
-                        Some(peer_id),
-                        Some(MAX_VIRTUAL_FOLDERS),
-                        Some(MAX_VIRTUAL_FOLDERS_PER_PEER),
-                    ) {
-                        tracing::warn!(
-                            path = %clean,
-                            sender = %peer_id,
-                            error = %e,
-                            "Rejected FolderCreated due to quota or validation failure"
-                        );
+                self.db.run_for_generation(self.expected_gen, || {
+                    if let Ok(clean) = crate::storage::path_utils::sanitize_virtual_path(&path) {
+                        if let Err(e) = crate::storage::blob_tracker::create_virtual_folder_with_limits(
+                            &self.db,
+                            &clean,
+                            Some(peer_id),
+                            Some(MAX_VIRTUAL_FOLDERS),
+                            Some(MAX_VIRTUAL_FOLDERS_PER_PEER),
+                        ) {
+                            tracing::warn!(
+                                path = %clean,
+                                sender = %peer_id,
+                                error = %e,
+                                "Rejected FolderCreated due to quota or validation failure"
+                            );
+                        }
+                    } else {
+                        tracing::warn!(path = %path, sender = %peer_id, "Rejected FolderCreated with invalid path");
                     }
-                } else {
-                    tracing::warn!(path = %path, sender = %peer_id, "Rejected FolderCreated with invalid path");
-                }
+                });
                 Ok(None)
             }
             SyncMessage::FolderDeleted { path } => {
@@ -1037,30 +1231,37 @@ impl CatalogSyncHandler {
                     tracing::warn!(path = %path, "Rejected FolderDeleted without authenticated sender_peer_id");
                     return Ok(None);
                 };
-                if let Ok(clean) = crate::storage::path_utils::sanitize_virtual_path(&path) {
-                    if let Err(e) = crate::storage::blob_tracker::delete_virtual_folder_for_owner(
-                        &self.db,
-                        &clean,
-                        peer_id,
-                    ) {
-                        tracing::warn!(
-                            path = %clean,
-                            sender = %peer_id,
-                            error = %e,
-                            "Rejected unauthorized or non-empty FolderDeleted"
-                        );
+                self.db.run_for_generation(self.expected_gen, || {
+                    if let Ok(clean) = crate::storage::path_utils::sanitize_virtual_path(&path) {
+                        if let Err(e) = crate::storage::blob_tracker::delete_virtual_folder_for_owner(
+                            &self.db,
+                            &clean,
+                            peer_id,
+                        ) {
+                            tracing::warn!(
+                                path = %clean,
+                                sender = %peer_id,
+                                error = %e,
+                                "Rejected unauthorized or non-empty FolderDeleted"
+                            );
+                        }
+                    } else {
+                        tracing::warn!(path = %path, sender = %peer_id, "Rejected FolderDeleted with invalid path");
                     }
-                } else {
-                    tracing::warn!(path = %path, sender = %peer_id, "Rejected FolderDeleted with invalid path");
-                }
+                });
                 Ok(None)
             }
             SyncMessage::NodeAnnounce { node_id: _, app_version } => {
                 // SECURITY (AUDIT-06): Always bind version announcements to authenticated sender_peer_id
                 if let Some(peer_id) = sender_peer_id {
                     if is_valid_app_version(&app_version) {
-                        let _ = crate::storage::blob_tracker::record_peer_version(&self.db, peer_id, &app_version);
+                        self.db.run_for_generation(self.expected_gen, || {
+                            let _ = crate::storage::blob_tracker::record_peer_version(&self.db, peer_id, &app_version);
+                        });
                     }
+                }
+                if self.db.network_generation() != self.expected_gen {
+                    return Ok(None);
                 }
                 let my_version = env!("CARGO_PKG_VERSION").to_string();
                 Ok(Some(SyncMessage::NodeAnnounce {
@@ -1075,21 +1276,19 @@ impl CatalogSyncHandler {
                 let Some(peer_id) = sender_peer_id else {
                     anyhow::bail!("Missing authenticated sender_peer_id for SwarmAuthChallenge");
                 };
-                let secret = self
-                    .db
-                    .get_setting("network_secret")
-                    .unwrap_or_default()
-                    .unwrap_or_default();
-                if secret.trim().is_empty() {
+                let Some(auth_key) = self.auth_key.as_ref() else {
                     anyhow::bail!("SwarmAuthChallenge rejected on open swarm");
+                };
+                if self.db.network_generation() != self.expected_gen {
+                    anyhow::bail!("Network generation switched during SwarmAuthChallenge");
                 }
                 let nonce = hex::decode(&nonce_hex)
                     .map_err(|_| anyhow::anyhow!("Invalid SwarmAuthChallenge nonce hex"))?;
                 if nonce.len() != 32 {
                     anyhow::bail!("Invalid SwarmAuthChallenge nonce length");
                 }
-                if !verify_swarm_auth_mac(
-                    &secret,
+                if !verify_swarm_auth_mac_with_key(
+                    auth_key,
                     "client",
                     peer_id,
                     &self.our_node_id,
@@ -1098,8 +1297,13 @@ impl CatalogSyncHandler {
                 ) {
                     anyhow::bail!("Invalid SwarmAuthChallenge client MAC");
                 }
-                let server_mac =
-                    compute_swarm_auth_mac(&secret, "server", peer_id, &self.our_node_id, &nonce);
+                let server_mac = compute_swarm_auth_mac_with_key(
+                    auth_key,
+                    "server",
+                    peer_id,
+                    &self.our_node_id,
+                    &nonce,
+                );
                 Ok(Some(SyncMessage::SwarmAuthResponse {
                     server_mac_hex: hex::encode(server_mac),
                 }))
@@ -1116,18 +1320,53 @@ impl ProtocolHandler for CatalogSyncHandler {
     ) -> impl Future<Output = std::result::Result<(), iroh::protocol::AcceptError>> + Send {
         let this = self.clone();
         async move {
-            // SECURITY (AUDIT-27): Reject connections on stale routers after a network switch.
-            if this.expected_alpn != get_sync_alpn(&this.db) {
+            // SECURITY (AUDIT-27, F-03): Reject connections on stale routers or switched generations.
+            if this.db.network_generation() != this.expected_gen
+                || this.expected_alpn != get_sync_alpn(&this.db)
+            {
                 connection.close(4u32.into(), b"network_switched");
                 return Ok(());
             }
 
             let remote_id = connection.remote_id();
             let sender_peer = Some(remote_id.to_string());
+            let mut shutdown_rx = this.shutdown_rx.clone();
 
-            // Loop to accept all incoming bi-directional streams on this connection
-            while let Ok((mut send, mut recv)) = connection.accept_bi().await {
-                if this.expected_alpn != get_sync_alpn(&this.db) {
+            // Loop to accept all incoming bi-directional streams on this connection,
+            // racing against router shutdown so network switches immediately terminate active connections.
+            loop {
+                if let Some(ref rx) = shutdown_rx {
+                    if *rx.borrow() {
+                        connection.close(4u32.into(), b"network_switched");
+                        break;
+                    }
+                }
+                let next_stream = match shutdown_rx.as_mut() {
+                    Some(rx) => {
+                        tokio::select! {
+                            res = connection.accept_bi() => Some(res),
+                            _ = async {
+                                loop {
+                                    if rx.changed().await.is_err() || *rx.borrow() {
+                                        break;
+                                    }
+                                }
+                            } => None,
+                        }
+                    }
+                    None => Some(connection.accept_bi().await),
+                };
+
+                let Some(Ok((mut send, mut recv))) = next_stream else {
+                    if next_stream.is_none() {
+                        connection.close(4u32.into(), b"network_switched");
+                    }
+                    break;
+                };
+
+                if this.db.network_generation() != this.expected_gen
+                    || this.expected_alpn != get_sync_alpn(&this.db)
+                {
                     connection.close(4u32.into(), b"network_switched");
                     break;
                 }
@@ -1143,40 +1382,65 @@ impl ProtocolHandler for CatalogSyncHandler {
                 };
                 let this = this.clone();
                 let sender_peer = sender_peer.clone();
-                let is_private_swarm = this.expected_alpn != DEFAULT_SYNC_ALPN;
+                let is_private_swarm = this.is_private;
                 tokio::spawn(async move {
                     let _permit = permit;
                     let io_timeout = std::time::Duration::from_secs(15);
                     if let Ok(Ok(bytes)) =
                         tokio::time::timeout(io_timeout, recv.read_to_end(2 * 1024 * 1024)).await
                     {
+                        // Re-verify generation after async read completes (F-03).
+                        if this.db.network_generation() != this.expected_gen {
+                            let _ = send.finish();
+                            return;
+                        }
                         crate::p2p::bandwidth::record_global_download(bytes.len() as u64);
                         if let Ok(msg) = serde_json::from_slice::<SyncMessage>(&bytes) {
                             if is_private_swarm {
                                 if matches!(msg, SyncMessage::SwarmAuthChallenge { .. }) {
+                                    if !check_swarm_auth_failure_backoff(remote_id) {
+                                        tracing::warn!(
+                                            remote = %remote_id,
+                                            "Rate-limited private-swarm auth challenge after repeated failures"
+                                        );
+                                        let _ = send.finish();
+                                        return;
+                                    }
                                     match this.handle_message(msg, sender_peer.as_deref()).await {
                                         Ok(Some(reply)) => {
-                                            // Peer proved knowledge of `network_secret` bound to both EndpointIds.
-                                            register_active_peer(remote_id);
-                                            record_authenticated_swarm_peer(remote_id);
-                                            if let Ok(reply_bytes) = serde_json::to_vec(&reply) {
-                                                let len = reply_bytes.len() as u64;
-                                                if tokio::time::timeout(io_timeout, send.write_all(&reply_bytes))
-                                                    .await
-                                                    .is_ok()
-                                                {
-                                                    crate::p2p::bandwidth::record_global_upload(len);
+                                            // Peer proved knowledge of `network_secret` bound to both EndpointIds
+                                            // and this exact network generation (F-03).
+                                            if this.db.network_generation() == this.expected_gen {
+                                                register_active_peer_for_gen(
+                                                    remote_id,
+                                                    this.expected_gen,
+                                                    &this.db,
+                                                );
+                                                record_authenticated_swarm_peer_for_gen(
+                                                    remote_id,
+                                                    this.expected_gen,
+                                                    &this.db,
+                                                );
+                                                if let Ok(reply_bytes) = serde_json::to_vec(&reply) {
+                                                    let len = reply_bytes.len() as u64;
+                                                    if tokio::time::timeout(io_timeout, send.write_all(&reply_bytes))
+                                                        .await
+                                                        .is_ok()
+                                                    {
+                                                        crate::p2p::bandwidth::record_global_upload(len);
+                                                    }
                                                 }
                                             }
                                         }
                                         _ => {
+                                            record_swarm_auth_failure(remote_id);
                                             tracing::warn!(
                                                 remote = %remote_id,
                                                 "Rejected unauthenticated private-swarm auth challenge"
                                             );
                                         }
                                     }
-                                } else if is_authenticated_swarm_peer(remote_id) {
+                                } else if is_authenticated_swarm_peer_for_gen(remote_id, this.expected_gen) {
                                     if let Ok(Some(reply)) = this.handle_message(msg, sender_peer.as_deref()).await {
                                         if let Ok(reply_bytes) = serde_json::to_vec(&reply) {
                                             let len = reply_bytes.len() as u64;
@@ -1195,10 +1459,10 @@ impl ProtocolHandler for CatalogSyncHandler {
                                     );
                                 }
                             } else {
-                                // SECURITY (AUDIT-43): Register peer only after a valid SyncMessage is parsed
-                                // on the active sync ALPN (prevents empty-connection Sybil eviction).
-                                register_active_peer(remote_id);
-                                record_authenticated_swarm_peer(remote_id);
+                                // SECURITY (AUDIT-43, F-03): On open swarms, register only in
+                                // generation-bound ACTIVE_SWARM_PEERS and NEVER insert into
+                                // authenticated_swarm_peers (private-swarm auth requires cryptographic proof).
+                                register_active_peer_for_gen(remote_id, this.expected_gen, &this.db);
                                 if let Ok(Some(reply)) = this.handle_message(msg, sender_peer.as_deref()).await {
                                     if let Ok(reply_bytes) = serde_json::to_vec(&reply) {
                                         let len = reply_bytes.len() as u64;
@@ -1230,6 +1494,8 @@ fn sync_stream_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
 #[derive(Debug, Clone, Copy)]
 struct ActivePeerEntry {
     peer_id: iroh::EndpointId,
+    /// Network generation in which this peer was observed (F-03).
+    generation: u64,
     /// True once this peer completed a catalog sync or outbound verified handshake.
     /// Unsolicited incoming peers (`verified_sync == false`) cannot evict established peers.
     verified_sync: bool,
@@ -1238,10 +1504,9 @@ struct ActivePeerEntry {
 
 static ACTIVE_SWARM_PEERS: std::sync::RwLock<Vec<ActivePeerEntry>> = std::sync::RwLock::new(Vec::new());
 
-/// Dedicated bounded LRU map of peers authenticated on the active swarm `sync_alpn`.
-/// Kept separate from `ACTIVE_SWARM_PEERS` (max 128 broadcast list) so transient broadcast
-/// timeouts or >128-peer swarms never lock out legitimate private-swarm blob downloads.
-type AuthPeerMap = std::collections::HashMap<iroh::EndpointId, std::time::Instant>;
+/// Dedicated bounded LRU map of peers cryptographically authenticated on a private swarm,
+/// tagged with `(network_generation, authenticated_at)` (F-03, F-08).
+type AuthPeerMap = std::collections::HashMap<iroh::EndpointId, (u64, std::time::Instant)>;
 
 fn authenticated_swarm_peers() -> &'static std::sync::RwLock<AuthPeerMap> {
     static AUTH_PEERS: std::sync::OnceLock<std::sync::RwLock<AuthPeerMap>> =
@@ -1249,17 +1514,95 @@ fn authenticated_swarm_peers() -> &'static std::sync::RwLock<AuthPeerMap> {
     AUTH_PEERS.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
 }
 
-pub fn record_authenticated_swarm_peer(peer_id: iroh::EndpointId) {
+fn swarm_auth_failure_limiter() -> &'static std::sync::Mutex<PeerRateLimiterMap> {
+    static FAIL_LIMITER: std::sync::OnceLock<std::sync::Mutex<PeerRateLimiterMap>> =
+        std::sync::OnceLock::new();
+    FAIL_LIMITER.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Check whether `peer_id` is currently allowed to attempt `SwarmAuthChallenge` (max 5 failures / 60s, F-01).
+pub fn check_swarm_auth_failure_backoff(peer_id: iroh::EndpointId) -> bool {
+    const MAX_AUTH_FAILURES_PER_WINDOW: u32 = 5;
+    const AUTH_FAILURE_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+    let Ok(lock) = swarm_auth_failure_limiter().lock() else {
+        return false;
+    };
+    let now = std::time::Instant::now();
+    match lock.get(&peer_id) {
+        Some((count, started)) if now.saturating_duration_since(*started) <= AUTH_FAILURE_WINDOW => {
+            *count < MAX_AUTH_FAILURES_PER_WINDOW
+        }
+        _ => true,
+    }
+}
+
+/// Record a failed private-swarm authentication attempt for `peer_id` (F-01).
+pub fn record_swarm_auth_failure(peer_id: iroh::EndpointId) {
+    const AUTH_FAILURE_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+    const MAX_TRACKED_FAILURES: usize = 4096;
+    let Ok(mut lock) = swarm_auth_failure_limiter().lock() else {
+        return;
+    };
+    let now = std::time::Instant::now();
+    if lock.len() >= 1024 {
+        lock.retain(|_, (_, ts)| now.saturating_duration_since(*ts) <= AUTH_FAILURE_WINDOW * 2);
+    }
+    if !lock.contains_key(&peer_id) && lock.len() >= MAX_TRACKED_FAILURES {
+        if let Some(oldest_key) = lock
+            .iter()
+            .min_by_key(|(_, (_, ts))| *ts)
+            .map(|(k, _)| *k)
+        {
+            lock.remove(&oldest_key);
+        }
+    }
+    let entry = lock.entry(peer_id).or_insert((0, now));
+    if now.saturating_duration_since(entry.1) > AUTH_FAILURE_WINDOW {
+        *entry = (1, now);
+    } else {
+        entry.0 = entry.0.saturating_add(1);
+    }
+}
+
+fn insert_authenticated_swarm_peer_at(
+    peer_id: iroh::EndpointId,
+    generation: u64,
+    now: std::time::Instant,
+) {
     const MAX_AUTHENTICATED_PEERS: usize = 2048;
     if let Ok(mut lock) = authenticated_swarm_peers().write() {
-        let now = std::time::Instant::now();
         if !lock.contains_key(&peer_id) && lock.len() >= MAX_AUTHENTICATED_PEERS {
-            if let Some(oldest) = lock.iter().min_by_key(|(_, ts)| **ts).map(|(k, _)| *k) {
+            if let Some(oldest) = lock.iter().min_by_key(|(_, (_, ts))| *ts).map(|(k, _)| *k) {
                 lock.remove(&oldest);
             }
         }
-        lock.insert(peer_id, now);
+        lock.insert(peer_id, (generation, now));
     }
+}
+
+/// Record a cryptographically authenticated private-swarm peer ONLY if `db.network_generation()`
+/// still matches `expected_gen` (eliminating cross-swarm auth bypass races, F-03).
+pub fn record_authenticated_swarm_peer_for_gen(
+    peer_id: iroh::EndpointId,
+    expected_gen: u64,
+    db: &Database,
+) {
+    db.run_for_generation(expected_gen, || {
+        insert_authenticated_swarm_peer_at(peer_id, expected_gen, std::time::Instant::now());
+    });
+}
+
+pub fn record_authenticated_swarm_peer(peer_id: iroh::EndpointId) {
+    insert_authenticated_swarm_peer_at(peer_id, 0, std::time::Instant::now());
+}
+
+#[cfg(test)]
+pub(crate) fn record_authenticated_swarm_peer_at(
+    peer_id: iroh::EndpointId,
+    generation: u64,
+    authenticated_at: std::time::Instant,
+) {
+    insert_authenticated_swarm_peer_at(peer_id, generation, authenticated_at);
 }
 
 type PeerRateLimiterMap = std::collections::HashMap<iroh::EndpointId, (u32, std::time::Instant)>;
@@ -1310,14 +1653,16 @@ fn check_peer_sync_rate_limit(peer_id: iroh::EndpointId) -> bool {
     }
 }
 
-fn register_active_peer_in(
+fn register_active_peer_in_gen(
     entries: &mut Vec<ActivePeerEntry>,
     peer_id: iroh::EndpointId,
+    generation: u64,
     verified_sync: bool,
     now: std::time::Instant,
 ) {
     const MAX_ACTIVE_SWARM_PEERS: usize = 128;
     if let Some(existing) = entries.iter_mut().find(|e| e.peer_id == peer_id) {
+        existing.generation = generation;
         existing.last_seen = now;
         if verified_sync {
             existing.verified_sync = true;
@@ -1350,24 +1695,55 @@ fn register_active_peer_in(
     }
     entries.push(ActivePeerEntry {
         peer_id,
+        generation,
         verified_sync,
         last_seen: now,
     });
 }
 
-fn register_active_peer_with_tier(peer_id: iroh::EndpointId, verified_sync: bool) {
+#[cfg(test)]
+fn register_active_peer_in(
+    entries: &mut Vec<ActivePeerEntry>,
+    peer_id: iroh::EndpointId,
+    verified_sync: bool,
+    now: std::time::Instant,
+) {
+    register_active_peer_in_gen(entries, peer_id, 0, verified_sync, now);
+}
+
+fn register_active_peer_with_tier_gen(
+    peer_id: iroh::EndpointId,
+    generation: u64,
+    verified_sync: bool,
+) {
     let now = std::time::Instant::now();
     if let Ok(mut lock) = ACTIVE_SWARM_PEERS.write() {
-        register_active_peer_in(&mut lock, peer_id, verified_sync, now);
+        register_active_peer_in_gen(&mut lock, peer_id, generation, verified_sync, now);
     }
 }
 
+pub fn register_active_peer_for_gen(peer_id: iroh::EndpointId, expected_gen: u64, db: &Database) {
+    db.run_for_generation(expected_gen, || {
+        register_active_peer_with_tier_gen(peer_id, expected_gen, false);
+    });
+}
+
+pub fn register_verified_active_peer_for_gen(
+    peer_id: iroh::EndpointId,
+    expected_gen: u64,
+    db: &Database,
+) {
+    db.run_for_generation(expected_gen, || {
+        register_active_peer_with_tier_gen(peer_id, expected_gen, true);
+    });
+}
+
 pub fn register_active_peer(peer_id: iroh::EndpointId) {
-    register_active_peer_with_tier(peer_id, false);
+    register_active_peer_with_tier_gen(peer_id, 0, false);
 }
 
 pub fn register_verified_active_peer(peer_id: iroh::EndpointId) {
-    register_active_peer_with_tier(peer_id, true);
+    register_active_peer_with_tier_gen(peer_id, 0, true);
 }
 
 pub fn unregister_active_peer(peer_id: iroh::EndpointId) {
@@ -1544,6 +1920,19 @@ fn try_acquire_peer_sync_guard(
     Ok(PeerSyncGuard { peer_id, token })
 }
 
+/// Record that a catalog sync with `peer_id` completed successfully right now for `expected_gen`.
+pub fn record_peer_synced_for_gen(peer_id: iroh::EndpointId, expected_gen: u64, db: &Database) {
+    db.run_for_generation(expected_gen, || {
+        let now = std::time::Instant::now();
+        let mut lock = peer_sync_states()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        lock.record_synced_at(peer_id, now);
+        drop(lock);
+        register_active_peer_with_tier_gen(peer_id, expected_gen, true);
+    });
+}
+
 /// Record that a catalog sync with `peer_id` completed successfully right now.
 pub fn record_peer_synced(peer_id: iroh::EndpointId) {
     let now = std::time::Instant::now();
@@ -1578,42 +1967,52 @@ pub fn clear_active_peers() {
     lock.clear();
 }
 
-/// Check whether `peer_id` has authenticated on the active swarm sync ALPN (AUDIT-27).
-pub fn is_authenticated_swarm_peer(peer_id: iroh::EndpointId) -> bool {
-    if let Ok(lock) = authenticated_swarm_peers().read() {
-        if lock.contains_key(&peer_id) {
-            return true;
-        }
+/// Return the remaining authentication TTL if `peer_id` cryptographically authenticated
+/// in `active_gen` within `SWARM_AUTH_TTL`, or `None` if unauthenticated, wrong generation,
+/// or expired (F-03, F-08). Never falls back to `ACTIVE_SWARM_PEERS`.
+pub fn authenticated_swarm_peer_remaining_ttl(
+    peer_id: iroh::EndpointId,
+    active_gen: u64,
+) -> Option<std::time::Duration> {
+    let lock = authenticated_swarm_peers().read().ok()?;
+    let &(gen, auth_ts) = lock.get(&peer_id)?;
+    if gen != active_gen {
+        return None;
     }
-    if let Ok(lock) = ACTIVE_SWARM_PEERS.read() {
-        lock.iter().any(|entry| entry.peer_id == peer_id)
-    } else {
-        false
-    }
+    let elapsed = std::time::Instant::now().saturating_duration_since(auth_ts);
+    SWARM_AUTH_TTL.checked_sub(elapsed).filter(|d| !d.is_zero())
 }
 
-/// Perform mutual keyed-BLAKE3 challenge-response over an established sync connection
-/// on private swarms (`network_secret` non-empty).
-/// Returns `Ok(())` immediately on open swarms.
-pub async fn perform_private_swarm_auth(
+/// Check whether `peer_id` has cryptographically authenticated for `active_gen` within `SWARM_AUTH_TTL` (F-03, F-08).
+pub fn is_authenticated_swarm_peer_for_gen(peer_id: iroh::EndpointId, active_gen: u64) -> bool {
+    authenticated_swarm_peer_remaining_ttl(peer_id, active_gen).is_some()
+}
+
+/// Check whether `peer_id` is present in `authenticated_swarm_peers` within `SWARM_AUTH_TTL`.
+/// SECURITY (F-03, F-08): Never falls back to `ACTIVE_SWARM_PEERS`.
+pub fn is_authenticated_swarm_peer(peer_id: iroh::EndpointId) -> bool {
+    let Ok(lock) = authenticated_swarm_peers().read() else {
+        return false;
+    };
+    let Some(&(_gen, auth_ts)) = lock.get(&peer_id) else {
+        return false;
+    };
+    std::time::Instant::now().saturating_duration_since(auth_ts) < SWARM_AUTH_TTL
+}
+
+/// Perform mutual Argon2id-derived keyed-BLAKE3 challenge-response using a precomputed `auth_key`.
+async fn perform_private_swarm_auth_with_key(
     connection: &iroh::endpoint::Connection,
-    db: &Database,
+    auth_key: &[u8; 32],
     our_node_id: iroh::EndpointId,
     peer_id: iroh::EndpointId,
     io_timeout: std::time::Duration,
 ) -> Result<()> {
-    let secret = db
-        .get_setting("network_secret")
-        .unwrap_or_default()
-        .unwrap_or_default();
-    if secret.trim().is_empty() {
-        return Ok(());
-    }
-
     let my_id_str = our_node_id.to_string();
     let peer_id_str = peer_id.to_string();
     let nonce = SecretKey::generate().to_bytes();
-    let client_mac = compute_swarm_auth_mac(&secret, "client", &my_id_str, &peer_id_str, &nonce);
+    let client_mac =
+        compute_swarm_auth_mac_with_key(auth_key, "client", &my_id_str, &peer_id_str, &nonce);
 
     let (mut send, mut recv) = tokio::time::timeout(io_timeout, connection.open_bi())
         .await
@@ -1640,8 +2039,8 @@ pub async fn perform_private_swarm_auth(
         anyhow::bail!("Unexpected message during private-swarm auth handshake");
     };
 
-    if !verify_swarm_auth_mac(
-        &secret,
+    if !verify_swarm_auth_mac_with_key(
+        auth_key,
         "server",
         &my_id_str,
         &peer_id_str,
@@ -1654,6 +2053,28 @@ pub async fn perform_private_swarm_auth(
     Ok(())
 }
 
+/// Perform mutual keyed-BLAKE3 challenge-response over an established sync connection
+/// on private swarms (`network_secret` non-empty).
+/// Returns `Ok(())` immediately on open swarms.
+pub async fn perform_private_swarm_auth(
+    connection: &iroh::endpoint::Connection,
+    db: &Database,
+    our_node_id: iroh::EndpointId,
+    peer_id: iroh::EndpointId,
+    io_timeout: std::time::Duration,
+) -> Result<()> {
+    let secret = db
+        .get_setting("network_secret")
+        .unwrap_or_default()
+        .unwrap_or_default();
+    if secret.trim().is_empty() {
+        return Ok(());
+    }
+    let auth_key = derive_swarm_auth_key_async(secret).await;
+    perform_private_swarm_auth_with_key(connection, &auth_key, our_node_id, peer_id, io_timeout)
+        .await
+}
+
 /// On private swarms (`network_secret` set), perform a mutual `SwarmAuthChallenge` handshake
 /// over the active private `sync_alpn` before dialing `iroh_blobs::ALPN`, so both peers verify
 /// knowledge of `network_secret` even for transitive seeders or after a peer restart.
@@ -1662,8 +2083,17 @@ pub async fn ensure_private_swarm_auth(
     db: &Database,
     peer_id: iroh::EndpointId,
 ) {
-    let alpn = get_sync_alpn(db);
-    if alpn == DEFAULT_SYNC_ALPN {
+    let start_gen = db.network_generation();
+    let secret = db
+        .get_setting("network_secret")
+        .unwrap_or_default()
+        .unwrap_or_default();
+    if secret.trim().is_empty() {
+        return;
+    }
+    let alpn = derive_sync_alpn(&secret);
+    let auth_key = derive_swarm_auth_key_async(secret).await;
+    if db.network_generation() != start_gen {
         return;
     }
     let peer_addr = crate::p2p::network_profile::sanitize_endpoint_addr(
@@ -1675,11 +2105,21 @@ pub async fn ensure_private_swarm_auth(
     let our_id = endpoint.id();
     let _ = tokio::time::timeout(handshake_timeout, async move {
         if let Ok(conn) = endpoint.connect(peer_addr, &alpn).await {
-            if perform_private_swarm_auth(&conn, db, our_id, peer_id, handshake_timeout)
-                .await
-                .is_ok()
+            if db.network_generation() != start_gen {
+                conn.close(4u32.into(), b"network_switched");
+                return;
+            }
+            if perform_private_swarm_auth_with_key(
+                &conn,
+                &auth_key,
+                our_id,
+                peer_id,
+                handshake_timeout,
+            )
+            .await
+            .is_ok()
             {
-                record_authenticated_swarm_peer(peer_id);
+                record_authenticated_swarm_peer_for_gen(peer_id, start_gen, db);
             } else {
                 conn.close(2u32.into(), b"unauthorized_swarm_peer");
             }
@@ -1691,6 +2131,18 @@ pub async fn ensure_private_swarm_auth(
 /// Rate limit incoming blob connections per peer (AUDIT-27).
 pub fn check_peer_blob_rate_limit(peer_id: iroh::EndpointId) -> bool {
     check_peer_sync_rate_limit(peer_id)
+}
+
+/// Retrieve all currently registered active peer endpoint IDs for a specific generation (F-03).
+pub fn get_active_peer_ids_for_gen(active_gen: u64) -> Vec<iroh::EndpointId> {
+    if let Ok(lock) = ACTIVE_SWARM_PEERS.read() {
+        lock.iter()
+            .filter(|entry| entry.generation == active_gen)
+            .map(|entry| entry.peer_id)
+            .collect()
+    } else {
+        Vec::new()
+    }
 }
 
 /// Retrieve all currently registered active peer endpoint IDs.
@@ -1913,13 +2365,30 @@ pub async fn sync_catalog_with_peer(
     store: Option<&iroh_blobs::store::fs::FsStore>,
     peer_addr: EndpointAddr,
 ) -> Result<()> {
+    // SECURITY (F-03): Capture generation and secret BEFORE dialing so a network switch
+    // mid-flight can never write open-swarm data or auth entries into the new private swarm.
+    let start_gen = db.network_generation();
+    let secret = db
+        .get_setting("network_secret")
+        .unwrap_or_default()
+        .unwrap_or_default();
+    let is_private = !secret.trim().is_empty();
+    let alpn = derive_sync_alpn(&secret);
+    let auth_key = if is_private {
+        Some(derive_swarm_auth_key_async(secret).await)
+    } else {
+        None
+    };
+    if db.network_generation() != start_gen {
+        return Ok(());
+    }
+
     let peer_addr = crate::p2p::network_profile::sanitize_endpoint_addr(
         db,
         peer_addr,
         endpoint.addr().relay_urls().cloned(),
     );
     let peer_id_str = peer_addr.id.to_string();
-    let alpn = get_sync_alpn(db);
     let connect_timeout = std::time::Duration::from_secs(10);
     let io_timeout = std::time::Duration::from_secs(15);
 
@@ -1937,19 +2406,30 @@ pub async fn sync_catalog_with_peer(
         }
     };
 
+    if db.network_generation() != start_gen {
+        connection.close(4u32.into(), b"network_switched");
+        return Ok(());
+    }
+
     // SECURITY: On private swarms, verify mutual knowledge of `network_secret` bound to both
     // endpoint IDs BEFORE marking the peer authenticated or transmitting TombstoneDump/CatalogDump.
-    if alpn != DEFAULT_SYNC_ALPN {
-        if let Err(e) = perform_private_swarm_auth(&connection, db, endpoint.id(), peer_addr.id, io_timeout).await {
+    if let Some(ref key) = auth_key {
+        if let Err(e) =
+            perform_private_swarm_auth_with_key(&connection, key, endpoint.id(), peer_addr.id, io_timeout).await
+        {
             tracing::warn!(peer = %peer_id_str, error = %e, "Rejected unauthenticated private-swarm peer during sync");
             unregister_active_peer(peer_addr.id);
             connection.close(2u32.into(), b"unauthorized_swarm_peer");
             return Err(e);
         }
+        if db.network_generation() != start_gen {
+            connection.close(4u32.into(), b"network_switched");
+            return Ok(());
+        }
+        record_authenticated_swarm_peer_for_gen(peer_addr.id, start_gen, db);
     }
 
-    register_active_peer(peer_addr.id);
-    record_authenticated_swarm_peer(peer_addr.id);
+    register_active_peer_for_gen(peer_addr.id, start_gen, db);
 
     // Run NodeAnnounce and CatalogDigestCheck concurrently over separate QUIC streams,
     // then run TombstoneDump (if needed) strictly before CompactCatalogDump/CatalogDump
@@ -1976,32 +2456,44 @@ pub async fn sync_catalog_with_peer(
                     }) = serde_json::from_slice(&reply)
                     {
                         if is_valid_app_version(&app_version) {
+                            db.run_for_generation(start_gen, || {
+                                let _ = crate::storage::blob_tracker::record_peer_version(
+                                    db,
+                                    &peer_id_str,
+                                    &app_version,
+                                );
+                            });
+                        }
+                    } else {
+                        db.run_for_generation(start_gen, || {
                             let _ = crate::storage::blob_tracker::record_peer_version(
                                 db,
                                 &peer_id_str,
-                                &app_version,
+                                "0.1.0",
                             );
-                        }
-                    } else {
-                        let _ = crate::storage::blob_tracker::record_peer_version(
-                            db,
-                            &peer_id_str,
-                            "0.1.0",
-                        );
+                        });
                     }
                 } else {
-                    let _ =
-                        crate::storage::blob_tracker::record_peer_version(db, &peer_id_str, "0.1.0");
+                    db.run_for_generation(start_gen, || {
+                        let _ =
+                            crate::storage::blob_tracker::record_peer_version(db, &peer_id_str, "0.1.0");
+                    });
                 }
             }
         } else {
-            let _ = crate::storage::blob_tracker::record_peer_version(db, &peer_id_str, "0.1.0");
+            db.run_for_generation(start_gen, || {
+                let _ = crate::storage::blob_tracker::record_peer_version(db, &peer_id_str, "0.1.0");
+            });
         }
     };
 
     let digest_fut = async {
         // Load local top-500 tombstones and lean catalog entries once for digest negotiation
-        let my_tombstones = list_tombstones_limited(db, SYNC_BATCH_LIMIT).unwrap_or_default();
+        let my_tombstones = db
+            .run_for_generation(start_gen, || {
+                list_tombstones_limited(db, SYNC_BATCH_LIMIT).unwrap_or_default()
+            })
+            .unwrap_or_default();
         let my_entries = load_sync_catalog_entries(db, store, &my_node_id).await?;
         let my_catalog_digest = compute_catalog_digest(&my_entries);
         let my_tombstone_digest = compute_tombstone_digest(&my_tombstones);
@@ -2049,6 +2541,10 @@ pub async fn sync_catalog_with_peer(
     };
 
     let ((), digest_res) = tokio::join!(announce_fut, digest_fut);
+    if db.network_generation() != start_gen {
+        connection.close(4u32.into(), b"network_switched");
+        return Ok(());
+    }
     let (my_tombstones, mut my_entries, digest_reply) = digest_res?;
 
     let (use_legacy_fallback, need_tombstones, need_catalog) = match digest_reply {
@@ -2057,7 +2553,7 @@ pub async fn sync_catalog_with_peer(
     };
 
     if !need_tombstones && !need_catalog {
-        record_peer_synced(peer_addr.id);
+        record_peer_synced_for_gen(peer_addr.id, start_gen, db);
         return Ok(());
     }
 
@@ -2077,7 +2573,11 @@ pub async fn sync_catalog_with_peer(
                     if let Ok(SyncMessage::TombstoneDump(remote_tombstones)) =
                         serde_json::from_slice::<SyncMessage>(&t_reply_bytes)
                     {
-                        let applied = apply_remote_tombstones(db, store, remote_tombstones).await;
+                        let applied = apply_remote_tombstones(db, start_gen, store, remote_tombstones).await;
+                        if db.network_generation() != start_gen {
+                            connection.close(4u32.into(), b"network_switched");
+                            return Ok(());
+                        }
                         if applied > 0 && need_catalog {
                             my_entries = load_sync_catalog_entries(db, store, &my_node_id).await?;
                         }
@@ -2087,8 +2587,13 @@ pub async fn sync_catalog_with_peer(
         }
     }
 
+    if db.network_generation() != start_gen {
+        connection.close(4u32.into(), b"network_switched");
+        return Ok(());
+    }
+
     if !need_catalog {
-        record_peer_synced(peer_addr.id);
+        record_peer_synced_for_gen(peer_addr.id, start_gen, db);
         return Ok(());
     }
 
@@ -2124,7 +2629,9 @@ pub async fn sync_catalog_with_peer(
                 let _ = tokio::task::spawn_blocking(move || {
                     let normalized =
                         normalize_remote_catalog_records(remote_records, Some(&peer_id_clone));
-                    ingest_remote_catalog_batch(&db_clone, normalized, Some(&peer_id_clone))
+                    db_clone.run_for_generation(start_gen, || {
+                        let _ = ingest_remote_catalog_batch(&db_clone, normalized, Some(&peer_id_clone));
+                    });
                 })
                 .await;
             }
@@ -2147,12 +2654,12 @@ pub async fn sync_catalog_with_peer(
             if let Ok(SyncMessage::CompactCatalogDump(remote_entries)) =
                 serde_json::from_slice::<SyncMessage>(&reply_bytes)
             {
-                apply_compact_catalog_entries(db, remote_entries, Some(&peer_id_str)).await;
+                apply_compact_catalog_entries(db, start_gen, remote_entries, Some(&peer_id_str)).await;
             }
         }
     }
 
-    record_peer_synced(peer_addr.id);
+    record_peer_synced_for_gen(peer_addr.id, start_gen, db);
     Ok(())
 }
 
@@ -2203,7 +2710,7 @@ pub async fn sync_catalog_with_peer_if_due_with_cooldown(
 
 /// Broadcast a catalog mutation event to all actively connected swarm peers.
 pub async fn broadcast_catalog_event(endpoint: &Endpoint, alpn: &[u8], msg: SyncMessage) {
-    broadcast_catalog_event_inner(endpoint, None, alpn, msg).await;
+    broadcast_catalog_event_inner(endpoint, None, None, alpn, msg).await;
 }
 
 /// Broadcast a catalog mutation event to all actively connected swarm peers, performing
@@ -2215,21 +2722,26 @@ pub async fn broadcast_catalog_event_with_db(
     alpn: &[u8],
     msg: SyncMessage,
 ) {
+    let start_gen = db.network_generation();
     let secret = db
         .get_setting("network_secret")
         .unwrap_or_default()
         .unwrap_or_default();
-    let opt_secret = if secret.trim().is_empty() {
+    let auth_key = if secret.trim().is_empty() {
         None
     } else {
-        Some(secret)
+        Some(derive_swarm_auth_key_async(secret).await)
     };
-    broadcast_catalog_event_inner(endpoint, opt_secret, alpn, msg).await;
+    if db.network_generation() != start_gen {
+        return;
+    }
+    broadcast_catalog_event_inner(endpoint, auth_key, Some(start_gen), alpn, msg).await;
 }
 
 async fn broadcast_catalog_event_inner(
     endpoint: &Endpoint,
-    network_secret: Option<String>,
+    auth_key: Option<[u8; 32]>,
+    expected_gen: Option<u64>,
     alpn: &[u8],
     msg: SyncMessage,
 ) {
@@ -2239,7 +2751,10 @@ async fn broadcast_catalog_event_inner(
     };
 
     let alpn_vec = alpn.to_vec();
-    let peers: Vec<iroh::EndpointId> = get_active_peer_ids();
+    let peers: Vec<iroh::EndpointId> = match expected_gen {
+        Some(gen) => get_active_peer_ids_for_gen(gen),
+        None => get_active_peer_ids(),
+    };
 
     // SECURITY (AUDIT-11, AUDIT-30): Use the atomic Campus Stealth flag rather than checking
     // local_addr.ip_addrs(), which still contains local bound socket IPs under AddrFilter::relay_only().
@@ -2264,17 +2779,17 @@ async fn broadcast_catalog_event_inner(
         let ep = endpoint.clone();
         let payload = bytes.clone();
         let proto = alpn_vec.clone();
-        let secret_opt = network_secret.clone();
+        let key_opt = auth_key;
         tokio::spawn(async move {
             let task_timeout = std::time::Duration::from_secs(10);
             let res = tokio::time::timeout(task_timeout, async move {
                 if let Ok(conn) = ep.connect(peer_addr, &proto).await {
-                    if let Some(ref secret) = secret_opt {
+                    if let Some(ref key) = key_opt {
                         let my_id_str = our_id.to_string();
                         let peer_id_str = peer_id.to_string();
                         let nonce = SecretKey::generate().to_bytes();
-                        let client_mac = compute_swarm_auth_mac(
-                            secret,
+                        let client_mac = compute_swarm_auth_mac_with_key(
+                            key,
                             "client",
                             &my_id_str,
                             &peer_id_str,
@@ -2295,8 +2810,8 @@ async fn broadcast_catalog_event_inner(
                             else {
                                 return None;
                             };
-                            if verify_swarm_auth_mac(
-                                secret,
+                            if verify_swarm_auth_mac_with_key(
+                                key,
                                 "server",
                                 &my_id_str,
                                 &peer_id_str,
@@ -2314,7 +2829,13 @@ async fn broadcast_catalog_event_inner(
                             conn.close(2u32.into(), b"unauthorized_swarm_peer");
                             return false;
                         }
-                        record_authenticated_swarm_peer(peer_id);
+                        if let Some(gen) = expected_gen {
+                            insert_authenticated_swarm_peer_at(
+                                peer_id,
+                                gen,
+                                std::time::Instant::now(),
+                            );
+                        }
                     }
                     if let Ok((mut send, _)) = conn.open_bi().await {
                         let len = payload.len() as u64;
@@ -2349,20 +2870,30 @@ mod tests {
         let default_alpn = get_sync_alpn(&db);
         assert_eq!(default_alpn, b"/p2pstud/sync/1");
 
-        // When secret is configured
+        // F-01: Private swarms use constant PRIVATE_SYNC_ALPN (/p2pstud/sync/2) so cleartext
+        // TLS ClientHello leaks zero passphrase-derived bits, while network domains and Argon2id
+        // auth keys remain distinct per secret.
         db.set_setting("network_secret", "course-math-2026").unwrap();
         let math_alpn = get_sync_alpn(&db);
-        assert!(math_alpn.starts_with(b"/p2pstud/sync/1/"));
+        let math_domain = get_network_domain(&db);
+        assert_eq!(math_alpn, PRIVATE_SYNC_ALPN);
         assert_ne!(math_alpn, default_alpn);
 
-        // Different secret produces different ALPN
+        // Different secret shares constant PRIVATE_SYNC_ALPN but produces distinct domain & auth key
         db.set_setting("network_secret", "course-cs-2026").unwrap();
         let cs_alpn = get_sync_alpn(&db);
-        assert_ne!(math_alpn, cs_alpn);
+        let cs_domain = get_network_domain(&db);
+        assert_eq!(cs_alpn, PRIVATE_SYNC_ALPN);
+        assert_ne!(math_domain, cs_domain);
+        assert_ne!(
+            derive_swarm_auth_key("course-math-2026"),
+            derive_swarm_auth_key("course-cs-2026")
+        );
 
         // Whitespace is trimmed
         db.set_setting("network_secret", "  course-math-2026  ").unwrap();
         assert_eq!(get_sync_alpn(&db), math_alpn);
+        assert_eq!(get_network_domain(&db), math_domain);
     }
 
     #[test]
@@ -3675,9 +4206,9 @@ mod tests {
         assert!(is_authenticated_swarm_peer(peer_auth));
         assert!(!is_authenticated_swarm_peer(peer_unknown));
 
-        // Registering in ACTIVE_SWARM_PEERS also authorizes peer_active
+        // F-03: Registering in ACTIVE_SWARM_PEERS must NOT authorize peer_active for private swarms
         register_active_peer(peer_active);
-        assert!(is_authenticated_swarm_peer(peer_active));
+        assert!(!is_authenticated_swarm_peer(peer_active));
         assert!(get_active_peer_ids().contains(&peer_active));
 
         // clear_active_peers clears BOTH ACTIVE_SWARM_PEERS and authenticated_swarm_peers
@@ -3701,10 +4232,10 @@ mod tests {
         {
             let mut lock = authenticated_swarm_peers().write().unwrap();
             let now = std::time::Instant::now();
-            if let Some(ts) = lock.get_mut(&oldest_peer) {
+            if let Some((_, ts)) = lock.get_mut(&oldest_peer) {
                 *ts = now - std::time::Duration::from_secs(120);
             }
-            if let Some(ts) = lock.get_mut(&refreshed_peer) {
+            if let Some((_, ts)) = lock.get_mut(&refreshed_peer) {
                 *ts = now - std::time::Duration::from_secs(110);
             }
         }
@@ -4715,5 +5246,180 @@ mod tests {
             .await
             .unwrap();
         assert!(!crate::storage::blob_tracker::is_blob_tombstoned(&db, &tomb_lower).unwrap());
+    }
+
+    #[test]
+    fn f01_private_alpn_constant_argon2id_auth_key_and_backoff() {
+        let secret = "campus-group-2026";
+        assert_eq!(derive_sync_alpn(secret), PRIVATE_SYNC_ALPN);
+        assert_eq!(derive_sync_alpn("other-secret-999"), PRIVATE_SYNC_ALPN);
+        assert_eq!(derive_sync_alpn("   "), DEFAULT_SYNC_ALPN);
+
+        let legacy_fast_key = blake3::derive_key("p2pstud-swarm-auth-v1", secret.as_bytes());
+        assert_ne!(derive_swarm_auth_key(secret), legacy_fast_key);
+        assert_ne!(
+            derive_swarm_auth_key(secret),
+            derive_swarm_auth_key("other-secret-999")
+        );
+
+        let attacker = SecretKey::generate().public();
+        for _ in 0..5 {
+            assert!(check_swarm_auth_failure_backoff(attacker));
+            record_swarm_auth_failure(attacker);
+        }
+        assert!(
+            !check_swarm_auth_failure_backoff(attacker),
+            "6th auth attempt after 5 failures must be rate-limited"
+        );
+    }
+
+    #[tokio::test]
+    async fn f03_stale_generation_cannot_auth_or_poison_private_db() {
+        let _guard = global_sync_state_test_lock().lock().await;
+        clear_active_peers();
+
+        let dir = TempDir::new().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("p2pstud.db")).unwrap());
+        let old_gen = db.network_generation();
+        let local_id = SecretKey::generate().public().to_string();
+        let attacker_sk = SecretKey::generate();
+        let attacker_id = attacker_sk.public();
+        let attacker_str = attacker_id.to_string();
+
+        // Handler created on open swarm BEFORE network switch
+        let stale_open_handler = CatalogSyncHandler::new(db.clone(), None, local_id);
+
+        // User switches to a private swarm
+        db.switch_network("top-secret-research-2026").unwrap();
+        let new_gen = db.network_generation();
+        assert_ne!(old_gen, new_gen);
+        clear_active_peers();
+
+        // 1. Stale generation peer auth/active registration must be rejected
+        record_authenticated_swarm_peer_for_gen(attacker_id, old_gen, &db);
+        register_active_peer_for_gen(attacker_id, old_gen, &db);
+        assert!(!is_authenticated_swarm_peer_for_gen(attacker_id, new_gen));
+        assert!(!get_active_peer_ids_for_gen(new_gen).contains(&attacker_id));
+
+        // 2. Stale open-swarm handler must NOT poison the new private DB
+        let poison_hash = iroh_blobs::Hash::new(b"poison-payload").to_hex().to_string();
+        stale_open_handler
+            .handle_message(
+                SyncMessage::FileAdded(BlobRecord {
+                    hash: poison_hash.clone(),
+                    name: Some("attacker-open-swarm-poison.md".to_string()),
+                    size_bytes: 128,
+                    owner_node_id: Some(attacker_str.clone()),
+                    ..Default::default()
+                }),
+                Some(&attacker_str),
+            )
+            .await
+            .unwrap();
+        assert!(
+            get_blob(&db, &poison_hash).unwrap().is_none(),
+            "stale open-swarm handler must never write into newly switched private DB"
+        );
+        clear_active_peers();
+    }
+
+    #[tokio::test]
+    async fn f06_conflict_path_folder_dot_length_cap_and_no_orphan_votes() {
+        // 1. Folder dots and leading dotfiles must not be corrupted
+        assert_eq!(
+            resolve_path_conflict("course.v1/README", "12345678"),
+            "course.v1/README (12345678)"
+        );
+        assert_eq!(
+            resolve_path_conflict("folder/.hidden", "12345678"),
+            "folder/.hidden (12345678)"
+        );
+        assert_eq!(
+            resolve_path_conflict("course.v1/notes.md", "12345678"),
+            "course.v1/notes (12345678).md"
+        );
+
+        // 2. 255-char filename collision stays <= 256 chars and passes sanitize_virtual_path
+        let long_name = format!("{}.pdf", "a".repeat(251));
+        assert_eq!(long_name.chars().count(), 255);
+        let resolved = resolve_path_conflict(&long_name, "12345678");
+        assert!(resolved.chars().count() <= 256);
+        assert!(crate::storage::path_utils::sanitize_virtual_path(&resolved).is_ok());
+
+        // 3. Tombstoned/rejected FileAdded must not insert orphaned file_seeds or file_delete_votes
+        let dir = TempDir::new().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("p2pstud.db")).unwrap());
+        let local_id = SecretKey::generate().public().to_string();
+        let peer_sk = SecretKey::generate();
+        let peer_id = peer_sk.public().to_string();
+        let handler = CatalogSyncHandler::new(db.clone(), None, local_id);
+
+        let rejected_hash = iroh_blobs::Hash::new(b"tombstoned-blob").to_hex().to_string();
+        let now = crate::storage::blob_tracker::now_unix();
+        let tomb = DeletionTombstone::create_signed(
+            rejected_hash.clone(),
+            peer_id.clone(),
+            now,
+            &peer_sk,
+        );
+        crate::storage::blob_tracker::record_deletion_tombstone_local(&db, &tomb).unwrap();
+
+        handler
+            .handle_message(
+                SyncMessage::FileAdded(BlobRecord {
+                    hash: rejected_hash.clone(),
+                    name: Some("notes/ghost.pdf".to_string()),
+                    size_bytes: 512,
+                    owner_node_id: Some(peer_id.clone()),
+                    delete_votes: vec![peer_id.clone()],
+                    ..Default::default()
+                }),
+                Some(&peer_id),
+            )
+            .await
+            .unwrap();
+
+        assert!(get_blob(&db, &rejected_hash).unwrap().is_none());
+        let conn = db.lock();
+        let orphan_seeds: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM file_seeds WHERE hash = ?1",
+                rusqlite::params![&rejected_hash],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let orphan_votes: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM file_delete_votes WHERE hash = ?1",
+                rusqlite::params![&rejected_hash],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(orphan_seeds, 0, "rejected FileAdded must not insert orphan seeds");
+        assert_eq!(orphan_votes, 0, "rejected FileAdded must not insert orphan delete votes");
+    }
+
+    #[test]
+    fn f08_expired_swarm_auth_peer_rejected_by_ttl() {
+        let _guard = global_sync_state_test_lock().blocking_lock();
+        clear_active_peers();
+
+        let peer = SecretKey::generate().public();
+        let expired_ts = std::time::Instant::now()
+            .checked_sub(SWARM_AUTH_TTL + std::time::Duration::from_secs(5))
+            .unwrap_or_else(std::time::Instant::now);
+        record_authenticated_swarm_peer_at(peer, 7, expired_ts);
+
+        if std::time::Instant::now().saturating_duration_since(expired_ts) >= SWARM_AUTH_TTL {
+            assert!(authenticated_swarm_peer_remaining_ttl(peer, 7).is_none());
+            assert!(!is_authenticated_swarm_peer_for_gen(peer, 7));
+            assert!(!is_authenticated_swarm_peer(peer));
+        }
+
+        // Fresh entry matches only its exact generation
+        record_authenticated_swarm_peer_at(peer, 7, std::time::Instant::now());
+        assert!(is_authenticated_swarm_peer_for_gen(peer, 7));
+        assert!(!is_authenticated_swarm_peer_for_gen(peer, 8));
+        clear_active_peers();
     }
 }

@@ -41,12 +41,13 @@ fn is_hash_authorized_in_active_network(db: &Database, hash: &BlobHash) -> bool 
 
 /// Offload active-network blob authorization checks to the blocking pool so SQLite lock
 /// contention never stalls the Tokio async runtime under concurrent peer requests.
-/// Also verifies that `expected_alpn` still matches the active network's sync ALPN so
-/// keep-alive connections opened prior to a network switch cannot fetch blobs from the new swarm.
+/// Verifies both `expected_gen` and `expected_alpn` so keep-alive connections opened prior
+/// to a network switch cannot fetch blobs from the new swarm (F-03).
 async fn authorize_hashes(
     db: Arc<Database>,
     hashes: Vec<BlobHash>,
     expected_alpn: Vec<u8>,
+    expected_gen: u64,
 ) -> Result<(), AbortReason> {
     if hashes.is_empty() || hashes.len() > MAX_GET_MANY_HASHES {
         return Err(AbortReason::Permission);
@@ -57,12 +58,15 @@ async fn authorize_hashes(
         .into_iter()
         .collect();
     let allowed = tokio::task::spawn_blocking(move || {
-        if get_sync_alpn(&db) != expected_alpn {
-            return false;
-        }
-        unique_hashes
-            .iter()
-            .all(|hash| is_hash_authorized_in_active_network(&db, hash))
+        db.run_for_generation(expected_gen, || {
+            if get_sync_alpn(&db) != expected_alpn {
+                return false;
+            }
+            unique_hashes
+                .iter()
+                .all(|hash| is_hash_authorized_in_active_network(&db, hash))
+        })
+        .unwrap_or(false)
     })
     .await
     .unwrap_or(false);
@@ -74,12 +78,13 @@ async fn authorize_hashes(
 }
 
 /// Build a `BlobsProtocol` with an `EventSender` request interceptor bound to the active
-/// `Database` handle and expected sync ALPN. Switching networks immediately revokes access
-/// to blobs from both inactive swarms and pre-switch keep-alive connections.
+/// `Database` handle, `expected_alpn`, and `expected_gen`. Switching networks immediately
+/// revokes access to blobs from both inactive swarms and pre-switch keep-alive connections.
 fn build_authorized_blobs_protocol(
     store: &BlobStore,
     db: Arc<Database>,
     expected_alpn: Vec<u8>,
+    expected_gen: u64,
 ) -> BlobsProtocol {
     let mask = EventMask {
         connected: ConnectMode::None,
@@ -107,9 +112,13 @@ fn build_authorized_blobs_protocol(
                             );
                             Err(AbortReason::Permission)
                         } else {
-                            let res =
-                                authorize_hashes(db, vec![msg.inner.request.hash], expected_alpn)
-                                    .await;
+                            let res = authorize_hashes(
+                                db,
+                                vec![msg.inner.request.hash],
+                                expected_alpn,
+                                expected_gen,
+                            )
+                            .await;
                             if res.is_err() {
                                 tracing::warn!(
                                     hash = %msg.inner.request.hash,
@@ -127,7 +136,8 @@ fn build_authorized_blobs_protocol(
                     tokio::spawn(async move {
                         let hashes = msg.inner.request.hashes.clone();
                         let count = hashes.len();
-                        let decision = authorize_hashes(db, hashes, expected_alpn).await;
+                        let decision =
+                            authorize_hashes(db, hashes, expected_alpn, expected_gen).await;
                         if decision.is_err() {
                             tracing::warn!(
                                 count,
@@ -141,8 +151,13 @@ fn build_authorized_blobs_protocol(
                     let db = db.clone();
                     let expected_alpn = expected_alpn.clone();
                     tokio::spawn(async move {
-                        let decision =
-                            authorize_hashes(db, vec![msg.inner.request.hash], expected_alpn).await;
+                        let decision = authorize_hashes(
+                            db,
+                            vec![msg.inner.request.hash],
+                            expected_alpn,
+                            expected_gen,
+                        )
+                        .await;
                         if decision.is_err() {
                             tracing::warn!(
                                 hash = %msg.inner.request.hash,
@@ -184,16 +199,19 @@ pub struct GuardedBlobsProtocol {
     inner: BlobsProtocol,
     db: Arc<Database>,
     expected_alpn: Vec<u8>,
+    expected_gen: u64,
     battery_pause_override: Option<bool>,
     shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 impl GuardedBlobsProtocol {
     pub fn new(inner: BlobsProtocol, db: Arc<Database>, expected_alpn: Vec<u8>) -> Self {
+        let expected_gen = db.network_generation();
         Self {
             inner,
             db,
             expected_alpn,
+            expected_gen,
             battery_pause_override: None,
             shutdown_rx: None,
         }
@@ -217,11 +235,15 @@ impl ProtocolHandler for GuardedBlobsProtocol {
     ) -> impl Future<Output = std::result::Result<(), iroh::protocol::AcceptError>> + Send {
         let this = self.clone();
         async move {
+            if this.db.network_generation() != this.expected_gen {
+                connection.close(4u32.into(), b"network_switched");
+                return Ok(());
+            }
             let db_alpn = this.db.clone();
             let active_alpn = tokio::task::spawn_blocking(move || get_sync_alpn(&db_alpn))
                 .await
                 .unwrap_or_default();
-            if this.expected_alpn != active_alpn {
+            if this.expected_alpn != active_alpn || this.db.network_generation() != this.expected_gen {
                 connection.close(4u32.into(), b"network_switched");
                 return Ok(());
             }
@@ -242,37 +264,67 @@ impl ProtocolHandler for GuardedBlobsProtocol {
             }
             let remote_id = connection.remote_id();
             let is_private_swarm = active_alpn != crate::p2p::sync::DEFAULT_SYNC_ALPN;
-            if is_private_swarm && !crate::p2p::sync::is_authenticated_swarm_peer(remote_id) {
-                tracing::warn!(remote = %remote_id, "Rejected unauthenticated blob request on private swarm");
-                connection.close(2u32.into(), b"unauthorized_swarm_peer");
-                return Ok(());
-            }
+            let remaining_auth_ttl = if is_private_swarm {
+                match crate::p2p::sync::authenticated_swarm_peer_remaining_ttl(
+                    remote_id,
+                    this.expected_gen,
+                ) {
+                    Some(ttl) => Some(ttl),
+                    None => {
+                        tracing::warn!(remote = %remote_id, "Rejected unauthenticated or expired blob request on private swarm");
+                        connection.close(2u32.into(), b"unauthorized_swarm_peer");
+                        return Ok(());
+                    }
+                }
+            } else {
+                None
+            };
             if !crate::p2p::sync::check_peer_blob_rate_limit(remote_id) {
                 tracing::warn!(remote = %remote_id, "Rate-limited incoming blob connection");
                 connection.close(3u32.into(), b"rate_limited");
                 return Ok(());
             }
-            if let Some(mut shutdown_rx) = this.shutdown_rx {
+            if let Some(ref shutdown_rx) = this.shutdown_rx {
                 if *shutdown_rx.borrow() {
                     connection.close(4u32.into(), b"network_switched");
                     return Ok(());
                 }
-                let conn_for_close = connection.clone();
-                tokio::select! {
-                    res = this.inner.accept(connection) => res,
-                    _ = async move {
-                        loop {
-                            if shutdown_rx.changed().await.is_err() || *shutdown_rx.borrow() {
-                                break;
-                            }
+            }
+
+            // SECURITY (AUDIT-27, F-08): Enforce both network-switch shutdown AND credential TTL
+            // expiry on long-lived multiplexed QUIC connections so expired peers cannot keep
+            // issuing new GetRequest bi-streams indefinitely.
+            let conn_for_close = connection.clone();
+            let shutdown_fut = async move {
+                if let Some(mut rx) = this.shutdown_rx {
+                    loop {
+                        if rx.changed().await.is_err() || *rx.borrow() {
+                            break;
                         }
-                    } => {
-                        conn_for_close.close(4u32.into(), b"network_switched");
-                        Ok(())
                     }
+                } else {
+                    std::future::pending::<()>().await;
                 }
-            } else {
-                this.inner.accept(connection).await
+            };
+            let ttl_fut = async move {
+                if let Some(ttl) = remaining_auth_ttl {
+                    tokio::time::sleep(ttl).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+
+            tokio::select! {
+                res = this.inner.accept(connection) => res,
+                _ = shutdown_fut => {
+                    conn_for_close.close(4u32.into(), b"network_switched");
+                    Ok(())
+                }
+                _ = ttl_fut => {
+                    tracing::info!(remote = %remote_id, "Closing private-swarm blob connection after auth TTL expiry");
+                    conn_for_close.close(5u32.into(), b"auth_expired");
+                    Ok(())
+                }
             }
         }
     }
@@ -294,19 +346,21 @@ pub struct IrohEngine {
 impl IrohEngine {
     /// Update the active sync ALPN and re-spawn the protocol router when switching swarm networks.
     pub fn update_network_alpn(&mut self, db: Arc<Database>) {
-        // SECURITY (AUDIT-27): Immediately signal all open pre-switch `iroh_blobs` connections
-        // to close and clear the authenticated peer set from the previous swarm.
+        // SECURITY (AUDIT-27, F-03): Immediately signal all open pre-switch `iroh_blobs` AND
+        // `CatalogSyncHandler` connections to close and clear the authenticated peer set.
         let _ = self.router_shutdown.send(true);
         crate::p2p::sync::clear_active_peers();
+        let expected_gen = db.network_generation();
         let new_alpn = get_sync_alpn(&db);
         self.sync_alpn = new_alpn.clone();
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         self.router_shutdown = Arc::new(shutdown_tx);
-        // Re-bind the BlobsProtocol request interceptor to the provided active-network DB handle and ALPN.
+        // Re-bind the BlobsProtocol request interceptor to the provided active-network DB handle, ALPN, and generation.
         let blobs = Arc::new(build_authorized_blobs_protocol(
             &self.store,
             db.clone(),
             new_alpn.clone(),
+            expected_gen,
         ));
         self.blobs = blobs.clone();
         let guarded_blobs = GuardedBlobsProtocol::new(
@@ -314,8 +368,11 @@ impl IrohEngine {
             db.clone(),
             new_alpn.clone(),
         )
-        .with_shutdown_rx(shutdown_rx);
-        let sync_handler = Arc::new(CatalogSyncHandler::new(db, Some(self.store.clone()), self.node_id().to_string()));
+        .with_shutdown_rx(shutdown_rx.clone());
+        let sync_handler = Arc::new(
+            CatalogSyncHandler::new(db, Some(self.store.clone()), self.node_id().to_string())
+                .with_shutdown_rx(shutdown_rx),
+        );
         let router = Router::builder(self.endpoint.clone())
             .accept(iroh_blobs::ALPN, guarded_blobs)
             .accept(new_alpn, sync_handler);
@@ -446,20 +503,41 @@ impl IrohEngine {
             }
         };
 
-        let sync_alpn = get_sync_alpn(&db);
+        let expected_gen = db.network_generation();
+        let secret = db
+            .get_setting("network_secret")
+            .unwrap_or_default()
+            .unwrap_or_default();
+        let sync_alpn = crate::p2p::sync::derive_sync_alpn(&secret);
+        let auth_key = if secret.trim().is_empty() {
+            None
+        } else {
+            Some(crate::p2p::sync::derive_swarm_auth_key_async(secret).await)
+        };
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let blobs = Arc::new(build_authorized_blobs_protocol(
             &store,
             db.clone(),
             sync_alpn.clone(),
+            expected_gen,
         ));
         let guarded_blobs = GuardedBlobsProtocol::new(
             (*blobs).clone(),
             db.clone(),
             sync_alpn.clone(),
         )
-        .with_shutdown_rx(shutdown_rx);
-        let sync_handler = Arc::new(CatalogSyncHandler::new(db.clone(), Some(store.clone()), node_id.to_string()));
+        .with_shutdown_rx(shutdown_rx.clone());
+        let sync_handler = Arc::new(
+            CatalogSyncHandler::new_with_precomputed(
+                db.clone(),
+                Some(store.clone()),
+                node_id.to_string(),
+                expected_gen,
+                sync_alpn.clone(),
+                auth_key,
+            )
+            .with_shutdown_rx(shutdown_rx),
+        );
         let router = Router::builder(endpoint.clone())
             .accept(iroh_blobs::ALPN, guarded_blobs)
             .accept(sync_alpn.clone(), sync_handler);
@@ -557,21 +635,22 @@ impl IrohEngine {
         store: BlobStore,
     ) -> Self {
         let node_id = endpoint.id();
+        let expected_gen = db.network_generation();
         let sync_alpn = get_sync_alpn(&db);
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let blobs = Arc::new(build_authorized_blobs_protocol(
             &store,
             db.clone(),
             sync_alpn.clone(),
+            expected_gen,
         ));
         let guarded_blobs = GuardedBlobsProtocol::new((*blobs).clone(), db.clone(), sync_alpn.clone())
             .with_battery_pause_override(false)
-            .with_shutdown_rx(shutdown_rx);
-        let sync_handler = Arc::new(CatalogSyncHandler::new(
-            db,
-            Some(store.clone()),
-            node_id.to_string(),
-        ));
+            .with_shutdown_rx(shutdown_rx.clone());
+        let sync_handler = Arc::new(
+            CatalogSyncHandler::new(db, Some(store.clone()), node_id.to_string())
+                .with_shutdown_rx(shutdown_rx),
+        );
         let router = Router::builder(endpoint.clone())
             .accept(iroh_blobs::ALPN, guarded_blobs)
             .accept(sync_alpn.clone(), sync_handler);
@@ -609,21 +688,22 @@ impl IrohEngine {
             .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
             .bind()
             .await?;
+        let expected_gen = db.network_generation();
         let sync_alpn = get_sync_alpn(&db);
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let blobs = Arc::new(build_authorized_blobs_protocol(
             &store,
             db.clone(),
             sync_alpn.clone(),
+            expected_gen,
         ));
         let guarded_blobs =
             GuardedBlobsProtocol::new((*blobs).clone(), db.clone(), sync_alpn.clone())
-                .with_shutdown_rx(shutdown_rx);
-        let sync_handler = Arc::new(CatalogSyncHandler::new(
-            db,
-            Some(store.clone()),
-            node_id.to_string(),
-        ));
+                .with_shutdown_rx(shutdown_rx.clone());
+        let sync_handler = Arc::new(
+            CatalogSyncHandler::new(db, Some(store.clone()), node_id.to_string())
+                .with_shutdown_rx(shutdown_rx),
+        );
         let router = Router::builder(endpoint.clone())
             .accept(iroh_blobs::ALPN, guarded_blobs)
             .accept(sync_alpn.clone(), sync_handler);

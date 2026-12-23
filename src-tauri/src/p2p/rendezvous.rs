@@ -221,7 +221,7 @@ impl RendezvousAnnouncement {
 /// Keyed by a domain-separated BLAKE3 digest so the plaintext passphrase is never retained
 /// in static memory, serialized with a single-flight mutex to avoid duplicate 64 MiB Argon2id
 /// allocations on concurrent cache misses, and zeroizes replaced master keys.
-fn derive_swarm_master_key(secret: &str) -> [u8; 32] {
+pub fn derive_swarm_master_key(secret: &str) -> [u8; 32] {
     use std::sync::Mutex;
     static CACHE: Mutex<Option<([u8; 32], [u8; 32])>> = Mutex::new(None);
     static DERIVE_GUARD: Mutex<()> = Mutex::new(());
@@ -260,6 +260,17 @@ fn derive_swarm_master_key(secret: &str) -> [u8; 32] {
         *guard = Some((cache_id, master));
     }
     master
+}
+
+/// Async-safe wrapper around `derive_swarm_master_key` that offloads private Argon2id
+/// derivation to Tokio's blocking thread pool so async worker threads never stall.
+pub async fn derive_swarm_master_key_async(secret: String) -> [u8; 32] {
+    if secret.trim().is_empty() {
+        return derive_swarm_master_key("");
+    }
+    tokio::task::spawn_blocking(move || derive_swarm_master_key(&secret))
+        .await
+        .unwrap_or_else(|_| derive_swarm_master_key(""))
 }
 
 /// Async-safe wrapper around `derive_rendezvous_topic` that offloads private Argon2id derivation
@@ -414,7 +425,7 @@ pub fn get_active_peer_count(db: &Database, our_node_id: &str) -> usize {
 }
 
 /// DNS resolver that rejects any hostname resolving to a restricted/private IP (VULN-04).
-struct SafeDnsResolver;
+pub(crate) struct SafeDnsResolver;
 
 impl reqwest::dns::Resolve for SafeDnsResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {

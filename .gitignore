@@ -41,3 +41,6 @@ pnpm-debug.log*
 Thumbs.db
 Desktop.ini
 
+# Local security audit artifacts
+.security-artifacts/
+

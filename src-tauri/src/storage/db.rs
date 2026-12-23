@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OpenFlags};
@@ -829,6 +829,10 @@ pub fn canonicalize_node_ids_in_conn(conn: &Connection) -> Result<()> {
 /// Thread-safe SQLite database wrapper supporting multi-network isolation.
 #[derive(Debug)]
 pub struct Database {
+    /// Serializes `switch_network` / `network_secret` transitions against generation-scoped
+    /// catalog/peer mutations so in-flight sync handlers can never write into a newly switched DB.
+    /// Lock order: `network_switch_lock` -> `conn` -> `active_network_secret`.
+    network_switch_lock: RwLock<()>,
     conn: Mutex<Connection>,
     data_dir: PathBuf,
     active_network_secret: Mutex<String>,
@@ -872,6 +876,7 @@ impl Database {
         canonicalize_node_ids_in_conn(&conn)?;
 
         let db = Database {
+            network_switch_lock: RwLock::new(()),
             conn: Mutex::new(conn),
             data_dir,
             active_network_secret: Mutex::new(initial_secret.clone()),
@@ -922,6 +927,40 @@ impl Database {
     /// Monotonic counter incremented atomically whenever `switch_network` swaps the active SQLite connection.
     pub fn network_generation(&self) -> u64 {
         self.network_generation.load(Ordering::SeqCst)
+    }
+
+    /// Execute `f` while holding a read guard on `network_switch_lock` ONLY if the active
+    /// `network_generation` still equals `expected_gen`. Returns `None` if a network switch
+    /// occurred, eliminating TOCTOU between generation verification and SQLite writes (F-03).
+    pub fn run_for_generation<T, F>(&self, expected_gen: u64, f: F) -> Option<T>
+    where
+        F: FnOnce() -> T,
+    {
+        let _guard = self
+            .network_switch_lock
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.network_generation.load(Ordering::SeqCst) != expected_gen {
+            return None;
+        }
+        Some(f())
+    }
+
+    /// Execute `f(&Connection)` under `network_switch_lock` + `conn` ONLY if `network_generation`
+    /// still matches `expected_gen`.
+    pub fn with_conn_for_gen<T, F>(&self, expected_gen: u64, f: F) -> Option<T>
+    where
+        F: FnOnce(&Connection) -> T,
+    {
+        let _switch_guard = self
+            .network_switch_lock
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let conn = self.conn.lock().unwrap();
+        if self.network_generation.load(Ordering::SeqCst) != expected_gen {
+            return None;
+        }
+        Some(f(&conn))
     }
 
     /// Re-run schema migrations and node-ID canonicalization on the active SQLite connection
@@ -1087,9 +1126,14 @@ impl Database {
         }
 
         // Atomically replace active connection, advance network_generation, and update
-        // active_network_secret under a consistent lock order (`conn` -> `active_network_secret`),
+        // active_network_secret under a consistent lock order
+        // (`network_switch_lock` -> `conn` -> `active_network_secret`),
         // then finalize/close the old connection outside the locks.
         let old_conn = {
+            let _switch_guard = self
+                .network_switch_lock
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
             let mut conn_guard = self.conn.lock().unwrap();
             let mut secret_guard = self.active_network_secret.lock().unwrap();
             let prev = std::mem::replace(&mut *conn_guard, new_conn);
@@ -1454,6 +1498,25 @@ impl Database {
         } else {
             value
         };
+        if key == "network_secret" {
+            let trimmed = value_to_store.trim().to_string();
+            let _switch_guard = self
+                .network_switch_lock
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO settings(key, value) VALUES(?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value_to_store],
+            )?;
+            let mut secret_guard = self.active_network_secret.lock().unwrap();
+            if *secret_guard != trimmed {
+                *secret_guard = trimmed;
+                self.network_generation.fetch_add(1, Ordering::SeqCst);
+            }
+            return Ok(());
+        }
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO settings(key, value) VALUES(?1, ?2)

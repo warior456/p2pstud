@@ -25,6 +25,71 @@ const WINDOWS_RESERVED_NAMES: &[&str] = &[
     "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
+/// Validate a Windows root directory string (must be an absolute disk path with drive letter
+/// and root separator, rejecting drive-relative paths like `D:` or UNC paths like `\\server\share`).
+#[cfg(any(windows, test))]
+pub(crate) fn validate_windows_root_dir(raw: &str) -> std::io::Result<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Windows system directory is empty or contains null byte",
+        ));
+    }
+    let bytes = trimmed.as_bytes();
+    let has_drive_root = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/');
+    if !has_drive_root {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Windows system directory '{trimmed}' is not an absolute disk root path"),
+        ));
+    }
+    let p = PathBuf::from(trimmed);
+    if p.components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Windows system directory contains traversal segment",
+        ));
+    }
+    Ok(p)
+}
+
+/// Resolve an absolute Windows system executable path via Win32 `GetWindowsDirectoryW`
+/// (immune to `%SystemRoot%` env var spoofing and drive-relative `D:` overrides, F-05).
+#[cfg(windows)]
+pub(crate) fn resolve_windows_system_exe(relative_parts: &[&str]) -> std::io::Result<PathBuf> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetWindowsDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
+    }
+
+    let mut buf = vec![0u16; 512];
+    let len = unsafe { GetWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len == 0 || len >= buf.len() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "GetWindowsDirectoryW failed to resolve Windows directory",
+        ));
+    }
+    let win_dir_str = String::from_utf16_lossy(&buf[..len]);
+    let mut exe = validate_windows_root_dir(&win_dir_str)?;
+    for part in relative_parts {
+        exe.push(part);
+    }
+    if !exe.is_absolute() || !exe.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("Resolved Windows system executable not found: {}", exe.display()),
+        ));
+    }
+    Ok(exe)
+}
+
 /// Returns `true` for Windows reparse tags that redirect filesystem paths
 /// (symlinks, directory junctions / mount points, and WSL symlinks), while
 /// allowing benign cloud or filesystem reparse attributes (e.g., OneDrive placeholders,
@@ -1145,5 +1210,15 @@ mod tests {
         assert!(!is_blocked_windows_reparse_tag(0x9000_1018));
         assert!(!is_blocked_windows_reparse_tag(0x8000_0013));
         assert!(!is_blocked_windows_reparse_tag(0x9000_001C));
+    }
+
+    #[test]
+    fn f05_validate_windows_root_dir_rejects_drive_relative_and_unc() {
+        assert!(validate_windows_root_dir(r"C:\Windows").is_ok());
+        assert!(validate_windows_root_dir("D:").is_err());
+        assert!(validate_windows_root_dir("D:Windows").is_err());
+        assert!(validate_windows_root_dir(r"\\evil\share").is_err());
+        assert!(validate_windows_root_dir(r"C:\Windows\..\evil").is_err());
+        assert!(validate_windows_root_dir("").is_err());
     }
 }

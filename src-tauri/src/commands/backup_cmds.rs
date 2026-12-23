@@ -54,7 +54,7 @@ pub async fn pick_backup_save_dialog(state: State<'_, AppState>) -> Result<Optio
 
     if let Some(h) = file {
         let p = h.path().to_string_lossy().to_string();
-        state.approve_write_path(&p);
+        state.approve_path_for(crate::ApprovalPurpose::WriteBackupExport, &p);
         Ok(Some(p))
     } else {
         Ok(None)
@@ -72,7 +72,7 @@ pub async fn pick_backup_restore_dialog(state: State<'_, AppState>) -> Result<Op
 
     if let Some(h) = file {
         let p = h.path().to_string_lossy().to_string();
-        state.approve_read_path(&p);
+        state.approve_path_for(crate::ApprovalPurpose::ReadBackupRestore, &p);
         Ok(Some(p))
     } else {
         Ok(None)
@@ -102,8 +102,8 @@ pub(crate) async fn export_app_backup_impl(
     if dest_path.contains("..") {
         return Err("Directory traversal '..' detected in destination path".to_string());
     }
-    // Single native-dialog approval check covering all backup export destinations (AUDIT-39).
-    if !state.consume_approved_write_path(&dest_path) {
+    // Single purpose-scoped native-dialog approval check covering all backup export destinations (AUDIT-39, F-10).
+    if !state.consume_approved_path_for(crate::ApprovalPurpose::WriteBackupExport, &dest_path) {
         return Err("Security restriction: Backup destination path must be selected via the native save dialog.".to_string());
     }
 
@@ -207,8 +207,8 @@ pub(crate) async fn restore_app_backup_impl(
     data_dir: PathBuf,
     file_path: String,
 ) -> Result<String, String> {
-    // SECURITY (AUDIT-09): Backup archive to restore must come from the native open dialog.
-    if !state.consume_approved_read_path(&file_path) {
+    // SECURITY (AUDIT-09, F-10): Backup archive to restore must come from pick_backup_restore_dialog.
+    if !state.consume_approved_path_for(crate::ApprovalPurpose::ReadBackupRestore, &file_path) {
         return Err("Security restriction: Backup file path must be selected via the native file picker.".to_string());
     }
 
@@ -334,10 +334,43 @@ pub(crate) async fn restore_app_backup_impl(
             return Err("Invalid backup archive: missing 'p2pstud.db' catalog database".to_string());
         }
 
-        // Safety backup of existing active database before restoring
+        // Safety backup of existing active database before restoring (F-10: owner-only ACLs
+        // applied before writing so sensitive catalog metadata is never exposed with inherited ACLs).
+        let backup_bak = active_db_path.with_extension("db.bak");
         if active_db_path.exists() {
-            let backup_bak = active_db_path.with_extension("db.bak");
-            let _ = std::fs::copy(&active_db_path, backup_bak);
+            if let Ok(mut tmp_bak) = tempfile::Builder::new()
+                .prefix(".p2pstud_bak.")
+                .suffix(".tmp")
+                .tempfile_in(&data_dir)
+            {
+                let acl_ok = {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        tmp_bak
+                            .as_file()
+                            .set_permissions(std::fs::Permissions::from_mode(0o600))
+                            .is_ok()
+                    }
+                    #[cfg(windows)]
+                    {
+                        crate::p2p::identity::restrict_file_to_current_user(tmp_bak.path()).is_ok()
+                    }
+                    #[cfg(not(any(unix, windows)))]
+                    {
+                        true
+                    }
+                };
+                if acl_ok {
+                    if let Ok(mut src_db) = std::fs::File::open(&active_db_path) {
+                        if std::io::copy(&mut src_db, tmp_bak.as_file_mut()).is_ok()
+                            && tmp_bak.as_file().sync_all().is_ok()
+                        {
+                            let _ = tmp_bak.into_temp_path().persist(&backup_bak);
+                        }
+                    }
+                }
+            }
         }
 
         // Snapshot local blocklist entries so restoring a backup cannot silently unblock
@@ -451,7 +484,7 @@ pub async fn pick_folder_export_save_dialog(
 
     if let Some(h) = file {
         let p = h.path().to_string_lossy().to_string();
-        state.approve_write_path(&p);
+        state.approve_path_for(crate::ApprovalPurpose::WriteFolderExport, &p);
         Ok(Some(p))
     } else {
         Ok(None)
@@ -588,8 +621,8 @@ pub(crate) async fn export_folder_zip_impl(
     };
 
     let dest = if Path::new(&dest_path).is_absolute() {
-        // SECURITY (AUDIT-09): Absolute folder export destinations must come from the native save dialog.
-        if !state.consume_approved_write_path(&dest_path) {
+        // SECURITY (AUDIT-09, F-10): Absolute folder export destinations must come from pick_folder_export_save_dialog.
+        if !state.consume_approved_path_for(crate::ApprovalPurpose::WriteFolderExport, &dest_path) {
             return Err("Security restriction: Export destination path must be selected via the native save dialog.".to_string());
         }
         PathBuf::from(&dest_path)
@@ -955,6 +988,24 @@ fn validate_update_redirect_url(url: &reqwest::Url) -> bool {
     }
 }
 
+/// Validate redirect hops during update metadata checks (`api.github.com` / `github.com` releases only, F-07).
+fn validate_update_check_redirect_url(url: &reqwest::Url) -> bool {
+    if url.scheme() != "https" {
+        return false;
+    }
+    if url.path().split('/').any(|seg| seg == "..") {
+        return false;
+    }
+    match url.host_str() {
+        Some("api.github.com") => url.path().starts_with("/repos/warior456/p2pstud/releases"),
+        Some("github.com") => url.path().starts_with("/warior456/p2pstud/releases/"),
+        _ => false,
+    }
+}
+
+/// Maximum response body size allowed when reading GitHub release metadata JSON (1 MiB, F-07).
+const MAX_UPDATE_METADATA_BYTES: usize = 1024 * 1024;
+
 /// Reduce a GitHub release asset name to a safe bare file name using a strict ASCII allowlist.
 /// SECURITY (AUDIT-23): Blocks Unicode smart quotes (`\u{2018}`-`\u{201B}`), shell metacharacters,
 /// whitespace, Bidi chars, and path separators.
@@ -1275,15 +1326,31 @@ pub async fn check_and_stage_app_update(db: &Database, force: bool) -> Result<Up
     };
 
     // Query GitHub releases for https://github.com/warior456/p2pstud/releases
+    // SECURITY (F-07): Enforce SafeDnsResolver (no private/loopback DNS rebinding),
+    // strict GitHub redirect host/path allowlist, and 1 MiB response body cap.
+    let check_redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("Too many redirects while checking for updates");
+        }
+        if !validate_update_check_redirect_url(attempt.url()) {
+            let host = attempt.url().host_str().unwrap_or("<none>").to_string();
+            return attempt.error(format!(
+                "Refusing update check redirect to untrusted URL: {host}"
+            ));
+        }
+        attempt.follow()
+    });
     let client = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(8))
+        .dns_resolver(std::sync::Arc::new(crate::p2p::rendezvous::SafeDnsResolver))
+        .redirect(check_redirect_policy)
         .build()
     {
         Ok(c) => c,
         Err(e) => return Err(e.to_string()),
     };
 
-    let resp = match client
+    let mut resp = match client
         .get("https://api.github.com/repos/warior456/p2pstud/releases/latest")
         .header("User-Agent", format!("p2pstud/{current_version}"))
         .header("Accept", "application/vnd.github.v3+json")
@@ -1306,75 +1373,89 @@ pub async fn check_and_stage_app_update(db: &Database, force: bool) -> Result<Up
     };
 
     let (remote_ver_str, notes_str, matched_asset) = if resp.status().is_success() {
-        if let Ok(release) = resp.json::<GitHubRelease>().await {
-            let remote_ver = release.tag_name.trim().trim_start_matches('v').to_string();
-            let matched = {
-                #[cfg(target_os = "windows")]
-                {
-                    release
-                        .assets
-                        .iter()
-                        .find(|a| a.name.to_lowercase().ends_with("-setup.exe"))
-                        .or_else(|| {
-                            release
-                                .assets
-                                .iter()
-                                .find(|a| a.name.to_lowercase().ends_with(".msi"))
-                        })
-                        .or_else(|| {
-                            release
-                                .assets
-                                .iter()
-                                .find(|a| {
+        let mut body = Vec::new();
+        let mut exceeded = false;
+        while let Ok(Some(chunk)) = resp.chunk().await {
+            if body.len().saturating_add(chunk.len()) > MAX_UPDATE_METADATA_BYTES {
+                exceeded = true;
+                break;
+            }
+            body.extend_from_slice(&chunk);
+        }
+        if !exceeded {
+            if let Ok(release) = serde_json::from_slice::<GitHubRelease>(&body) {
+                let remote_ver = release.tag_name.trim().trim_start_matches('v').to_string();
+                let matched = {
+                    #[cfg(target_os = "windows")]
+                    {
+                        release
+                            .assets
+                            .iter()
+                            .find(|a| a.name.to_lowercase().ends_with("-setup.exe"))
+                            .or_else(|| {
+                                release
+                                    .assets
+                                    .iter()
+                                    .find(|a| a.name.to_lowercase().ends_with(".msi"))
+                            })
+                            .or_else(|| {
+                                release
+                                    .assets
+                                    .iter()
+                                    .find(|a| {
+                                        let name = a.name.to_lowercase();
+                                        (name == "p2pstud-windows-x86_64.exe" || name == "p2pstud.exe")
+                                            && !name.starts_with("anchor")
+                                    })
+                            })
+                            .or_else(|| {
+                                release.assets.iter().find(|a| {
                                     let name = a.name.to_lowercase();
-                                    (name == "p2pstud-windows-x86_64.exe" || name == "p2pstud.exe")
+                                    name.ends_with(".exe")
                                         && !name.starts_with("anchor")
                                 })
-                        })
-                        .or_else(|| {
-                            release.assets.iter().find(|a| {
-                                let name = a.name.to_lowercase();
-                                name.ends_with(".exe")
-                                    && !name.starts_with("anchor")
                             })
-                        })
-                        .cloned()
-                }
-                #[cfg(target_os = "macos")]
-                {
-                    release
-                        .assets
-                        .iter()
-                        .find(|a| {
-                            let name = a.name.to_lowercase();
-                            name.ends_with(".tar.gz") || name.ends_with(".tgz") || name.ends_with(".dmg")
-                        })
-                        .cloned()
-                }
-                #[cfg(target_os = "linux")]
-                {
-                    release
-                        .assets
-                        .iter()
-                        .find(|a| {
-                            let name = a.name.to_lowercase();
-                            (name == "p2pstud-linux-x86_64" || name == "p2pstud") && !name.starts_with("anchor")
-                        })
-                        .or_else(|| {
-                            release.assets.iter().find(|a| {
+                            .cloned()
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                        release
+                            .assets
+                            .iter()
+                            .find(|a| {
                                 let name = a.name.to_lowercase();
-                                (name.ends_with(".appimage") || name.ends_with(".deb")) && !name.starts_with("anchor")
+                                name.ends_with(".tar.gz") || name.ends_with(".tgz") || name.ends_with(".dmg")
                             })
-                        })
-                        .cloned()
-                }
-                #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-                {
-                    None
-                }
-            };
-            (remote_ver, release.body.unwrap_or_else(|| "New release available on GitHub.".to_string()), matched)
+                            .cloned()
+                    }
+                    #[cfg(target_os = "linux")]
+                    {
+                        release
+                            .assets
+                            .iter()
+                            .find(|a| {
+                                let name = a.name.to_lowercase();
+                                (name == "p2pstud-linux-x86_64" || name == "p2pstud") && !name.starts_with("anchor")
+                            })
+                            .or_else(|| {
+                                release.assets.iter().find(|a| {
+                                    let name = a.name.to_lowercase();
+                                    (name.ends_with(".appimage") || name.ends_with(".deb")) && !name.starts_with("anchor")
+                                })
+                            })
+                            .cloned()
+                    }
+                    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+                    {
+                        None
+                    }
+                };
+                (remote_ver, release.body.unwrap_or_else(|| "New release available on GitHub.".to_string()), matched)
+            } else {
+                (current_version.clone(), String::new(), None)
+            }
         } else {
+            tracing::warn!("Update server metadata response exceeded 1 MiB cap; ignoring");
             (current_version.clone(), String::new(), None)
         }
     } else {
@@ -1559,6 +1640,7 @@ pub(crate) async fn download_app_update_impl(
 
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(120))
+        .dns_resolver(std::sync::Arc::new(crate::p2p::rendezvous::SafeDnsResolver))
         .redirect(redirect_policy)
         .build()
         .map_err(|e| sanitize_ipc_error("Initialize update HTTP client", e))?;
@@ -1955,7 +2037,17 @@ pub async fn install_app_update(_app: AppHandle, state: State<'_, AppState>) -> 
              }"
         };
 
-        let spawn_res = std::process::Command::new("powershell.exe")
+        // SECURITY (F-05): Resolve absolute Windows PowerShell executable via Win32
+        // GetWindowsDirectoryW so CWD/PATH binary planting cannot hijack the updater.
+        let ps_exe = crate::storage::path_utils::resolve_windows_system_exe(&[
+            "System32",
+            "WindowsPowerShell",
+            "v1.0",
+            "powershell.exe",
+        ])
+        .map_err(|e| sanitize_ipc_error("Resolve Windows PowerShell", e))?;
+
+        let spawn_res = std::process::Command::new(ps_exe)
             .arg("-NoProfile")
             .arg("-NonInteractive")
             .arg("-Command")
@@ -2356,7 +2448,7 @@ mod tests {
         assert!(!abs_zip.exists());
 
         // Approve write path -> succeeds and creates valid ZIP with only math101 entries.
-        state.approve_write_path(&abs_zip_str);
+        state.approve_path_for(crate::ApprovalPurpose::WriteFolderExport, &abs_zip_str);
         export_folder_zip_impl(
             &state,
             "math101".to_string(),
@@ -2511,7 +2603,7 @@ mod tests {
 
         let backup_zip = dir.path().join("workspace_backup.zip");
         let backup_zip_str = backup_zip.to_string_lossy().to_string();
-        state.approve_write_path(&backup_zip_str);
+        state.approve_path_for(crate::ApprovalPurpose::WriteBackupExport, &backup_zip_str);
 
         export_app_backup_impl(&state, backup_zip_str)
             .await
@@ -2712,7 +2804,7 @@ mod tests {
 
         let zip_path = dir.path().join("course-export.zip");
         let zip_path_str = zip_path.to_string_lossy().to_string();
-        state.approve_write_path(&zip_path_str);
+        state.approve_path_for(crate::ApprovalPurpose::WriteFolderExport, &zip_path_str);
         export_folder_zip_impl(&state, "course".to_string(), zip_path_str, None, None)
             .await
             .unwrap();
@@ -2819,7 +2911,7 @@ mod tests {
         }
 
         let backup_zip_str = backup_zip_path.to_string_lossy().to_string();
-        state.approve_read_path(&backup_zip_str);
+        state.approve_path_for(crate::ApprovalPurpose::ReadBackupRestore, &backup_zip_str);
 
         restore_app_backup_impl(&state, state.data_dir.clone(), backup_zip_str)
             .await
@@ -3058,7 +3150,7 @@ mod tests {
         assert!(!dest.exists(), "unapproved export must not create archive");
 
         // Approve destination path -> export succeeds with valid SQLite DB inside ZIP
-        state.approve_write_path(&dest_str);
+        state.approve_path_for(crate::ApprovalPurpose::WriteBackupExport, &dest_str);
         let returned = export_app_backup_impl(&state, dest_str.clone())
             .await
             .expect("approved backup export should succeed");
@@ -3142,7 +3234,7 @@ mod tests {
 
         let backup_zip = src_dir.path().join("roundtrip_backup.zip");
         let backup_zip_str = backup_zip.to_string_lossy().to_string();
-        src_state.approve_write_path(&backup_zip_str);
+        src_state.approve_path_for(crate::ApprovalPurpose::WriteBackupExport, &backup_zip_str);
         export_app_backup_impl(&src_state, backup_zip_str.clone())
             .await
             .expect("export should succeed");
@@ -3188,7 +3280,7 @@ mod tests {
         );
 
         // Approve read path -> restore succeeds
-        dst_state.approve_read_path(&backup_zip_str);
+        dst_state.approve_path_for(crate::ApprovalPurpose::ReadBackupRestore, &backup_zip_str);
         let msg = restore_app_backup_impl(
             &dst_state,
             dst_state.data_dir.clone(),
@@ -3306,7 +3398,7 @@ mod tests {
             zip.finish().unwrap();
         }
         let symlink_zip_str = symlink_zip.to_string_lossy().to_string();
-        state.approve_read_path(&symlink_zip_str);
+        state.approve_path_for(crate::ApprovalPurpose::ReadBackupRestore, &symlink_zip_str);
         let err = restore_app_backup_impl(&state, state.data_dir.clone(), symlink_zip_str)
             .await
             .unwrap_err();
@@ -3320,7 +3412,7 @@ mod tests {
             &[("p2pstud.db", &valid_db), ("p2pstud.db", &valid_db)],
         );
         let dup_db_str = dup_db_zip.to_string_lossy().to_string();
-        state.approve_read_path(&dup_db_str);
+        state.approve_path_for(crate::ApprovalPurpose::ReadBackupRestore, &dup_db_str);
         let err = restore_app_backup_impl(&state, state.data_dir.clone(), dup_db_str)
             .await
             .unwrap_err();
@@ -3342,7 +3434,7 @@ mod tests {
             ],
         );
         let dup_key_str = dup_key_zip.to_string_lossy().to_string();
-        state.approve_read_path(&dup_key_str);
+        state.approve_path_for(crate::ApprovalPurpose::ReadBackupRestore, &dup_key_str);
         let err = restore_app_backup_impl(&state, state.data_dir.clone(), dup_key_str)
             .await
             .unwrap_err();
@@ -3357,7 +3449,7 @@ mod tests {
         let compressible_payload = vec![0u8; 2 * 1024 * 1024];
         write_test_zip(&bomb_zip, &[("p2pstud.db", &compressible_payload)]);
         let bomb_str = bomb_zip.to_string_lossy().to_string();
-        state.approve_read_path(&bomb_str);
+        state.approve_path_for(crate::ApprovalPurpose::ReadBackupRestore, &bomb_str);
         let err = restore_app_backup_impl(&state, state.data_dir.clone(), bomb_str)
             .await
             .unwrap_err();
@@ -3396,7 +3488,7 @@ mod tests {
             &[("p2pstud.db", &valid_db), ("iroh_secret.key", &[0x11u8; 16])],
         );
         let short_key_str = short_key_zip.to_string_lossy().to_string();
-        state.approve_read_path(&short_key_str);
+        state.approve_path_for(crate::ApprovalPurpose::ReadBackupRestore, &short_key_str);
         let err = restore_app_backup_impl(&state, state.data_dir.clone(), short_key_str)
             .await
             .unwrap_err();
@@ -3412,7 +3504,7 @@ mod tests {
             &[("p2pstud.db", &valid_db), ("iroh_secret.key", &[0x22u8; 64])],
         );
         let long_key_str = long_key_zip.to_string_lossy().to_string();
-        state.approve_read_path(&long_key_str);
+        state.approve_path_for(crate::ApprovalPurpose::ReadBackupRestore, &long_key_str);
         let err = restore_app_backup_impl(&state, state.data_dir.clone(), long_key_str)
             .await
             .unwrap_err();
@@ -3429,7 +3521,7 @@ mod tests {
             &[("p2pstud.db", &valid_db), ("iroh_secret.key", &expected_key)],
         );
         let good_key_str = good_key_zip.to_string_lossy().to_string();
-        state.approve_read_path(&good_key_str);
+        state.approve_path_for(crate::ApprovalPurpose::ReadBackupRestore, &good_key_str);
         restore_app_backup_impl(&state, state.data_dir.clone(), good_key_str)
             .await
             .expect("restore with valid 32-byte key should succeed");
@@ -3475,7 +3567,7 @@ mod tests {
             &[("p2pstud.db", b"definitely not a valid sqlite database")],
         );
         let garbage_str = garbage_zip.to_string_lossy().to_string();
-        state.approve_read_path(&garbage_str);
+        state.approve_path_for(crate::ApprovalPurpose::ReadBackupRestore, &garbage_str);
         let err = restore_app_backup_impl(&state, state.data_dir.clone(), garbage_str)
             .await
             .unwrap_err();
@@ -3511,7 +3603,7 @@ mod tests {
         let corrupt_page_zip = dir.path().join("corrupt_page.zip");
         write_test_zip(&corrupt_page_zip, &[("p2pstud.db", &corrupt_db)]);
         let corrupt_page_str = corrupt_page_zip.to_string_lossy().to_string();
-        state.approve_read_path(&corrupt_page_str);
+        state.approve_path_for(crate::ApprovalPurpose::ReadBackupRestore, &corrupt_page_str);
         let err = restore_app_backup_impl(&state, state.data_dir.clone(), corrupt_page_str)
             .await
             .unwrap_err();
@@ -3805,5 +3897,71 @@ mod tests {
             .get_setting("update_dismissed_session")
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn f07_update_check_redirect_policy_blocks_untrusted_targets() {
+        let ok_api =
+            reqwest::Url::parse("https://api.github.com/repos/warior456/p2pstud/releases/latest")
+                .unwrap();
+        let ok_tag =
+            reqwest::Url::parse("https://github.com/warior456/p2pstud/releases/tag/v0.2.1")
+                .unwrap();
+        assert!(validate_update_check_redirect_url(&ok_api));
+        assert!(validate_update_check_redirect_url(&ok_tag));
+
+        for bad in [
+            "http://api.github.com/repos/warior456/p2pstud/releases/latest",
+            "https://evil.example/warior456/p2pstud/releases/latest",
+            "https://github.com/otheruser/p2pstud/releases/latest",
+            "https://api.github.com/repos/warior456/p2pstud/releases/../contents",
+        ] {
+            let url = reqwest::Url::parse(bad).unwrap();
+            assert!(
+                !validate_update_check_redirect_url(&url),
+                "redirect policy must reject untrusted URL: {bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn f10_purpose_scoped_approvals_block_cross_purpose_and_ttl_expiry() {
+        let (state, dir) = AppState::new_for_test().await;
+        let target = dir.path().join("redirected_backup.zip");
+        let target_str = target.to_string_lossy().to_string();
+
+        // 1. Path approved for normal file export MUST NOT authorize export_app_backup_impl
+        state.approve_path_for(crate::ApprovalPurpose::WriteFileExport, &target_str);
+        let err = export_app_backup_impl(&state, target_str.clone())
+            .await
+            .unwrap_err();
+        assert!(err.contains("native save dialog"), "got: {err}");
+        assert!(!target.exists());
+
+        // 2. Path approved for cache directory MUST NOT authorize export_app_backup_impl
+        state.approve_path_for(crate::ApprovalPurpose::WriteCacheDir, &target_str);
+        let err2 = export_app_backup_impl(&state, target_str.clone())
+            .await
+            .unwrap_err();
+        assert!(err2.contains("native save dialog"), "got: {err2}");
+        assert!(!target.exists());
+
+        // 3. Expired WriteBackupExport approval (> 120s TTL) MUST be rejected
+        let expired = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(180))
+            .unwrap_or_else(std::time::Instant::now);
+        if std::time::Instant::now().saturating_duration_since(expired)
+            > std::time::Duration::from_secs(120)
+        {
+            state.approve_path_for_at(
+                crate::ApprovalPurpose::WriteBackupExport,
+                &target_str,
+                expired,
+            );
+            let err3 = export_app_backup_impl(&state, target_str.clone())
+                .await
+                .unwrap_err();
+            assert!(err3.contains("native save dialog"), "got: {err3}");
+        }
     }
 }

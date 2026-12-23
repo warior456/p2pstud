@@ -349,9 +349,13 @@ mod integration {
         assert!(get_active_peer_ids().contains(&endpoint_b.id()));
 
         // Switch swarm secret in DB to swarm-v2
+        let domain_v1 = p2pstud_lib::p2p::sync::get_network_domain(&db_a);
         db_a.set_setting("network_secret", "swarm-v2")?;
         let alpn_v2 = get_sync_alpn(&db_a);
-        assert_ne!(alpn_v1, alpn_v2);
+        let domain_v2 = p2pstud_lib::p2p::sync::get_network_domain(&db_a);
+        assert_eq!(alpn_v1, p2pstud_lib::p2p::sync::PRIVATE_SYNC_ALPN);
+        assert_eq!(alpn_v2, p2pstud_lib::p2p::sync::PRIVATE_SYNC_ALPN);
+        assert_ne!(domain_v1, domain_v2);
 
         // 1. Stale GuardedBlobsProtocol router (expected_alpn == alpn_v1 != active alpn_v2) rejects with code 4
         let conn = timeout(

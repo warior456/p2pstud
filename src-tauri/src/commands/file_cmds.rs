@@ -7,7 +7,7 @@ use crate::commands::sanitize_ipc_error;
 use crate::p2p::engine::IrohEngine;
 use crate::p2p::sync::{broadcast_catalog_event, SyncMessage};
 use crate::storage::blob_tracker::{
-    cast_delete_vote, cast_keep_vote, delete_blob, get_blob, get_seed_count,
+    cast_delete_vote, cast_keep_vote, get_blob, get_seed_count,
     list_all_blobs_filtered_for_node, record_peer_seed, remove_delete_vote, remove_keep_vote,
     rename_blob, set_pinned, touch_blob, upsert_blob, BlobRecord, DeletionTombstone,
 };
@@ -572,6 +572,12 @@ pub async fn save_note(
     save_note_impl(hash, name, content, &state).await
 }
 
+/// Maximum note size accepted by `save_note` (10 MiB, F-04).
+const MAX_NOTE_SIZE_BYTES: usize = 10 * 1024 * 1024;
+
+/// Maximum blob size allowed for `open_file_with_default_app` preview materialization (256 MiB, F-05).
+const MAX_PREVIEW_OPEN_BYTES: u64 = 256 * 1024 * 1024;
+
 async fn save_note_impl(
     hash: String,
     name: String,
@@ -579,10 +585,63 @@ async fn save_note_impl(
     state: &AppState,
 ) -> Result<String, String> {
     let hash = hash.to_ascii_lowercase();
+    if !crate::storage::path_utils::is_valid_blob_hash(&hash) {
+        return Err("Invalid note hash.".to_string());
+    }
+    if content.len() > MAX_NOTE_SIZE_BYTES {
+        return Err(format!(
+            "Note content exceeds maximum allowed size ({} MB).",
+            MAX_NOTE_SIZE_BYTES / (1024 * 1024)
+        ));
+    }
     let clean_name = crate::storage::path_utils::sanitize_virtual_path(&name)
         .map_err(|e| format!("Invalid filename: {e}"))?;
     let size_bytes = content.len() as u64;
-    let (store, owner_node_id, engine) = resolve_upload_context(state).await?;
+
+    // SECURITY (F-04): Verify note existence, caller ownership, and path collisions BEFORE
+    // mutating FsStore or store.tags(), and fail closed when the target hash is missing.
+    let (owner_node_id, engine, secret_key) = resolve_identity_context(state).await?;
+    let store = resolve_local_store(state)
+        .await
+        .ok_or_else(|| "Local storage is not ready yet. Please retry in a moment.".to_string())?;
+
+    let rec = get_blob(&state.db, &hash)
+        .map_err(|e| sanitize_ipc_error("Lookup note metadata", e))?
+        .ok_or_else(|| "Note not found in workspace.".to_string())?;
+    let is_owner = rec
+        .owner_node_id
+        .as_deref()
+        .map(|owner| crate::storage::db::is_matching_node_id(owner, &owner_node_id))
+        .unwrap_or(false);
+    if !is_owner {
+        return Err("You can only edit notes that you own.".to_string());
+    }
+
+    if rec.name.as_deref() != Some(clean_name.as_str()) {
+        use rusqlite::OptionalExtension;
+        let existing_other: Option<(String, Option<String>)> = {
+            let conn = state.db.lock();
+            conn.query_row(
+                "SELECT hash, owner_node_id FROM local_blobs WHERE name = ?1 AND hash != ?2 LIMIT 1",
+                rusqlite::params![&clean_name, &hash],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| sanitize_ipc_error("Check note path collision", e))?
+        };
+        if let Some((_other_hash, other_owner)) = existing_other {
+            let owns_other = other_owner
+                .as_deref()
+                .map(|o| crate::storage::db::is_matching_node_id(o, &owner_node_id))
+                .unwrap_or(false);
+            if !owns_other {
+                return Err(
+                    "Cannot save note: destination path is already owned by another peer."
+                        .to_string(),
+                );
+            }
+        }
+    }
 
     let tag_info = store
         .blobs()
@@ -590,54 +649,52 @@ async fn save_note_impl(
         .await
         .map_err(|e| format!("blob import failed: {e}"))?;
     let new_hash = tag_info.hash.to_hex().to_string();
-    let _ = store.tags().set(clean_name.as_bytes(), tag_info).await;
 
     if new_hash == hash {
+        if rec.name.as_deref() != Some(clean_name.as_str()) {
+            rename_blob(&state.db, &hash, &clean_name)
+                .map_err(|e| sanitize_ipc_error("Rename note", e))?;
+            if let Some(old_name) = rec.name.as_deref() {
+                let _ = store.tags().delete(old_name.as_bytes()).await;
+            }
+            let _ = store.tags().set(clean_name.as_bytes(), tag_info).await;
+        }
         let _ = touch_blob(&state.db, &hash);
         return Ok(hash);
     }
 
-    // Verify the caller owns the existing file before replacing it (fail-closed on missing owner).
-    let old = get_blob(&state.db, &hash).map_err(|e| sanitize_ipc_error("Lookup note metadata", e))?;
-    if let Some(rec) = &old {
-        let is_owner = rec
-            .owner_node_id
-            .as_deref()
-            .map(|owner| crate::storage::db::is_matching_node_id(owner, &owner_node_id))
-            .unwrap_or(false);
-        if !is_owner {
-            return Err("You can only edit notes that you own.".to_string());
-        }
+    // SECURITY (F-04): Always sign and persist a DeletionTombstone locally (even when offline /
+    // engine is None) so reconnecting peers cannot resurrect the overwritten revision.
+    let now = crate::storage::blob_tracker::now_unix();
+    let net_domain = crate::p2p::sync::get_network_domain(&state.db);
+    let tombstone = DeletionTombstone::create_signed_for_network(
+        hash.clone(),
+        owner_node_id.clone(),
+        now,
+        &net_domain,
+        &secret_key,
+    );
+    let persisted = crate::storage::blob_tracker::record_deletion_tombstone_local(&state.db, &tombstone)
+        .map_err(|e| sanitize_ipc_error("Record note tombstone", e))?;
+    if !persisted {
+        return Err("Failed to record note deletion tombstone.".to_string());
     }
 
-    let now = crate::storage::blob_tracker::now_unix();
-    match engine.as_ref() {
-        Some(engine) => {
-            let net_domain = crate::p2p::sync::get_network_domain(&state.db);
-            let tombstone = DeletionTombstone::create_signed_for_network(
-                hash.clone(),
-                owner_node_id.clone(),
-                now,
-                &net_domain,
-                &engine.secret_key,
-            );
-            let persisted = crate::storage::blob_tracker::record_deletion_tombstone_local(&state.db, &tombstone)
-                .map_err(|e| sanitize_ipc_error("Record note tombstone", e))?;
-            if !persisted {
-                return Err("Failed to record note deletion tombstone.".to_string());
-            }
-            let _ = store.tags().delete(hash.as_bytes()).await;
-            broadcast_catalog_event(
-                &engine.endpoint,
-                &engine.sync_alpn,
-                SyncMessage::FileDeletedTombstone(tombstone),
-            )
-            .await;
+    if let Some(old_name) = rec.name.as_deref() {
+        if old_name != clean_name {
+            let _ = store.tags().delete(old_name.as_bytes()).await;
         }
-        None => {
-            let _ = delete_blob(&state.db, &hash);
-            let _ = store.tags().delete(hash.as_bytes()).await;
-        }
+    }
+    let _ = store.tags().delete(hash.as_bytes()).await;
+    let _ = store.tags().set(clean_name.as_bytes(), tag_info).await;
+
+    if let Some(engine) = engine.as_ref() {
+        broadcast_catalog_event(
+            &engine.endpoint,
+            &engine.sync_alpn,
+            SyncMessage::FileDeletedTombstone(tombstone),
+        )
+        .await;
     }
 
     publish_catalog_blob(&state.db, &engine, &new_hash, &clean_name, size_bytes, &owner_node_id, now)
@@ -1001,8 +1058,8 @@ pub(crate) async fn export_file_impl(
 
     let requested = std::path::PathBuf::from(dest_path);
     let target = if requested.is_absolute() {
-        // SECURITY (AUDIT-09): Absolute export destinations must come from the native save dialog.
-        if !state.consume_approved_write_path(dest_path) {
+        // SECURITY (AUDIT-09, F-10): Absolute export destinations must come from the file save dialog.
+        if !state.consume_approved_path_for(crate::ApprovalPurpose::WriteFileExport, dest_path) {
             return Err("Security restriction: Destination path must be selected via the native save dialog.".to_string());
         }
         requested
@@ -1402,7 +1459,7 @@ pub async fn pick_file_save_dialog(
         .await;
     if let Some(h) = file {
         let p = h.path().to_string_lossy().to_string();
-        state.approve_write_path(&p);
+        state.approve_path_for(crate::ApprovalPurpose::WriteFileExport, &p);
         Ok(Some(p))
     } else {
         Ok(None)
@@ -1698,6 +1755,9 @@ pub(crate) async fn open_file_with_default_app_impl(
     spawn_opener: bool,
 ) -> Result<String, String> {
     let hash = hash.to_ascii_lowercase();
+    if !crate::storage::path_utils::is_valid_blob_hash(&hash) {
+        return Err("Security restriction: Invalid file hash.".to_string());
+    }
     if crate::storage::blob_tracker::is_quarantined(&state.db, &hash).unwrap_or(false) {
         return Err("Security restriction: Opening this file is blocked because it has been quarantined by community safety reports.".to_string());
     }
@@ -1705,32 +1765,87 @@ pub(crate) async fn open_file_with_default_app_impl(
         return Err("Security restriction: Opening this file is blocked because it is on your local blocklist.".to_string());
     }
 
-    // SECURITY (AUDIT-08, AUDIT-52): Require authoritative catalog DB filename (never fall back to IPC `file_name`).
-    let db_name = crate::storage::blob_tracker::get_blob(&state.db, &hash)
+    // SECURITY (AUDIT-08, AUDIT-52, F-05): Require authoritative catalog DB metadata and enforce
+    // safe extension + byte size caps BEFORE buffering blob bytes into RAM.
+    let rec = crate::storage::blob_tracker::get_blob(&state.db, &hash)
         .ok()
         .flatten()
-        .and_then(|rec| rec.name)
+        .ok_or_else(|| "Security restriction: File metadata not found in catalog database.".to_string())?;
+    let db_name = rec
+        .name
         .ok_or_else(|| "Security restriction: File metadata not found in catalog database.".to_string())?;
 
-    let data = load_or_fetch_blob_bytes(state, &hash).await?;
-
-    // Namespace preview path by hash prefix to prevent basename collisions (AUDIT-52).
     let hash_prefix = &hash[..hash.len().min(12)];
-    let preview_dir = cache_dir.join("preview").join(hash_prefix);
-    std::fs::create_dir_all(&preview_dir)
-        .map_err(|e| format!("Failed to create preview cache: {e}"))?;
-
     let fallback = format!("{hash_prefix}-file");
     // Replace commas in preview filename so Windows `explorer.exe` never parses `,` as an option delimiter.
     let name = safe_file_name(&db_name, &fallback).replace(',', "_");
-    let target = preview_dir.join(&name);
 
-    // SECURITY (AUDIT-08): Strict allowlist of safe document/media extensions only.
-    if !is_safe_open_extension(&target) {
+    // SECURITY (AUDIT-08, F-05): Strict allowlist of safe document/media extensions BEFORE fetching bytes.
+    if !is_safe_open_extension(std::path::Path::new(&name)) {
         return Err(
             "Security restriction: Opening this file type directly with the system viewer is blocked. Only verified documents and media may be opened directly; please save the file to inspect it safely."
                 .to_string(),
         );
+    }
+
+    if rec.size_bytes > MAX_PREVIEW_OPEN_BYTES {
+        return Err(format!(
+            "Security restriction: File size ({} MB) exceeds the {} MB preview limit. Please save the file instead.",
+            rec.size_bytes / (1024 * 1024),
+            MAX_PREVIEW_OPEN_BYTES / (1024 * 1024),
+        ));
+    }
+
+    // SECURITY (F-05): Validate every ancestor directory against symlinks / NTFS junctions and
+    // verify canonical containment inside `cache_dir` before writing any bytes.
+    if crate::storage::path_utils::is_symlink_or_junction(cache_dir) {
+        return Err("Security restriction: Preview cache directory must not be a symlink or junction.".to_string());
+    }
+    std::fs::create_dir_all(cache_dir)
+        .map_err(|e| format!("Failed to create preview cache root: {e}"))?;
+    if crate::storage::path_utils::is_symlink_or_junction(cache_dir) {
+        return Err("Security restriction: Preview cache directory must not be a symlink or junction.".to_string());
+    }
+    let canon_cache_dir = std::fs::canonicalize(cache_dir)
+        .map_err(|e| format!("Failed to canonicalize preview cache root: {e}"))?;
+
+    let preview_root = canon_cache_dir.join("preview");
+    if crate::storage::path_utils::is_symlink_or_junction(&preview_root) {
+        return Err("Security restriction: Preview directory must not be a symlink or junction.".to_string());
+    }
+    std::fs::create_dir_all(&preview_root)
+        .map_err(|e| format!("Failed to create preview directory: {e}"))?;
+    if crate::storage::path_utils::is_symlink_or_junction(&preview_root) {
+        return Err("Security restriction: Preview directory must not be a symlink or junction.".to_string());
+    }
+
+    // Namespace preview path by hash prefix to prevent basename collisions (AUDIT-52).
+    let preview_dir = preview_root.join(hash_prefix);
+    if crate::storage::path_utils::is_symlink_or_junction(&preview_dir) {
+        return Err("Security restriction: Preview target directory must not be a symlink or junction.".to_string());
+    }
+    std::fs::create_dir_all(&preview_dir)
+        .map_err(|e| format!("Failed to create preview cache: {e}"))?;
+    if crate::storage::path_utils::is_symlink_or_junction(&preview_dir) {
+        return Err("Security restriction: Preview target directory must not be a symlink or junction.".to_string());
+    }
+    let canon_preview_dir = std::fs::canonicalize(&preview_dir)
+        .map_err(|e| format!("Failed to canonicalize preview directory: {e}"))?;
+    if !canon_preview_dir.starts_with(&canon_cache_dir) {
+        return Err("Security restriction: Preview directory escapes cache root.".to_string());
+    }
+
+    let target = canon_preview_dir.join(&name);
+    if crate::storage::path_utils::is_symlink_or_junction(&target) {
+        return Err("Security restriction: Preview target file must not be a symlink or junction.".to_string());
+    }
+
+    let data = load_or_fetch_blob_bytes(state, &hash).await?;
+    if (data.len() as u64) > MAX_PREVIEW_OPEN_BYTES {
+        return Err(format!(
+            "Security restriction: Actual file size exceeds the {} MB preview limit.",
+            MAX_PREVIEW_OPEN_BYTES / (1024 * 1024),
+        ));
     }
 
     // SECURITY: Detect executable/macro masquerading or invalid magic-byte headers
@@ -1738,11 +1853,62 @@ pub(crate) async fn open_file_with_default_app_impl(
         return Err("Security alert: This file claims to be a document or image, but contains executable/macro binary headers or invalid magic bytes (masquerading attack). Opening blocked.".to_string());
     }
 
-    std::fs::write(&target, data)
-        .map_err(|e| sanitize_ipc_error("Write preview file", e))?;
-    if let Err(e) = attach_windows_zone_identifier(&target) {
-        let _ = std::fs::remove_file(&target);
+    // SECURITY (F-05): Stage into an exclusive non-reparse file, attach Mark-of-the-Web
+    // (`:Zone.Identifier` ZoneId=3) BEFORE atomic rename to `target`, eliminating TOCTOU races.
+    let staging_suffix = format!(
+        ".stage-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    let staging = canon_preview_dir.join(format!("{name}{staging_suffix}"));
+    {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let mut f = opts
+            .open(&staging)
+            .map_err(|e| sanitize_ipc_error("Create preview staging file", e))?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            let meta = f
+                .metadata()
+                .map_err(|e| sanitize_ipc_error("Inspect preview staging file", e))?;
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                drop(f);
+                let _ = std::fs::remove_file(&staging);
+                return Err("Security restriction: Preview staging file is a reparse point.".to_string());
+            }
+        }
+        if let Err(e) = f.write_all(&data).and_then(|_| f.sync_all()) {
+            drop(f);
+            let _ = std::fs::remove_file(&staging);
+            return Err(sanitize_ipc_error("Write preview file", e));
+        }
+    }
+
+    if let Err(e) = attach_windows_zone_identifier(&staging) {
+        let _ = std::fs::remove_file(&staging);
         return Err(format!("Security restriction: {e}. Refusing to launch unmarked file."));
+    }
+
+    if crate::storage::path_utils::is_symlink_or_junction(&target) {
+        let _ = std::fs::remove_file(&staging);
+        return Err("Security restriction: Preview target file must not be a symlink or junction.".to_string());
+    }
+    if let Err(e) = std::fs::rename(&staging, &target) {
+        let _ = std::fs::remove_file(&staging);
+        return Err(sanitize_ipc_error("Finalize preview file", e));
     }
 
     let target_str = target
@@ -1756,8 +1922,11 @@ pub(crate) async fn open_file_with_default_app_impl(
 
     #[cfg(target_os = "windows")]
     let mut opener = {
-        // SECURITY (AUDIT-52): Use explorer.exe with canonical local file path instead of rundll32.exe LOLBin.
-        let mut cmd = std::process::Command::new("explorer.exe");
+        // SECURITY (AUDIT-52, F-05): Resolve absolute `<WindowsDir>\explorer.exe` via Win32
+        // GetWindowsDirectoryW to eliminate CWD/PATH binary planting.
+        let explorer_exe = crate::storage::path_utils::resolve_windows_system_exe(&["explorer.exe"])
+            .map_err(|e| sanitize_ipc_error("Resolve Windows Explorer", e))?;
+        let mut cmd = std::process::Command::new(explorer_exe);
         cmd.arg(&target_str);
         cmd
     };
@@ -1816,7 +1985,7 @@ pub async fn pick_files_dialog(
             let meta = std::fs::metadata(&path).map_err(|e| format!("cannot read file metadata: {e}"))?;
             let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
             let path_str = path.to_string_lossy().to_string();
-            state.approve_read_path(&path_str);
+            state.approve_path_for(crate::ApprovalPurpose::ReadUploadFile, &path_str);
             list.push(SelectedFileInfo {
                 path: path_str,
                 name,
@@ -1845,7 +2014,7 @@ pub async fn pick_zip_dialog(
         let meta = std::fs::metadata(&path).map_err(|e| format!("cannot read file metadata: {e}"))?;
         let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
         let path_str = path.to_string_lossy().to_string();
-        state.approve_read_path(&path_str);
+        state.approve_path_for(crate::ApprovalPurpose::ReadImportZip, &path_str);
         Ok(Some(SelectedFileInfo {
             path: path_str,
             name,
@@ -2449,8 +2618,8 @@ pub async fn import_zip_file(
     target_folder: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<ZipImportSummary, String> {
-    // SECURITY (AUDIT-09): Only allow importing files explicitly selected via native file dialog.
-    if !state.consume_approved_read_path(&file_path) {
+    // SECURITY (AUDIT-09, F-10): Only allow importing ZIP files selected via pick_zip_dialog.
+    if !state.consume_approved_path_for(crate::ApprovalPurpose::ReadImportZip, &file_path) {
         return Err("Security restriction: ZIP archive path must be selected via the native file picker.".to_string());
     }
     let archive_name = std::path::Path::new(&file_path)
@@ -2504,8 +2673,8 @@ pub async fn upload_file_path(
     target_name: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
-    // SECURITY (AUDIT-09): Only allow uploading files explicitly selected via native file dialog.
-    if !state.consume_approved_read_path(&file_path) {
+    // SECURITY (AUDIT-09, F-10): Only allow uploading files selected via pick_files_dialog.
+    if !state.consume_approved_path_for(crate::ApprovalPurpose::ReadUploadFile, &file_path) {
         return Err("Security restriction: File path must be selected via the native file picker.".to_string());
     }
     let path = std::path::Path::new(&file_path);
@@ -3216,16 +3385,14 @@ mod tests {
         let db = std::sync::Arc::new(
             crate::storage::db::Database::open(&data_dir.join("p2pstud.db")).unwrap(),
         );
-        AppState {
-            engine: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
-            store: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
+        AppState::new(
+            std::sync::Arc::new(tokio::sync::RwLock::new(None)),
+            std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             db,
-            bandwidth: std::sync::Arc::new(crate::p2p::bandwidth::BandwidthTracker::new()),
-            data_dir: data_dir.to_path_buf(),
-            disk_size_cache: std::sync::Arc::new(crate::storage::path_utils::DiskSizeCache::new()),
-            approved_read_paths: std::sync::Mutex::new(std::collections::HashSet::new()),
-            approved_write_paths: std::sync::Mutex::new(std::collections::HashSet::new()),
-        }
+            std::sync::Arc::new(crate::p2p::bandwidth::BandwidthTracker::new()),
+            data_dir.to_path_buf(),
+            std::sync::Arc::new(crate::storage::path_utils::DiskSizeCache::new()),
+        )
     }
 
     #[tokio::test]
@@ -3457,7 +3624,7 @@ mod tests {
         assert!(!abs_dest.exists());
 
         // Approve once -> succeeds and strips EXIF metadata.
-        state.approve_write_path(&abs_dest_str);
+        state.approve_path_for(crate::ApprovalPurpose::WriteFileExport, &abs_dest_str);
         export_file_impl(&state, jpeg_hash.clone(), abs_dest_str.clone(), None)
             .await
             .unwrap();
@@ -3498,7 +3665,7 @@ mod tests {
         let fake_pdf_hash = seed_test_blob(&state, Some("fake.pdf"), b"MZ\x90\x00evil").await;
         let fake_dest = dir.path().join("fake.pdf");
         let fake_dest_str = fake_dest.to_string_lossy().to_string();
-        state.approve_write_path(&fake_dest_str);
+        state.approve_path_for(crate::ApprovalPurpose::WriteFileExport, &fake_dest_str);
         let masq_export = export_file_impl(&state, fake_pdf_hash.clone(), fake_dest_str, None)
             .await
             .unwrap_err();
@@ -4498,18 +4665,168 @@ mod tests {
         .await
         .unwrap_err();
         assert!(
-            err.contains("tombstone"),
-            "expected tombstone failure error, got: {err}"
+            err.contains("Invalid note hash"),
+            "expected invalid hash rejection before store mutation, got: {err}"
         );
         assert!(
             store.tags().get(invalid_old_hash.as_bytes()).await.unwrap().is_some(),
-            "old Iroh tag must remain intact on Ok(false)"
+            "old Iroh tag must remain intact on rejected save"
         );
         assert!(get_blob(&state.db, &invalid_old_hash).unwrap().is_some());
         assert_eq!(count_tombstones_for_hash(&state, &invalid_old_hash), 0);
         assert!(
             get_blob(&state.db, &expected_unpublished_hash).unwrap().is_none(),
-            "new note revision must not be published to local_blobs when tombstone persistence fails"
+            "new note revision must not be published to local_blobs when save fails"
+        );
+    }
+
+    #[tokio::test]
+    async fn f04_save_note_blocks_foreign_missing_oversized_and_records_offline_tombstone() {
+        let (state, _dir) = AppState::new_for_test().await;
+        let store = state.snapshot_store().await.unwrap();
+        let (local_node_id, _, _) = resolve_identity_context(&state).await.unwrap();
+        let foreign_owner = iroh::SecretKey::generate().public().to_string();
+
+        // 1. Foreign-owned note: save_note must fail BEFORE mutating FsStore or tags
+        let foreign_tag = store
+            .blobs()
+            .add_bytes(bytes::Bytes::from_static(b"victim original note"))
+            .await
+            .unwrap();
+        let foreign_hash = foreign_tag.hash.to_hex().to_string();
+        let _ = store.tags().set(b"notes/victim.md", foreign_tag).await;
+        upsert_blob(
+            &state.db,
+            &foreign_hash,
+            Some("notes/victim.md"),
+            20,
+            false,
+            Some(&foreign_owner),
+        )
+        .unwrap();
+
+        let attacker_payload = "attacker clobber payload";
+        let err = save_note_impl(
+            foreign_hash.clone(),
+            "notes/victim.md".to_string(),
+            attacker_payload.to_string(),
+            &state,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("only edit notes that you own"), "got: {err}");
+        let tag_after = store
+            .tags()
+            .get(b"notes/victim.md")
+            .await
+            .unwrap()
+            .expect("victim tag must remain intact");
+        assert_eq!(tag_after.hash.to_hex().to_string(), foreign_hash);
+
+        // 2. Missing hash must fail closed (never sign an arbitrary tombstone)
+        let missing_hash = iroh_blobs::Hash::new(b"nonexistent-note").to_hex().to_string();
+        let missing_err = save_note_impl(
+            missing_hash.clone(),
+            "notes/missing.md".to_string(),
+            "hello".to_string(),
+            &state,
+        )
+        .await
+        .unwrap_err();
+        assert!(missing_err.contains("not found"), "got: {missing_err}");
+        assert!(!crate::storage::blob_tracker::is_blob_tombstoned(&state.db, &missing_hash).unwrap());
+
+        // 3. Oversized note content must fail before allocation/import
+        let own_tag = store
+            .blobs()
+            .add_bytes(bytes::Bytes::from_static(b"my initial note"))
+            .await
+            .unwrap();
+        let own_hash = own_tag.hash.to_hex().to_string();
+        let _ = store.tags().set(b"notes/mine.md", own_tag).await;
+        upsert_blob(
+            &state.db,
+            &own_hash,
+            Some("notes/mine.md"),
+            15,
+            false,
+            Some(&local_node_id),
+        )
+        .unwrap();
+
+        let oversized = "x".repeat(MAX_NOTE_SIZE_BYTES + 1);
+        let size_err = save_note_impl(
+            own_hash.clone(),
+            "notes/mine.md".to_string(),
+            oversized,
+            &state,
+        )
+        .await
+        .unwrap_err();
+        assert!(size_err.contains("exceeds maximum"), "got: {size_err}");
+
+        // 4. Offline edit (engine == None) must still persist a signed DeletionTombstone
+        let new_hash = save_note_impl(
+            own_hash.clone(),
+            "notes/mine-v2.md".to_string(),
+            "updated offline content".to_string(),
+            &state,
+        )
+        .await
+        .expect("offline save_note should succeed");
+        assert_ne!(new_hash, own_hash);
+        assert!(
+            crate::storage::blob_tracker::is_blob_tombstoned(&state.db, &own_hash).unwrap(),
+            "offline save_note must persist signed tombstone to prevent resurrection"
+        );
+        assert!(
+            store.tags().get(b"notes/mine.md").await.unwrap().is_none(),
+            "old note name tag must be deleted on rename"
+        );
+    }
+
+    #[tokio::test]
+    async fn f05_open_file_blocks_unsafe_ext_and_oversized_before_fetch() {
+        let (state, dir) = AppState::new_for_test().await;
+        let cache_dir = dir.path().join("cache");
+        let owner = iroh::SecretKey::generate().public().to_string();
+
+        // 1. Unsafe extension (.exe) must be rejected BEFORE blob fetch (not in store, engine is None)
+        let exe_hash = iroh_blobs::Hash::new(b"not-stored-exe").to_hex().to_string();
+        upsert_blob(
+            &state.db,
+            &exe_hash,
+            Some("evil.exe"),
+            1024,
+            false,
+            Some(&owner),
+        )
+        .unwrap();
+        let exe_err = open_file_with_default_app_impl(&state, exe_hash, None, &cache_dir, false)
+            .await
+            .unwrap_err();
+        assert!(
+            exe_err.contains("file type directly"),
+            "unsafe extension must be rejected before attempting blob fetch; got: {exe_err}"
+        );
+
+        // 2. Oversized catalog blob (> MAX_PREVIEW_OPEN_BYTES) must be rejected BEFORE blob fetch
+        let huge_hash = iroh_blobs::Hash::new(b"not-stored-huge-pdf").to_hex().to_string();
+        upsert_blob(
+            &state.db,
+            &huge_hash,
+            Some("huge.pdf"),
+            MAX_PREVIEW_OPEN_BYTES + 1,
+            false,
+            Some(&owner),
+        )
+        .unwrap();
+        let huge_err = open_file_with_default_app_impl(&state, huge_hash, None, &cache_dir, false)
+            .await
+            .unwrap_err();
+        assert!(
+            huge_err.contains("preview limit"),
+            "oversized blob must be rejected before fetch; got: {huge_err}"
         );
     }
 }

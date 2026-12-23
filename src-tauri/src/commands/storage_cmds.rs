@@ -327,6 +327,9 @@ pub(crate) async fn update_app_settings_impl(
     // consistently into the newly active network database rather than split across DBs.
     let requested_secret = settings.network_secret.trim();
     if requested_secret != state.db.active_network_secret() {
+        if !requested_secret.is_empty() {
+            let _ = crate::p2p::sync::derive_swarm_auth_key_async(requested_secret.to_string()).await;
+        }
         state
             .db
             .switch_network(requested_secret)
@@ -461,6 +464,9 @@ pub async fn set_network_secret(
     app: AppHandle,
 ) -> Result<(), String> {
     let trimmed = secret.trim();
+    if !trimmed.is_empty() {
+        let _ = crate::p2p::sync::derive_swarm_auth_key_async(trimmed.to_string()).await;
+    }
     state
         .db
         .switch_network(trimmed)
@@ -577,7 +583,9 @@ pub async fn open_data_dir(app: tauri::AppHandle) -> Result<(), String> {
 
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("explorer")
+        let explorer_exe = crate::storage::path_utils::resolve_windows_system_exe(&["explorer.exe"])
+            .map_err(|e| sanitize_ipc_error("Resolve Windows Explorer", e))?;
+        std::process::Command::new(explorer_exe)
             .arg(data_dir)
             .spawn()
             .map_err(|e| sanitize_ipc_error("Open data directory", e))?;
@@ -689,7 +697,7 @@ pub async fn pick_cache_directory(state: State<'_, AppState>) -> Result<Option<S
         .await;
     if let Some(folder) = handle {
         let path_str = folder.path().to_string_lossy().to_string();
-        state.approve_write_path(&path_str);
+        state.approve_path_for(crate::ApprovalPurpose::WriteCacheDir, &path_str);
         Ok(Some(path_str))
     } else {
         Ok(None)
@@ -950,7 +958,7 @@ pub async fn set_cache_directory(
                 .to_string(),
         );
     }
-    if !state.consume_approved_write_path(trimmed) {
+    if !state.consume_approved_path_for(crate::ApprovalPurpose::WriteCacheDir, trimmed) {
         return Err("Security restriction: Cache directory must be selected via the native folder picker.".to_string());
     }
     let dir = validate_cache_directory_path(trimmed)?;
@@ -1075,6 +1083,9 @@ pub async fn switch_network_database(
     app: AppHandle,
 ) -> Result<(), String> {
     let trimmed = secret.trim();
+    if !trimmed.is_empty() {
+        let _ = crate::p2p::sync::derive_swarm_auth_key_async(trimmed.to_string()).await;
+    }
     state
         .db
         .switch_network(trimmed)

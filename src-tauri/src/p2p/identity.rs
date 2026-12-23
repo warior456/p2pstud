@@ -144,14 +144,13 @@ pub(crate) fn restrict_file_to_current_user(path: &std::path::Path) -> Result<()
     };
     let path_str = full_path.to_string_lossy();
 
-    // Resolve absolute System32\icacls.exe to prevent PATH hijacking (AUDIT-44).
-    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
-    let icacls_exe = std::path::PathBuf::from(&sys_root)
-        .join("System32")
-        .join("icacls.exe");
-    let whoami_exe = std::path::PathBuf::from(&sys_root)
-        .join("System32")
-        .join("whoami.exe");
+    // Resolve absolute System32 executables via Win32 GetWindowsDirectoryW (AUDIT-44, F-05).
+    let icacls_exe =
+        crate::storage::path_utils::resolve_windows_system_exe(&["System32", "icacls.exe"])
+            .context("resolving System32\\icacls.exe")?;
+    let whoami_exe =
+        crate::storage::path_utils::resolve_windows_system_exe(&["System32", "whoami.exe"])
+            .context("resolving System32\\whoami.exe")?;
 
     // Prefer the current user's SID via `whoami /user /fo csv /nh` (works on domain/Entra/AzureAD accounts),
     // falling back to `USERDOMAIN\USERNAME` or `USERNAME` if unavailable.

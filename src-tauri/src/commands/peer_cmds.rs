@@ -429,6 +429,7 @@ pub async fn verify_single_peer_online(
         }
     }
 
+    let start_gen = db.network_generation();
     let alpn = crate::p2p::sync::get_sync_alpn(db);
     let connect_res = tokio::time::timeout(
         std::time::Duration::from_millis(1500),
@@ -438,8 +439,13 @@ pub async fn verify_single_peer_online(
 
     match connect_res {
         Ok(Ok(connection)) => {
-            if alpn != crate::p2p::sync::DEFAULT_SYNC_ALPN
-                && crate::p2p::sync::perform_private_swarm_auth(
+            if db.network_generation() != start_gen {
+                connection.close(4u32.into(), b"network_switched");
+                return false;
+            }
+            let is_private = alpn != crate::p2p::sync::DEFAULT_SYNC_ALPN;
+            if is_private {
+                if crate::p2p::sync::perform_private_swarm_auth(
                     &connection,
                     db,
                     endpoint.id(),
@@ -448,10 +454,16 @@ pub async fn verify_single_peer_online(
                 )
                 .await
                 .is_err()
-            {
-                connection.close(2u32.into(), b"unauthorized_swarm_peer");
-                crate::p2p::sync::unregister_active_peer(peer_id);
-                return false;
+                {
+                    connection.close(2u32.into(), b"unauthorized_swarm_peer");
+                    crate::p2p::sync::unregister_active_peer(peer_id);
+                    return false;
+                }
+                if db.network_generation() != start_gen {
+                    connection.close(4u32.into(), b"network_switched");
+                    return false;
+                }
+                crate::p2p::sync::record_authenticated_swarm_peer_for_gen(peer_id, start_gen, db);
             }
             let my_node_id = endpoint.id().to_string();
             let my_version = env!("CARGO_PKG_VERSION").to_string();
@@ -475,21 +487,27 @@ pub async fn verify_single_peer_online(
                 }
             }
 
-            crate::p2p::sync::register_active_peer(peer_id);
+            if db.network_generation() != start_gen {
+                connection.close(4u32.into(), b"network_switched");
+                return false;
+            }
+            crate::p2p::sync::register_active_peer_for_gen(peer_id, start_gen, db);
             let now = crate::storage::blob_tracker::now_unix();
-            let conn = db.lock();
-            let _ = conn.execute(
-                "UPDATE file_seeds SET last_seen_at = ?1 WHERE peer_node_id = ?2",
-                rusqlite::params![now, peer_id_str],
-            );
+            db.with_conn_for_gen(start_gen, |conn| {
+                let _ = conn.execute(
+                    "UPDATE file_seeds SET last_seen_at = ?1 WHERE peer_node_id = ?2",
+                    rusqlite::params![now, peer_id_str],
+                );
+            });
             true
         }
         _ => {
-            let conn = db.lock();
-            let _ = conn.execute(
-                "UPDATE file_seeds SET last_seen_at = 0 WHERE peer_node_id = ?1",
-                rusqlite::params![peer_id_str],
-            );
+            db.with_conn_for_gen(start_gen, |conn| {
+                let _ = conn.execute(
+                    "UPDATE file_seeds SET last_seen_at = 0 WHERE peer_node_id = ?1",
+                    rusqlite::params![peer_id_str],
+                );
+            });
             crate::p2p::sync::unregister_active_peer(peer_id);
             tracing::info!(peer = %peer_id_str, "Peer verified offline (unreachable)");
             false

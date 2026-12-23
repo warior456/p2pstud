@@ -40,17 +40,10 @@ pub fn strip_metadata_strict(data: &[u8]) -> Result<Vec<u8>, String> {
 
 /// Strip privacy-sensitive metadata (GPS, camera serial, author, software, timestamps)
 /// from JPEG, PNG, and WebP payloads while preserving pixel data losslessly.
-/// Dispatches by magic bytes first (AUDIT-17, AUDIT-58) so renamed images are still stripped.
-pub fn strip_metadata_if_image(_file_name_or_path: &Path, data: &[u8]) -> Vec<u8> {
-    if data.len() >= 2 && data[0] == 0xFF && data[1] == 0xD8 {
-        strip_jpeg_metadata(data).unwrap_or_else(|| data.to_vec())
-    } else if data.len() >= 8 && &data[0..8] == b"\x89PNG\r\n\x1a\n" {
-        strip_png_metadata(data).unwrap_or_else(|| data.to_vec())
-    } else if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
-        strip_webp_metadata(data).unwrap_or_else(|| data.to_vec())
-    } else {
-        data.to_vec()
-    }
+/// Dispatches by magic bytes first (AUDIT-17, AUDIT-58, F-07) and fails closed (`Err`)
+/// on malformed or truncated image payloads so raw EXIF/GPS metadata can never leak.
+pub fn strip_metadata_if_image(_file_name_or_path: &Path, data: &[u8]) -> Result<Vec<u8>, String> {
+    strip_metadata_strict(data)
 }
 
 /// Strip APP1..APP15 (EXIF, XMP, IPTC, Adobe) and COM segments from a JPEG stream.
@@ -278,7 +271,7 @@ mod tests {
         // SOS + dummy scan + EOI - should be kept verbatim
         jpeg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x04, 0x01, 0x00, 0xAA, 0xBB, 0xFF, 0xD9]);
 
-        let stripped = strip_metadata_if_image(Path::new("lecture_board.jpg"), &jpeg);
+        let stripped = strip_metadata_if_image(Path::new("lecture_board.jpg"), &jpeg).unwrap();
         assert!(stripped.len() < jpeg.len());
         // Must still start with SOI and contain APP0 + SOS
         assert_eq!(&stripped[0..2], &[0xFF, 0xD8]);
@@ -308,7 +301,7 @@ mod tests {
         png.extend_from_slice(&make_chunk(b"IDAT", b"PIXELDATA"));
         png.extend_from_slice(&make_chunk(b"IEND", b""));
 
-        let stripped = strip_metadata_if_image(Path::new("diagram.png"), &png);
+        let stripped = strip_metadata_if_image(Path::new("diagram.png"), &png).unwrap();
         assert!(stripped.windows(4).any(|w| w == b"IHDR"));
         assert!(stripped.windows(9).any(|w| w == b"PIXELDATA"));
         assert!(stripped.windows(4).any(|w| w == b"IEND"));
@@ -318,14 +311,14 @@ mod tests {
     }
 
     #[test]
-    fn test_malformed_or_non_image_returns_original() {
+    fn test_malformed_image_fails_closed_and_non_image_returns_original() {
         let malformed = vec![0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0xFF]; // truncated length
-        assert_eq!(strip_metadata_if_image(Path::new("broken.jpg"), &malformed), malformed);
-        // AUDIT-17: strip_metadata_strict must fail closed on malformed JPEG/PNG
+        // F-07 + AUDIT-17: both helpers must fail closed on malformed JPEG/PNG/WebP
+        assert!(strip_metadata_if_image(Path::new("broken.jpg"), &malformed).is_err());
         assert!(strip_metadata_strict(&malformed).is_err());
 
         let pdf = b"%PDF-1.7\n";
-        assert_eq!(strip_metadata_if_image(Path::new("notes.pdf"), pdf), pdf);
+        assert_eq!(strip_metadata_if_image(Path::new("notes.pdf"), pdf).unwrap(), pdf);
         assert_eq!(strip_metadata_strict(pdf).unwrap(), pdf);
     }
 
