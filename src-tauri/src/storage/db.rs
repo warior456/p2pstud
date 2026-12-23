@@ -3055,4 +3055,29 @@ mod tests {
         assert_eq!(del_at, 100);
         assert_eq!(sig, "sig_old");
     }
+
+    #[test]
+    fn test_bundled_sqlite_version_at_least_3_54_0() {
+        // RUSTSEC-2026-0459 / CVE-2026-119375 is fixed in SQLite 3.54.0 (3054000).
+        let version_num = rusqlite::version_number();
+        assert!(
+            version_num >= 3_054_000,
+            "bundled SQLite version_number() must be >= 3054000 (3.54.0), got {version_num}"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("p2pstud.db")).unwrap();
+        let conn = db.lock();
+        let version_str: String = conn
+            .query_row("SELECT sqlite_version()", [], |r| r.get(0))
+            .unwrap();
+        let parts: Vec<u32> = version_str
+            .split('.')
+            .map(|p| p.parse::<u32>().expect("numeric SQLite version component"))
+            .collect();
+        assert!(
+            parts.len() >= 3 && (parts[0], parts[1], parts[2]) >= (3, 54, 0),
+            "SELECT sqlite_version() must be >= 3.54.0, got {version_str}"
+        );
+    }
 }

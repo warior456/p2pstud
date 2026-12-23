@@ -1107,10 +1107,8 @@ impl Sha256Hasher {
             self.pending.push(0x00);
         }
         self.pending.extend_from_slice(&(self.total_bytes.saturating_mul(8)).to_be_bytes());
-        for chunk in self.pending.chunks_exact(64) {
-            let mut block = [0u8; 64];
-            block.copy_from_slice(chunk);
-            Self::compress(&mut self.h, &block);
+        for chunk in self.pending.as_chunks::<64>().0 {
+            Self::compress(&mut self.h, chunk);
         }
         self.h.iter().map(|v| format!("{v:08X}")).collect()
     }

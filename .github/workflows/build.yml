@@ -16,8 +16,43 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  CARGO_INCREMENTAL: 0
+
 jobs:
+  frontend:
+    name: Frontend Test & Build
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: 'npm'
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Run frontend tests
+        run: npm run test -- --run
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Upload Frontend Dist
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: frontend-dist
+          path: dist/
+          retention-days: 1
+
   build-tauri:
+    needs: frontend
     strategy:
       fail-fast: false
       matrix:
@@ -33,6 +68,8 @@ jobs:
             target: 'aarch64-apple-darwin'
 
     runs-on: ${{ matrix.platform }}
+    env:
+      RUSTFLAGS: ${{ matrix.platform == 'ubuntu-22.04' && '-C link-arg=-fuse-ld=lld' || '' }}
 
     steps:
       - name: Checkout repository
@@ -57,31 +94,50 @@ jobs:
         with:
           workspaces: 'src-tauri -> target'
 
+      - name: Cache Linux apt packages (Ubuntu only)
+        if: runner.os == 'Linux'
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/apt-cache
+          key: apt-cache-build-ubuntu-22.04-v1
+          restore-keys: |
+            apt-cache-build-ubuntu-22.04-
+
       - name: Install Linux dependencies (Ubuntu only)
         if: runner.os == 'Linux'
         run: |
+          APT_CACHE_DIR="${{ runner.temp }}/apt-cache"
+          mkdir -p "$APT_CACHE_DIR/partial"
+          chmod -R a+rwx "$APT_CACHE_DIR"
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libssl-dev libayatana-appindicator3-dev librsvg2-dev libfuse2
+          sudo apt-get install -y --no-install-recommends \
+            -o Dir::Cache::archives="$APT_CACHE_DIR" \
+            -o APT::Keep-Downloaded-Packages=true \
+            lld libwebkit2gtk-4.1-dev build-essential curl wget file libssl-dev libayatana-appindicator3-dev librsvg2-dev libfuse2
+          sudo rm -f "$APT_CACHE_DIR/lock"
+          sudo chmod -R a+rX "$APT_CACHE_DIR"
 
-      - name: Install frontend dependencies
+      - name: Download pre-built frontend dist
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: frontend-dist
+          path: dist
+
+      - name: Install Tauri CLI dependencies
         run: npm ci
 
-      - name: Run frontend tests
-        run: npm run test -- --run
-
       - name: Run Rust unit and loopback integration tests
-        run: cargo test --locked --workspace --features integration
-
-      - name: Build frontend
-        run: npm run build
+        shell: bash
+        run: cargo test --locked --workspace --features integration --config 'profile.test.package."*".opt-level=1'
 
       - name: Build Headless Anchor Binary
         run: cargo build --locked --release --bin anchor
 
       - name: Build Tauri Desktop Client
+        shell: bash
         env:
           P2PSTUD_RELEASE_SIGNING_PUBKEY: ${{ vars.P2PSTUD_RELEASE_SIGNING_PUBKEY }}
-        run: npm run tauri -- build -- --locked
+        run: npm run tauri -- build --config '{"build":{"beforeBuildCommand":""}}' -- --locked
 
       - name: Export Standalone Intermediary Binaries
         shell: bash
@@ -130,6 +186,7 @@ jobs:
       - name: Download all build artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
+          pattern: p2pstud-*
           path: release-artifacts
 
       - name: Determine Release Tag

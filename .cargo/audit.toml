@@ -4,8 +4,4 @@
 # breaking upgrades tracked separately so unrelated PRs are not blocked.
 
 [advisories]
-ignore = [
-    # libsqlite3-sys 0.28.0 (via rusqlite 0.31) — C SQLite CVE-2026-119375 (medium).
-    # Tracked for a dedicated rusqlite >= 0.39 upgrade.
-    "RUSTSEC-2026-0459",
-]
+ignore = []
