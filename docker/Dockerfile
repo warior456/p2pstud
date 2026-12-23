@@ -1,4 +1,4 @@
-FROM rust:1.82-slim-bookworm AS builder
+FROM rust:1.89-slim-bookworm AS builder
 WORKDIR /build
 
 # Cache dependency compilation separately from source changes.

@@ -620,7 +620,7 @@ impl DiskSizeCache {
             };
             let stale_window = guard
                 .last_refreshed
-                .map_or(true, |t| t.elapsed() >= guard.refresh_window);
+                .is_none_or(|t| t.elapsed() >= guard.refresh_window);
             let dir_changed = guard.cached_dir.as_ref() != Some(&blob_dir);
             let needs_refresh = !guard.refresh_in_flight && (guard.dirty || dir_changed || stale_window);
             if needs_refresh {

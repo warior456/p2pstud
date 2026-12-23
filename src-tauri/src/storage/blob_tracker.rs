@@ -3955,7 +3955,7 @@ mod tests {
             _p: *mut c_void,
             x: *mut c_void,
         ) -> c_int {
-            if mask == rusqlite::ffi::SQLITE_TRACE_STMT as u32 && !ctx.is_null() && !x.is_null() {
+            if mask == rusqlite::ffi::SQLITE_TRACE_STMT && !ctx.is_null() && !x.is_null() {
                 let log = &mut *(ctx as *mut Vec<String>);
                 let sql = CStr::from_ptr(x as *const c_char)
                     .to_string_lossy()
@@ -3973,7 +3973,7 @@ mod tests {
             unsafe {
                 rusqlite::ffi::sqlite3_trace_v2(
                     conn.handle(),
-                    rusqlite::ffi::SQLITE_TRACE_STMT as u32,
+                    rusqlite::ffi::SQLITE_TRACE_STMT,
                     Some(trace_cb),
                     log_ptr as *mut c_void,
                 );
@@ -4187,20 +4187,30 @@ mod tests {
         static SQL_STATEMENT_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
-    fn count_sql_statement(_sql: &str, _duration: std::time::Duration) {
-        SQL_STATEMENT_COUNT.with(|c| c.set(c.get() + 1));
+    fn count_sql_statement(event: rusqlite::trace::TraceEvent<'_>) {
+        if matches!(event, rusqlite::trace::TraceEvent::Profile(..)) {
+            SQL_STATEMENT_COUNT.with(|c| c.set(c.get() + 1));
+        }
     }
 
     fn with_sql_statement_count<T>(db: &Database, f: impl FnOnce() -> T) -> (T, usize) {
         SQL_STATEMENT_COUNT.with(|c| c.set(0));
         {
             let mut conn = db.lock();
-            conn.profile(Some(count_sql_statement));
+            conn.trace_v2(
+                rusqlite::trace::TraceEventCodes::SQLITE_TRACE_PROFILE,
+                Some(count_sql_statement),
+            )
+            .unwrap();
         }
         let result = f();
         {
             let mut conn = db.lock();
-            conn.profile(None);
+            conn.trace_v2(
+                rusqlite::trace::TraceEventCodes::empty(),
+                None::<fn(rusqlite::trace::TraceEvent<'_>)>,
+            )
+            .unwrap();
         }
         let count = SQL_STATEMENT_COUNT.with(|c| c.get());
         (result, count)
