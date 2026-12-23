@@ -156,7 +156,6 @@ describe('PdfViewer Accessibility', () => {
 
     const canvas = container.querySelector('canvas');
     expect(canvas).not.toBeNull();
-    expect(canvas).toHaveAttribute('aria-hidden', 'true');
 
     const textLayer = container.querySelector('.textLayer');
     expect(textLayer).not.toBeNull();
@@ -202,10 +201,11 @@ describe('PdfViewer Accessibility', () => {
     });
     mockGetDocument.mockReturnValue(loadingTask);
 
-    const { unmount } = render(<PdfViewer data={new Uint8Array([37, 80, 68, 70])} />);
+    const { container, unmount } = render(<PdfViewer data={new Uint8Array([37, 80, 68, 70])} />);
 
     await waitFor(() => {
       expect(screen.getByText('Slide Text')).toBeInTheDocument();
+      expect(container.querySelector('canvas')).toHaveAttribute('aria-hidden', 'true');
     });
 
     const nextBtn = screen.getByRole('button', { name: 'Next page' });
@@ -213,6 +213,7 @@ describe('PdfViewer Accessibility', () => {
 
     await waitFor(() => {
       expect(screen.getByText('Page 2 of 3')).toBeInTheDocument();
+      expect(container.querySelector('canvas')).toHaveAttribute('aria-hidden', 'true');
     });
 
     expect(renderCancel).toHaveBeenCalled();
