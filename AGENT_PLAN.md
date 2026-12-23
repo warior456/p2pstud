@@ -14,9 +14,9 @@
 ## Live Status
 
 - **Current Version:** `v0.2.0`
-- **Last Completed Milestone:** `v0.2.0` Release (major breaking protocol bump superseding `v0.1.66`) — Tracks 1–8 security hardening + merged upstream PRs `#88`–`#116` (including `#106` peer relay validation, `#109` canonical `deleted_blobs` & SQL cross-owner tombstone guards, `#110` lowercase blob hashes, `#114` tiered LRU `AnchorRateLimiter`, React 19, Tailwind CSS v4, Vite 6, Vitest 4, Node `>=22`) + `Cargo.lock` version sync + unified AGY `.agents/` docs structure; see [CHANGELOG.md](./CHANGELOG.md).
-- **Build & Test Baseline:** `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --offline -- -D warnings` (**0 warnings**), `cargo test --manifest-path src-tauri/Cargo.toml --offline` (**262 passed, 0 failed**: 238 lib, 14 anchor, 5 async_nonblocking, 5 sync_batch_benchmark), `npm run test -- --run` (**36 files, 224 passed, 0 failed**), `npm run build` (**passed**).
-- **Next Action:** Clear online supply-chain items (`T7-04` + GitHub Dependabot alert `#20`), then prioritize Signed Peer Exchange (`R2.12`) and Anchor-based rendezvous (`R2.13`) to reduce reliance on public `ntfy` servers.
+- **Last Completed Milestone:** `v0.2.0` Release — Tracks 1–8 security hardening + merged PRs `#88`–`#134` (excluding breaking `#119` Vite 8 plugin bump and `#128` IntelCoreI6 PR), including `rusqlite 0.41` + Rust MSRV `1.89` (`#133`), Windows CI/test fixes (`#130`, `#132`), unified `SettingsWorkbench` (`#124`), local-owner deletion tombstone fix (`#127`), backup command seams & security tests (`#126`), `PdfViewer` a11y flake fix (`#125`), Docker digest pinning + `--locked` CI + PR audit gates (`#134`), and safe npm bumps (`#117`, `#118`, `#120`); see [CHANGELOG.md](./CHANGELOG.md).
+- **Build & Test Baseline:** `cargo clippy --locked --offline --workspace --all-targets -- -D warnings` (**0 warnings**), `cargo test --locked --offline --workspace --features integration` (**291 passed, 0 failed**: 260 lib, 14 anchor, 5 async_nonblocking, 7 integration, 5 sync_batch_benchmark), `npm run test -- --run` (**41 files, 289 passed, 0 failed**), `npm run build` (**passed**).
+- **Next Action:** Prioritize Signed Peer Exchange (`R2.12`) and Anchor-based rendezvous (`R2.13`) to reduce reliance on public `ntfy` servers.
 
 ---
 
@@ -24,7 +24,7 @@
 
 | Priority | Req ID | Task | Status | Notes |
 |---|---|---|---|---|
-| **High** | R25.1 | Resolve GitHub Dependabot alert `#20` & `T7-04` supply-chain upgrades | 📋 Planned | Upgrade `rusqlite` (`0.31.0` → `>= 0.34`, bundled SQLite past `3.45.1` for CVE-2025-29087 / CVE-2025-3277 / CVE-2025-6965), pin `docker/Dockerfile` base images to verified `@sha256:...` digests, and run `cargo audit` online. |
+| **High** | R25.1 | Resolve GitHub Dependabot alert `#20` & `T7-04` supply-chain upgrades | ✅ Done | Completed via `#133` (`rusqlite` `0.41.1`, Rust MSRV `1.89`) and `#134` (`docker/Dockerfile` digest pinning, `--locked` CI builds, `.github/workflows/audit.yml` for `npm audit` + `cargo audit`). |
 | **High** | R2.12 | Signed Peer Exchange (PEX) in `SyncMessage` (`sync.rs`) | 📋 Planned | Exchange bounded, signed active-peer tickets during QUIC catalog sync so discovering any single peer reveals the rest of the swarm without relying on `ntfy`. |
 | **High** | R2.13 | Anchor-based rendezvous over QUIC/443 or HTTPS (`anchor.rs`) | 📋 Planned | Add an authenticated peer-introducer endpoint to the anchor daemon to drop public `ntfy` dependency, 4096-byte payload limits, and public spam/flooding. |
 | **Medium** | R2.14 | Invite links / QR codes for private study groups | 📋 Planned | Bundle passphrase + 1–2 online peer/anchor tickets for zero-config onboarding (paired with PEX). |
