@@ -569,11 +569,20 @@ pub async fn save_note(
     content: String,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
+    save_note_impl(hash, name, content, &state).await
+}
+
+async fn save_note_impl(
+    hash: String,
+    name: String,
+    content: String,
+    state: &AppState,
+) -> Result<String, String> {
     let hash = hash.to_ascii_lowercase();
     let clean_name = crate::storage::path_utils::sanitize_virtual_path(&name)
         .map_err(|e| format!("Invalid filename: {e}"))?;
     let size_bytes = content.len() as u64;
-    let (store, owner_node_id, engine) = resolve_upload_context(&state).await?;
+    let (store, owner_node_id, engine) = resolve_upload_context(state).await?;
 
     let tag_info = store
         .blobs()
@@ -612,8 +621,11 @@ pub async fn save_note(
                 &net_domain,
                 &engine.secret_key,
             );
-            crate::storage::blob_tracker::record_deletion_tombstone(&state.db, &tombstone)
+            let persisted = crate::storage::blob_tracker::record_deletion_tombstone_local(&state.db, &tombstone)
                 .map_err(|e| sanitize_ipc_error("Record note tombstone", e))?;
+            if !persisted {
+                return Err("Failed to record note deletion tombstone.".to_string());
+            }
             let _ = store.tags().delete(hash.as_bytes()).await;
             broadcast_catalog_event(
                 &engine.endpoint,
@@ -682,12 +694,19 @@ pub async fn delete_file(
     hash: String,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    delete_file_impl(hash, &state).await
+}
+
+async fn delete_file_impl(
+    hash: String,
+    state: &AppState,
+) -> Result<(), String> {
     let hash = hash.to_ascii_lowercase();
     let blob = get_blob(&state.db, &hash)
         .map_err(|e| sanitize_ipc_error("Lookup file for deletion", e))?
         .ok_or_else(|| format!("file '{hash}' not found in workspace"))?;
 
-    let (my_node_id, engine, secret_key) = resolve_identity_context(&state).await?;
+    let (my_node_id, engine, secret_key) = resolve_identity_context(state).await?;
 
     let is_owner = blob
         .owner_node_id
@@ -713,11 +732,14 @@ pub async fn delete_file(
     );
 
     // 2. Record tombstone in SQLite (which removes local_blobs and purges physical disk files)
-    crate::storage::blob_tracker::record_deletion_tombstone(&state.db, &tombstone)
+    let persisted = crate::storage::blob_tracker::record_deletion_tombstone_local(&state.db, &tombstone)
         .map_err(|e| sanitize_ipc_error("Record deletion tombstone", e))?;
+    if !persisted {
+        return Err("Failed to record deletion tombstone.".to_string());
+    }
 
     // 3. Delete blob data tags from local Iroh store
-    if let Some(store) = resolve_local_store(&state).await {
+    if let Some(store) = resolve_local_store(state).await {
         let _ = store.tags().delete(hash.as_bytes()).await;
     }
 
@@ -2545,9 +2567,16 @@ pub async fn batch_delete_files(
     hashes: Vec<String>,
     state: State<'_, AppState>,
 ) -> Result<Vec<String>, String> {
+    batch_delete_files_impl(hashes, &state).await
+}
+
+async fn batch_delete_files_impl(
+    hashes: Vec<String>,
+    state: &AppState,
+) -> Result<Vec<String>, String> {
     let mut deleted = Vec::new();
-    let (my_id, engine, secret_key) = resolve_identity_context(&state).await?;
-    let store = resolve_local_store(&state).await;
+    let (my_id, engine, secret_key) = resolve_identity_context(state).await?;
+    let store = resolve_local_store(state).await;
 
     for hash in hashes {
         let hash = hash.to_ascii_lowercase();
@@ -2571,7 +2600,7 @@ pub async fn batch_delete_files(
                 &secret_key,
             );
             if matches!(
-                crate::storage::blob_tracker::record_deletion_tombstone(&state.db, &tombstone),
+                crate::storage::blob_tracker::record_deletion_tombstone_local(&state.db, &tombstone),
                 Ok(true)
             ) {
                 if let Some(store) = store.as_ref() {
@@ -4169,6 +4198,318 @@ mod tests {
         assert_eq!(
             std::fs::read(downloads_dir.join("recording.mp4")).unwrap(),
             video_bytes
+        );
+    }
+
+    async fn seed_owned_blob_with_disk_and_tag(
+        state: &AppState,
+        owner_node_id: &str,
+        name: &str,
+        bytes: &[u8],
+        pinned: bool,
+    ) -> (String, std::path::PathBuf) {
+        let store = resolve_local_store(state).await.expect("local store");
+        let tag_info = store
+            .blobs()
+            .add_bytes(bytes::Bytes::copy_from_slice(bytes))
+            .await
+            .expect("add_bytes");
+        let hash = tag_info.hash.to_hex().to_string();
+        let _ = store.tags().set(hash.as_bytes(), tag_info).await;
+
+        let blob_data_dir = state.db.resolve_blob_dir().join("data");
+        std::fs::create_dir_all(&blob_data_dir).expect("create blob data dir");
+        let disk_file = blob_data_dir.join(format!("{hash}.data"));
+        std::fs::write(&disk_file, bytes).expect("write cached disk blob");
+
+        upsert_blob(
+            &state.db,
+            &hash,
+            Some(name),
+            bytes.len() as u64,
+            pinned,
+            Some(owner_node_id),
+        )
+        .expect("upsert_blob");
+        (hash, disk_file)
+    }
+
+    fn seed_owner_tombstones(state: &AppState, owner_node_id: &str, count: usize) {
+        let canon_owner = crate::storage::db::to_canonical_node_id(owner_node_id);
+        let now = crate::storage::blob_tracker::now_unix();
+        let conn = state.db.lock();
+        for i in 0..count {
+            let h = format!("{i:064x}");
+            conn.execute(
+                "INSERT INTO deleted_blobs(hash, owner_node_id, deleted_at, signature) VALUES(?1, ?2, ?3, ?4)",
+                rusqlite::params![h, canon_owner, now - (count as i64) + (i as i64), "00".repeat(64)],
+            )
+            .expect("seed tombstone");
+        }
+    }
+
+    fn count_tombstones_for_hash(state: &AppState, hash: &str) -> i64 {
+        let conn = state.db.lock();
+        conn.query_row(
+            "SELECT COUNT(*) FROM deleted_blobs WHERE hash = ?1",
+            rusqlite::params![hash],
+            |r| r.get(0),
+        )
+        .expect("count tombstones")
+    }
+
+    #[tokio::test]
+    async fn delete_file_allows_local_owner_pinned_and_201st_deletion_and_fails_closed_on_rejection() {
+        let (state, _dir) = AppState::new_for_test().await;
+        let (owner_node_id, _, _) = resolve_identity_context(&state).await.expect("identity");
+        let store = resolve_local_store(&state).await.expect("store");
+
+        // 1. Pinned owned file is deleted locally (local_blobs, disk file, Iroh tag, tombstone).
+        let (pinned_hash, pinned_disk) = seed_owned_blob_with_disk_and_tag(
+            &state,
+            &owner_node_id,
+            "docs/pinned.txt",
+            b"pinned owner file",
+            true,
+        )
+        .await;
+        assert!(store.tags().get(pinned_hash.as_bytes()).await.unwrap().is_some());
+
+        delete_file_impl(pinned_hash.clone(), &state)
+            .await
+            .expect("owner must be able to delete own pinned file");
+
+        assert!(get_blob(&state.db, &pinned_hash).unwrap().is_none());
+        assert!(!pinned_disk.exists(), "cached disk file must be removed");
+        assert!(store.tags().get(pinned_hash.as_bytes()).await.unwrap().is_none());
+        assert_eq!(count_tombstones_for_hash(&state, &pinned_hash), 1);
+
+        // 2. 201st deletion succeeds past the 200-tombstone remote cap.
+        seed_owner_tombstones(&state, &owner_node_id, 199);
+        let (hash_201, disk_201) = seed_owned_blob_with_disk_and_tag(
+            &state,
+            &owner_node_id,
+            "docs/file201.txt",
+            b"201st deletion payload",
+            false,
+        )
+        .await;
+
+        delete_file_impl(hash_201.clone(), &state)
+            .await
+            .expect("owner 201st deletion must succeed");
+
+        assert!(get_blob(&state.db, &hash_201).unwrap().is_none());
+        assert!(!disk_201.exists(), "cached disk file for 201st deletion must be removed");
+        assert!(store.tags().get(hash_201.as_bytes()).await.unwrap().is_none());
+        assert_eq!(count_tombstones_for_hash(&state, &hash_201), 1);
+
+        // 3. When record_deletion_tombstone_local returns Ok(false) (invalid hash), fail closed
+        //    before deleting the Iroh tag.
+        let invalid_hash = "not-a-valid-blake3-hash".to_string();
+        let dummy_tag = store
+            .blobs()
+            .add_bytes(bytes::Bytes::from_static(b"dummy"))
+            .await
+            .unwrap();
+        let _ = store.tags().set(invalid_hash.as_bytes(), dummy_tag).await;
+        upsert_blob(
+            &state.db,
+            &invalid_hash,
+            Some("docs/invalid.txt"),
+            5,
+            false,
+            Some(&owner_node_id),
+        )
+        .unwrap();
+
+        let err = delete_file_impl(invalid_hash.clone(), &state)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("tombstone"),
+            "expected tombstone failure error, got: {err}"
+        );
+        assert!(
+            store.tags().get(invalid_hash.as_bytes()).await.unwrap().is_some(),
+            "Iroh tag must not be deleted when tombstone persistence returns Ok(false)"
+        );
+        assert!(get_blob(&state.db, &invalid_hash).unwrap().is_some());
+        assert_eq!(count_tombstones_for_hash(&state, &invalid_hash), 0);
+    }
+
+    #[tokio::test]
+    async fn batch_delete_files_allows_local_owner_pinned_and_201st_deletion_and_keeps_community_votes() {
+        let (state, _dir) = AppState::new_for_test().await;
+        let (owner_node_id, _, _) = resolve_identity_context(&state).await.expect("identity");
+        let store = resolve_local_store(&state).await.expect("store");
+
+        // Pre-populate 200 tombstones for this owner so both owned deletions exceed the remote cap.
+        seed_owner_tombstones(&state, &owner_node_id, 200);
+
+        let (pinned_hash, pinned_disk) = seed_owned_blob_with_disk_and_tag(
+            &state,
+            &owner_node_id,
+            "batch/pinned.txt",
+            b"batch pinned payload",
+            true,
+        )
+        .await;
+        let (hash_202, disk_202) = seed_owned_blob_with_disk_and_tag(
+            &state,
+            &owner_node_id,
+            "batch/over_cap.txt",
+            b"batch over cap payload",
+            false,
+        )
+        .await;
+
+        let other_peer = iroh::SecretKey::generate().public().to_string();
+        let (community_hash, _community_disk) = seed_owned_blob_with_disk_and_tag(
+            &state,
+            &other_peer,
+            "batch/community.txt",
+            b"other owner file",
+            false,
+        )
+        .await;
+
+        let deleted = batch_delete_files_impl(
+            vec![pinned_hash.clone(), hash_202.clone(), community_hash.clone()],
+            &state,
+        )
+        .await
+        .expect("batch_delete_files_impl should succeed");
+
+        assert_eq!(deleted.len(), 3);
+        assert!(deleted.contains(&pinned_hash));
+        assert!(deleted.contains(&hash_202));
+        assert!(deleted.contains(&community_hash));
+
+        // Both owned files (pinned and >200 cap) are fully removed and tombstoned.
+        assert!(get_blob(&state.db, &pinned_hash).unwrap().is_none());
+        assert!(!pinned_disk.exists());
+        assert!(store.tags().get(pinned_hash.as_bytes()).await.unwrap().is_none());
+        assert_eq!(count_tombstones_for_hash(&state, &pinned_hash), 1);
+
+        assert!(get_blob(&state.db, &hash_202).unwrap().is_none());
+        assert!(!disk_202.exists());
+        assert!(store.tags().get(hash_202.as_bytes()).await.unwrap().is_none());
+        assert_eq!(count_tombstones_for_hash(&state, &hash_202), 1);
+
+        // Non-owned file stays in local_blobs with a community delete vote instead of a tombstone.
+        let community_rec = get_blob(&state.db, &community_hash)
+            .unwrap()
+            .expect("community file must remain after a single delete vote");
+        assert_eq!(community_rec.delete_votes.len(), 1);
+        assert_eq!(count_tombstones_for_hash(&state, &community_hash), 0);
+    }
+
+    #[tokio::test]
+    async fn save_note_allows_local_owner_pinned_and_201st_revision_and_fails_closed_on_rejection() {
+        let (state, _dir) = AppState::new_for_test().await;
+        let store = resolve_local_store(&state).await.expect("store");
+        let engine = IrohEngine::start_for_test(&state.data_dir, state.db.clone(), store.clone())
+            .await
+            .expect("start test engine");
+        let owner_node_id = engine.node_id().to_string();
+        *state.engine.write().await = Some(engine);
+
+        // 1. Saving a new revision of a locally pinned owned note removes the old revision.
+        let (old_pinned_hash, old_pinned_disk) = seed_owned_blob_with_disk_and_tag(
+            &state,
+            &owner_node_id,
+            "notes/lecture1.md",
+            b"# Revision 1",
+            true,
+        )
+        .await;
+
+        let rev2_hash = save_note_impl(
+            old_pinned_hash.clone(),
+            "notes/lecture1.md".to_string(),
+            "# Revision 2".to_string(),
+            &state,
+        )
+        .await
+        .expect("saving new revision of pinned owned note must succeed");
+
+        assert_ne!(rev2_hash, old_pinned_hash);
+        assert!(get_blob(&state.db, &old_pinned_hash).unwrap().is_none());
+        assert!(!old_pinned_disk.exists(), "old pinned note disk file must be deleted");
+        assert!(store.tags().get(old_pinned_hash.as_bytes()).await.unwrap().is_none());
+        assert_eq!(count_tombstones_for_hash(&state, &old_pinned_hash), 1);
+        assert!(get_blob(&state.db, &rev2_hash).unwrap().is_some());
+
+        // 2. Saving a new revision when owner already has 200 tombstones persists the 201st tombstone.
+        seed_owner_tombstones(&state, &owner_node_id, 199);
+        let (old_cap_hash, old_cap_disk) = seed_owned_blob_with_disk_and_tag(
+            &state,
+            &owner_node_id,
+            "notes/lecture2.md",
+            b"# Cap Rev 1",
+            false,
+        )
+        .await;
+
+        let cap_rev2_hash = save_note_impl(
+            old_cap_hash.clone(),
+            "notes/lecture2.md".to_string(),
+            "# Cap Rev 2".to_string(),
+            &state,
+        )
+        .await
+        .expect("saving note revision past 200 tombstones must succeed");
+
+        assert_ne!(cap_rev2_hash, old_cap_hash);
+        assert!(get_blob(&state.db, &old_cap_hash).unwrap().is_none());
+        assert!(!old_cap_disk.exists());
+        assert!(store.tags().get(old_cap_hash.as_bytes()).await.unwrap().is_none());
+        assert_eq!(count_tombstones_for_hash(&state, &old_cap_hash), 1);
+        assert!(get_blob(&state.db, &cap_rev2_hash).unwrap().is_some());
+
+        // 3. When record_deletion_tombstone_local returns Ok(false) (invalid old hash), fail closed
+        //    before deleting the old Iroh tag or publishing the new revision.
+        let invalid_old_hash = "invalid-note-hash".to_string();
+        let dummy_tag = store
+            .blobs()
+            .add_bytes(bytes::Bytes::from_static(b"old invalid note"))
+            .await
+            .unwrap();
+        let _ = store.tags().set(invalid_old_hash.as_bytes(), dummy_tag).await;
+        upsert_blob(
+            &state.db,
+            &invalid_old_hash,
+            Some("notes/broken.md"),
+            16,
+            false,
+            Some(&owner_node_id),
+        )
+        .unwrap();
+
+        let new_content = "# New revision that must not be published";
+        let expected_unpublished_hash = blake3::hash(new_content.as_bytes()).to_hex().to_string();
+        let err = save_note_impl(
+            invalid_old_hash.clone(),
+            "notes/broken.md".to_string(),
+            new_content.to_string(),
+            &state,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.contains("tombstone"),
+            "expected tombstone failure error, got: {err}"
+        );
+        assert!(
+            store.tags().get(invalid_old_hash.as_bytes()).await.unwrap().is_some(),
+            "old Iroh tag must remain intact on Ok(false)"
+        );
+        assert!(get_blob(&state.db, &invalid_old_hash).unwrap().is_some());
+        assert_eq!(count_tombstones_for_hash(&state, &invalid_old_hash), 0);
+        assert!(
+            get_blob(&state.db, &expected_unpublished_hash).unwrap().is_none(),
+            "new note revision must not be published to local_blobs when tombstone persistence fails"
         );
     }
 }
