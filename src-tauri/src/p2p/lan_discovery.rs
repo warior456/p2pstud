@@ -13,7 +13,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use tokio::sync::Semaphore;
 
 use crate::p2p::network_profile::{
-    get_cached_or_detect_ssid, get_sanitized_our_addr, is_campus_stealth_active,
+    get_cached_or_detect_ssid, is_campus_stealth_active,
     resolve_network_profile, NetworkProfile,
 };
 use crate::p2p::rendezvous::{
@@ -177,10 +177,9 @@ pub fn start_lan_discovery(
 
         loop {
             // Offload blocking OS SSID detection (`netsh`/`iwgetid`), SQLite lookup, and Argon2id (VULN-01, Track 8).
+            let ep_for_addr = ep_send.clone();
             let db_prof = db_send.clone();
             let node_id_for_count = node_id_broadcast.clone();
-            let our_addr = get_sanitized_our_addr(&ep_send, &db_send);
-            let our_ticket = iroh_tickets::endpoint::EndpointTicket::new(our_addr).to_string();
             let sk_for_sign = sk_send.clone();
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -188,17 +187,37 @@ pub fn start_lan_discovery(
                 .as_secs();
 
             let (is_campus, next_delay, payload_opt) = tokio::task::spawn_blocking(move || {
+                // Resolve network profile once per tick inside spawn_blocking so override/SSID
+                // updates (which invalidate the SSID cache) take effect immediately, and derive
+                // `our_addr` from that exact same snapshot to prevent a Trusted -> Campus race.
                 let (profile, _) =
                     resolve_network_profile(&db_prof, get_cached_or_detect_ssid().as_deref());
                 let is_campus = is_campus_stealth(profile, is_campus_stealth_active());
+                let our_addr = if is_campus {
+                    let mut a = iroh::EndpointAddr::from(ep_for_addr.id());
+                    for relay in ep_for_addr.addr().relay_urls() {
+                        a = a.with_relay_url(relay.clone());
+                    }
+                    a
+                } else {
+                    ep_for_addr.addr()
+                };
+                let mut our_addr = our_addr;
+                if our_addr.relay_urls().next().is_none() {
+                    if let Ok(relay) = crate::p2p::relay::EU_RELAY_URL.parse::<iroh::RelayUrl>() {
+                        our_addr = our_addr.with_relay_url(relay);
+                    }
+                }
+                let our_ticket = iroh_tickets::endpoint::EndpointTicket::new(our_addr).to_string();
                 let peer_count = get_active_peer_count(&db_prof, &node_id_for_count);
                 let next_delay = broadcast_delay(is_campus, peer_count);
                 let secret = db_prof
                     .get_setting("network_secret")
                     .unwrap_or_default()
                     .unwrap_or_default();
-                let masked_ticket = obfuscate_ticket(&our_ticket, &secret);
                 let topic = derive_rendezvous_topic(&secret);
+                let masked_ticket =
+                    obfuscate_ticket(&our_ticket, &secret, &topic, CHANNEL_LAN_V3);
                 let announcement = RendezvousAnnouncement::sign_for_channel(
                     CHANNEL_LAN_V3,
                     node_id_for_count,
@@ -386,7 +405,7 @@ pub fn start_lan_discovery(
 ///
 /// On private swarms (`!secret.trim().is_empty()`), this strictly requires:
 /// - A valid Ed25519 signature bound to `derive_rendezvous_topic(secret)` (rejects `"default"` and v1).
-/// - A valid `v2:` authenticated-encrypted ticket decryptable with `secret` (no plaintext fallback).
+/// - A valid `v3:` XChaCha20Poly1305 ticket decryptable with `secret` and bound to `(CHANNEL_LAN_V3, topic)`.
 ///
 /// On the public open swarm (`secret.trim().is_empty()`), compatibility with legacy `"default"`-topic
 /// and v1 announcements is preserved.
@@ -416,7 +435,7 @@ pub(crate) fn validate_lan_announcement(
         return None;
     }
 
-    let Some(ticket_str) = deobfuscate_ticket(&peer.ticket, secret) else {
+    let Some(ticket_str) = deobfuscate_ticket(&peer.ticket, secret, &topic, CHANNEL_LAN_V3) else {
         tracing::warn!(
             peer = %peer.node_id,
             "Rejected LAN discovery announcement with invalid/unauthenticated ticket"
@@ -575,8 +594,9 @@ mod tests {
             "Private swarm must reject plaintext tickets"
         );
 
-        // 2. Wrong-secret v2: ticket signed with the private topic must be rejected
-        let wrong_secret_ticket = obfuscate_ticket(raw_ticket, "wrong-secret");
+        // 2. Wrong-secret v3: ticket signed with the private topic must be rejected
+        let wrong_secret_ticket =
+            obfuscate_ticket(raw_ticket, "wrong-secret", &topic, CHANNEL_LAN_V3);
         let wrong_secret_ann = RendezvousAnnouncement::sign_for_channel(
             CHANNEL_LAN_V3,
             peer_id.clone(),
@@ -587,11 +607,11 @@ mod tests {
         );
         assert!(
             validate_lan_announcement(&wrong_secret_ann, &our_id, now, secret).is_none(),
-            "Private swarm must reject wrong-secret v2 tickets"
+            "Private swarm must reject wrong-secret v3 tickets"
         );
 
-        // 3. Valid v2: ticket signed with static "default" topic must be rejected on private swarms
-        let valid_ticket = obfuscate_ticket(raw_ticket, secret);
+        // 3. Valid v3: ticket signed with static "default" topic must be rejected on private swarms
+        let valid_ticket = obfuscate_ticket(raw_ticket, secret, &topic, CHANNEL_LAN_V3);
         let default_topic_ann = RendezvousAnnouncement::sign_for_channel(
             CHANNEL_LAN_V3,
             peer_id.clone(),
@@ -627,7 +647,7 @@ mod tests {
         let peer_id = peer_sk.public().to_string();
         let open_topic = derive_rendezvous_topic("");
         let raw_ticket = "endpoint-ticket-open-swarm";
-        let masked_ticket = obfuscate_ticket(raw_ticket, "");
+        let masked_ticket = obfuscate_ticket(raw_ticket, "", &open_topic, CHANNEL_LAN_V3);
 
         // 1. New topic-bound open-swarm announcement on CHANNEL_LAN_V3
         let topic_ann = RendezvousAnnouncement::sign_for_channel(
@@ -670,7 +690,12 @@ mod tests {
 
         // Open swarm cross-channel replay must be rejected
         let open_topic = derive_rendezvous_topic("");
-        let open_ticket = obfuscate_ticket("open-ticket", "");
+        let open_ticket = obfuscate_ticket(
+            "open-ticket",
+            "",
+            &open_topic,
+            crate::p2p::rendezvous::CHANNEL_RENDEZVOUS_V3,
+        );
         let wan_open_ann = RendezvousAnnouncement::sign_for_topic(
             peer_id.clone(),
             open_ticket,
@@ -683,7 +708,12 @@ mod tests {
         // Private swarm cross-channel replay must be rejected
         let secret = "private-course-secret-2026";
         let priv_topic = derive_rendezvous_topic(secret);
-        let priv_ticket = obfuscate_ticket("priv-ticket", secret);
+        let priv_ticket = obfuscate_ticket(
+            "priv-ticket",
+            secret,
+            &priv_topic,
+            crate::p2p::rendezvous::CHANNEL_RENDEZVOUS_V3,
+        );
         let wan_priv_ann = RendezvousAnnouncement::sign_for_topic(
             peer_id,
             priv_ticket,

@@ -9,8 +9,13 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
+use chacha20poly1305::{
+    aead::{Aead, KeyInit, OsRng, Payload},
+    AeadCore, XChaCha20Poly1305, XNonce,
+};
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use crate::p2p::sync::{sync_catalog_with_peer_if_due, PeerSyncOutcome};
 use crate::storage::db::Database;
@@ -221,20 +226,21 @@ impl RendezvousAnnouncement {
 /// Keyed by a domain-separated BLAKE3 digest so the plaintext passphrase is never retained
 /// in static memory, serialized with a single-flight mutex to avoid duplicate 64 MiB Argon2id
 /// allocations on concurrent cache misses, and zeroizes replaced master keys.
-fn derive_swarm_master_key(secret: &str) -> [u8; 32] {
+fn derive_swarm_master_key(secret: &str) -> Zeroizing<[u8; 32]> {
     use std::sync::Mutex;
-    static CACHE: Mutex<Option<([u8; 32], [u8; 32])>> = Mutex::new(None);
+    type CachedMasterKey = ([u8; 32], Zeroizing<[u8; 32]>);
+    static CACHE: Mutex<Option<CachedMasterKey>> = Mutex::new(None);
     static DERIVE_GUARD: Mutex<()> = Mutex::new(());
 
     let clean = secret.trim();
     if clean.is_empty() {
-        return blake3::derive_key("p2pstud-open-master-v3", b"open");
+        return Zeroizing::new(blake3::derive_key("p2pstud-open-master-v3", b"open"));
     }
     let cache_id = blake3::derive_key("p2pstud-swarm-cache-id-v3", clean.as_bytes());
     if let Ok(guard) = CACHE.lock() {
         if let Some((cached_id, key)) = guard.as_ref() {
             if *cached_id == cache_id {
-                return *key;
+                return key.clone();
             }
         }
     }
@@ -243,130 +249,113 @@ fn derive_swarm_master_key(secret: &str) -> [u8; 32] {
     if let Ok(guard) = CACHE.lock() {
         if let Some((cached_id, key)) = guard.as_ref() {
             if *cached_id == cache_id {
-                return *key;
+                return key.clone();
             }
         }
     }
 
     let params = argon2::Params::new(65_536, 3, 4, Some(32)).expect("valid argon2 params");
     let kdf = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
-    let mut master = [0u8; 32];
-    kdf.hash_password_into(clean.as_bytes(), b"p2pstud-swarm-kdf-salt-v3", &mut master)
+    let mut master = Zeroizing::new([0u8; 32]);
+    kdf.hash_password_into(clean.as_bytes(), b"p2pstud-swarm-kdf-salt-v3", &mut *master)
         .expect("argon2id derivation");
     if let Ok(mut guard) = CACHE.lock() {
-        if let Some((_, mut prev_key)) = guard.take() {
-            crate::p2p::identity::zeroize_bytes(&mut prev_key);
-        }
-        *guard = Some((cache_id, master));
+        *guard = Some((cache_id, master.clone()));
     }
     master
 }
 
 /// Async-safe wrapper around `derive_rendezvous_topic` that offloads private Argon2id derivation
-/// to Tokio's blocking thread pool.
-pub async fn derive_rendezvous_topic_async(swarm_secret: String) -> String {
+/// to Tokio's blocking thread pool. Fails closed on join error instead of falling back to open swarm.
+pub async fn derive_rendezvous_topic_async(swarm_secret: String) -> Result<String> {
     if swarm_secret.trim().is_empty() {
-        return derive_rendezvous_topic("");
+        return Ok(derive_rendezvous_topic(""));
     }
     tokio::task::spawn_blocking(move || derive_rendezvous_topic(&swarm_secret))
         .await
-        .unwrap_or_else(|_| derive_rendezvous_topic(""))
+        .map_err(|e| anyhow::anyhow!("rendezvous topic derivation task failed: {e}"))
 }
 
-/// Derive encryption and MAC keys from the swarm master key (VULN-01).
-fn derive_ticket_keys(secret: &str) -> ([u8; 32], [u8; 32]) {
+/// Derive the XChaCha20Poly1305 AEAD key from the cached Argon2id swarm master key.
+fn derive_ticket_key(secret: &str) -> Zeroizing<[u8; 32]> {
     let master = derive_swarm_master_key(secret);
-    let enc_key = blake3::derive_key("p2pstud-ticket-enc-v3", &master);
-    let mac_key = blake3::derive_key("p2pstud-ticket-mac-v3", &master);
-    (enc_key, mac_key)
+    Zeroizing::new(blake3::derive_key("p2pstud-ticket-aead-v3", &*master))
 }
 
-/// Authenticated encryption for ticket payloads using per-announcement 24-byte CSPRNG nonce,
-/// BLAKE3-XOF stream cipher, and Encrypt-then-MAC keyed BLAKE3 tag (AUDIT-42).
-pub fn obfuscate_ticket(ticket: &str, secret: &str) -> String {
-    let (enc_key, mac_key) = derive_ticket_keys(secret);
-    // 24-byte CSPRNG nonce from OS entropy via SecretKey::generate()
-    let raw_rand = SecretKey::generate().to_bytes();
-    let mut nonce = [0u8; 24];
-    nonce.copy_from_slice(&raw_rand[..24]);
+/// Build length-prefixed Associated Data (AAD) binding the channel (`lan` vs `rendezvous`)
+/// and rendezvous topic so ciphertexts cannot be replayed across topics or channels.
+fn build_ticket_aad(topic: &str, channel: &str) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(8 + topic.len() + channel.len());
+    aad.extend_from_slice(&(channel.len() as u32).to_be_bytes());
+    aad.extend_from_slice(channel.as_bytes());
+    aad.extend_from_slice(&(topic.len() as u32).to_be_bytes());
+    aad.extend_from_slice(topic.as_bytes());
+    aad
+}
 
-    let plaintext = ticket.as_bytes();
-    let mut keystream = vec![0u8; plaintext.len()];
-    let mut xof = blake3::Hasher::new_keyed(&enc_key);
-    xof.update(&nonce);
-    xof.finalize_xof().fill(&mut keystream);
+/// Authenticated encryption for ticket and private announcement payloads using
+/// `XChaCha20Poly1305` with a random 24-byte nonce and length-prefixed `(channel, topic)` AAD.
+///
+/// Wire format: `v3:<hex(nonce[24] || ciphertext || poly1305_tag[16])>`.
+pub fn obfuscate_ticket(ticket: &str, secret: &str, topic: &str, channel: &str) -> String {
+    let key = derive_ticket_key(secret);
+    let cipher = XChaCha20Poly1305::new((&*key).into());
+    let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
+    let aad = build_ticket_aad(topic, channel);
+    let ciphertext = cipher
+        .encrypt(
+            &nonce,
+            Payload {
+                msg: ticket.as_bytes(),
+                aad: &aad,
+            },
+        )
+        .expect("XChaCha20Poly1305 encryption");
 
-    let ciphertext: Vec<u8> = plaintext
-        .iter()
-        .zip(keystream.iter())
-        .map(|(&p, &k)| p ^ k)
-        .collect();
-
-    let mut mac = blake3::Hasher::new_keyed(&mac_key);
-    mac.update(&nonce);
-    mac.update(&ciphertext);
-    let tag = mac.finalize();
-
-    let mut out = Vec::with_capacity(24 + ciphertext.len() + 32);
-    out.extend_from_slice(&nonce);
+    let mut out = Vec::with_capacity(nonce.len() + ciphertext.len());
+    out.extend_from_slice(nonce.as_slice());
     out.extend_from_slice(&ciphertext);
-    out.extend_from_slice(tag.as_bytes());
-    format!("v2:{}", hex::encode(out))
+    format!("v3:{}", hex::encode(out))
 }
 
-/// Decrypt and authenticate a ticket payload (AUDIT-42).
-/// Private swarms strictly require `v2:` authenticated encryption.
-/// On the public open swarm (`secret.trim().is_empty()`), legacy v1 XOR tickets are accepted
-/// during transition so <= v0.1.61 open-swarm peers remain discoverable.
-pub fn deobfuscate_ticket(encoded: &str, secret: &str) -> Option<String> {
-    if let Some(hex_part) = encoded.strip_prefix("v2:") {
-        let raw = hex::decode(hex_part).ok()?;
-        if raw.len() < 24 + 32 {
-            return None;
-        }
-        let (nonce, rest) = raw.split_at(24);
-        let (ciphertext, tag_slice) = rest.split_at(rest.len() - 32);
-        let mut tag_arr = [0u8; 32];
-        tag_arr.copy_from_slice(tag_slice);
-        let expected_tag = blake3::Hash::from_bytes(tag_arr);
-
-        let (enc_key, mac_key) = derive_ticket_keys(secret);
-        let mut mac = blake3::Hasher::new_keyed(&mac_key);
-        mac.update(nonce);
-        mac.update(ciphertext);
-        let computed_tag = mac.finalize();
-        // blake3::Hash PartialEq is constant-time.
-        if computed_tag != expected_tag {
-            return None;
-        }
-
-        let mut keystream = vec![0u8; ciphertext.len()];
-        let mut xof = blake3::Hasher::new_keyed(&enc_key);
-        xof.update(nonce);
-        xof.finalize_xof().fill(&mut keystream);
-
-        let plaintext: Vec<u8> = ciphertext
-            .iter()
-            .zip(keystream.iter())
-            .map(|(&c, &k)| c ^ k)
-            .collect();
-        return String::from_utf8(plaintext).ok();
+/// Decrypt and authenticate a `v3:` `XChaCha20Poly1305` ticket or announcement envelope,
+/// verifying the `(channel, topic)` AAD binding. Legacy `v2:` and `v1` formats are rejected.
+pub fn deobfuscate_ticket(
+    encoded: &str,
+    secret: &str,
+    topic: &str,
+    channel: &str,
+) -> Option<String> {
+    let hex_part = encoded.strip_prefix("v3:")?;
+    // Cap input size (fits well above ntfy's 4096-byte message limit) and require canonical lowercase hex.
+    const MAX_TICKET_HEX_LEN: usize = 32 * 1024;
+    if hex_part.len() > MAX_TICKET_HEX_LEN
+        || !hex_part
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
     }
-
-    // Legacy v1 compatibility ONLY for public open swarm (never for private swarms)
-    if secret.trim().is_empty() {
-        let masked = hex::decode(encoded).ok()?;
-        let key = iroh_blobs::Hash::new(b"p2pstud-open-ticket-v1");
-        let key_bytes = key.as_bytes();
-        let bytes: Vec<u8> = masked
-            .iter()
-            .enumerate()
-            .map(|(i, &b)| b ^ key_bytes[i % key_bytes.len()])
-            .collect();
-        return String::from_utf8(bytes).ok();
+    let raw = hex::decode(hex_part).ok()?;
+    // 24-byte XChaCha20 nonce + 16-byte Poly1305 authentication tag.
+    if raw.len() < 24 + 16 {
+        return None;
     }
-
-    None
+    let (nonce_bytes, ciphertext) = raw.split_at(24);
+    let nonce = XNonce::from_slice(nonce_bytes);
+    let key = derive_ticket_key(secret);
+    let cipher = XChaCha20Poly1305::new((&*key).into());
+    let aad = build_ticket_aad(topic, channel);
+    let plaintext = cipher
+        .decrypt(
+            nonce,
+            Payload {
+                msg: ciphertext,
+                aad: &aad,
+            },
+        )
+        .ok()?;
+    String::from_utf8(plaintext).ok()
 }
 
 /// Derive a deterministic, opaque rendezvous topic string from the swarm passphrase.
@@ -380,7 +369,7 @@ pub fn derive_rendezvous_topic(swarm_secret: &str) -> String {
         *iroh_blobs::Hash::new(b"p2pstud-open-swarm-topic-v1").as_bytes()
     } else {
         let master = derive_swarm_master_key(clean);
-        blake3::derive_key("p2pstud-private-topic-v3", &master)
+        blake3::derive_key("p2pstud-private-topic-v3", &*master)
     };
     let hex = hex::encode(bytes);
     // Valid topic name for HTTPS rendezvous: alphanumeric with prefix
@@ -580,7 +569,7 @@ async fn read_response_text_capped(mut resp: reqwest::Response, max_bytes: usize
 }
 
 /// Build the wire payload for a rendezvous announcement.
-/// On private swarms, keep `ticket` raw inside the JSON so the single outer `v2:` AEAD envelope
+/// On private swarms, keep `ticket` raw inside the JSON so the single outer `v3:` AEAD envelope
 /// protects the entire announcement without double-hex-encoding past ntfy's 4096-byte limit.
 fn build_rendezvous_wire_payload(
     our_node_id: String,
@@ -592,7 +581,7 @@ fn build_rendezvous_wire_payload(
 ) -> Result<String> {
     let is_open_swarm = secret.trim().is_empty();
     let inner_ticket = if is_open_swarm {
-        obfuscate_ticket(our_ticket, secret)
+        obfuscate_ticket(our_ticket, secret, topic, CHANNEL_RENDEZVOUS_V3)
     } else {
         our_ticket.to_string()
     };
@@ -602,13 +591,13 @@ fn build_rendezvous_wire_payload(
     if is_open_swarm {
         Ok(raw_payload)
     } else {
-        Ok(obfuscate_ticket(&raw_payload, secret))
+        Ok(obfuscate_ticket(&raw_payload, secret, topic, CHANNEL_RENDEZVOUS_V3))
     }
 }
 
 /// Decode and authenticate an incoming rendezvous poll message line.
-/// On private swarms, accepts raw inner tickets (authenticated by the outer `v2:` AEAD envelope)
-/// as well as legacy inner `v2:` tickets for compatibility with `v0.1.66` peers.
+/// On private swarms, decrypts the outer `v3:` XChaCha20Poly1305 envelope bound to
+/// `(CHANNEL_RENDEZVOUS_V3, topic)` and verifies the v3 Ed25519 signature.
 fn decode_rendezvous_announcement(
     msg_str: &str,
     secret: &str,
@@ -619,7 +608,7 @@ fn decode_rendezvous_announcement(
     let json_str = if is_open_swarm {
         msg_str
     } else {
-        let plain = deobfuscate_ticket(msg_str, secret)?;
+        let plain = deobfuscate_ticket(msg_str, secret, topic, CHANNEL_RENDEZVOUS_V3)?;
         decrypted_msg = plain;
         decrypted_msg.as_str()
     };
@@ -628,8 +617,8 @@ fn decode_rendezvous_announcement(
     if !peer.verify_for_channel(CHANNEL_RENDEZVOUS_V3, topic, allow_legacy) {
         return None;
     }
-    let ticket_str = if is_open_swarm || peer.ticket.starts_with("v2:") {
-        deobfuscate_ticket(&peer.ticket, secret)?
+    let ticket_str = if is_open_swarm || peer.ticket.starts_with("v3:") {
+        deobfuscate_ticket(&peer.ticket, secret, topic, CHANNEL_RENDEZVOUS_V3)?
     } else {
         peer.ticket.clone()
     };
@@ -986,11 +975,14 @@ mod tests {
     #[test]
     fn test_ticket_obfuscation_roundtrip() {
         let secret = "my-secret-passphrase";
+        let topic = derive_rendezvous_topic(secret);
         let original_ticket = "endpoint-ticket-content-12345";
-        let masked = obfuscate_ticket(original_ticket, secret);
+        let masked = obfuscate_ticket(original_ticket, secret, &topic, CHANNEL_RENDEZVOUS_V3);
+        assert!(masked.starts_with("v3:"));
         assert_ne!(masked, original_ticket);
 
-        let restored = deobfuscate_ticket(&masked, secret).expect("must restore");
+        let restored = deobfuscate_ticket(&masked, secret, &topic, CHANNEL_RENDEZVOUS_V3)
+            .expect("must restore");
         assert_eq!(restored, original_ticket);
     }
 
@@ -1162,44 +1154,96 @@ mod tests {
     }
 
     #[test]
-    fn test_deobfuscate_ticket_v2_and_v1_open_vs_private_rules() {
+    fn test_deobfuscate_ticket_v3_aead_aad_and_legacy_rejection() {
         let original = "endpoint-ticket-test-payload-0123456789";
+        let open_topic = derive_rendezvous_topic("");
+        let priv_secret = "my-private-secret";
+        let priv_topic = derive_rendezvous_topic(priv_secret);
+        let other_topic = derive_rendezvous_topic("other-secret");
 
-        // v2 works on both open swarm (empty / whitespace secret) and private swarm
-        let v2_open = obfuscate_ticket(original, "");
-        assert!(v2_open.starts_with("v2:"));
-        assert_eq!(deobfuscate_ticket(&v2_open, ""), Some(original.to_string()));
-        assert_eq!(deobfuscate_ticket(&v2_open, "   "), Some(original.to_string()));
-        assert_eq!(deobfuscate_ticket(&v2_open, "wrong-secret"), None);
-
-        let v2_priv = obfuscate_ticket(original, "my-private-secret");
-        assert!(v2_priv.starts_with("v2:"));
+        // v3 XChaCha20Poly1305 works on both open swarm (empty / whitespace secret) and private swarm
+        let v3_open = obfuscate_ticket(original, "", &open_topic, CHANNEL_RENDEZVOUS_V3);
+        assert!(v3_open.starts_with("v3:"));
         assert_eq!(
-            deobfuscate_ticket(&v2_priv, "my-private-secret"),
+            deobfuscate_ticket(&v3_open, "", &open_topic, CHANNEL_RENDEZVOUS_V3),
             Some(original.to_string())
         );
-        assert_eq!(deobfuscate_ticket(&v2_priv, "other-secret"), None);
-        assert_eq!(deobfuscate_ticket(&v2_priv, ""), None);
+        assert_eq!(
+            deobfuscate_ticket(&v3_open, "   ", &open_topic, CHANNEL_RENDEZVOUS_V3),
+            Some(original.to_string())
+        );
+        assert_eq!(
+            deobfuscate_ticket(&v3_open, "wrong-secret", &open_topic, CHANNEL_RENDEZVOUS_V3),
+            None
+        );
+        // Wrong channel or wrong topic AAD must be rejected
+        assert_eq!(
+            deobfuscate_ticket(&v3_open, "", &open_topic, CHANNEL_LAN_V3),
+            None
+        );
+        assert_eq!(
+            deobfuscate_ticket(&v3_open, "", &other_topic, CHANNEL_RENDEZVOUS_V3),
+            None
+        );
 
-        // Tampered v2 ciphertext / MAC must be rejected
-        let mut raw = hex::decode(v2_priv.strip_prefix("v2:").unwrap()).unwrap();
+        let v3_priv = obfuscate_ticket(original, priv_secret, &priv_topic, CHANNEL_RENDEZVOUS_V3);
+        assert!(v3_priv.starts_with("v3:"));
+        assert_eq!(
+            deobfuscate_ticket(&v3_priv, priv_secret, &priv_topic, CHANNEL_RENDEZVOUS_V3),
+            Some(original.to_string())
+        );
+        assert_eq!(
+            deobfuscate_ticket(&v3_priv, "other-secret", &priv_topic, CHANNEL_RENDEZVOUS_V3),
+            None
+        );
+        assert_eq!(
+            deobfuscate_ticket(&v3_priv, "", &priv_topic, CHANNEL_RENDEZVOUS_V3),
+            None
+        );
+        // Cross-channel and cross-topic replay rejected by AEAD AAD
+        assert_eq!(
+            deobfuscate_ticket(&v3_priv, priv_secret, &priv_topic, CHANNEL_LAN_V3),
+            None
+        );
+        assert_eq!(
+            deobfuscate_ticket(&v3_priv, priv_secret, &other_topic, CHANNEL_RENDEZVOUS_V3),
+            None
+        );
+
+        // Tampered v3 ciphertext / Poly1305 tag must be rejected
+        let mut raw = hex::decode(v3_priv.strip_prefix("v3:").unwrap()).unwrap();
         let last_idx = raw.len() - 1;
         raw[last_idx] ^= 0x01;
-        let tampered_tag = format!("v2:{}", hex::encode(&raw));
-        assert_eq!(deobfuscate_ticket(&tampered_tag, "my-private-secret"), None);
+        let tampered_tag = format!("v3:{}", hex::encode(&raw));
+        assert_eq!(
+            deobfuscate_ticket(&tampered_tag, priv_secret, &priv_topic, CHANNEL_RENDEZVOUS_V3),
+            None
+        );
 
-        // Truncated v2 payload (< 24-byte nonce + 32-byte tag) must be rejected
-        assert_eq!(deobfuscate_ticket("v2:00112233", "my-private-secret"), None);
-        assert_eq!(deobfuscate_ticket("v2:00112233", ""), None);
+        // Truncated v3 payload (< 24-byte nonce + 16-byte tag) must be rejected
+        assert_eq!(
+            deobfuscate_ticket("v3:00112233", priv_secret, &priv_topic, CHANNEL_RENDEZVOUS_V3),
+            None
+        );
+        assert_eq!(
+            deobfuscate_ticket("v3:00112233", "", &open_topic, CHANNEL_RENDEZVOUS_V3),
+            None
+        );
 
-        // Legacy v1 XOR ticket: accepted ONLY on open swarm (empty/whitespace secret)
+        // Legacy v2: (hand-rolled BLAKE3-XOF) and v1 XOR tickets are strictly rejected on both open and private swarms
         let v1_ticket = make_legacy_v1_open_ticket(original);
-        assert!(!v1_ticket.starts_with("v2:"));
-        assert_eq!(deobfuscate_ticket(&v1_ticket, ""), Some(original.to_string()));
-        assert_eq!(deobfuscate_ticket(&v1_ticket, "  \t "), Some(original.to_string()));
-
-        // Private swarm must strictly reject legacy v1 XOR tickets
-        assert_eq!(deobfuscate_ticket(&v1_ticket, "my-private-secret"), None);
+        assert_eq!(
+            deobfuscate_ticket(&v1_ticket, "", &open_topic, CHANNEL_RENDEZVOUS_V3),
+            None
+        );
+        assert_eq!(
+            deobfuscate_ticket(&v1_ticket, priv_secret, &priv_topic, CHANNEL_RENDEZVOUS_V3),
+            None
+        );
+        assert_eq!(
+            deobfuscate_ticket("v2:0011223344556677", priv_secret, &priv_topic, CHANNEL_RENDEZVOUS_V3),
+            None
+        );
     }
 
     #[test]
@@ -1208,7 +1252,7 @@ mod tests {
         let topic = derive_rendezvous_topic("course-2026");
         let ann = RendezvousAnnouncement::sign_for_topic(
             key.public().to_string(),
-            obfuscate_ticket("endpoint-ticket-xyz", "course-2026"),
+            obfuscate_ticket("endpoint-ticket-xyz", "course-2026", &topic, CHANNEL_RENDEZVOUS_V3),
             1_700_000_000,
             &topic,
             &key,
@@ -1337,9 +1381,10 @@ mod tests {
         assert_eq!(v3_topic.len(), 32);
 
         // Ticket encryption using cached Argon2id master key round-trips cleanly.
-        let ct = obfuscate_ticket("ticket-v3-payload", secret);
+        let ct = obfuscate_ticket("ticket-v3-payload", secret, &v3_topic, CHANNEL_RENDEZVOUS_V3);
+        assert!(ct.starts_with("v3:"));
         assert_eq!(
-            deobfuscate_ticket(&ct, secret).as_deref(),
+            deobfuscate_ticket(&ct, secret, &v3_topic, CHANNEL_RENDEZVOUS_V3).as_deref(),
             Some("ticket-v3-payload")
         );
     }
@@ -1408,7 +1453,7 @@ mod tests {
     }
 
     #[test]
-    fn todo_private_wire_payload_avoids_double_hex_and_accepts_legacy_inner_v2() {
+    fn todo_private_wire_payload_avoids_double_hex_and_accepts_inner_v3() {
         let key = SecretKey::generate();
         let node_id = key.public().to_string();
         let secret = "course-group-2026";
@@ -1426,7 +1471,7 @@ mod tests {
             &key,
         )
         .unwrap();
-        assert!(wire.starts_with("v2:"));
+        assert!(wire.starts_with("v3:"));
         assert!(!wire.contains(&node_id));
         assert!(
             wire.len() < 4096,
@@ -1439,15 +1484,20 @@ mod tests {
         assert_eq!(decoded.node_id, node_id);
         assert_eq!(restored_ticket, large_ticket);
 
-        // Legacy v0.1.66 private payload with inner v2: ticket remains accepted.
-        let inner_v2 = obfuscate_ticket("legacy-inner-ticket", secret);
-        let legacy_ann =
-            RendezvousAnnouncement::sign_for_topic(node_id, inner_v2, now, &topic, &key);
-        let legacy_wire =
-            obfuscate_ticket(&serde_json::to_string(&legacy_ann).unwrap(), secret);
-        let (_, restored_legacy) =
-            decode_rendezvous_announcement(&legacy_wire, secret, &topic).expect("must decode legacy");
-        assert_eq!(restored_legacy, "legacy-inner-ticket");
+        // Private payload with inner v3: ticket is also accepted.
+        let inner_v3 =
+            obfuscate_ticket("inner-v3-ticket", secret, &topic, CHANNEL_RENDEZVOUS_V3);
+        let inner_ann =
+            RendezvousAnnouncement::sign_for_topic(node_id, inner_v3, now, &topic, &key);
+        let inner_wire = obfuscate_ticket(
+            &serde_json::to_string(&inner_ann).unwrap(),
+            secret,
+            &topic,
+            CHANNEL_RENDEZVOUS_V3,
+        );
+        let (_, restored_inner) =
+            decode_rendezvous_announcement(&inner_wire, secret, &topic).expect("must decode inner v3");
+        assert_eq!(restored_inner, "inner-v3-ticket");
     }
 
     #[test]
@@ -1456,7 +1506,8 @@ mod tests {
         let node_id = key.public().to_string();
         let open_topic = derive_rendezvous_topic("");
         let now = 1_700_000_000u64;
-        let masked_ticket = obfuscate_ticket("open-ticket", "");
+        let masked_ticket =
+            obfuscate_ticket("open-ticket", "", &open_topic, CHANNEL_RENDEZVOUS_V3);
 
         // Legacy v2 signature on open swarm must be rejected when ALLOW_LEGACY_OPEN_SIGNATURES is false.
         let v2_payload = format!("p2pstud-rendezvous-v2:{open_topic}:{node_id}:{masked_ticket}:{now}");
@@ -1499,7 +1550,8 @@ mod tests {
         for i in 0..60 {
             let sk = SecretKey::generate();
             let nid = sk.public().to_string();
-            let ticket = obfuscate_ticket(&format!("t-{i}"), "");
+            let ticket =
+                obfuscate_ticket(&format!("t-{i}"), "", &open_topic, CHANNEL_RENDEZVOUS_V3);
             let ann = RendezvousAnnouncement::sign_for_topic(nid, ticket, now, &open_topic, &sk);
             let msg = serde_json::to_string(&ann).unwrap();
             lines.push(
@@ -1509,7 +1561,7 @@ mod tests {
         // Add self announcement (case-insensitive / canonical check) and an invalid signature.
         let self_ann = RendezvousAnnouncement::sign_for_topic(
             our_id.clone(),
-            obfuscate_ticket("self", ""),
+            obfuscate_ticket("self", "", &open_topic, CHANNEL_RENDEZVOUS_V3),
             now,
             &open_topic,
             &our_sk,
@@ -1544,7 +1596,8 @@ mod tests {
         let node_id = key.public().to_string();
         let secret = "my-secret-passphrase";
         let topic = derive_rendezvous_topic(secret);
-        let masked_ticket = obfuscate_ticket("endpoint-ticket-123", secret);
+        let masked_ticket =
+            obfuscate_ticket("endpoint-ticket-123", secret, &topic, CHANNEL_RENDEZVOUS_V3);
 
         // Rendezvous announcement rejected on LAN channel and vice versa.
         let wan_ann = RendezvousAnnouncement::sign_for_channel(
@@ -1573,11 +1626,19 @@ mod tests {
 
         // Full private envelope hides node_id from cleartext and decrypts back cleanly.
         let raw_json = serde_json::to_string(&wan_ann).unwrap();
-        let envelope = obfuscate_ticket(&raw_json, secret);
-        assert!(envelope.starts_with("v2:"));
+        let envelope = obfuscate_ticket(&raw_json, secret, &topic, CHANNEL_RENDEZVOUS_V3);
+        assert!(envelope.starts_with("v3:"));
         assert!(!envelope.contains(&node_id));
-        assert_eq!(deobfuscate_ticket(&envelope, "wrong-secret"), None);
-        let decrypted = deobfuscate_ticket(&envelope, secret).unwrap();
+        assert_eq!(
+            deobfuscate_ticket(&envelope, "wrong-secret", &topic, CHANNEL_RENDEZVOUS_V3),
+            None
+        );
+        assert_eq!(
+            deobfuscate_ticket(&envelope, secret, &topic, CHANNEL_LAN_V3),
+            None
+        );
+        let decrypted =
+            deobfuscate_ticket(&envelope, secret, &topic, CHANNEL_RENDEZVOUS_V3).unwrap();
         let parsed: RendezvousAnnouncement = serde_json::from_str(&decrypted).unwrap();
         assert_eq!(parsed, wan_ann);
     }

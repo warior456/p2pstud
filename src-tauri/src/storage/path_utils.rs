@@ -689,23 +689,145 @@ pub fn is_valid_blob_hash(h: &str) -> bool {
     h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Remove physical blob files (.data, .obao4, .sizes4, .bitfield) from disk.
+/// Open a trusted destination directory root once as a `cap_std::fs::Dir` handle
+/// so subsequent subdirectory creation, file writes, and deletions are OS-confined
+/// within that directory (blocking `..`, absolute paths, and symlink escapes).
+pub fn open_contained_dir(root: &Path) -> Result<cap_std::fs::Dir> {
+    std::fs::create_dir_all(root).map_err(|e| {
+        anyhow::anyhow!("failed to ensure root directory '{}': {e}", root.display())
+    })?;
+    cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority()).map_err(|e| {
+        anyhow::anyhow!("failed to open contained directory '{}': {e}", root.display())
+    })
+}
+
+/// Validate a relative filesystem sub-path using all OS-specific rules (NFC, no null bytes,
+/// no Bidi/RTLO, no ADS `:`, no `..`/`.`, no absolute/UNC prefixes, no trailing dots/spaces,
+/// no Windows DOS reserved names) and return a strictly relative `PathBuf`.
+pub fn validate_relative_fs_path(user_input: &str) -> Result<PathBuf> {
+    let segments = validate_relative_fs_input(user_input)?;
+    let mut rel = PathBuf::new();
+    for seg in segments {
+        rel.push(seg);
+    }
+    Ok(rel)
+}
+
+/// Create parent subdirectories (if any) and create/truncate a file strictly inside `root_dir`.
+/// Combines OS-specific filename sanitization with `cap-std` OS-level folder containment.
+pub fn create_contained_file(
+    root_dir: &cap_std::fs::Dir,
+    rel_path: &str,
+) -> Result<(cap_std::fs::File, PathBuf)> {
+    create_contained_file_inner(root_dir, rel_path, None)
+}
+
+/// Like `create_contained_file`, but applies `unix_mode` atomically at `open(O_CREAT, mode)`
+/// time on Unix so private files never experience a default-umask permission window.
+pub fn create_private_contained_file(
+    root_dir: &cap_std::fs::Dir,
+    rel_path: &str,
+    #[cfg_attr(not(unix), allow(unused_variables))] unix_mode: u32,
+) -> Result<(cap_std::fs::File, PathBuf)> {
+    #[cfg(unix)]
+    let mode = Some(unix_mode);
+    #[cfg(not(unix))]
+    let mode = None;
+    create_contained_file_inner(root_dir, rel_path, mode)
+}
+
+fn create_contained_file_inner(
+    root_dir: &cap_std::fs::Dir,
+    rel_path: &str,
+    unix_mode: Option<u32>,
+) -> Result<(cap_std::fs::File, PathBuf)> {
+    let rel = validate_relative_fs_path(rel_path)?;
+    if let Some(parent) = rel.parent() {
+        if !parent.as_os_str().is_empty() {
+            root_dir.create_dir_all(parent).map_err(|e| {
+                anyhow::anyhow!(
+                    "failed to create subdirectory '{}': {e}",
+                    parent.display()
+                )
+            })?;
+        }
+    }
+    if let Ok(meta) = root_dir.symlink_metadata(&rel) {
+        if meta.file_type().is_symlink() {
+            bail!("symlink escape detected at '{}'", rel.display());
+        }
+    }
+    let mut opts = cap_std::fs::OpenOptions::new();
+    opts.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    if let Some(mode) = unix_mode {
+        use cap_std::fs::OpenOptionsExt;
+        opts.mode(mode);
+    }
+    #[cfg(not(unix))]
+    let _ = unix_mode;
+    let file = root_dir.open_with(&rel, &opts).map_err(|e| {
+        anyhow::anyhow!("failed to create contained file '{}': {e}", rel.display())
+    })?;
+    #[cfg(unix)]
+    if let Some(mode) = unix_mode {
+        use cap_std::fs::PermissionsExt;
+        file.set_permissions(cap_std::fs::Permissions::from_mode(mode))
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "failed to tighten permissions on contained file '{}': {e}",
+                    rel.display()
+                )
+            })?;
+    }
+    Ok((file, rel))
+}
+
+/// Write `bytes` to `rel_path` strictly inside `root_dir`.
+pub fn write_contained_file(
+    root_dir: &cap_std::fs::Dir,
+    rel_path: &str,
+    bytes: &[u8],
+) -> Result<PathBuf> {
+    use std::io::Write;
+    let (mut file, rel) = create_contained_file(root_dir, rel_path)?;
+    file.write_all(bytes).map_err(|e| {
+        anyhow::anyhow!("failed to write contained file '{}': {e}", rel.display())
+    })?;
+    file.flush().map_err(|e| {
+        anyhow::anyhow!("failed to flush contained file '{}': {e}", rel.display())
+    })?;
+    Ok(rel)
+}
+
+/// Remove `rel_path` strictly inside `root_dir`.
+pub fn remove_contained_file(root_dir: &cap_std::fs::Dir, rel_path: &str) -> Result<()> {
+    let rel = validate_relative_fs_path(rel_path)?;
+    root_dir.remove_file(&rel).map_err(|e| {
+        anyhow::anyhow!("failed to remove contained file '{}': {e}", rel.display())
+    })
+}
+
+/// Remove physical blob files (.data, .obao4, .sizes4, .bitfield) from disk using a
+/// capability-scoped `cap_std::fs::Dir` handle rooted at `blob_dir`.
 pub fn delete_blob_files_from_disk(blob_dir: &Path, hash: &str) {
     let hash = hash.to_ascii_lowercase();
     if !is_valid_blob_hash(&hash) {
         tracing::warn!(hash = %hash, "Refusing to delete disk blob files for invalid hash");
         return;
     }
+    let Ok(blob_cap) = cap_std::fs::Dir::open_ambient_dir(blob_dir, cap_std::ambient_authority())
+    else {
+        return;
+    };
+    let data_cap = blob_cap.open_dir("data").ok();
     let extensions = ["data", "obao4", "sizes4", "bitfield"];
-    let data_dir = blob_dir.join("data");
     for ext in extensions {
         let file_name = format!("{hash}.{ext}");
-        if let Ok(p1) = safe_join(&data_dir, &file_name) {
-            let _ = std::fs::remove_file(p1);
+        if let Some(ref d) = data_cap {
+            let _ = d.remove_file(&file_name);
         }
-        if let Ok(p2) = safe_join(blob_dir, &file_name) {
-            let _ = std::fs::remove_file(p2);
-        }
+        let _ = blob_cap.remove_file(&file_name);
     }
 }
 
@@ -803,42 +925,54 @@ pub fn cleanup_orphaned_disk_blobs(
 
     let mut freed_bytes = 0u64;
 
-    // Scan data_dir
-    if let Ok(entries) = std::fs::read_dir(&data_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if let Some(file_name) = path.file_name().and_then(|f| f.to_str()) {
-                if let Some(hash_candidate) = file_name.split('.').next() {
-                    if hash_candidate.len() == 64
-                        && hash_candidate.chars().all(|c| c.is_ascii_hexdigit())
-                        && !known_hashes.contains(hash_candidate)
-                    {
-                        if let Ok(meta) = entry.metadata() {
-                            freed_bytes += meta.len();
+    let Ok(blob_cap) = cap_std::fs::Dir::open_ambient_dir(blob_dir, cap_std::ambient_authority())
+    else {
+        return Ok(0);
+    };
+
+    // Scan data_dir through capability-scoped Dir handle
+    if let Ok(data_cap) = blob_cap.open_dir("data") {
+        if let Ok(entries) = data_cap.entries() {
+            for entry in entries.flatten() {
+                let file_name = entry.file_name();
+                if let Some(name_str) = file_name.to_str() {
+                    if let Some(hash_candidate) = name_str.split('.').next() {
+                        if hash_candidate.len() == 64
+                            && hash_candidate.chars().all(|c| c.is_ascii_hexdigit())
+                            && !known_hashes.contains(hash_candidate)
+                        {
+                            if let Ok(meta) = entry.metadata() {
+                                if meta.is_file() && data_cap.remove_file(&file_name).is_ok() {
+                                    freed_bytes += meta.len();
+                                    tracing::info!(
+                                        hash = %hash_candidate,
+                                        "Removed orphaned blob file from disk: {:?}",
+                                        data_dir.join(&file_name)
+                                    );
+                                }
+                            }
                         }
-                        let _ = std::fs::remove_file(&path);
-                        tracing::info!(hash = %hash_candidate, "Removed orphaned blob file from disk: {:?}", path);
                     }
                 }
             }
         }
     }
 
-    // Also scan root blob_dir for legacy un-nested .data files
-    if let Ok(entries) = std::fs::read_dir(blob_dir) {
+    // Also scan root blob_dir for legacy un-nested .data files through capability-scoped Dir handle
+    if let Ok(entries) = blob_cap.entries() {
         for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() {
-                if let Some(file_name) = path.file_name().and_then(|f| f.to_str()) {
-                    if let Some(hash_candidate) = file_name.split('.').next() {
-                        if hash_candidate.len() == 64
-                            && hash_candidate.chars().all(|c| c.is_ascii_hexdigit())
-                            && !known_hashes.contains(hash_candidate)
-                        {
-                            if let Ok(meta) = entry.metadata() {
+            if let Ok(meta) = entry.metadata() {
+                if meta.is_file() {
+                    let file_name = entry.file_name();
+                    if let Some(name_str) = file_name.to_str() {
+                        if let Some(hash_candidate) = name_str.split('.').next() {
+                            if hash_candidate.len() == 64
+                                && hash_candidate.chars().all(|c| c.is_ascii_hexdigit())
+                                && !known_hashes.contains(hash_candidate)
+                                && blob_cap.remove_file(&file_name).is_ok()
+                            {
                                 freed_bytes += meta.len();
                             }
-                            let _ = std::fs::remove_file(&path);
                         }
                     }
                 }
@@ -1145,5 +1279,112 @@ mod tests {
         assert!(!is_blocked_windows_reparse_tag(0x9000_1018));
         assert!(!is_blocked_windows_reparse_tag(0x8000_0013));
         assert!(!is_blocked_windows_reparse_tag(0x9000_001C));
+    }
+
+    #[test]
+    fn cap_std_containment_rejects_traversal_absolute_os_hazards_and_allows_nested_writes() {
+        let root_tmp = TempDir::new().unwrap();
+        let outside_tmp = TempDir::new().unwrap();
+        let root_dir = open_contained_dir(root_tmp.path()).unwrap();
+
+        // Valid nested write and remove succeed through Dir handle.
+        let rel = write_contained_file(&root_dir, "nested/sub/lecture.txt", b"hello").unwrap();
+        assert_eq!(rel, PathBuf::from("nested/sub/lecture.txt"));
+        assert_eq!(
+            std::fs::read(root_tmp.path().join("nested/sub/lecture.txt")).unwrap(),
+            b"hello"
+        );
+        remove_contained_file(&root_dir, "nested/sub/lecture.txt").unwrap();
+        assert!(!root_tmp.path().join("nested/sub/lecture.txt").exists());
+
+        // Traversal (`../`), absolute paths, and UNC paths rejected.
+        let abs_outside = outside_tmp.path().join("pwn.txt").to_string_lossy().to_string();
+        for bad in [
+            "../escape.txt",
+            "nested/../../escape.txt",
+            "/etc/passwd",
+            r"C:\Windows\win.ini",
+            r"\\server\share\file.txt",
+            abs_outside.as_str(),
+        ] {
+            assert!(
+                write_contained_file(&root_dir, bad, b"bad").is_err(),
+                "expected cap-std containment to reject: {bad}"
+            );
+            assert!(
+                remove_contained_file(&root_dir, bad).is_err(),
+                "expected cap-std remove to reject: {bad}"
+            );
+        }
+
+        // OS-specific hazards remain enforced alongside cap-std.
+        for hazard in [
+            "CON",
+            "NUL.txt",
+            "file.txt::$DATA",
+            "trailing.",
+            "trailing ",
+            "doc\u{202E}fdp.exe",
+        ] {
+            assert!(
+                write_contained_file(&root_dir, hazard, b"bad").is_err(),
+                "expected OS hazard to be rejected: {hazard:?}"
+            );
+        }
+        assert!(!outside_tmp.path().join("pwn.txt").exists());
+    }
+
+    #[test]
+    fn cap_std_containment_rejects_symlink_pointing_outside_root() {
+        let root_tmp = TempDir::new().unwrap();
+        let outside_tmp = TempDir::new().unwrap();
+        let secret = outside_tmp.path().join("secret.txt");
+        std::fs::write(&secret, b"original").unwrap();
+        let link = root_tmp.path().join("escape_link.txt");
+        let dir_link = root_tmp.path().join("escape_dir");
+
+        #[cfg(unix)]
+        let created = std::os::unix::fs::symlink(&secret, &link).is_ok()
+            && std::os::unix::fs::symlink(outside_tmp.path(), &dir_link).is_ok();
+
+        #[cfg(windows)]
+        let created = std::os::windows::fs::symlink_file(&secret, &link).is_ok()
+            && std::os::windows::fs::symlink_dir(outside_tmp.path(), &dir_link).is_ok();
+
+        if created {
+            let root_dir = open_contained_dir(root_tmp.path()).unwrap();
+            // Both our wrapper AND raw cap_std::fs::Dir must block symlink escapes.
+            assert!(write_contained_file(&root_dir, "escape_link.txt", b"overwrite").is_err());
+            assert!(root_dir.create("escape_link.txt").is_err());
+            assert!(write_contained_file(&root_dir, "escape_dir/pwn.txt", b"pwn").is_err());
+            assert!(root_dir.create("escape_dir/pwn.txt").is_err());
+            assert_eq!(std::fs::read(&secret).unwrap(), b"original");
+            assert!(!outside_tmp.path().join("pwn.txt").exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_private_contained_file_tightens_existing_file_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root_tmp = TempDir::new().unwrap();
+        let existing = root_tmp.path().join("secret.bak");
+        std::fs::write(&existing, b"old-data").unwrap();
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            std::fs::metadata(&existing).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        let root_dir = open_contained_dir(root_tmp.path()).unwrap();
+        let (file, _) = create_private_contained_file(&root_dir, "secret.bak", 0o600).unwrap();
+        drop(file);
+
+        assert_eq!(
+            std::fs::metadata(&existing).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "truncating an existing file via create_private_contained_file must tighten mode to 0600"
+        );
     }
 }

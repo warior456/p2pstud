@@ -4183,37 +4183,9 @@ mod tests {
     // Batch hydration equivalence, O(1) statement-count regression, & benchmark
     // -----------------------------------------------------------------------
 
-    thread_local! {
-        static SQL_STATEMENT_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    }
-
-    fn count_sql_statement(event: rusqlite::trace::TraceEvent<'_>) {
-        if matches!(event, rusqlite::trace::TraceEvent::Profile(..)) {
-            SQL_STATEMENT_COUNT.with(|c| c.set(c.get() + 1));
-        }
-    }
-
     fn with_sql_statement_count<T>(db: &Database, f: impl FnOnce() -> T) -> (T, usize) {
-        SQL_STATEMENT_COUNT.with(|c| c.set(0));
-        {
-            let mut conn = db.lock();
-            conn.trace_v2(
-                rusqlite::trace::TraceEventCodes::SQLITE_TRACE_PROFILE,
-                Some(count_sql_statement),
-            )
-            .unwrap();
-        }
-        let result = f();
-        {
-            let mut conn = db.lock();
-            conn.trace_v2(
-                rusqlite::trace::TraceEventCodes::empty(),
-                None::<fn(rusqlite::trace::TraceEvent<'_>)>,
-            )
-            .unwrap();
-        }
-        let count = SQL_STATEMENT_COUNT.with(|c| c.get());
-        (result, count)
+        let (result, stmts) = trace_sql_statements(db, f);
+        (result, stmts.len())
     }
 
     /// Reference baseline implementation matching the pre-optimization per-row hydration loop.

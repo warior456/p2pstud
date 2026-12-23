@@ -6,18 +6,10 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use iroh::SecretKey;
+use zeroize::Zeroizing;
 
 /// Path within the app data directory where the secret key is stored.
 const KEY_FILENAME: &str = "iroh_secret.key";
-
-/// Zeroize sensitive byte slices in memory before dropping (AUDIT-44).
-pub(crate) fn zeroize_bytes(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        // SAFETY: `b` is a valid, aligned, mutable reference within `buf`.
-        unsafe { std::ptr::write_volatile(b, 0) };
-    }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-}
 
 /// Load the node's secret key from disk, or generate and persist a new one.
 pub fn load_or_create_secret_key(data_dir: &Path) -> Result<SecretKey> {
@@ -42,22 +34,21 @@ pub fn load_or_create_secret_key(data_dir: &Path) -> Result<SecretKey> {
             }
         }
 
-        let mut bytes = std::fs::read(&key_path)
-            .with_context(|| format!("reading secret key from {}", key_path.display()))?;
+        let bytes = Zeroizing::new(
+            std::fs::read(&key_path)
+                .with_context(|| format!("reading secret key from {}", key_path.display()))?,
+        );
 
         if bytes.len() != 32 {
-            zeroize_bytes(&mut bytes);
             anyhow::bail!("secret key file has wrong length — delete it to regenerate");
         }
-        let mut arr = [0u8; 32];
+        let mut arr = Zeroizing::new([0u8; 32]);
         arr.copy_from_slice(&bytes);
-        zeroize_bytes(&mut bytes);
         let key = SecretKey::from_bytes(&arr);
-        zeroize_bytes(&mut arr);
         Ok(key)
     } else {
         let key = SecretKey::generate();
-        let mut bytes = key.to_bytes();
+        let bytes = Zeroizing::new(key.to_bytes());
 
         // Write atomically via an exclusive randomized temp file with sync_all(), then persist.
         use std::io::Write;
@@ -80,18 +71,14 @@ pub fn load_or_create_secret_key(data_dir: &Path) -> Result<SecretKey> {
         {
             // AUDIT-44: Restrict ACL BEFORE writing secret bytes to eliminate the TOCTOU window
             // where inherited ACLs expose the key.
-            if let Err(e) = restrict_file_to_current_user(tmp_file.path()) {
-                zeroize_bytes(&mut bytes);
-                return Err(e);
-            }
+            restrict_file_to_current_user(tmp_file.path())?;
         }
 
-        let write_res = tmp_file
+        tmp_file
             .as_file_mut()
-            .write_all(&bytes)
-            .and_then(|_| tmp_file.as_file().sync_all());
-        zeroize_bytes(&mut bytes);
-        write_res.with_context(|| format!("writing secret key to {}", tmp_file.path().display()))?;
+            .write_all(&*bytes)
+            .and_then(|_| tmp_file.as_file().sync_all())
+            .with_context(|| format!("writing secret key to {}", tmp_file.path().display()))?;
 
         // Close the file handle before persisting so Windows does not contend with an open handle.
         let tmp_path = tmp_file.into_temp_path();
@@ -109,17 +96,16 @@ pub fn load_or_create_secret_key(data_dir: &Path) -> Result<SecretKey> {
             }
             Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
                 // Another process created `iroh_secret.key` concurrently; load it instead of overwriting.
-                let mut existing = std::fs::read(&key_path)
-                    .with_context(|| format!("reading concurrently created secret key from {}", key_path.display()))?;
+                let existing = Zeroizing::new(
+                    std::fs::read(&key_path)
+                        .with_context(|| format!("reading concurrently created secret key from {}", key_path.display()))?,
+                );
                 if existing.len() != 32 {
-                    zeroize_bytes(&mut existing);
                     anyhow::bail!("secret key file has wrong length — delete it to regenerate");
                 }
-                let mut arr = [0u8; 32];
+                let mut arr = Zeroizing::new([0u8; 32]);
                 arr.copy_from_slice(&existing);
-                zeroize_bytes(&mut existing);
                 let loaded = SecretKey::from_bytes(&arr);
-                zeroize_bytes(&mut arr);
                 Ok(loaded)
             }
             Err(e) => Err(e.error)

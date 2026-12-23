@@ -126,6 +126,13 @@ jobs:
       - name: Install Tauri CLI dependencies
         run: npm ci
 
+      - name: Install Rust dependency audit tool (Linux only)
+        if: runner.os == 'Linux'
+        run: cargo install --locked cargo-audit --version 0.23.0
+
+      - name: Audit Rust dependencies for RustSec advisories (Linux only)
+        if: runner.os == 'Linux'
+        run: cargo audit
       - name: Run Rust unit and loopback integration tests
         shell: bash
         run: cargo test --locked --workspace --features integration --config 'profile.test.package."*".opt-level=1'

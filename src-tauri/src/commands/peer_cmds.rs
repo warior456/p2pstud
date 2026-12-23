@@ -743,7 +743,9 @@ pub async fn get_rendezvous_topic(state: State<'_, AppState>) -> Result<String, 
         .get_setting("network_secret")
         .unwrap_or_default()
         .unwrap_or_default();
-    Ok(crate::p2p::rendezvous::derive_rendezvous_topic_async(secret).await)
+    crate::p2p::rendezvous::derive_rendezvous_topic_async(secret)
+        .await
+        .map_err(|e| sanitize_ipc_error("Derive rendezvous topic", e))
 }
 
 #[cfg(test)]

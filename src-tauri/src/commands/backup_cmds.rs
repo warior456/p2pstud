@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
+use zeroize::{Zeroize, Zeroizing};
 use zip::write::SimpleFileOptions;
 use zip::ZipWriter;
 
@@ -118,9 +119,16 @@ pub(crate) async fn export_app_backup_impl(
         if !db_path.exists() {
             return Err("Active workspace database file not found".to_string());
         }
-        if let Some(parent) = dest_clone.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
+        let parent = dest_clone
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| "Invalid backup destination: missing parent directory".to_string())?;
+        let file_name = dest_clone
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| "Invalid backup destination: missing filename".to_string())?;
+        let parent_cap = crate::storage::path_utils::open_contained_dir(parent)
+            .map_err(|e| sanitize_ipc_error("Open backup destination directory", e))?;
 
         // 1. Checkpoint WAL to flush pending writes before streaming DB file
         {
@@ -128,7 +136,7 @@ pub(crate) async fn export_app_backup_impl(
             let _ = conn.execute_batch("PRAGMA wal_checkpoint(FULL);");
         }
 
-        let file = File::create(&dest_clone)
+        let (file, _) = crate::storage::path_utils::create_contained_file(&parent_cap, file_name)
             .map_err(|e| sanitize_ipc_error("Create backup archive", e))?;
         let mut zip = ZipWriter::new(file);
         let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
@@ -227,7 +235,7 @@ pub(crate) async fn restore_app_backup_impl(
 
         let mut found_db = false;
         let mut staging_tmp: Option<tempfile::TempPath> = None;
-        let mut key_bytes: Option<Vec<u8>> = None;
+        let mut key_bytes: Option<Zeroizing<Vec<u8>>> = None;
 
         const MAX_BACKUP_DB_BYTES: u64 = 512 * 1024 * 1024; // 512 MB
         const MAX_BACKUP_KEY_BYTES: u64 = 64; // Ed25519 secret key is strictly 32 bytes
@@ -297,21 +305,14 @@ pub(crate) async fn restore_app_backup_impl(
                 staging_tmp = Some(tmp.into_temp_path());
             } else if entry_name == "iroh_secret.key" {
                 if key_bytes.is_some() {
-                    if let Some(ref mut kb) = key_bytes {
-                        crate::p2p::identity::zeroize_bytes(kb);
-                    }
                     return Err("Invalid backup archive: duplicate 'iroh_secret.key' entry detected".to_string());
                 }
-                let mut buf = Vec::new();
-                if let Err(e) = (&mut entry)
+                let mut buf = Zeroizing::new(Vec::new());
+                (&mut entry)
                     .take(MAX_BACKUP_KEY_BYTES + 1)
                     .read_to_end(&mut buf)
-                {
-                    crate::p2p::identity::zeroize_bytes(&mut buf);
-                    return Err(sanitize_ipc_error("Read backup identity key", e));
-                }
+                    .map_err(|e| sanitize_ipc_error("Read backup identity key", e))?;
                 if buf.len() != 32 {
-                    crate::p2p::identity::zeroize_bytes(&mut buf);
                     return Err("Invalid backup archive: 'iroh_secret.key' must be exactly 32 bytes".to_string());
                 }
                 key_bytes = Some(buf);
@@ -319,22 +320,60 @@ pub(crate) async fn restore_app_backup_impl(
         }
 
         let Some(staging_tmp) = staging_tmp else {
-            if let Some(ref mut kb) = key_bytes {
-                crate::p2p::identity::zeroize_bytes(kb);
-            }
             return Err("Invalid backup archive: missing 'p2pstud.db' catalog database".to_string());
         };
         if !found_db {
-            if let Some(ref mut kb) = key_bytes {
-                crate::p2p::identity::zeroize_bytes(kb);
-            }
             return Err("Invalid backup archive: missing 'p2pstud.db' catalog database".to_string());
         }
 
-        // Safety backup of existing active database before restoring
-        if active_db_path.exists() {
-            let backup_bak = active_db_path.with_extension("db.bak");
-            let _ = std::fs::copy(&active_db_path, backup_bak);
+        // Open `data_dir` once via cap-std for confined backup restore file operations.
+        let data_cap = crate::storage::path_utils::open_contained_dir(&data_dir)
+            .map_err(|e| sanitize_ipc_error("Open app data directory", e))?;
+
+        // Safety backup of existing active database before restoring (contained in its parent dir)
+        if let (Some(parent), Some(src_name)) = (
+            active_db_path.parent().filter(|p| !p.as_os_str().is_empty()),
+            active_db_path.file_name().and_then(|n| n.to_str()),
+        ) {
+            if let Ok(db_dir_cap) = crate::storage::path_utils::open_contained_dir(parent) {
+                let bak_name = active_db_path
+                    .with_extension("db.bak")
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_string);
+                if let Some(bak_name) = bak_name {
+                    if let (Ok(mut src), Ok((mut dst, _))) = (
+                        db_dir_cap.open(src_name),
+                        crate::storage::path_utils::create_private_contained_file(
+                            &db_dir_cap,
+                            &bak_name,
+                            0o600,
+                        ),
+                    ) {
+                        #[cfg(windows)]
+                        if let Err(e) = crate::p2p::identity::restrict_file_to_current_user(
+                            &parent.join(&bak_name),
+                        ) {
+                            drop(dst);
+                            let _ = crate::storage::path_utils::remove_contained_file(
+                                &db_dir_cap,
+                                &bak_name,
+                            );
+                            return Err(sanitize_ipc_error(
+                                "Restrict backup database permissions",
+                                e,
+                            ));
+                        }
+                        if std::io::copy(&mut src, &mut dst).is_err() {
+                            drop(dst);
+                            let _ = crate::storage::path_utils::remove_contained_file(
+                                &db_dir_cap,
+                                &bak_name,
+                            );
+                        }
+                    }
+                }
+            }
         }
 
         // Snapshot local blocklist entries so restoring a backup cannot silently unblock
@@ -375,40 +414,29 @@ pub(crate) async fn restore_app_backup_impl(
 
         if let Some(mut key_data) = key_bytes {
             let current_key_path = data_dir.join("iroh_secret.key");
-            let mut tmp_key = match tempfile::Builder::new()
+            let mut tmp_key = tempfile::Builder::new()
                 .prefix(".iroh_secret_restore.")
                 .suffix(".tmp")
                 .tempfile_in(&data_dir)
-            {
-                Ok(t) => t,
-                Err(e) => {
-                    crate::p2p::identity::zeroize_bytes(&mut key_data);
-                    return Err(sanitize_ipc_error("Create restored identity key", e));
-                }
-            };
+                .map_err(|e| sanitize_ipc_error("Create restored identity key", e))?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                if let Err(e) = tmp_key
+                tmp_key
                     .as_file()
                     .set_permissions(std::fs::Permissions::from_mode(0o600))
-                {
-                    crate::p2p::identity::zeroize_bytes(&mut key_data);
-                    return Err(sanitize_ipc_error("Secure restored identity key", e));
-                }
+                    .map_err(|e| sanitize_ipc_error("Secure restored identity key", e))?;
             }
             #[cfg(windows)]
             {
-                if let Err(e) = crate::p2p::identity::restrict_file_to_current_user(tmp_key.path()) {
-                    crate::p2p::identity::zeroize_bytes(&mut key_data);
-                    return Err(sanitize_ipc_error("Restrict restored identity key permissions", e));
-                }
+                crate::p2p::identity::restrict_file_to_current_user(tmp_key.path())
+                    .map_err(|e| sanitize_ipc_error("Restrict restored identity key permissions", e))?;
             }
             let write_res = tmp_key
                 .as_file_mut()
                 .write_all(&key_data)
                 .and_then(|_| tmp_key.as_file().sync_all());
-            crate::p2p::identity::zeroize_bytes(&mut key_data);
+            key_data.zeroize();
             write_res.map_err(|e| sanitize_ipc_error("Write restored identity key", e))?;
             tmp_key
                 .into_temp_path()
@@ -418,6 +446,7 @@ pub(crate) async fn restore_app_backup_impl(
             if let Ok(dir) = std::fs::File::open(&data_dir) {
                 let _ = dir.sync_all();
             }
+            drop(data_cap);
         }
 
         // SECURITY (AUDIT-03, AUDIT-51): Strip untrusted updater, stealth, relay, auto-host,
@@ -574,12 +603,23 @@ pub(crate) async fn export_folder_zip_impl(
             .ok_or("Iroh engine not yet started")?,
     };
 
-    let dest = if Path::new(&dest_path).is_absolute() {
+    let (root_path, rel_name, dest) = if Path::new(&dest_path).is_absolute() {
         // SECURITY (AUDIT-09): Absolute folder export destinations must come from the native save dialog.
         if !state.consume_approved_write_path(&dest_path) {
             return Err("Security restriction: Export destination path must be selected via the native save dialog.".to_string());
         }
-        PathBuf::from(&dest_path)
+        let abs = PathBuf::from(&dest_path);
+        let parent = abs
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| "Invalid destination path: missing parent directory".to_string())?
+            .to_path_buf();
+        let file_name = abs
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| "Invalid destination path: missing filename".to_string())?
+            .to_string();
+        (parent, file_name, abs)
     } else {
         // SECURITY (TRACK-3): Sanitize relative dest_path via sanitize_virtual_path + safe_join_new
         // to reject Windows ADS (::$DATA), trailing dots/spaces, reserved device names, and Bidi overrides.
@@ -588,14 +628,15 @@ pub(crate) async fn export_folder_zip_impl(
         let base_dir = downloads_dir
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| PathBuf::from("."));
-        crate::storage::path_utils::safe_join_new(&base_dir, &clean_rel)
-            .map_err(|e| format!("Invalid relative destination path: {e}"))?
+        let joined = crate::storage::path_utils::safe_join_new(&base_dir, &clean_rel)
+            .map_err(|e| format!("Invalid relative destination path: {e}"))?;
+        (base_dir, clean_rel, joined)
     };
-    if let Some(parent) = dest.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
+    let root_cap = crate::storage::path_utils::open_contained_dir(&root_path)
+        .map_err(|e| sanitize_ipc_error("Create export destination directory", e))?;
 
-    let file = File::create(&dest).map_err(|e| sanitize_ipc_error("Create export ZIP", e))?;
+    let (file, _) = crate::storage::path_utils::create_contained_file(&root_cap, &rel_name)
+        .map_err(|e| sanitize_ipc_error("Create export ZIP", e))?;
     let zip = std::sync::Arc::new(std::sync::Mutex::new(Some(ZipWriter::new(file))));
     let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
 
@@ -776,7 +817,7 @@ pub(crate) async fn export_folder_zip_impl(
     .map_err(|e| format!("ZIP finalize worker failed: {e}"))??;
 
     if let Err(e) = crate::commands::file_cmds::attach_windows_zone_identifier_export(&dest) {
-        let _ = std::fs::remove_file(&dest);
+        let _ = crate::storage::path_utils::remove_contained_file(&root_cap, &rel_name);
         return Err(format!("Security restriction: {e}. Exported ZIP removed."));
     }
     Ok(())
@@ -1501,20 +1542,33 @@ pub(crate) async fn download_app_update_impl(
         .ok_or_else(|| "Stored update asset name is unsafe; please check for updates again.".to_string())?;
 
     let updates_dir = data_dir.join("updates");
-    tokio::fs::create_dir_all(&updates_dir)
-        .await
-        .map_err(|e| sanitize_ipc_error("Create updates directory", e))?;
+    let data_cap = crate::storage::path_utils::open_contained_dir(data_dir)
+        .map_err(|e| sanitize_ipc_error("Create app data directory", e))?;
     if crate::storage::path_utils::is_symlink_or_junction(&updates_dir) {
         return Err("Security restriction: updates directory must not be a symlink or reparse point.".to_string());
     }
+    let mut dir_builder = cap_std::fs::DirBuilder::new();
+    dir_builder.recursive(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = tokio::fs::set_permissions(&updates_dir, std::fs::Permissions::from_mode(0o700)).await;
+        use cap_std::fs::DirBuilderExt;
+        dir_builder.mode(0o700);
+    }
+    data_cap
+        .create_dir_with("updates", &dir_builder)
+        .map_err(|e| sanitize_ipc_error("Create updates directory", e))?;
+    let updates_cap = data_cap
+        .open_dir("updates")
+        .map_err(|e| sanitize_ipc_error("Open updates directory", e))?;
+    #[cfg(unix)]
+    {
+        use cap_std::fs::PermissionsExt;
+        let _ = data_cap.set_permissions("updates", cap_std::fs::Permissions::from_mode(0o700));
     }
 
+    let staging_name = format!("{asset_name}.part");
     let dest_path = updates_dir.join(&asset_name);
-    let staging_path = updates_dir.join(format!("{asset_name}.part"));
+    let staging_path = updates_dir.join(&staging_name);
     if crate::storage::path_utils::is_symlink_or_junction(&dest_path)
         || crate::storage::path_utils::is_symlink_or_junction(&staging_path)
     {
@@ -1522,11 +1576,10 @@ pub(crate) async fn download_app_update_impl(
     }
 
     // Drop installers left over from previous releases before writing the new one.
-    if let Ok(mut entries) = tokio::fs::read_dir(&updates_dir).await {
-        while let Ok(Some(entry)) = entries.next_entry().await {
-            let path = entry.path();
-            if path.is_file() {
-                let _ = tokio::fs::remove_file(&path).await;
+    if let Ok(entries) = updates_cap.entries() {
+        for entry in entries.flatten() {
+            if entry.metadata().is_ok_and(|m| m.is_file()) {
+                let _ = updates_cap.remove_file(entry.file_name());
             }
         }
     }
@@ -1576,35 +1629,24 @@ pub(crate) async fn download_app_update_impl(
     // release signature BEFORE atomically renaming to `dest_path` (eliminates TOCTOU window).
     use tokio::io::AsyncWriteExt;
     let mut dest_file = {
-        #[cfg(unix)]
+        let (cap_file, _) = crate::storage::path_utils::create_private_contained_file(
+            &updates_cap,
+            &staging_name,
+            0o600,
+        )
+        .map_err(|e| sanitize_ipc_error("Create update staging file", e))?;
+        let f = tokio::fs::File::from_std(cap_file.into_std());
+        #[cfg(windows)]
         {
-            let mut opts = tokio::fs::OpenOptions::new();
-            opts.create(true).truncate(true).write(true).mode(0o600);
-            opts.open(&staging_path)
-                .await
-                .map_err(|e| sanitize_ipc_error("Create update staging file", e))?
+            let acl_path = staging_path.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::p2p::identity::restrict_file_to_current_user(&acl_path)
+            })
+            .await
+            .map_err(|e| sanitize_ipc_error("Secure update staging file", e))?
+            .map_err(|e| sanitize_ipc_error("Secure update staging file", e))?;
         }
-        #[cfg(not(unix))]
-        {
-            let f = tokio::fs::OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .open(&staging_path)
-                .await
-                .map_err(|e| sanitize_ipc_error("Create update staging file", e))?;
-            #[cfg(windows)]
-            {
-                let acl_path = staging_path.clone();
-                tokio::task::spawn_blocking(move || {
-                    crate::p2p::identity::restrict_file_to_current_user(&acl_path)
-                })
-                .await
-                .map_err(|e| sanitize_ipc_error("Secure update staging file", e))?
-                .map_err(|e| sanitize_ipc_error("Secure update staging file", e))?;
-            }
-            f
-        }
+        f
     };
 
     let mut blake3_hasher = blake3::Hasher::new();
@@ -1631,7 +1673,7 @@ pub(crate) async fn download_app_update_impl(
         // SECURITY (AUDIT-53): Enforce hard maximum byte cap during streaming download
         if downloaded > MAX_UPDATE_INSTALLER_BYTES {
             drop(dest_file);
-            let _ = tokio::fs::remove_file(&staging_path).await;
+            let _ = crate::storage::path_utils::remove_contained_file(&updates_cap, &staging_name);
             return Err("Update download aborted: exceeded 250 MB safety limit".to_string());
         }
         blake3_hasher.update(&chunk);
@@ -1687,13 +1729,13 @@ pub(crate) async fn download_app_update_impl(
     {
         Ok(r) => r,
         Err(e) => {
-            let _ = tokio::fs::remove_file(&staging_path).await;
+            let _ = crate::storage::path_utils::remove_contained_file(&updates_cap, &staging_name);
             clear_staged_update_settings(&state.db);
             return Err(sanitize_ipc_error("Download release signature", e));
         }
     };
     if !sig_resp.status().is_success() {
-        let _ = tokio::fs::remove_file(&staging_path).await;
+        let _ = crate::storage::path_utils::remove_contained_file(&updates_cap, &staging_name);
         clear_staged_update_settings(&state.db);
         return Err(format!(
             "Security restriction: Release signature (.sig) missing (HTTP {}). Refusing unsigned update.",
@@ -1704,7 +1746,7 @@ pub(crate) async fn download_app_update_impl(
     let sig_bytes = match read_response_bytes_capped(sig_resp, MAX_SIG_BYTES).await {
         Ok(b) => b,
         Err(e) => {
-            let _ = tokio::fs::remove_file(&staging_path).await;
+            let _ = crate::storage::path_utils::remove_contained_file(&updates_cap, &staging_name);
             clear_staged_update_settings(&state.db);
             return Err(e);
         }
@@ -1712,7 +1754,7 @@ pub(crate) async fn download_app_update_impl(
     let sig_text = match String::from_utf8(sig_bytes) {
         Ok(t) => t,
         Err(_) => {
-            let _ = tokio::fs::remove_file(&staging_path).await;
+            let _ = crate::storage::path_utils::remove_contained_file(&updates_cap, &staging_name);
             clear_staged_update_settings(&state.db);
             return Err("Security verification failed: release signature is not valid UTF-8.".to_string());
         }
@@ -1720,14 +1762,14 @@ pub(crate) async fn download_app_update_impl(
     let sig_hex = sig_text.trim().to_string();
 
     if let Err(e) = verify_release_signature(&asset_name, &hash, &sig_hex, pubkey_str) {
-        let _ = tokio::fs::remove_file(&staging_path).await;
+        let _ = crate::storage::path_utils::remove_contained_file(&updates_cap, &staging_name);
         clear_staged_update_settings(&state.db);
         return Err(format!("Security verification failed: {e}"));
     }
 
-    // Atomically promote the verified private staging file to the final installer path.
-    if let Err(e) = tokio::fs::rename(&staging_path, &dest_path).await {
-        let _ = tokio::fs::remove_file(&staging_path).await;
+    // Atomically promote the verified private staging file to the final installer path via cap-std.
+    if let Err(e) = updates_cap.rename(&staging_name, &updates_cap, &asset_name) {
+        let _ = crate::storage::path_utils::remove_contained_file(&updates_cap, &staging_name);
         clear_staged_update_settings(&state.db);
         return Err(sanitize_ipc_error("Finalize verified update installer", e));
     }
@@ -1929,7 +1971,13 @@ pub async fn install_app_update(_app: AppHandle, state: State<'_, AppState>) -> 
              }"
         };
 
-        let spawn_res = std::process::Command::new("powershell.exe")
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let powershell_exe = std::path::PathBuf::from(&sys_root)
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        let spawn_res = std::process::Command::new(&powershell_exe)
             .arg("-NoProfile")
             .arg("-NonInteractive")
             .arg("-Command")

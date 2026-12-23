@@ -17,6 +17,7 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/ci.yml'
+      - '.github/workflows/build.yml'
   workflow_dispatch:
 
 env:
@@ -71,7 +72,7 @@ jobs:
               src/*|index.html|package.json|package-lock.json|postcss.config.js|tsconfig.json|tsconfig.node.json|vite.config.ts)
                 FRONTEND=true
                 ;;
-              src-tauri/*|Cargo.toml|Cargo.lock)
+              src-tauri/*|Cargo.toml|Cargo.lock|.github/workflows/build.yml)
                 RUST=true
                 ;;
               .github/workflows/ci.yml)
@@ -157,6 +158,14 @@ jobs:
             lld libwebkit2gtk-4.1-dev build-essential curl wget file libssl-dev libayatana-appindicator3-dev librsvg2-dev
           sudo rm -f "$APT_CACHE_DIR/lock"
           sudo chmod -R a+rX "$APT_CACHE_DIR"
+
+      - name: Install Rust dependency audit tool (Linux only)
+        if: runner.os == 'Linux'
+        run: cargo install --locked cargo-audit --version 0.23.0
+
+      - name: Audit Rust dependencies for RustSec advisories (Linux only)
+        if: runner.os == 'Linux'
+        run: cargo audit
 
       - name: Run Rust unit and loopback integration tests
         shell: bash

@@ -978,12 +978,23 @@ pub(crate) async fn export_file_impl(
         })?;
 
     let requested = std::path::PathBuf::from(dest_path);
-    let target = if requested.is_absolute() {
+    let (root_cap, rel_name, target) = if requested.is_absolute() {
         // SECURITY (AUDIT-09): Absolute export destinations must come from the native save dialog.
         if !state.consume_approved_write_path(dest_path) {
             return Err("Security restriction: Destination path must be selected via the native save dialog.".to_string());
         }
-        requested
+        let parent = requested
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| "Invalid destination path: missing parent directory".to_string())?;
+        let file_name = requested
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| "Invalid destination path: missing filename".to_string())?
+            .to_string();
+        let root_cap = crate::storage::path_utils::open_contained_dir(parent)
+            .map_err(|e| sanitize_ipc_error("Create destination directory", e))?;
+        (root_cap, file_name, requested)
     } else {
         // SECURITY (AUDIT-33): Sanitize relative dest_path via sanitize_virtual_path before safe_join_new
         // to reject Windows ADS (::$DATA), trailing dots/spaces, DOS device names, and Bidi overrides.
@@ -991,18 +1002,14 @@ pub(crate) async fn export_file_impl(
             .map_err(|e| format!("Invalid relative destination path: {e}"))?;
         let downloads = downloads_dir
             .ok_or_else(|| "Failed to resolve Downloads folder".to_string())?;
-        std::fs::create_dir_all(downloads)
+        let root_cap = crate::storage::path_utils::open_contained_dir(downloads)
             .map_err(|e| sanitize_ipc_error("Create Downloads folder", e))?;
-        crate::storage::path_utils::safe_join_new(downloads, &clean_rel)
-            .map_err(|e| format!("Invalid relative destination path: {e}"))?
+        let joined = crate::storage::path_utils::safe_join_new(downloads, &clean_rel)
+            .map_err(|e| format!("Invalid relative destination path: {e}"))?;
+        (root_cap, clean_rel, joined)
     };
 
-    if let Some(parent) = target.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| sanitize_ipc_error("Create destination directory", e))?;
-        }
-    }
+    // Keep the `(root_cap, rel_name, target)` tuple uniform across absolute and relative paths.
 
     let blob_meta = get_blob(&state.db, &hash).ok().flatten();
     let blob_size = blob_meta.as_ref().map(|b| b.size_bytes).unwrap_or(0);
@@ -1039,9 +1046,9 @@ pub(crate) async fn export_file_impl(
             }
             use_buffered = true;
         } else {
-            let mut out_file = tokio::fs::File::create(&target)
-                .await
+            let (cap_file, _) = crate::storage::path_utils::create_contained_file(&root_cap, &rel_name)
                 .map_err(|e| sanitize_ipc_error("Write exported file", e))?;
+            let mut out_file = tokio::fs::File::from_std(cap_file.into_std());
             if header_len > 0 {
                 out_file
                     .write_all(&header[..header_len])
@@ -1055,13 +1062,13 @@ pub(crate) async fn export_file_impl(
                     Ok(n) => n,
                     Err(e) => {
                         drop(out_file);
-                        let _ = tokio::fs::remove_file(&target).await;
+                        let _ = crate::storage::path_utils::remove_contained_file(&root_cap, &rel_name);
                         return Err(sanitize_ipc_error("Read cached blob stream", e));
                     }
                 };
                 if let Err(e) = out_file.write_all(&buf[..n]).await {
                     drop(out_file);
-                    let _ = tokio::fs::remove_file(&target).await;
+                    let _ = crate::storage::path_utils::remove_contained_file(&root_cap, &rel_name);
                     return Err(sanitize_ipc_error("Write exported file", e));
                 }
             }
@@ -1086,14 +1093,14 @@ pub(crate) async fn export_file_impl(
         }
 
         let safe_data = crate::storage::metadata_stripper::strip_metadata_strict(&data)?;
-        std::fs::write(&target, safe_data)
+        crate::storage::path_utils::write_contained_file(&root_cap, &rel_name, &safe_data)
             .map_err(|e| sanitize_ipc_error("Write exported file", e))?;
     }
 
     // SECURITY (AUDIT-33): Attach Mark-of-the-Web; allow FAT32/exFAT USB drives that do not
     // support NTFS Alternate Data Streams while still failing closed on unexpected I/O errors.
     if let Err(e) = attach_windows_zone_identifier_export(&target) {
-        let _ = std::fs::remove_file(&target);
+        let _ = crate::storage::path_utils::remove_contained_file(&root_cap, &rel_name);
         return Err(format!("Security restriction: {e}. Exported file removed."));
     }
 
@@ -1338,11 +1345,14 @@ fn safe_file_name(raw: &str, fallback: &str) -> String {
     trimmed.to_string()
 }
 
-/// Choose a non-colliding destination path by appending " (n)" before the extension.
-fn unique_destination(dir: &std::path::Path, file_name: &str) -> std::path::PathBuf {
-    let candidate = dir.join(file_name);
-    if !candidate.exists() {
-        return candidate;
+/// Choose a non-colliding file name inside a capability-scoped `cap_std::fs::Dir`
+/// by appending " (n)" before the extension.
+fn unique_destination_name(dir: &cap_std::fs::Dir, file_name: &str) -> String {
+    if matches!(
+        dir.symlink_metadata(file_name),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    ) {
+        return file_name.to_string();
     }
     let path = std::path::Path::new(file_name);
     let stem = path
@@ -1355,12 +1365,14 @@ fn unique_destination(dir: &std::path::Path, file_name: &str) -> std::path::Path
             Some(ext) => format!("{stem} ({index}){ext}"),
             None => format!("{stem} ({index})"),
         };
-        let candidate = dir.join(name);
-        if !candidate.exists() {
-            return candidate;
+        if matches!(
+            dir.symlink_metadata(&name),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        ) {
+            return name;
         }
     }
-    dir.join(file_name)
+    file_name.to_string()
 }
 
 /// Prompt a native save dialog for exporting a single catalog file.
@@ -1418,22 +1430,23 @@ pub(crate) async fn download_file_to_downloads_impl(
 
     let data = load_or_fetch_blob_bytes(state, &hash).await?;
 
-    std::fs::create_dir_all(downloads_dir)
+    let downloads_cap = crate::storage::path_utils::open_contained_dir(downloads_dir)
         .map_err(|e| format!("Failed to create Downloads folder: {e}"))?;
 
     let fallback = format!("{}-{}", &hash[..hash.len().min(8)], "download");
     let name = safe_file_name(file_name.as_deref().unwrap_or(&fallback), &fallback);
-    let target = unique_destination(downloads_dir, &name);
+    let unique_name = unique_destination_name(&downloads_cap, &name);
+    let target = downloads_dir.join(&unique_name);
 
     if is_executable_masquerading_as_doc(&target, &data) {
         return Err("Security alert: This file claims to be a document or image, but contains executable binary headers (masquerading attack). Download blocked.".to_string());
     }
 
     let safe_data = crate::storage::metadata_stripper::strip_metadata_strict(&data)?;
-    std::fs::write(&target, safe_data)
+    crate::storage::path_utils::write_contained_file(&downloads_cap, &unique_name, &safe_data)
         .map_err(|e| sanitize_ipc_error("Save downloaded file", e))?;
     if let Err(e) = attach_windows_zone_identifier_export(&target) {
-        let _ = std::fs::remove_file(&target);
+        let _ = crate::storage::path_utils::remove_contained_file(&downloads_cap, &unique_name);
         return Err(format!("Security restriction: {e}. Downloaded file removed."));
     }
     Ok(target.to_string_lossy().to_string())
@@ -1692,16 +1705,17 @@ pub(crate) async fn open_file_with_default_app_impl(
 
     let data = load_or_fetch_blob_bytes(state, &hash).await?;
 
-    // Namespace preview path by hash prefix to prevent basename collisions (AUDIT-52).
+    // Namespace preview path by hash prefix to prevent basename collisions (AUDIT-52),
+    // and confine all cache directory creation & writes inside `cache_dir` via cap-std.
     let hash_prefix = &hash[..hash.len().min(12)];
-    let preview_dir = cache_dir.join("preview").join(hash_prefix);
-    std::fs::create_dir_all(&preview_dir)
+    let cache_cap = crate::storage::path_utils::open_contained_dir(cache_dir)
         .map_err(|e| format!("Failed to create preview cache: {e}"))?;
 
     let fallback = format!("{hash_prefix}-file");
     // Replace commas in preview filename so Windows `explorer.exe` never parses `,` as an option delimiter.
     let name = safe_file_name(&db_name, &fallback).replace(',', "_");
-    let target = preview_dir.join(&name);
+    let rel_target = format!("preview/{hash_prefix}/{name}");
+    let target = cache_dir.join("preview").join(hash_prefix).join(&name);
 
     // SECURITY (AUDIT-08): Strict allowlist of safe document/media extensions only.
     if !is_safe_open_extension(&target) {
@@ -1716,10 +1730,10 @@ pub(crate) async fn open_file_with_default_app_impl(
         return Err("Security alert: This file claims to be a document or image, but contains executable/macro binary headers or invalid magic bytes (masquerading attack). Opening blocked.".to_string());
     }
 
-    std::fs::write(&target, data)
+    crate::storage::path_utils::write_contained_file(&cache_cap, &rel_target, &data)
         .map_err(|e| sanitize_ipc_error("Write preview file", e))?;
     if let Err(e) = attach_windows_zone_identifier(&target) {
-        let _ = std::fs::remove_file(&target);
+        let _ = crate::storage::path_utils::remove_contained_file(&cache_cap, &rel_target);
         return Err(format!("Security restriction: {e}. Refusing to launch unmarked file."));
     }
 
@@ -2113,7 +2127,11 @@ pub async fn import_zip_archive_internal<R: std::io::Read + std::io::Seek + Send
 
                                 match crate::storage::path_utils::sanitize_virtual_path(
                                     &raw_virtual_path,
-                                ) {
+                                )
+                                .and_then(|clean| {
+                                    crate::storage::path_utils::validate_relative_fs_path(&clean)?;
+                                    Ok(clean)
+                                }) {
                                     Err(e) => ZipEntryExtractOutcome::Error(format!(
                                         "Invalid path for entry '{entry_name}': {e}"
                                     )),
