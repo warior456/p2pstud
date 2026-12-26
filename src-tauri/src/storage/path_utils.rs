@@ -47,16 +47,13 @@ pub(crate) fn validate_windows_root_dir(raw: &str) -> std::io::Result<PathBuf> {
             format!("Windows system directory '{trimmed}' is not an absolute disk root path"),
         ));
     }
-    let p = PathBuf::from(trimmed);
-    if p.components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
+    if trimmed[3..].split(['\\', '/']).any(|seg| seg == "..") {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "Windows system directory contains traversal segment",
         ));
     }
-    Ok(p)
+    Ok(PathBuf::from(trimmed))
 }
 
 /// Resolve an absolute Windows system executable path via Win32 `GetWindowsDirectoryW`
