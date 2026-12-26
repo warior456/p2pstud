@@ -610,6 +610,7 @@ mod tests {
 
     #[tokio::test]
     async fn track8_concurrent_db_and_engine_locks_have_no_deadlock_cycle() {
+        let _sync_test_guard = crate::p2p::sync::global_sync_state_test_lock().lock().await;
         let (dir, db) = make_db();
         let store = IrohEngine::load_store(&dir.path().join("blobs"))
             .await

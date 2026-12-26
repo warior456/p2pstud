@@ -2389,6 +2389,15 @@ pub fn clear_active_peers() {
     lock.clear();
 }
 
+/// Process-wide test mutex serializing unit tests that mutate or clear global sync peer/auth state
+/// (`clear_active_peers`, `update_network_alpn`, `authenticated_swarm_peers`) so parallel tests cannot
+/// wipe each other's in-flight private-swarm authentication mid-handshake.
+#[cfg(test)]
+pub(crate) fn global_sync_state_test_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 /// Return the remaining authentication TTL if `peer_id` cryptographically authenticated
 /// for `swarm_id` in `active_gen` within `SWARM_AUTH_TTL`, or `None` otherwise (F-03, F-08).
 pub fn authenticated_swarm_peer_remaining_ttl_for_swarm(
@@ -3976,11 +3985,6 @@ mod tests {
         assert!(crate::storage::blob_tracker::is_blob_tombstoned(&db_b, hash_deleted).unwrap());
 
         let _ = router_a.shutdown().await;
-    }
-
-    fn global_sync_state_test_lock() -> &'static tokio::sync::Mutex<()> {
-        static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
-        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
     }
 
     #[tokio::test]

@@ -1069,6 +1069,7 @@ mod tests {
 
     #[tokio::test]
     async fn active_network_blob_authorization_blocks_inactive_swarm_and_blocked_blobs() -> Result<()> {
+        let _sync_test_guard = crate::p2p::sync::global_sync_state_test_lock().lock().await;
         crate::p2p::sync::clear_active_peers();
 
         let dir = TempDir::new()?;
@@ -1212,6 +1213,7 @@ mod tests {
 
     #[tokio::test]
     async fn multi_workspace_simultaneous_sync_and_peer_scoped_blob_isolation() -> Result<()> {
+        let _sync_test_guard = crate::p2p::sync::global_sync_state_test_lock().lock().await;
         crate::p2p::sync::clear_active_peers();
 
         // 1. Hub node simultaneously syncing Public (""), Private Alpha, and Private Beta.

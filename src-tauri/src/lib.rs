@@ -753,6 +753,7 @@ mod tests {
 
     #[tokio::test]
     async fn snapshot_helpers_prevent_writer_and_reader_starvation_during_async_io() {
+        let _sync_test_guard = crate::p2p::sync::global_sync_state_test_lock().lock().await;
         let (_dir, state) = build_test_app_state().await;
         let simulated_io_duration = Duration::from_millis(200);
 
