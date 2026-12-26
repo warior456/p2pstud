@@ -220,7 +220,7 @@ describe('Lazy-loaded viewers in App', () => {
 
     render(<App />);
     await waitFor(() => {
-      expect(screen.getByText('Shared Cloud')).toBeInTheDocument();
+      expect(screen.getAllByText('Default Network (Open Swarm)').length).toBeGreaterThan(0);
     });
 
     expect(pdfModuleLoaded).toBe(false);
@@ -267,7 +267,8 @@ describe('Lazy-loaded viewers in App', () => {
     expect(await screen.findByText('Loading PDF viewer...')).toBeInTheDocument();
 
     // Switch rapidly back to explorer before the chunk resolves
-    fireEvent.click(screen.getByText('Shared Cloud Folder'));
+    const nav = screen.getByRole('navigation', { name: 'Workspace navigation' });
+    fireEvent.click(nav.querySelector('button[title*="Active workspace"]')!);
 
     // Explorer is back; resolve the pending PDF chunk and verify no stale viewer appears
     await act(async () => {

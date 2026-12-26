@@ -1,23 +1,27 @@
-import { Users, Database, Shield, Wifi, PackageOpen } from 'lucide-react';
-import { StorageStats, NetworkProfileInfo, ImportProgress } from '../../types';
+import { Users, Database, Shield, Wifi, PackageOpen, Lock, Globe } from 'lucide-react';
+import { StorageStats, NetworkProfileInfo, ImportProgress, NetworkDatabaseInfo } from '../../types';
 import { formatGigabytes, formatSpeed } from '../../utils/formatters';
 
 interface TelemetryBarProps {
   stats: StorageStats | null;
   networkProfile?: NetworkProfileInfo | null;
   importProgress?: ImportProgress | null;
+  activeWorkspace?: NetworkDatabaseInfo | null;
   onOpenSettings?: () => void;
   onOpenNetworkSettings?: () => void;
   onOpenBandwidthSettings?: () => void;
+  onOpenWorkspacesSettings?: () => void;
 }
 
 export const TelemetryBar: React.FC<TelemetryBarProps> = ({ 
   stats, 
   networkProfile,
   importProgress,
+  activeWorkspace,
   onOpenSettings,
   onOpenNetworkSettings,
-  onOpenBandwidthSettings 
+  onOpenBandwidthSettings,
+  onOpenWorkspacesSettings,
 }) => {
   const isConnected = stats ? stats.peer_count > 0 : false;
   const peerCount = stats?.peer_count ?? 0;
@@ -70,6 +74,34 @@ export const TelemetryBar: React.FC<TelemetryBarProps> = ({
             </span>
           )}
         </div>
+
+        {/* Active Workspace Badge */}
+        {activeWorkspace && (
+          <>
+            <div className="h-3 w-px bg-gray-700 hidden sm:block" />
+            {(() => {
+              const isPrivate = activeWorkspace.network_secret !== '';
+              const modeLabel = isPrivate ? 'Private' : 'Public';
+              return (
+                <button
+                  type="button"
+                  onClick={onOpenWorkspacesSettings}
+                  className="target-min inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-slate-800/90 hover:bg-slate-700/90 border border-slate-700 text-slate-200 text-[11px] font-medium transition-colors cursor-pointer select-none max-w-[260px]"
+                  title={`Active workspace: ${activeWorkspace.display_name} (${isPrivate ? 'Private isolated swarm' : 'Public open swarm'}). Click to manage workspaces.`}
+                >
+                  {isPrivate ? (
+                    <Lock className="w-3 h-3 text-indigo-400 shrink-0" aria-hidden="true" />
+                  ) : (
+                    <Globe className="w-3 h-3 text-amber-400 shrink-0" aria-hidden="true" />
+                  )}
+                  <span className="truncate">
+                    Workspace: {activeWorkspace.display_name} ({modeLabel})
+                  </span>
+                </button>
+              );
+            })()}
+          </>
+        )}
 
         {/* Network Stealth / Campus Profile Badge */}
         {networkProfile && (

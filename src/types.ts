@@ -60,6 +60,7 @@ export interface NetworkDatabaseInfo {
   file_count: number;
   seedable_file_count: number;
   is_active: boolean;
+  sync_enabled?: boolean;
 }
 
 export interface TransferSummary {

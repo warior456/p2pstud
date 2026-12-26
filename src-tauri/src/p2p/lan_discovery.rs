@@ -187,31 +187,37 @@ pub fn start_lan_discovery(
                 .unwrap_or_default()
                 .as_secs();
 
-            let (is_campus, next_delay, payload_opt) = tokio::task::spawn_blocking(move || {
+            let (is_campus, next_delay, payloads) = tokio::task::spawn_blocking(move || {
                 let (profile, _) =
                     resolve_network_profile(&db_prof, get_cached_or_detect_ssid().as_deref());
                 let is_campus = is_campus_stealth(profile, is_campus_stealth_active());
-                let peer_count = get_active_peer_count(&db_prof, &node_id_for_count);
+                let workspaces = db_prof.enabled_sync_workspaces();
+                let peer_count = workspaces
+                    .iter()
+                    .map(|(_, ws_db)| get_active_peer_count(ws_db, &node_id_for_count))
+                    .min()
+                    .unwrap_or(0);
                 let next_delay = broadcast_delay(is_campus, peer_count);
-                let secret = db_prof
-                    .get_setting("network_secret")
-                    .unwrap_or_default()
-                    .unwrap_or_default();
-                let masked_ticket = obfuscate_ticket(&our_ticket, &secret);
-                let topic = derive_rendezvous_topic(&secret);
-                let announcement = RendezvousAnnouncement::sign_for_channel(
-                    CHANNEL_LAN_V3,
-                    node_id_for_count,
-                    masked_ticket,
-                    now,
-                    &topic,
-                    &sk_for_sign,
-                );
-                let payload = serde_json::to_vec(&announcement).ok();
-                (is_campus, next_delay, payload)
+                let mut payloads = Vec::with_capacity(workspaces.len());
+                for (secret, _) in workspaces {
+                    let masked_ticket = obfuscate_ticket(&our_ticket, &secret);
+                    let topic = derive_rendezvous_topic(&secret);
+                    let announcement = RendezvousAnnouncement::sign_for_channel(
+                        CHANNEL_LAN_V3,
+                        node_id_for_count.clone(),
+                        masked_ticket,
+                        now,
+                        &topic,
+                        &sk_for_sign,
+                    );
+                    if let Ok(payload) = serde_json::to_vec(&announcement) {
+                        payloads.push(payload);
+                    }
+                }
+                (is_campus, next_delay, payloads)
             })
             .await
-            .unwrap_or((true, Duration::from_secs(15), None));
+            .unwrap_or((true, Duration::from_secs(15), Vec::new()));
 
             // Dynamically rebind socket when transitioning between Campus (loopback-only) and Trusted.
             let desired_ip = if is_campus {
@@ -257,7 +263,7 @@ pub fn start_lan_discovery(
                 }
             };
 
-            if let Some(payload) = payload_opt {
+            for payload in payloads {
                 if should_broadcast_to_subnet(is_campus) {
                     let _ = send_socket.send_to(&payload, broadcast_addr).await;
                 }
@@ -302,17 +308,19 @@ pub fn start_lan_discovery(
                         .duration_since(UNIX_EPOCH)
                         .unwrap_or_default()
                         .as_secs();
-                    let canonical_peer = crate::storage::db::to_canonical_node_id(&peer.node_id);
-                    let now_inst = Instant::now();
-                    if is_peer_in_cooldown(&peer_cooldowns, &canonical_peer, now_inst) {
+                    if crate::storage::db::is_matching_node_id(&peer.node_id, &our_node_id)
+                        || !is_valid_announcement_timestamp(peer.timestamp, now)
+                    {
                         continue;
                     }
+                    let canonical_peer = crate::storage::db::to_canonical_node_id(&peer.node_id);
+                    let now_inst = Instant::now();
 
                     // Offload SSID/DB checks and Argon2id key derivation to blocking pool (VULN-01, Track 8).
                     let db_prof = db_recv.clone();
                     let our_id_chk = our_node_id.clone();
                     let peer_for_val = peer.clone();
-                    let validated_ticket = tokio::task::spawn_blocking(move || {
+                    let matched_workspace = tokio::task::spawn_blocking(move || {
                         let (profile, _) = resolve_network_profile(
                             &db_prof,
                             get_cached_or_detect_ssid().as_deref(),
@@ -320,32 +328,42 @@ pub fn start_lan_discovery(
                         if should_drop_packet(profile, is_campus_stealth_active(), from_addr) {
                             return None;
                         }
-                        let secret = db_prof
-                            .get_setting("network_secret")
-                            .unwrap_or_default()
-                            .unwrap_or_default();
-                        validate_lan_announcement(&peer_for_val, &our_id_chk, now, &secret)
+                        for (secret, ws_db) in db_prof.enabled_sync_workspaces() {
+                            if let Some(ticket) =
+                                validate_lan_announcement(&peer_for_val, &our_id_chk, now, &secret)
+                            {
+                                return Some((ticket, ws_db));
+                            }
+                        }
+                        None
                     })
                     .await
                     .ok()
                     .flatten();
 
-                    let Some(ticket_str) = validated_ticket else {
+                    let Some((ticket_str, ws_db)) = matched_workspace else {
                         continue;
                     };
+
+                    let swarm_id = ws_db.swarm_id();
+                    let cooldown_key = format!("{}:{canonical_peer}", hex::encode(swarm_id));
+                    if is_peer_in_cooldown(&peer_cooldowns, &cooldown_key, now_inst) {
+                        continue;
+                    }
 
                     let Ok(parsed_peer_id) = peer.node_id.parse::<iroh::EndpointId>() else {
                         continue;
                     };
-                    if !crate::p2p::sync::is_peer_sync_due(
+                    if !crate::p2p::sync::is_peer_sync_due_for_swarm(
                         parsed_peer_id,
+                        swarm_id,
                         crate::p2p::sync::DEFAULT_PEER_SYNC_COOLDOWN,
                     ) {
                         continue;
                     }
 
                     // Bound cooldown map size (only updated after signature + ticket auth succeed)
-                    if !record_peer_cooldown(&mut peer_cooldowns, canonical_peer, now_inst) {
+                    if !record_peer_cooldown(&mut peer_cooldowns, cooldown_key, now_inst) {
                         continue;
                     }
 
@@ -354,7 +372,6 @@ pub fn start_lan_discovery(
                     };
 
                     let ep_task = ep_recv.clone();
-                    let db_task = db_recv.clone();
                     let store_task = store_recv.clone();
                     let peer_id = peer.node_id;
 
@@ -365,7 +382,7 @@ pub fn start_lan_discovery(
                             Duration::from_secs(15),
                             connect_and_sync_discovered_peer(
                                 &ep_task,
-                                &db_task,
+                                &ws_db,
                                 &store_task,
                                 &ticket_str,
                                 &peer_id,

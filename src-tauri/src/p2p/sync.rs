@@ -17,7 +17,10 @@ use crate::storage::blob_tracker::{
     upsert_remote_catalog_blob, BlobRecord, DeletionTombstone,
 };
 pub use crate::storage::blob_tracker::CompactCatalogEntry;
-use crate::storage::db::Database;
+use crate::storage::db::{Database, SwarmId};
+
+/// Fallback `SwarmId` used by legacy single-swarm helper functions and unit tests.
+const DEFAULT_SWARM_ID: SwarmId = [0u8; 32];
 
 pub const DEFAULT_SYNC_ALPN: &[u8] = b"/p2pstud/sync/1";
 /// Constant private-swarm sync ALPN (F-01): leaks zero passphrase-derived bits in cleartext TLS ClientHello.
@@ -611,6 +614,7 @@ pub struct CatalogSyncHandler {
     db: Arc<Database>,
     store: Option<iroh_blobs::store::fs::FsStore>,
     our_node_id: String,
+    swarm_id: SwarmId,
     expected_alpn: Vec<u8>,
     expected_gen: u64,
     is_private: bool,
@@ -633,10 +637,12 @@ impl CatalogSyncHandler {
         } else {
             None
         };
+        let swarm_id = crate::storage::db::swarm_id_for_secret(trimmed);
         Self {
             db,
             store,
             our_node_id,
+            swarm_id,
             expected_alpn,
             expected_gen,
             is_private,
@@ -654,16 +660,26 @@ impl CatalogSyncHandler {
         auth_key: Option<[u8; 32]>,
     ) -> Self {
         let is_private = auth_key.is_some();
+        let swarm_id = db.swarm_id();
         Self {
             db,
             store,
             our_node_id,
+            swarm_id,
             expected_alpn,
             expected_gen,
             is_private,
             auth_key,
             shutdown_rx: None,
         }
+    }
+
+    pub fn swarm_id(&self) -> SwarmId {
+        self.swarm_id
+    }
+
+    pub fn auth_key(&self) -> Option<&[u8; 32]> {
+        self.auth_key.as_ref()
     }
 
     pub fn with_shutdown_rx(mut self, shutdown_rx: tokio::sync::watch::Receiver<bool>) -> Self {
@@ -1411,13 +1427,15 @@ impl ProtocolHandler for CatalogSyncHandler {
                                             // Peer proved knowledge of `network_secret` bound to both EndpointIds
                                             // and this exact network generation (F-03).
                                             if this.db.network_generation() == this.expected_gen {
-                                                register_active_peer_for_gen(
+                                                register_active_peer_for_swarm(
                                                     remote_id,
+                                                    this.swarm_id,
                                                     this.expected_gen,
                                                     &this.db,
                                                 );
-                                                record_authenticated_swarm_peer_for_gen(
+                                                record_authenticated_swarm_peer_for_swarm(
                                                     remote_id,
+                                                    this.swarm_id,
                                                     this.expected_gen,
                                                     &this.db,
                                                 );
@@ -1440,7 +1458,7 @@ impl ProtocolHandler for CatalogSyncHandler {
                                             );
                                         }
                                     }
-                                } else if is_authenticated_swarm_peer_for_gen(remote_id, this.expected_gen) {
+                                } else if is_authenticated_swarm_peer_for_swarm(remote_id, this.swarm_id, this.expected_gen) {
                                     if let Ok(Some(reply)) = this.handle_message(msg, sender_peer.as_deref()).await {
                                         if let Ok(reply_bytes) = serde_json::to_vec(&reply) {
                                             let len = reply_bytes.len() as u64;
@@ -1462,7 +1480,7 @@ impl ProtocolHandler for CatalogSyncHandler {
                                 // SECURITY (AUDIT-43, F-03): On open swarms, register only in
                                 // generation-bound ACTIVE_SWARM_PEERS and NEVER insert into
                                 // authenticated_swarm_peers (private-swarm auth requires cryptographic proof).
-                                register_active_peer_for_gen(remote_id, this.expected_gen, &this.db);
+                                register_active_peer_for_swarm(remote_id, this.swarm_id, this.expected_gen, &this.db);
                                 if let Ok(Some(reply)) = this.handle_message(msg, sender_peer.as_deref()).await {
                                     if let Ok(reply_bytes) = serde_json::to_vec(&reply) {
                                         let len = reply_bytes.len() as u64;
@@ -1485,6 +1503,263 @@ impl ProtocolHandler for CatalogSyncHandler {
     }
 }
 
+/// Multi-workspace protocol handler mounted on `PRIVATE_SYNC_ALPN` (`/p2pstud/sync/2`).
+///
+/// Preserves zero cleartext metadata leakage (F-01): all enabled private workspaces share
+/// `/p2pstud/sync/2`, and incoming QUIC connections are cryptographically bound to the
+/// matching workspace via keyed-BLAKE3 `SwarmAuthChallenge` verification against precomputed
+/// Argon2id-derived workspace auth keys.
+#[derive(Debug, Clone)]
+pub struct MultiPrivateCatalogSyncHandler {
+    primary_db: Arc<Database>,
+    workspaces: Vec<Arc<CatalogSyncHandler>>,
+    expected_gen: u64,
+    shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
+}
+
+impl MultiPrivateCatalogSyncHandler {
+    pub fn new(
+        primary_db: Arc<Database>,
+        workspaces: Vec<Arc<CatalogSyncHandler>>,
+        expected_gen: u64,
+    ) -> Self {
+        Self {
+            primary_db,
+            workspaces,
+            expected_gen,
+            shutdown_rx: None,
+        }
+    }
+
+    pub fn with_shutdown_rx(mut self, shutdown_rx: tokio::sync::watch::Receiver<bool>) -> Self {
+        self.shutdown_rx = Some(shutdown_rx);
+        self
+    }
+}
+
+impl ProtocolHandler for MultiPrivateCatalogSyncHandler {
+    fn accept(
+        &self,
+        connection: iroh::endpoint::Connection,
+    ) -> impl Future<Output = std::result::Result<(), iroh::protocol::AcceptError>> + Send {
+        let this = self.clone();
+        async move {
+            if this.primary_db.network_generation() != this.expected_gen
+                || this.workspaces.is_empty()
+            {
+                connection.close(4u32.into(), b"network_switched");
+                return Ok(());
+            }
+
+            let remote_id = connection.remote_id();
+            let sender_peer = Some(remote_id.to_string());
+            let mut shutdown_rx = this.shutdown_rx.clone();
+            let bound_handler: Arc<tokio::sync::RwLock<Option<Arc<CatalogSyncHandler>>>> =
+                Arc::new(tokio::sync::RwLock::new(None));
+
+            loop {
+                if let Some(ref rx) = shutdown_rx {
+                    if *rx.borrow() {
+                        connection.close(4u32.into(), b"network_switched");
+                        break;
+                    }
+                }
+                let next_stream = match shutdown_rx.as_mut() {
+                    Some(rx) => {
+                        tokio::select! {
+                            res = connection.accept_bi() => Some(res),
+                            _ = async {
+                                loop {
+                                    if rx.changed().await.is_err() || *rx.borrow() {
+                                        break;
+                                    }
+                                }
+                            } => None,
+                        }
+                    }
+                    None => Some(connection.accept_bi().await),
+                };
+
+                let Some(Ok((mut send, mut recv))) = next_stream else {
+                    if next_stream.is_none() {
+                        connection.close(4u32.into(), b"network_switched");
+                    }
+                    break;
+                };
+
+                if this.primary_db.network_generation() != this.expected_gen {
+                    connection.close(4u32.into(), b"network_switched");
+                    break;
+                }
+                if !check_peer_sync_rate_limit(remote_id) {
+                    tracing::warn!(remote = %remote_id, "Catalog sync rate limit exceeded; rejecting stream");
+                    let _ = send.finish();
+                    continue;
+                }
+                let Ok(permit) = sync_stream_semaphore().clone().try_acquire_owned() else {
+                    tracing::warn!(remote = %remote_id, "Global sync concurrency limit reached; rejecting stream");
+                    let _ = send.finish();
+                    continue;
+                };
+                let this = this.clone();
+                let sender_peer = sender_peer.clone();
+                let bound_handler = bound_handler.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let io_timeout = std::time::Duration::from_secs(15);
+                    if let Ok(Ok(bytes)) =
+                        tokio::time::timeout(io_timeout, recv.read_to_end(2 * 1024 * 1024)).await
+                    {
+                        if this.primary_db.network_generation() != this.expected_gen {
+                            let _ = send.finish();
+                            return;
+                        }
+                        crate::p2p::bandwidth::record_global_download(bytes.len() as u64);
+                        if let Ok(msg) = serde_json::from_slice::<SyncMessage>(&bytes) {
+                            match msg {
+                                SyncMessage::SwarmAuthChallenge {
+                                    nonce_hex,
+                                    client_mac_hex,
+                                } => {
+                                    if !check_swarm_auth_failure_backoff(remote_id) {
+                                        tracing::warn!(
+                                            remote = %remote_id,
+                                            "Rate-limited private-swarm auth challenge after repeated failures"
+                                        );
+                                        let _ = send.finish();
+                                        return;
+                                    }
+                                    let peer_id_str = sender_peer.as_deref().unwrap_or("");
+                                    let matched = hex::decode(&nonce_hex)
+                                        .ok()
+                                        .filter(|n| n.len() == 32)
+                                        .and_then(|nonce| {
+                                            this.workspaces.iter().find_map(|ws| {
+                                                let key = ws.auth_key.as_ref()?;
+                                                if verify_swarm_auth_mac_with_key(
+                                                    key,
+                                                    "client",
+                                                    peer_id_str,
+                                                    &ws.our_node_id,
+                                                    &nonce,
+                                                    &client_mac_hex,
+                                                ) {
+                                                    let server_mac = compute_swarm_auth_mac_with_key(
+                                                        key,
+                                                        "server",
+                                                        peer_id_str,
+                                                        &ws.our_node_id,
+                                                        &nonce,
+                                                    );
+                                                    Some((
+                                                        Arc::clone(ws),
+                                                        SyncMessage::SwarmAuthResponse {
+                                                            server_mac_hex: hex::encode(server_mac),
+                                                        },
+                                                    ))
+                                                } else {
+                                                    None
+                                                }
+                                            })
+                                        });
+
+                                    match matched {
+                                        Some((ws, reply)) => {
+                                            if this.primary_db.network_generation() == this.expected_gen {
+                                                *bound_handler.write().await = Some(Arc::clone(&ws));
+                                                register_active_peer_for_swarm(
+                                                    remote_id,
+                                                    ws.swarm_id,
+                                                    this.expected_gen,
+                                                    &this.primary_db,
+                                                );
+                                                record_authenticated_swarm_peer_for_swarm(
+                                                    remote_id,
+                                                    ws.swarm_id,
+                                                    this.expected_gen,
+                                                    &this.primary_db,
+                                                );
+                                                if let Ok(reply_bytes) = serde_json::to_vec(&reply) {
+                                                    let len = reply_bytes.len() as u64;
+                                                    if tokio::time::timeout(
+                                                        io_timeout,
+                                                        send.write_all(&reply_bytes),
+                                                    )
+                                                    .await
+                                                    .is_ok()
+                                                    {
+                                                        crate::p2p::bandwidth::record_global_upload(len);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        None => {
+                                            record_swarm_auth_failure(remote_id);
+                                            tracing::warn!(
+                                                remote = %remote_id,
+                                                "Rejected unauthenticated private-swarm auth challenge (matched no enabled workspace)"
+                                            );
+                                        }
+                                    }
+                                }
+                                other_msg => {
+                                    let target = {
+                                        let guard = bound_handler.read().await;
+                                        if let Some(ref ws) = *guard {
+                                            Some(Arc::clone(ws))
+                                        } else if this.workspaces.len() == 1 {
+                                            // Backwards-compat when only a single private workspace is active.
+                                            Some(Arc::clone(&this.workspaces[0]))
+                                        } else {
+                                            None
+                                        }
+                                    };
+                                    if let Some(ws) = target {
+                                        if is_authenticated_swarm_peer_for_swarm(
+                                            remote_id,
+                                            ws.swarm_id,
+                                            this.expected_gen,
+                                        ) {
+                                            if let Ok(Some(reply)) =
+                                                ws.handle_message(other_msg, sender_peer.as_deref()).await
+                                            {
+                                                if let Ok(reply_bytes) = serde_json::to_vec(&reply) {
+                                                    let len = reply_bytes.len() as u64;
+                                                    if tokio::time::timeout(
+                                                        io_timeout,
+                                                        send.write_all(&reply_bytes),
+                                                    )
+                                                    .await
+                                                    .is_ok()
+                                                    {
+                                                        crate::p2p::bandwidth::record_global_upload(len);
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            tracing::warn!(
+                                                remote = %remote_id,
+                                                "Rejected unauthenticated sync message on private swarm"
+                                            );
+                                        }
+                                    } else {
+                                        tracing::warn!(
+                                            remote = %remote_id,
+                                            "Rejected unbound sync message on multi-workspace private swarm"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let _ = send.finish();
+                });
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Global concurrency cap on in-flight incoming catalog sync stream handlers (AUDIT-07).
 fn sync_stream_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
     static SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
@@ -1494,6 +1769,8 @@ fn sync_stream_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
 #[derive(Debug, Clone, Copy)]
 struct ActivePeerEntry {
     peer_id: iroh::EndpointId,
+    /// Opaque workspace swarm identifier so peers can be tracked independently per workspace.
+    swarm_id: SwarmId,
     /// Network generation in which this peer was observed (F-03).
     generation: u64,
     /// True once this peer completed a catalog sync or outbound verified handshake.
@@ -1505,8 +1782,8 @@ struct ActivePeerEntry {
 static ACTIVE_SWARM_PEERS: std::sync::RwLock<Vec<ActivePeerEntry>> = std::sync::RwLock::new(Vec::new());
 
 /// Dedicated bounded LRU map of peers cryptographically authenticated on a private swarm,
-/// tagged with `(network_generation, authenticated_at)` (F-03, F-08).
-type AuthPeerMap = std::collections::HashMap<iroh::EndpointId, (u64, std::time::Instant)>;
+/// keyed by `(EndpointId, SwarmId)` and tagged with `(network_generation, authenticated_at)` (F-03, F-08).
+type AuthPeerMap = std::collections::HashMap<(iroh::EndpointId, SwarmId), (u64, std::time::Instant)>;
 
 fn authenticated_swarm_peers() -> &'static std::sync::RwLock<AuthPeerMap> {
     static AUTH_PEERS: std::sync::OnceLock<std::sync::RwLock<AuthPeerMap>> =
@@ -1564,20 +1841,40 @@ pub fn record_swarm_auth_failure(peer_id: iroh::EndpointId) {
     }
 }
 
-fn insert_authenticated_swarm_peer_at(
+fn insert_authenticated_swarm_peer_for_swarm_at(
     peer_id: iroh::EndpointId,
+    swarm_id: SwarmId,
     generation: u64,
     now: std::time::Instant,
 ) {
     const MAX_AUTHENTICATED_PEERS: usize = 2048;
+    let key = (peer_id, swarm_id);
     if let Ok(mut lock) = authenticated_swarm_peers().write() {
-        if !lock.contains_key(&peer_id) && lock.len() >= MAX_AUTHENTICATED_PEERS {
+        if !lock.contains_key(&key) && lock.len() >= MAX_AUTHENTICATED_PEERS {
             if let Some(oldest) = lock.iter().min_by_key(|(_, (_, ts))| *ts).map(|(k, _)| *k) {
                 lock.remove(&oldest);
             }
         }
-        lock.insert(peer_id, (generation, now));
+        lock.insert(key, (generation, now));
     }
+}
+
+/// Record a cryptographically authenticated private-swarm peer for a specific `swarm_id`
+/// ONLY if `db.network_generation()` still matches `expected_gen` (F-03).
+pub fn record_authenticated_swarm_peer_for_swarm(
+    peer_id: iroh::EndpointId,
+    swarm_id: SwarmId,
+    expected_gen: u64,
+    db: &Database,
+) {
+    db.run_for_generation(expected_gen, || {
+        insert_authenticated_swarm_peer_for_swarm_at(
+            peer_id,
+            swarm_id,
+            expected_gen,
+            std::time::Instant::now(),
+        );
+    });
 }
 
 /// Record a cryptographically authenticated private-swarm peer ONLY if `db.network_generation()`
@@ -1587,13 +1884,16 @@ pub fn record_authenticated_swarm_peer_for_gen(
     expected_gen: u64,
     db: &Database,
 ) {
-    db.run_for_generation(expected_gen, || {
-        insert_authenticated_swarm_peer_at(peer_id, expected_gen, std::time::Instant::now());
-    });
+    record_authenticated_swarm_peer_for_swarm(peer_id, db.swarm_id(), expected_gen, db);
 }
 
 pub fn record_authenticated_swarm_peer(peer_id: iroh::EndpointId) {
-    insert_authenticated_swarm_peer_at(peer_id, 0, std::time::Instant::now());
+    insert_authenticated_swarm_peer_for_swarm_at(
+        peer_id,
+        DEFAULT_SWARM_ID,
+        0,
+        std::time::Instant::now(),
+    );
 }
 
 #[cfg(test)]
@@ -1602,7 +1902,12 @@ pub(crate) fn record_authenticated_swarm_peer_at(
     generation: u64,
     authenticated_at: std::time::Instant,
 ) {
-    insert_authenticated_swarm_peer_at(peer_id, generation, authenticated_at);
+    insert_authenticated_swarm_peer_for_swarm_at(
+        peer_id,
+        DEFAULT_SWARM_ID,
+        generation,
+        authenticated_at,
+    );
 }
 
 type PeerRateLimiterMap = std::collections::HashMap<iroh::EndpointId, (u32, std::time::Instant)>;
@@ -1653,15 +1958,19 @@ fn check_peer_sync_rate_limit(peer_id: iroh::EndpointId) -> bool {
     }
 }
 
-fn register_active_peer_in_gen(
+fn register_active_peer_in_swarm_gen(
     entries: &mut Vec<ActivePeerEntry>,
     peer_id: iroh::EndpointId,
+    swarm_id: SwarmId,
     generation: u64,
     verified_sync: bool,
     now: std::time::Instant,
 ) {
     const MAX_ACTIVE_SWARM_PEERS: usize = 128;
-    if let Some(existing) = entries.iter_mut().find(|e| e.peer_id == peer_id) {
+    if let Some(existing) = entries
+        .iter_mut()
+        .find(|e| e.peer_id == peer_id && e.swarm_id == swarm_id)
+    {
         existing.generation = generation;
         existing.last_seen = now;
         if verified_sync {
@@ -1695,6 +2004,7 @@ fn register_active_peer_in_gen(
     }
     entries.push(ActivePeerEntry {
         peer_id,
+        swarm_id,
         generation,
         verified_sync,
         last_seen: now,
@@ -1708,24 +2018,34 @@ fn register_active_peer_in(
     verified_sync: bool,
     now: std::time::Instant,
 ) {
-    register_active_peer_in_gen(entries, peer_id, 0, verified_sync, now);
+    register_active_peer_in_swarm_gen(entries, peer_id, DEFAULT_SWARM_ID, 0, verified_sync, now);
 }
 
-fn register_active_peer_with_tier_gen(
+fn register_active_peer_with_tier_swarm_gen(
     peer_id: iroh::EndpointId,
+    swarm_id: SwarmId,
     generation: u64,
     verified_sync: bool,
 ) {
     let now = std::time::Instant::now();
     if let Ok(mut lock) = ACTIVE_SWARM_PEERS.write() {
-        register_active_peer_in_gen(&mut lock, peer_id, generation, verified_sync, now);
+        register_active_peer_in_swarm_gen(&mut lock, peer_id, swarm_id, generation, verified_sync, now);
     }
 }
 
-pub fn register_active_peer_for_gen(peer_id: iroh::EndpointId, expected_gen: u64, db: &Database) {
+pub fn register_active_peer_for_swarm(
+    peer_id: iroh::EndpointId,
+    swarm_id: SwarmId,
+    expected_gen: u64,
+    db: &Database,
+) {
     db.run_for_generation(expected_gen, || {
-        register_active_peer_with_tier_gen(peer_id, expected_gen, false);
+        register_active_peer_with_tier_swarm_gen(peer_id, swarm_id, expected_gen, false);
     });
+}
+
+pub fn register_active_peer_for_gen(peer_id: iroh::EndpointId, expected_gen: u64, db: &Database) {
+    register_active_peer_for_swarm(peer_id, db.swarm_id(), expected_gen, db);
 }
 
 pub fn register_verified_active_peer_for_gen(
@@ -1733,22 +2053,29 @@ pub fn register_verified_active_peer_for_gen(
     expected_gen: u64,
     db: &Database,
 ) {
+    let swarm_id = db.swarm_id();
     db.run_for_generation(expected_gen, || {
-        register_active_peer_with_tier_gen(peer_id, expected_gen, true);
+        register_active_peer_with_tier_swarm_gen(peer_id, swarm_id, expected_gen, true);
     });
 }
 
 pub fn register_active_peer(peer_id: iroh::EndpointId) {
-    register_active_peer_with_tier_gen(peer_id, 0, false);
+    register_active_peer_with_tier_swarm_gen(peer_id, DEFAULT_SWARM_ID, 0, false);
 }
 
 pub fn register_verified_active_peer(peer_id: iroh::EndpointId) {
-    register_active_peer_with_tier_gen(peer_id, 0, true);
+    register_active_peer_with_tier_swarm_gen(peer_id, DEFAULT_SWARM_ID, 0, true);
 }
 
 pub fn unregister_active_peer(peer_id: iroh::EndpointId) {
     if let Ok(mut lock) = ACTIVE_SWARM_PEERS.write() {
         lock.retain(|entry| entry.peer_id != peer_id);
+    }
+}
+
+pub fn unregister_active_peer_for_swarm(peer_id: iroh::EndpointId, swarm_id: SwarmId) {
+    if let Ok(mut lock) = ACTIVE_SWARM_PEERS.write() {
+        lock.retain(|entry| !(entry.peer_id == peer_id && entry.swarm_id == swarm_id));
     }
 }
 
@@ -1779,13 +2106,13 @@ struct PeerSyncState {
 
 #[derive(Debug, Default)]
 struct PeerSyncRegistry {
-    entries: std::collections::HashMap<iroh::EndpointId, PeerSyncState>,
+    entries: std::collections::HashMap<(iroh::EndpointId, SwarmId), PeerSyncState>,
     next_token: u64,
 }
 
 impl PeerSyncRegistry {
-    fn evict_oldest_if_needed(&mut self, peer_id: &iroh::EndpointId) {
-        if self.entries.contains_key(peer_id) || self.entries.len() < MAX_PEER_SYNC_STATES {
+    fn evict_oldest_if_needed(&mut self, key: &(iroh::EndpointId, SwarmId)) {
+        if self.entries.contains_key(key) || self.entries.len() < MAX_PEER_SYNC_STATES {
             return;
         }
         // Prefer evicting the oldest non-in-flight entry so active sync guards are preserved.
@@ -1796,18 +2123,18 @@ impl PeerSyncRegistry {
             .min_by_key(|(_, st)| st.updated_at)
             .or_else(|| self.entries.iter().min_by_key(|(_, st)| st.updated_at))
             .map(|(k, _)| *k);
-        if let Some(key) = oldest {
-            self.entries.remove(&key);
+        if let Some(old_key) = oldest {
+            self.entries.remove(&old_key);
         }
     }
 
-    fn is_due_at(
+    fn is_due_for_swarm_at(
         &self,
-        peer_id: &iroh::EndpointId,
+        key: &(iroh::EndpointId, SwarmId),
         cooldown: std::time::Duration,
         now: std::time::Instant,
     ) -> bool {
-        match self.entries.get(peer_id) {
+        match self.entries.get(key) {
             Some(st) if st.in_flight => false,
             Some(st) => match st.last_synced_at {
                 Some(last) => now.saturating_duration_since(last) >= cooldown,
@@ -1817,13 +2144,15 @@ impl PeerSyncRegistry {
         }
     }
 
-    fn try_acquire_at(
+    fn try_acquire_for_swarm_at(
         &mut self,
         peer_id: iroh::EndpointId,
+        swarm_id: SwarmId,
         cooldown: std::time::Duration,
         now: std::time::Instant,
     ) -> std::result::Result<u64, PeerSyncOutcome> {
-        if let Some(st) = self.entries.get(&peer_id) {
+        let key = (peer_id, swarm_id);
+        if let Some(st) = self.entries.get(&key) {
             if st.in_flight {
                 return Err(PeerSyncOutcome::SkippedInFlight);
             }
@@ -1834,11 +2163,11 @@ impl PeerSyncRegistry {
             }
         }
 
-        self.evict_oldest_if_needed(&peer_id);
+        self.evict_oldest_if_needed(&key);
         self.next_token = self.next_token.wrapping_add(1).max(1);
         let token = self.next_token;
 
-        let entry = self.entries.entry(peer_id).or_insert(PeerSyncState {
+        let entry = self.entries.entry(key).or_insert(PeerSyncState {
             last_synced_at: None,
             in_flight: false,
             in_flight_token: None,
@@ -1850,9 +2179,25 @@ impl PeerSyncRegistry {
         Ok(token)
     }
 
-    fn record_synced_at(&mut self, peer_id: iroh::EndpointId, now: std::time::Instant) {
-        self.evict_oldest_if_needed(&peer_id);
-        let entry = self.entries.entry(peer_id).or_insert(PeerSyncState {
+    #[cfg(test)]
+    fn try_acquire_at(
+        &mut self,
+        peer_id: iroh::EndpointId,
+        cooldown: std::time::Duration,
+        now: std::time::Instant,
+    ) -> std::result::Result<u64, PeerSyncOutcome> {
+        self.try_acquire_for_swarm_at(peer_id, DEFAULT_SWARM_ID, cooldown, now)
+    }
+
+    fn record_synced_for_swarm_at(
+        &mut self,
+        peer_id: iroh::EndpointId,
+        swarm_id: SwarmId,
+        now: std::time::Instant,
+    ) {
+        let key = (peer_id, swarm_id);
+        self.evict_oldest_if_needed(&key);
+        let entry = self.entries.entry(key).or_insert(PeerSyncState {
             last_synced_at: None,
             in_flight: false,
             in_flight_token: None,
@@ -1862,8 +2207,13 @@ impl PeerSyncRegistry {
         entry.updated_at = now;
     }
 
-    fn release(&mut self, peer_id: &iroh::EndpointId, token: u64) {
-        let should_remove = if let Some(st) = self.entries.get_mut(peer_id) {
+    #[cfg(test)]
+    fn record_synced_at(&mut self, peer_id: iroh::EndpointId, now: std::time::Instant) {
+        self.record_synced_for_swarm_at(peer_id, DEFAULT_SWARM_ID, now);
+    }
+
+    fn release_for_swarm(&mut self, key: &(iroh::EndpointId, SwarmId), token: u64) {
+        let should_remove = if let Some(st) = self.entries.get_mut(key) {
             if st.in_flight_token == Some(token) {
                 st.in_flight = false;
                 st.in_flight_token = None;
@@ -1875,8 +2225,13 @@ impl PeerSyncRegistry {
             false
         };
         if should_remove {
-            self.entries.remove(peer_id);
+            self.entries.remove(key);
         }
+    }
+
+    #[cfg(test)]
+    fn release(&mut self, peer_id: &iroh::EndpointId, token: u64) {
+        self.release_for_swarm(&(*peer_id, DEFAULT_SWARM_ID), token);
     }
 
     fn clear(&mut self) {
@@ -1895,6 +2250,7 @@ fn peer_sync_states() -> &'static std::sync::Mutex<PeerSyncRegistry> {
 #[derive(Debug)]
 struct PeerSyncGuard {
     peer_id: iroh::EndpointId,
+    swarm_id: SwarmId,
     token: u64,
 }
 
@@ -1903,12 +2259,13 @@ impl Drop for PeerSyncGuard {
         let mut lock = peer_sync_states()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        lock.release(&self.peer_id, self.token);
+        lock.release_for_swarm(&(self.peer_id, self.swarm_id), self.token);
     }
 }
 
-fn try_acquire_peer_sync_guard(
+fn try_acquire_peer_sync_guard_for_swarm(
     peer_id: iroh::EndpointId,
+    swarm_id: SwarmId,
     cooldown: std::time::Duration,
 ) -> std::result::Result<PeerSyncGuard, PeerSyncOutcome> {
     let now = std::time::Instant::now();
@@ -1916,20 +2273,33 @@ fn try_acquire_peer_sync_guard(
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
-    let token = lock.try_acquire_at(peer_id, cooldown, now)?;
-    Ok(PeerSyncGuard { peer_id, token })
+    let token = lock.try_acquire_for_swarm_at(peer_id, swarm_id, cooldown, now)?;
+    Ok(PeerSyncGuard {
+        peer_id,
+        swarm_id,
+        token,
+    })
+}
+
+#[cfg(test)]
+fn try_acquire_peer_sync_guard(
+    peer_id: iroh::EndpointId,
+    cooldown: std::time::Duration,
+) -> std::result::Result<PeerSyncGuard, PeerSyncOutcome> {
+    try_acquire_peer_sync_guard_for_swarm(peer_id, DEFAULT_SWARM_ID, cooldown)
 }
 
 /// Record that a catalog sync with `peer_id` completed successfully right now for `expected_gen`.
 pub fn record_peer_synced_for_gen(peer_id: iroh::EndpointId, expected_gen: u64, db: &Database) {
+    let swarm_id = db.swarm_id();
     db.run_for_generation(expected_gen, || {
         let now = std::time::Instant::now();
         let mut lock = peer_sync_states()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        lock.record_synced_at(peer_id, now);
+        lock.record_synced_for_swarm_at(peer_id, swarm_id, now);
         drop(lock);
-        register_active_peer_with_tier_gen(peer_id, expected_gen, true);
+        register_active_peer_with_tier_swarm_gen(peer_id, swarm_id, expected_gen, true);
     });
 }
 
@@ -1939,18 +2309,29 @@ pub fn record_peer_synced(peer_id: iroh::EndpointId) {
     let mut lock = peer_sync_states()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    lock.record_synced_at(peer_id, now);
+    lock.record_synced_for_swarm_at(peer_id, DEFAULT_SWARM_ID, now);
     drop(lock);
     register_verified_active_peer(peer_id);
 }
 
-/// Fast non-mutating check whether a peer is currently eligible for a background sync.
-pub fn is_peer_sync_due(peer_id: iroh::EndpointId, cooldown: std::time::Duration) -> bool {
+/// Fast non-mutating check whether a peer is currently eligible for a background sync on `swarm_id`.
+pub fn is_peer_sync_due_for_swarm(
+    peer_id: iroh::EndpointId,
+    swarm_id: SwarmId,
+    cooldown: std::time::Duration,
+) -> bool {
     let now = std::time::Instant::now();
     match peer_sync_states().lock() {
-        Ok(lock) => lock.is_due_at(&peer_id, cooldown, now),
-        Err(poisoned) => poisoned.into_inner().is_due_at(&peer_id, cooldown, now),
+        Ok(lock) => lock.is_due_for_swarm_at(&(peer_id, swarm_id), cooldown, now),
+        Err(poisoned) => poisoned
+            .into_inner()
+            .is_due_for_swarm_at(&(peer_id, swarm_id), cooldown, now),
     }
+}
+
+/// Fast non-mutating check whether a peer is currently eligible for a background sync.
+pub fn is_peer_sync_due(peer_id: iroh::EndpointId, cooldown: std::time::Duration) -> bool {
+    is_peer_sync_due_for_swarm(peer_id, DEFAULT_SWARM_ID, cooldown)
 }
 
 /// Clear all registered active & authenticated swarm peers (called on network switch, AUDIT-27).
@@ -1968,6 +2349,54 @@ pub fn clear_active_peers() {
 }
 
 /// Return the remaining authentication TTL if `peer_id` cryptographically authenticated
+/// for `swarm_id` in `active_gen` within `SWARM_AUTH_TTL`, or `None` otherwise (F-03, F-08).
+pub fn authenticated_swarm_peer_remaining_ttl_for_swarm(
+    peer_id: iroh::EndpointId,
+    swarm_id: SwarmId,
+    active_gen: u64,
+) -> Option<std::time::Duration> {
+    let lock = authenticated_swarm_peers().read().ok()?;
+    let &(gen, auth_ts) = lock.get(&(peer_id, swarm_id))?;
+    if gen != active_gen {
+        return None;
+    }
+    let elapsed = std::time::Instant::now().saturating_duration_since(auth_ts);
+    SWARM_AUTH_TTL.checked_sub(elapsed).filter(|d| !d.is_zero())
+}
+
+/// Check whether `peer_id` has cryptographically authenticated for `swarm_id` in `active_gen`
+/// within `SWARM_AUTH_TTL` (F-03, F-08).
+pub fn is_authenticated_swarm_peer_for_swarm(
+    peer_id: iroh::EndpointId,
+    swarm_id: SwarmId,
+    active_gen: u64,
+) -> bool {
+    authenticated_swarm_peer_remaining_ttl_for_swarm(peer_id, swarm_id, active_gen).is_some()
+}
+
+/// Return all `(SwarmId, remaining_ttl)` pairs for which `peer_id` has a valid, non-expired
+/// cryptographic authentication in `active_gen`.
+pub fn authenticated_swarms_for_peer(
+    peer_id: iroh::EndpointId,
+    active_gen: u64,
+) -> Vec<(SwarmId, std::time::Duration)> {
+    let Ok(lock) = authenticated_swarm_peers().read() else {
+        return Vec::new();
+    };
+    let now = std::time::Instant::now();
+    lock.iter()
+        .filter_map(|(&(pid, swarm_id), &(gen, auth_ts))| {
+            if pid != peer_id || gen != active_gen {
+                return None;
+            }
+            let elapsed = now.saturating_duration_since(auth_ts);
+            let rem = SWARM_AUTH_TTL.checked_sub(elapsed).filter(|d| !d.is_zero())?;
+            Some((swarm_id, rem))
+        })
+        .collect()
+}
+
+/// Return the remaining authentication TTL if `peer_id` cryptographically authenticated
 /// in `active_gen` within `SWARM_AUTH_TTL`, or `None` if unauthenticated, wrong generation,
 /// or expired (F-03, F-08). Never falls back to `ACTIVE_SWARM_PEERS`.
 pub fn authenticated_swarm_peer_remaining_ttl(
@@ -1975,12 +2404,16 @@ pub fn authenticated_swarm_peer_remaining_ttl(
     active_gen: u64,
 ) -> Option<std::time::Duration> {
     let lock = authenticated_swarm_peers().read().ok()?;
-    let &(gen, auth_ts) = lock.get(&peer_id)?;
-    if gen != active_gen {
-        return None;
-    }
-    let elapsed = std::time::Instant::now().saturating_duration_since(auth_ts);
-    SWARM_AUTH_TTL.checked_sub(elapsed).filter(|d| !d.is_zero())
+    let now = std::time::Instant::now();
+    lock.iter()
+        .filter_map(|(&(pid, _), &(gen, auth_ts))| {
+            if pid != peer_id || gen != active_gen {
+                return None;
+            }
+            let elapsed = now.saturating_duration_since(auth_ts);
+            SWARM_AUTH_TTL.checked_sub(elapsed).filter(|d| !d.is_zero())
+        })
+        .max()
 }
 
 /// Check whether `peer_id` has cryptographically authenticated for `active_gen` within `SWARM_AUTH_TTL` (F-03, F-08).
@@ -1994,10 +2427,10 @@ pub fn is_authenticated_swarm_peer(peer_id: iroh::EndpointId) -> bool {
     let Ok(lock) = authenticated_swarm_peers().read() else {
         return false;
     };
-    let Some(&(_gen, auth_ts)) = lock.get(&peer_id) else {
-        return false;
-    };
-    std::time::Instant::now().saturating_duration_since(auth_ts) < SWARM_AUTH_TTL
+    let now = std::time::Instant::now();
+    lock.iter().any(|(&(pid, _), &(_gen, auth_ts))| {
+        pid == peer_id && now.saturating_duration_since(auth_ts) < SWARM_AUTH_TTL
+    })
 }
 
 /// Perform mutual Argon2id-derived keyed-BLAKE3 challenge-response using a precomputed `auth_key`.
@@ -2133,11 +2566,11 @@ pub fn check_peer_blob_rate_limit(peer_id: iroh::EndpointId) -> bool {
     check_peer_sync_rate_limit(peer_id)
 }
 
-/// Retrieve all currently registered active peer endpoint IDs for a specific generation (F-03).
-pub fn get_active_peer_ids_for_gen(active_gen: u64) -> Vec<iroh::EndpointId> {
+/// Retrieve all currently registered active peer endpoint IDs for a specific workspace swarm and generation.
+pub fn get_active_peer_ids_for_swarm(swarm_id: SwarmId, active_gen: u64) -> Vec<iroh::EndpointId> {
     if let Ok(lock) = ACTIVE_SWARM_PEERS.read() {
         lock.iter()
-            .filter(|entry| entry.generation == active_gen)
+            .filter(|entry| entry.swarm_id == swarm_id && entry.generation == active_gen)
             .map(|entry| entry.peer_id)
             .collect()
     } else {
@@ -2145,10 +2578,26 @@ pub fn get_active_peer_ids_for_gen(active_gen: u64) -> Vec<iroh::EndpointId> {
     }
 }
 
-/// Retrieve all currently registered active peer endpoint IDs.
+/// Retrieve all currently registered active peer endpoint IDs for a specific generation (F-03).
+pub fn get_active_peer_ids_for_gen(active_gen: u64) -> Vec<iroh::EndpointId> {
+    if let Ok(lock) = ACTIVE_SWARM_PEERS.read() {
+        let mut seen = std::collections::HashSet::new();
+        lock.iter()
+            .filter(|entry| entry.generation == active_gen)
+            .filter_map(|entry| seen.insert(entry.peer_id).then_some(entry.peer_id))
+            .collect()
+    } else {
+        Vec::new()
+    }
+}
+
+/// Retrieve all currently registered active peer endpoint IDs (deduplicated across swarms).
 pub fn get_active_peer_ids() -> Vec<iroh::EndpointId> {
     if let Ok(lock) = ACTIVE_SWARM_PEERS.read() {
-        lock.iter().map(|entry| entry.peer_id).collect()
+        let mut seen = std::collections::HashSet::new();
+        lock.iter()
+            .filter_map(|entry| seen.insert(entry.peer_id).then_some(entry.peer_id))
+            .collect()
     } else {
         Vec::new()
     }
@@ -2691,7 +3140,8 @@ pub async fn sync_catalog_with_peer_if_due_with_cooldown(
     peer_addr: EndpointAddr,
     cooldown: std::time::Duration,
 ) -> Result<PeerSyncOutcome> {
-    let _guard = match try_acquire_peer_sync_guard(peer_addr.id, cooldown) {
+    let swarm_id = db.swarm_id();
+    let _guard = match try_acquire_peer_sync_guard_for_swarm(peer_addr.id, swarm_id, cooldown) {
         Ok(guard) => guard,
         Err(skipped) => {
             tracing::debug!(
@@ -2710,7 +3160,7 @@ pub async fn sync_catalog_with_peer_if_due_with_cooldown(
 
 /// Broadcast a catalog mutation event to all actively connected swarm peers.
 pub async fn broadcast_catalog_event(endpoint: &Endpoint, alpn: &[u8], msg: SyncMessage) {
-    broadcast_catalog_event_inner(endpoint, None, None, alpn, msg).await;
+    broadcast_catalog_event_inner(endpoint, None, None, None, alpn, msg).await;
 }
 
 /// Broadcast a catalog mutation event to all actively connected swarm peers, performing
@@ -2723,6 +3173,7 @@ pub async fn broadcast_catalog_event_with_db(
     msg: SyncMessage,
 ) {
     let start_gen = db.network_generation();
+    let swarm_id = db.swarm_id();
     let secret = db
         .get_setting("network_secret")
         .unwrap_or_default()
@@ -2735,13 +3186,14 @@ pub async fn broadcast_catalog_event_with_db(
     if db.network_generation() != start_gen {
         return;
     }
-    broadcast_catalog_event_inner(endpoint, auth_key, Some(start_gen), alpn, msg).await;
+    broadcast_catalog_event_inner(endpoint, auth_key, Some(start_gen), Some(swarm_id), alpn, msg).await;
 }
 
 async fn broadcast_catalog_event_inner(
     endpoint: &Endpoint,
     auth_key: Option<[u8; 32]>,
     expected_gen: Option<u64>,
+    swarm_id: Option<SwarmId>,
     alpn: &[u8],
     msg: SyncMessage,
 ) {
@@ -2751,9 +3203,10 @@ async fn broadcast_catalog_event_inner(
     };
 
     let alpn_vec = alpn.to_vec();
-    let peers: Vec<iroh::EndpointId> = match expected_gen {
-        Some(gen) => get_active_peer_ids_for_gen(gen),
-        None => get_active_peer_ids(),
+    let peers: Vec<iroh::EndpointId> = match (swarm_id, expected_gen) {
+        (Some(sid), Some(gen)) => get_active_peer_ids_for_swarm(sid, gen),
+        (None, Some(gen)) => get_active_peer_ids_for_gen(gen),
+        _ => get_active_peer_ids(),
     };
 
     // SECURITY (AUDIT-11, AUDIT-30): Use the atomic Campus Stealth flag rather than checking
@@ -2830,8 +3283,9 @@ async fn broadcast_catalog_event_inner(
                             return false;
                         }
                         if let Some(gen) = expected_gen {
-                            insert_authenticated_swarm_peer_at(
+                            insert_authenticated_swarm_peer_for_swarm_at(
                                 peer_id,
+                                swarm_id.unwrap_or(DEFAULT_SWARM_ID),
                                 gen,
                                 std::time::Instant::now(),
                             );
@@ -3643,9 +4097,9 @@ mod tests {
             base + std::time::Duration::from_secs(MAX_PEER_SYNC_STATES as u64 + 1),
         );
         assert_eq!(reg.entries.len(), MAX_PEER_SYNC_STATES);
-        assert!(!reg.entries.contains_key(&oldest_peer));
-        assert!(reg.entries.contains_key(&in_flight_peer));
-        assert!(reg.entries.contains_key(&extra_peer));
+        assert!(!reg.entries.contains_key(&(oldest_peer, DEFAULT_SWARM_ID)));
+        assert!(reg.entries.contains_key(&(in_flight_peer, DEFAULT_SWARM_ID)));
+        assert!(reg.entries.contains_key(&(extra_peer, DEFAULT_SWARM_ID)));
     }
 
     #[test]
@@ -4232,10 +4686,10 @@ mod tests {
         {
             let mut lock = authenticated_swarm_peers().write().unwrap();
             let now = std::time::Instant::now();
-            if let Some((_, ts)) = lock.get_mut(&oldest_peer) {
+            if let Some((_, ts)) = lock.get_mut(&(oldest_peer, DEFAULT_SWARM_ID)) {
                 *ts = now - std::time::Duration::from_secs(120);
             }
-            if let Some((_, ts)) = lock.get_mut(&refreshed_peer) {
+            if let Some((_, ts)) = lock.get_mut(&(refreshed_peer, DEFAULT_SWARM_ID)) {
                 *ts = now - std::time::Duration::from_secs(110);
             }
         }

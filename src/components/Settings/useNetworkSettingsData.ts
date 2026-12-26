@@ -51,10 +51,22 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
   // Network Databases & Multi-Swarm Workspaces
   const [databases, setDatabases] = useState<NetworkDatabaseInfo[]>([]);
   const [switchingDb, setSwitchingDb] = useState<string | null>(null);
+  const [togglingSyncDb, setTogglingSyncDb] = useState<string | null>(null);
   const [transferSource, setTransferSource] = useState<string | null>(null);
   const [transferTarget, setTransferTarget] = useState<string>('');
   const [transferring, setTransferring] = useState<boolean>(false);
   const [transferSummary, setTransferSummary] = useState<TransferSummary | null>(null);
+  const secretInputRef = useRef<HTMLInputElement>(null);
+
+  const focusNetworkSecretInput = useCallback(() => {
+    const input = secretInputRef.current;
+    if (input) {
+      if (typeof input.scrollIntoView === 'function') {
+        input.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+      input.focus();
+    }
+  }, []);
 
   const overrideSetting = useAutoSaveSetting<string>({
     initialValue: 'auto',
@@ -195,6 +207,8 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
     loadNetworkInfo();
 
     let unlistenReady: (() => void) | undefined;
+    let unlistenSwitched: (() => void) | undefined;
+    let unlistenSyncUpdated: (() => void) | undefined;
     listen('iroh-node-ready', () => {
       loadNetworkInfo();
     })
@@ -207,11 +221,39 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
       })
       .catch(() => {});
 
+    listen('network-database-switched', () => {
+      fetchDatabases();
+      loadSettingsOnce();
+      loadStaticIdentity();
+    })
+      .then((unlisten) => {
+        if (!active) {
+          unlisten();
+        } else {
+          unlistenSwitched = unlisten;
+        }
+      })
+      .catch(() => {});
+
+    listen('workspace-sync-updated', () => {
+      fetchDatabases();
+    })
+      .then((unlisten) => {
+        if (!active) {
+          unlisten();
+        } else {
+          unlistenSyncUpdated = unlisten;
+        }
+      })
+      .catch(() => {});
+
     return () => {
       active = false;
       if (unlistenReady) unlistenReady();
+      if (unlistenSwitched) unlistenSwitched();
+      if (unlistenSyncUpdated) unlistenSyncUpdated();
     };
-  }, [fetchProfileAndRules, loadSettingsOnce, fetchDatabases, loadNetworkInfo]);
+  }, [fetchProfileAndRules, loadSettingsOnce, fetchDatabases, loadNetworkInfo, loadStaticIdentity]);
 
   useInterval(loadDynamicNetworkInfo, pollDynamic ? 3000 : null);
 
@@ -297,6 +339,25 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
       alert(`Failed to switch network: ${err}`);
     } finally {
       setSwitchingDb(null);
+    }
+  };
+
+  const handleToggleWorkspaceSync = async (secret: string, enabled: boolean) => {
+    setTogglingSyncDb(secret);
+    try {
+      const updated = await invoke<NetworkDatabaseInfo[]>('set_workspace_sync_enabled', {
+        secret,
+        enabled,
+      });
+      if (Array.isArray(updated)) {
+        setDatabases(updated);
+      } else {
+        await fetchDatabases();
+      }
+    } catch (err) {
+      alert(`Failed to update workspace sync: ${err}`);
+    } finally {
+      setTogglingSyncDb(null);
     }
   };
 
@@ -419,6 +480,7 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
     discoveryMsg,
     databases,
     switchingDb,
+    togglingSyncDb,
     transferSource,
     setTransferSource,
     transferTarget,
@@ -426,6 +488,8 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
     transferring,
     transferSummary,
     setTransferSummary,
+    secretInputRef,
+    focusNetworkSecretInput,
     fetchDatabases,
     loadNetworkInfo,
     handleTriggerDiscovery,
@@ -435,6 +499,7 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
     handleConnectPeer,
     handleSaveSecret,
     handleSwitchDatabase,
+    handleToggleWorkspaceSync,
     handleDeleteDatabase,
     handleClearActiveDatabase,
     handleExecuteTransfer,

@@ -2,7 +2,6 @@ import React, { useState, useEffect, useRef, useMemo, useCallback, lazy, Suspens
 import { 
   FolderGit2, 
   Settings, 
-  Share2, 
   RefreshCw,
   Search,
   Upload,
@@ -16,13 +15,16 @@ import {
   Trash2,
   Filter,
   Loader2,
-  Menu
+  Menu,
+  Lock,
+  Globe
 } from 'lucide-react';
 import { 
   FileEntry, 
   UploadItem, 
   ZipImportSummary, 
   NetworkProfileInfo, 
+  NetworkDatabaseInfo,
   ImportProgress,
   UpdateInfo,
   UpdateDownloadProgress,
@@ -126,7 +128,11 @@ function ViewerLoadingFallback({ label }: { label: string }) {
 export default function App() {
   const [onboardingComplete, setOnboardingComplete] = useState<boolean | null>(null);
   const [showOnboardingModal, setShowOnboardingModal] = useState<boolean>(false);
-  const [paths, setPaths] = useState<string[]>(['Shared Cloud']);
+  const [workspaces, setWorkspaces] = useState<NetworkDatabaseInfo[]>([]);
+  const [switchingWorkspaceSecret, setSwitchingWorkspaceSecret] = useState<string | null>(null);
+  const [togglingSyncSecret, setTogglingSyncSecret] = useState<string | null>(null);
+  const switchingWorkspaceRef = useRef<string | null>(null);
+  const [paths, setPaths] = useState<string[]>(['Default Network (Open Swarm)']);
   const [files, setFiles] = useState<FileEntry[]>([]);
   const [customFolders, setCustomFolders] = useState<string[]>([]);
   const [uploadQueue, setUploadQueue] = useState<UploadItem[]>([]);
@@ -393,6 +399,33 @@ export default function App() {
     };
   }, []);
 
+  const loadWorkspaces = useCallback(async (): Promise<NetworkDatabaseInfo[]> => {
+    try {
+      const list = await invoke<NetworkDatabaseInfo[]>('list_network_databases');
+      const normalized = Array.isArray(list) ? list : [];
+      setWorkspaces(normalized);
+      return normalized;
+    } catch (err) {
+      console.warn('Failed to load network databases:', err);
+      return [];
+    }
+  }, []);
+
+  const activeWorkspace = useMemo(
+    () => workspaces.find((w) => w.is_active) ?? null,
+    [workspaces]
+  );
+  const isPrivateWorkspace = Boolean(activeWorkspace && activeWorkspace.network_secret !== '');
+  const activeWorkspaceName = activeWorkspace?.display_name || 'Default Network (Open Swarm)';
+  const breadcrumbPaths = useMemo(
+    () => [activeWorkspaceName, ...paths.slice(1)],
+    [activeWorkspaceName, paths]
+  );
+
+  useEffect(() => {
+    loadWorkspaces();
+  }, [loadWorkspaces]);
+
   // Fetch network profile
   const refreshNetworkProfile = useCallback(async () => {
     try {
@@ -456,13 +489,43 @@ export default function App() {
     );
 
     trackUnlisten(
-      listen('network-database-switched', () => {
+      listen('network-database-switched', async () => {
+        const updatedWorkspaces = await loadWorkspaces();
+        const nextActive = updatedWorkspaces.find((w) => w.is_active) ?? null;
+        const nextRootLabel = nextActive?.display_name || 'Default Network (Open Swarm)';
+
+        // Reset stale explorer navigation, search, filters, selections, and open viewers
+        setPaths([nextRootLabel]);
+        setSearchQuery('');
+        setActiveFilterId(null);
+        setShowAllFavorites(false);
+        setSelectedHash(null);
+        setSelectedHashes([]);
+        pdfLoadRequestIdRef.current += 1;
+        setPdfData(null);
+        setPdfLoading(false);
+        setMarkdownHash(null);
+        setMarkdownName('');
+        setCurrentView((prev) => (prev === 'pdf' || prev === 'markdown' ? 'explorer' : prev));
+
         loadWorkspaceFiles();
         loadWorkspaceFolders();
         refetchStats();
         refreshNetworkProfile();
-        setToastMessage('Switched active network database');
+
+        if (nextActive) {
+          const modeLabel = nextActive.network_secret ? 'Private' : 'Public';
+          setToastMessage(`Switched workspace to ${nextActive.display_name} (${modeLabel})`);
+        } else {
+          setToastMessage('Switched active workspace');
+        }
         setTimeout(() => setToastMessage(null), 4000);
+      })
+    );
+
+    trackUnlisten(
+      listen('workspace-sync-updated', () => {
+        loadWorkspaces();
       })
     );
 
@@ -1135,14 +1198,79 @@ export default function App() {
 
   const handleNavigateBreadcrumbs = (index: number) => {
     if (index === -1) {
-      setPaths(['Shared Cloud']);
+      setPaths([activeWorkspaceName]);
     } else {
-      setPaths(paths.slice(0, index + 1));
+      setPaths(breadcrumbPaths.slice(0, index + 1));
     }
     setSelectedHash(null);
     setSelectedHashes([]);
     setCurrentView('explorer');
   };
+
+  const handleSwitchWorkspace = useCallback(
+    async (workspace: NetworkDatabaseInfo) => {
+      if (switchingWorkspaceRef.current !== null) return;
+
+      const hasActiveUpload =
+        uploadQueue.some((item) => item.status === 'reading' || item.status === 'uploading') ||
+        importingZip ||
+        importProgress?.status === 'importing';
+
+      if (hasActiveUpload) {
+        setToastMessage(
+          'Cannot switch workspaces while an upload or import is in progress. Please wait for it to finish.'
+        );
+        setTimeout(() => setToastMessage(null), 5000);
+        return;
+      }
+
+      switchingWorkspaceRef.current = workspace.network_secret;
+      setSwitchingWorkspaceSecret(workspace.network_secret);
+      try {
+        await invoke('switch_network_database', { secret: workspace.network_secret });
+        closeNavDrawer(true);
+        await loadWorkspaces();
+      } catch (err) {
+        setToastMessage(`Failed to switch workspace: ${err}`);
+        setTimeout(() => setToastMessage(null), 6000);
+      } finally {
+        switchingWorkspaceRef.current = null;
+        setSwitchingWorkspaceSecret(null);
+      }
+    },
+    [uploadQueue, importingZip, importProgress, closeNavDrawer, loadWorkspaces]
+  );
+
+  const handleToggleWorkspaceSync = useCallback(
+    async (workspace: NetworkDatabaseInfo) => {
+      if (workspace.is_active || togglingSyncSecret !== null) return;
+      const nextEnabled = !(workspace.sync_enabled ?? workspace.is_active);
+      setTogglingSyncSecret(workspace.network_secret);
+      try {
+        const updated = await invoke<NetworkDatabaseInfo[]>('set_workspace_sync_enabled', {
+          secret: workspace.network_secret,
+          enabled: nextEnabled,
+        });
+        if (Array.isArray(updated)) {
+          setWorkspaces(updated);
+        } else {
+          await loadWorkspaces();
+        }
+        setToastMessage(
+          nextEnabled
+            ? `Background sync enabled for ${workspace.display_name}`
+            : `Background sync paused for ${workspace.display_name}`
+        );
+        setTimeout(() => setToastMessage(null), 4000);
+      } catch (err) {
+        setToastMessage(`Failed to update workspace sync: ${err}`);
+        setTimeout(() => setToastMessage(null), 6000);
+      } finally {
+        setTogglingSyncSecret(null);
+      }
+    },
+    [togglingSyncSecret, loadWorkspaces]
+  );
 
   const handleNavigateUp = useCallback(() => {
     setPaths((prev) => (prev.length > 1 ? prev.slice(0, -1) : prev));
@@ -1653,8 +1781,8 @@ export default function App() {
     const next = !showAllFavorites;
     setShowAllFavorites(next);
     setSelectedHashes([]);
-    if (next) setPaths(['Shared Cloud']);
-  }, [showAllFavorites]);
+    if (next) setPaths([activeWorkspaceName]);
+  }, [showAllFavorites, activeWorkspaceName]);
 
   const handleFileUploaded = useCallback(() => {
     loadWorkspaceFiles();
@@ -1883,6 +2011,7 @@ export default function App() {
               } catch (err) {
                 console.warn('Failed to refresh swarm catalog:', err);
               }
+              await loadWorkspaces();
               await loadWorkspaceFiles();
               await refetchStats();
               await refreshNetworkProfile();
@@ -1975,25 +2104,179 @@ export default function App() {
 
             <nav aria-label="Workspace navigation" className="space-y-6">
               <div>
-                <span className="px-3 text-[11px] font-semibold tracking-wider text-fg-muted uppercase">
-                  Workspaces
-                </span>
-                <div className="mt-1.5 space-y-0.5">
+                <div className="flex items-center justify-between px-3">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span className="text-[11px] font-semibold tracking-wider text-fg-muted uppercase">
+                      Workspaces
+                    </span>
+                    {workspaces.filter((w) => w.is_active || w.sync_enabled).length > 1 && (
+                      <span
+                        className="px-1.5 py-0.5 text-[10px] font-semibold rounded-full bg-emerald-100 text-emerald-700 shrink-0"
+                        title="Multiple workspaces are syncing simultaneously in the background"
+                      >
+                        {workspaces.filter((w) => w.is_active || w.sync_enabled).length} syncing
+                      </span>
+                    )}
+                  </div>
                   <button
+                    type="button"
+                    aria-label="Join or create workspace"
                     onClick={() => {
-                      setCurrentView('explorer');
-                      handleNavigateBreadcrumbs(0);
+                      openSettingsSection('workspaces');
                       closeNavDrawer(true);
                     }}
-                    className={`w-full flex items-center gap-2.5 px-3 py-1.5 text-xs font-medium rounded-lg transition-colors cursor-pointer select-none ${
-                      currentView === 'explorer' && !activeFilterId && !showAllFavorites
-                        ? 'bg-blue-50 text-blue-700 font-semibold'
-                        : 'text-gray-600 hover:bg-gray-100'
-                    }`}
+                    className="flex items-center gap-1 text-[11px] text-blue-600 hover:text-blue-700 font-semibold cursor-pointer select-none px-1 py-0.5 rounded hover:bg-blue-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+                    title="Join or create a workspace"
                   >
-                    <Share2 className="w-4 h-4 text-blue-500 shrink-0" />
-                    <span className="truncate">Shared Cloud Folder</span>
+                    <Plus className="w-3 h-3" aria-hidden="true" />
+                    <span>Join</span>
                   </button>
+                </div>
+                <div className="mt-1.5 space-y-1 px-2">
+                  {(workspaces.length > 0
+                    ? workspaces
+                    : [
+                        {
+                          network_secret: '',
+                          display_name: activeWorkspaceName,
+                          db_file: 'p2pstud.db',
+                          file_count: files.length,
+                          seedable_file_count: 0,
+                          is_active: true,
+                          sync_enabled: true,
+                        },
+                      ]
+                  ).map((ws) => {
+                    const isPrivate = ws.network_secret !== '';
+                    const isPending = switchingWorkspaceSecret === ws.network_secret;
+                    const isSwitchBusy = switchingWorkspaceSecret !== null;
+                    const isCurrentWorkspace = ws.is_active;
+                    const isSyncing = Boolean(ws.is_active || ws.sync_enabled);
+                    const isTogglingSync = togglingSyncSecret === ws.network_secret;
+                    return (
+                      <div
+                        key={ws.network_secret || '__default__'}
+                        className={`flex items-center gap-1 rounded-lg border transition-colors ${
+                          isCurrentWorkspace
+                            ? 'bg-indigo-50/90 border-indigo-200/80'
+                            : isSyncing
+                              ? 'border-emerald-200/70 bg-emerald-50/30 hover:bg-emerald-50/60'
+                              : 'border-transparent hover:bg-gray-100'
+                        } ${isSwitchBusy && !isPending ? 'opacity-60' : ''}`}
+                      >
+                        <button
+                          type="button"
+                          disabled={isSwitchBusy}
+                          aria-current={
+                            isCurrentWorkspace && currentView === 'explorer' ? 'page' : undefined
+                          }
+                          onClick={() => {
+                            if (isCurrentWorkspace) {
+                              setCurrentView('explorer');
+                              handleNavigateBreadcrumbs(0);
+                              closeNavDrawer(true);
+                            } else {
+                              handleSwitchWorkspace(ws);
+                            }
+                          }}
+                          className="flex-1 min-w-0 text-left px-2.5 py-2 rounded-lg cursor-pointer select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-1 disabled:cursor-wait"
+                          title={
+                            isCurrentWorkspace
+                              ? `Active workspace: ${ws.display_name} (${isPrivate ? 'Private' : 'Public'})`
+                              : `Switch to ${ws.display_name} (${isPrivate ? 'Private' : 'Public'})`
+                          }
+                        >
+                          <div className="flex items-center justify-between gap-1.5">
+                            <div className="flex items-center gap-2 min-w-0">
+                              {isPending ? (
+                                <Loader2
+                                  className="w-3.5 h-3.5 text-indigo-600 animate-spin motion-reduce:animate-none shrink-0"
+                                  aria-hidden="true"
+                                />
+                              ) : isPrivate ? (
+                                <Lock
+                                  className={`w-3.5 h-3.5 shrink-0 ${
+                                    isCurrentWorkspace ? 'text-indigo-600' : 'text-slate-500'
+                                  }`}
+                                  aria-hidden="true"
+                                />
+                              ) : (
+                                <Globe
+                                  className={`w-3.5 h-3.5 shrink-0 ${
+                                    isCurrentWorkspace ? 'text-indigo-600' : 'text-slate-500'
+                                  }`}
+                                  aria-hidden="true"
+                                />
+                              )}
+                              <span
+                                className={`text-xs truncate ${
+                                  isCurrentWorkspace
+                                    ? 'font-semibold text-indigo-700'
+                                    : 'font-medium text-slate-700'
+                                }`}
+                              >
+                                {ws.display_name}
+                              </span>
+                            </div>
+                            <span
+                              className={`px-1.5 py-0.5 text-[10px] font-medium rounded-full shrink-0 ${
+                                isPrivate
+                                  ? isCurrentWorkspace
+                                    ? 'bg-indigo-100 text-indigo-700'
+                                    : 'bg-slate-200/80 text-slate-600'
+                                  : 'bg-amber-100/80 text-amber-800'
+                              }`}
+                            >
+                              {isPrivate ? 'Private' : 'Public'}
+                            </span>
+                          </div>
+                          <div
+                            className={`pl-5 mt-0.5 text-[11px] flex items-center gap-1.5 ${
+                              isCurrentWorkspace ? 'text-slate-500' : 'text-slate-400'
+                            }`}
+                          >
+                            <span>
+                              {isPending
+                                ? 'Switching...'
+                                : `${ws.file_count} ${ws.file_count === 1 ? 'file' : 'files'}`}
+                            </span>
+                            {!isCurrentWorkspace && isSyncing && !isPending && (
+                              <span className="text-[10px] font-medium text-emerald-700">
+                                • Syncing
+                              </span>
+                            )}
+                          </div>
+                        </button>
+                        {!isCurrentWorkspace && (
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={isSyncing}
+                            aria-label={`${isSyncing ? 'Pause' : 'Enable'} background sync for ${ws.display_name}`}
+                            disabled={togglingSyncSecret !== null || isSwitchBusy}
+                            onClick={() => handleToggleWorkspaceSync(ws)}
+                            className={`mr-1.5 p-1.5 rounded-md transition-colors cursor-pointer shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:opacity-50 ${
+                              isSyncing
+                                ? 'text-emerald-600 bg-emerald-100/80 hover:bg-emerald-200/70'
+                                : 'text-slate-400 hover:text-slate-600 hover:bg-slate-200/60'
+                            }`}
+                            title={
+                              isSyncing
+                                ? `Background sync active for ${ws.display_name} (click to pause)`
+                                : `Enable background sync for ${ws.display_name}`
+                            }
+                          >
+                            <RefreshCw
+                              className={`w-3.5 h-3.5 ${
+                                isTogglingSync ? 'animate-spin motion-reduce:animate-none' : ''
+                              }`}
+                              aria-hidden="true"
+                            />
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
               <div>
@@ -2130,7 +2413,7 @@ export default function App() {
               try {
                 const soleSeeds = await invoke<SoleSeedFile[]>('get_sole_seed_files');
                 if (soleSeeds && soleSeeds.length > 0) {
-                  setPaths(['Shared Cloud']);
+                  setPaths([activeWorkspaceName]);
                   const hashes = soleSeeds.map((s) => s.hash);
                   setSelectedHashes(hashes);
                   setToastMessage(`Highlighted ${soleSeeds.length} rare/sole-seeded file(s) across your workspace.`);
@@ -2194,7 +2477,11 @@ export default function App() {
 
           {currentView === 'explorer' && (
             <>
-              <Breadcrumbs paths={paths} onNavigate={handleNavigateBreadcrumbs} />
+              <Breadcrumbs
+                paths={breadcrumbPaths}
+                onNavigate={handleNavigateBreadcrumbs}
+                workspaceMode={isPrivateWorkspace ? 'private' : 'public'}
+              />
               {activeFilter && (
                 <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 bg-blue-50/80 border-b border-blue-200/80 text-xs">
                   <div className="flex flex-wrap items-center gap-2 min-w-0">
@@ -2226,6 +2513,8 @@ export default function App() {
                 uploadQueue={uploadQueue}
                 isRoot={paths.length <= 1}
                 currentFolderName={paths.length > 1 ? paths[paths.length - 1] : undefined}
+                workspaceName={activeWorkspace?.display_name}
+                isPrivateWorkspace={isPrivateWorkspace}
                 onSelectFile={handleSelectFile}
                 onNavigateFolder={handleNavigateFolder}
                 onNavigateUp={handleNavigateUp}
@@ -2334,16 +2623,22 @@ export default function App() {
         stats={stats} 
         networkProfile={networkProfile}
         importProgress={importProgress}
+        activeWorkspace={activeWorkspace}
         onOpenSettings={() => openSettingsSection('storage-cache')}
         onOpenNetworkSettings={() => openSettingsSection('network-peers')}
         onOpenBandwidthSettings={() => openSettingsSection('bandwidth-battery')}
+        onOpenWorkspacesSettings={() => openSettingsSection('workspaces')}
       />
 
       {/* ZIP Archive Import Security & Extraction Warning Modal */}
       <ZipImportModal
         isOpen={showZipModal}
         file={pendingZipFile}
-        targetFolder={currentPrefix ? `Shared Cloud / ${currentPrefix}` : 'Shared Cloud'}
+        targetFolder={
+          currentPrefix
+            ? `${activeWorkspaceName} (${isPrivateWorkspace ? 'Private' : 'Public'}) / ${currentPrefix}`
+            : `${activeWorkspaceName} (${isPrivateWorkspace ? 'Private' : 'Public'})`
+        }
         onUnpack={handleExecuteZipUnpack}
         onUploadAsZip={handleExecuteUploadAsZip}
         onCancel={handleCancelZipModal}

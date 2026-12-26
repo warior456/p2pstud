@@ -156,7 +156,7 @@ describe('NetworkSettings workflows', () => {
     });
   });
 
-  it('leaves destination passphrase blank when transferring from a non-active database, toggles Show/Hide, and transfers successfully', async () => {
+  it('supports selecting manual passphrase when transferring from a non-active database, toggles Show/Hide, and transfers successfully', async () => {
     const user = userEvent.setup();
     const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
 
@@ -169,6 +169,16 @@ describe('NetworkSettings workflows', () => {
     // Locate the non-active database card and click Transfer Files...
     const nonActiveCard = screen.getByText('CS Cohort 2026').closest('.rounded-xl') as HTMLElement;
     await user.click(within(nonActiveCard).getByRole('button', { name: /Transfer Files\.\.\./i }));
+
+    // Destination selector lists known workspaces excluding source, plus manual passphrase option
+    const destSelect = screen.getByLabelText(/Destination Workspace/i) as HTMLSelectElement;
+    const optionTexts = Array.from(destSelect.options).map((o) => o.textContent || '');
+    expect(optionTexts.some((t) => t.includes('Default Open Network'))).toBe(true);
+    expect(optionTexts.some((t) => t.includes('CS Cohort 2026'))).toBe(false);
+    expect(optionTexts.some((t) => t.includes('Enter a new passphrase'))).toBe(true);
+
+    // Choose manual passphrase entry
+    await user.selectOptions(destSelect, '__manual__');
 
     const targetInput = screen.getByPlaceholderText(
       /Enter target network secret/i
@@ -201,7 +211,7 @@ describe('NetworkSettings workflows', () => {
     });
   });
 
-  it('transfers seedable files from an active database and blocks same-network transfers', async () => {
+  it('transfers seedable files from an active database to a known workspace from the dropdown and blocks same-network manual transfers', async () => {
     const user = userEvent.setup();
     const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
 
@@ -214,18 +224,16 @@ describe('NetworkSettings workflows', () => {
     const activeCard = screen.getByText('Default Open Network').closest('.rounded-xl') as HTMLElement;
     await user.click(within(activeCard).getByRole('button', { name: /Transfer Files\.\.\./i }));
 
-    const targetInput = screen.getByPlaceholderText(
-      /Enter target network secret/i
-    ) as HTMLInputElement;
-    expect(targetInput.value).toBe('');
+    const destSelect = screen.getByLabelText(/Destination Workspace/i) as HTMLSelectElement;
 
-    // Submitting with empty target when source is also '' triggers same-network guard
+    // Selecting manual passphrase with blank value when source is '' triggers same-network guard
+    await user.selectOptions(destSelect, '__manual__');
     await user.click(screen.getByRole('button', { name: /Execute Seedable File Transfer/i }));
     expect(alertSpy).toHaveBeenCalledWith('Source and target network cannot be the same.');
     expect(harness.getCalls('transfer_network_files')).toHaveLength(0);
 
-    // Entering a distinct target succeeds
-    await user.type(targetInput, 'super-secret-cohort-2026');
+    // Selecting known workspace CS Cohort 2026 from dropdown succeeds without retyping passphrase
+    await user.selectOptions(destSelect, 'known:0');
     await user.click(screen.getByRole('button', { name: /Execute Seedable File Transfer/i }));
 
     await waitFor(() => {

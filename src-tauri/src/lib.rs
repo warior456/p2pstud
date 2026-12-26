@@ -584,6 +584,7 @@ pub fn run() {
             commands::storage_cmds::hide_main_window,
             commands::storage_cmds::list_network_databases,
             commands::storage_cmds::switch_network_database,
+            commands::storage_cmds::set_workspace_sync_enabled,
             commands::storage_cmds::transfer_network_files,
             commands::storage_cmds::delete_network_database,
             commands::storage_cmds::clear_active_database,

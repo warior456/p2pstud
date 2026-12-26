@@ -2,7 +2,7 @@
 // Manages the lifecycle of the embedded Iroh node.
 // The engine is started once at app launch and held for the app's lifetime.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
@@ -19,8 +19,11 @@ use iroh_blobs::store::fs::FsStore as BlobStore;
 use iroh_blobs::{BlobsProtocol, Hash as BlobHash};
 
 use crate::p2p::identity::load_or_create_secret_key;
-use crate::p2p::sync::{get_sync_alpn, sync_catalog_with_peer_if_due, CatalogSyncHandler};
-use crate::storage::db::Database;
+use crate::p2p::sync::{
+    get_sync_alpn, sync_catalog_with_peer_if_due, CatalogSyncHandler,
+    MultiPrivateCatalogSyncHandler, DEFAULT_SYNC_ALPN, PRIVATE_SYNC_ALPN,
+};
+use crate::storage::db::{Database, SwarmId};
 
 pub type NodeId = EndpointId;
 pub type NodeAddr = EndpointAddr;
@@ -39,14 +42,29 @@ fn is_hash_authorized_in_active_network(db: &Database, hash: &BlobHash) -> bool 
     )
 }
 
-/// Offload active-network blob authorization checks to the blocking pool so SQLite lock
-/// contention never stalls the Tokio async runtime under concurrent peer requests.
-/// Verifies both `expected_gen` and `expected_alpn` so keep-alive connections opened prior
-/// to a network switch cannot fetch blobs from the new swarm (F-03).
-async fn authorize_hashes(
+/// Per-workspace authorization scope used by `build_authorized_blobs_protocol`.
+#[derive(Clone)]
+struct AuthorizedWorkspaceScope {
     db: Arc<Database>,
+    swarm_id: SwarmId,
+    is_open: bool,
+}
+
+/// Offload peer-scoped blob authorization checks to the blocking pool so SQLite lock
+/// contention never stalls the Tokio async runtime under concurrent peer requests.
+///
+/// SECURITY (AUDIT-27, F-03, F-08):
+/// - Verifies `expected_gen` under `primary_db.run_for_generation` so keep-alive connections
+///   opened prior to a workspace switch/disable cannot fetch blobs from disabled swarms.
+/// - For each requested hash, checks ONLY the workspaces that `remote_id` is authorized for:
+///   - The open swarm (if enabled for sync), AND
+///   - Each enabled private workspace to which `remote_id` has cryptographically authenticated
+///     in `expected_gen` within `SWARM_AUTH_TTL`.
+async fn authorize_hashes_for_peer(
+    primary_db: Arc<Database>,
+    scopes: Arc<Vec<AuthorizedWorkspaceScope>>,
+    remote_id: EndpointId,
     hashes: Vec<BlobHash>,
-    expected_alpn: Vec<u8>,
     expected_gen: u64,
 ) -> Result<(), AbortReason> {
     if hashes.is_empty() || hashes.len() > MAX_GET_MANY_HASHES {
@@ -58,15 +76,30 @@ async fn authorize_hashes(
         .into_iter()
         .collect();
     let allowed = tokio::task::spawn_blocking(move || {
-        db.run_for_generation(expected_gen, || {
-            if get_sync_alpn(&db) != expected_alpn {
-                return false;
-            }
-            unique_hashes
-                .iter()
-                .all(|hash| is_hash_authorized_in_active_network(&db, hash))
-        })
-        .unwrap_or(false)
+        primary_db
+            .run_for_generation(expected_gen, || {
+                let authorized_dbs: Vec<&Database> = scopes
+                    .iter()
+                    .filter(|ws| {
+                        ws.is_open
+                            || crate::p2p::sync::is_authenticated_swarm_peer_for_swarm(
+                                remote_id,
+                                ws.swarm_id,
+                                expected_gen,
+                            )
+                    })
+                    .map(|ws| ws.db.as_ref())
+                    .collect();
+                if authorized_dbs.is_empty() {
+                    return false;
+                }
+                unique_hashes.iter().all(|hash| {
+                    authorized_dbs
+                        .iter()
+                        .any(|ws_db| is_hash_authorized_in_active_network(ws_db, hash))
+                })
+            })
+            .unwrap_or(false)
     })
     .await
     .unwrap_or(false);
@@ -77,17 +110,18 @@ async fn authorize_hashes(
     }
 }
 
-/// Build a `BlobsProtocol` with an `EventSender` request interceptor bound to the active
-/// `Database` handle, `expected_alpn`, and `expected_gen`. Switching networks immediately
-/// revokes access to blobs from both inactive swarms and pre-switch keep-alive connections.
+/// Build a `BlobsProtocol` with an `EventSender` request interceptor bound to all currently
+/// sync-enabled workspace scopes and `expected_gen`. Each incoming request is authorized
+/// strictly against the workspaces that the requesting peer (`connection_id -> EndpointId`)
+/// is permitted to access, preserving cross-swarm isolation on the shared `FsStore`.
 fn build_authorized_blobs_protocol(
     store: &BlobStore,
-    db: Arc<Database>,
-    expected_alpn: Vec<u8>,
+    primary_db: Arc<Database>,
+    scopes: Vec<AuthorizedWorkspaceScope>,
     expected_gen: u64,
 ) -> BlobsProtocol {
     let mask = EventMask {
-        connected: ConnectMode::None,
+        connected: ConnectMode::Intercept,
         get: RequestMode::Intercept,
         get_many: RequestMode::Intercept,
         push: RequestMode::Disabled,
@@ -95,49 +129,90 @@ fn build_authorized_blobs_protocol(
         throttle: ThrottleMode::None,
     };
     let (events, mut rx) = EventSender::channel(128, mask);
+    let scopes = Arc::new(scopes);
+    let conn_peers: Arc<std::sync::RwLock<HashMap<u64, EndpointId>>> =
+        Arc::new(std::sync::RwLock::new(HashMap::new()));
     tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
             match msg {
+                ProviderMessage::ClientConnected(msg) => {
+                    let decision = if let Some(ep_id) = msg.inner.endpoint_id {
+                        if let Ok(mut map) = conn_peers.write() {
+                            map.insert(msg.inner.connection_id, ep_id);
+                        }
+                        Ok(())
+                    } else {
+                        Err(AbortReason::Permission)
+                    };
+                    let _ = msg.tx.send(decision).await;
+                }
+                ProviderMessage::ConnectionClosed(msg) => {
+                    if let Ok(mut map) = conn_peers.write() {
+                        map.remove(&msg.connection_id);
+                    }
+                }
                 ProviderMessage::GetRequestReceived(msg) => {
-                    let db = db.clone();
-                    let expected_alpn = expected_alpn.clone();
+                    let primary_db = primary_db.clone();
+                    let scopes = scopes.clone();
+                    let remote_opt = conn_peers
+                        .read()
+                        .ok()
+                        .and_then(|map| map.get(&msg.inner.connection_id).copied());
                     tokio::spawn(async move {
                         let decision = if !msg.inner.request.ranges.is_blob() {
                             // Reject HashSeq child-traversal requests: p2pstud serves raw blobs
                             // only, and HashSeq traversal could otherwise reference child hashes
-                            // belonging to an inactive swarm in the shared FsStore.
+                            // belonging to an unauthorized swarm in the shared FsStore.
                             tracing::warn!(
                                 hash = %msg.inner.request.hash,
                                 "Rejected non-blob (HashSeq) GetRequest"
                             );
                             Err(AbortReason::Permission)
-                        } else {
-                            let res = authorize_hashes(
-                                db,
+                        } else if let Some(remote_id) = remote_opt {
+                            let res = authorize_hashes_for_peer(
+                                primary_db,
+                                scopes,
+                                remote_id,
                                 vec![msg.inner.request.hash],
-                                expected_alpn,
                                 expected_gen,
                             )
                             .await;
                             if res.is_err() {
                                 tracing::warn!(
                                     hash = %msg.inner.request.hash,
-                                    "Rejected unauthorized blob GetRequest (absent from active network catalog, quarantined, blocked, or network switched)"
+                                    remote = %remote_id,
+                                    "Rejected unauthorized blob GetRequest (absent from peer's authorized workspace catalogs, quarantined, blocked, or network switched)"
                                 );
                             }
                             res
+                        } else {
+                            Err(AbortReason::Permission)
                         };
                         let _ = msg.tx.send(decision).await;
                     });
                 }
                 ProviderMessage::GetManyRequestReceived(msg) => {
-                    let db = db.clone();
-                    let expected_alpn = expected_alpn.clone();
+                    let primary_db = primary_db.clone();
+                    let scopes = scopes.clone();
+                    let remote_opt = conn_peers
+                        .read()
+                        .ok()
+                        .and_then(|map| map.get(&msg.inner.connection_id).copied());
                     tokio::spawn(async move {
                         let hashes = msg.inner.request.hashes.clone();
                         let count = hashes.len();
-                        let decision =
-                            authorize_hashes(db, hashes, expected_alpn, expected_gen).await;
+                        let decision = if let Some(remote_id) = remote_opt {
+                            authorize_hashes_for_peer(
+                                primary_db,
+                                scopes,
+                                remote_id,
+                                hashes,
+                                expected_gen,
+                            )
+                            .await
+                        } else {
+                            Err(AbortReason::Permission)
+                        };
                         if decision.is_err() {
                             tracing::warn!(
                                 count,
@@ -148,20 +223,29 @@ fn build_authorized_blobs_protocol(
                     });
                 }
                 ProviderMessage::ObserveRequestReceived(msg) => {
-                    let db = db.clone();
-                    let expected_alpn = expected_alpn.clone();
+                    let primary_db = primary_db.clone();
+                    let scopes = scopes.clone();
+                    let remote_opt = conn_peers
+                        .read()
+                        .ok()
+                        .and_then(|map| map.get(&msg.inner.connection_id).copied());
                     tokio::spawn(async move {
-                        let decision = authorize_hashes(
-                            db,
-                            vec![msg.inner.request.hash],
-                            expected_alpn,
-                            expected_gen,
-                        )
-                        .await;
+                        let decision = if let Some(remote_id) = remote_opt {
+                            authorize_hashes_for_peer(
+                                primary_db,
+                                scopes,
+                                remote_id,
+                                vec![msg.inner.request.hash],
+                                expected_gen,
+                            )
+                            .await
+                        } else {
+                            Err(AbortReason::Permission)
+                        };
                         if decision.is_err() {
                             tracing::warn!(
                                 hash = %msg.inner.request.hash,
-                                "Rejected unauthorized ObserveRequest (absent from active network catalog, quarantined, blocked, or network switched)"
+                                "Rejected unauthorized ObserveRequest (absent from peer's authorized workspace catalogs, quarantined, blocked, or network switched)"
                             );
                         }
                         let _ = msg.tx.send(decision).await;
@@ -171,14 +255,10 @@ fn build_authorized_blobs_protocol(
                     // Defense-in-depth: Push is already RequestMode::Disabled in EventMask.
                     let _ = msg.tx.send(Err(AbortReason::Permission)).await;
                 }
-                ProviderMessage::ClientConnected(msg) => {
-                    let _ = msg.tx.send(Ok(())).await;
-                }
                 ProviderMessage::Throttle(msg) => {
                     let _ = msg.tx.send(Ok(())).await;
                 }
                 ProviderMessage::ClientConnectedNotify(_)
-                | ProviderMessage::ConnectionClosed(_)
                 | ProviderMessage::GetRequestReceivedNotify(_)
                 | ProviderMessage::GetManyRequestReceivedNotify(_)
                 | ProviderMessage::PushRequestReceivedNotify(_)
@@ -190,16 +270,17 @@ fn build_authorized_blobs_protocol(
 }
 
 /// Authorization & resource-guard wrapper around `BlobsProtocol` (AUDIT-27).
-/// - Rejects connections on stale routers after a network switch.
+/// - Rejects connections on stale routers after a workspace switch or sync-set change.
 /// - Enforces battery pause (`should_pause_on_battery`) and per-peer rate limiting.
-/// - On private swarms (`network_secret` set), requires the remote peer to be authenticated
-///   on the active private `sync_alpn` before serving any blobs.
+/// - When only private swarms are enabled (open swarm disabled), requires the remote peer to be
+///   cryptographically authenticated to at least one enabled private workspace before serving blobs.
 #[derive(Debug, Clone)]
 pub struct GuardedBlobsProtocol {
     inner: BlobsProtocol,
     db: Arc<Database>,
-    expected_alpn: Vec<u8>,
     expected_gen: u64,
+    open_swarm_enabled: bool,
+    private_swarm_ids: Vec<SwarmId>,
     battery_pause_override: Option<bool>,
     shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
 }
@@ -207,11 +288,36 @@ pub struct GuardedBlobsProtocol {
 impl GuardedBlobsProtocol {
     pub fn new(inner: BlobsProtocol, db: Arc<Database>, expected_alpn: Vec<u8>) -> Self {
         let expected_gen = db.network_generation();
+        let open_swarm_enabled = expected_alpn == DEFAULT_SYNC_ALPN;
+        let private_swarm_ids = if open_swarm_enabled {
+            Vec::new()
+        } else {
+            vec![db.swarm_id()]
+        };
         Self {
             inner,
             db,
-            expected_alpn,
             expected_gen,
+            open_swarm_enabled,
+            private_swarm_ids,
+            battery_pause_override: None,
+            shutdown_rx: None,
+        }
+    }
+
+    pub fn new_multi(
+        inner: BlobsProtocol,
+        db: Arc<Database>,
+        expected_gen: u64,
+        open_swarm_enabled: bool,
+        private_swarm_ids: Vec<SwarmId>,
+    ) -> Self {
+        Self {
+            inner,
+            db,
+            expected_gen,
+            open_swarm_enabled,
+            private_swarm_ids,
             battery_pause_override: None,
             shutdown_rx: None,
         }
@@ -239,14 +345,6 @@ impl ProtocolHandler for GuardedBlobsProtocol {
                 connection.close(4u32.into(), b"network_switched");
                 return Ok(());
             }
-            let db_alpn = this.db.clone();
-            let active_alpn = tokio::task::spawn_blocking(move || get_sync_alpn(&db_alpn))
-                .await
-                .unwrap_or_default();
-            if this.expected_alpn != active_alpn || this.db.network_generation() != this.expected_gen {
-                connection.close(4u32.into(), b"network_switched");
-                return Ok(());
-            }
             let paused_on_battery = match this.battery_pause_override {
                 Some(p) => p,
                 None => {
@@ -263,12 +361,17 @@ impl ProtocolHandler for GuardedBlobsProtocol {
                 return Ok(());
             }
             let remote_id = connection.remote_id();
-            let is_private_swarm = active_alpn != crate::p2p::sync::DEFAULT_SYNC_ALPN;
-            let remaining_auth_ttl = if is_private_swarm {
-                match crate::p2p::sync::authenticated_swarm_peer_remaining_ttl(
+            let remaining_auth_ttl = if !this.open_swarm_enabled {
+                let peer_swarms = crate::p2p::sync::authenticated_swarms_for_peer(
                     remote_id,
                     this.expected_gen,
-                ) {
+                );
+                let matched_ttl = peer_swarms
+                    .into_iter()
+                    .filter(|(sid, _)| this.private_swarm_ids.contains(sid))
+                    .map(|(_, ttl)| ttl)
+                    .max();
+                match matched_ttl {
                     Some(ttl) => Some(ttl),
                     None => {
                         tracing::warn!(remote = %remote_id, "Rejected unauthenticated or expired blob request on private swarm");
@@ -343,8 +446,98 @@ pub struct IrohEngine {
     _router: Arc<Router>,
 }
 
+/// Build and spawn a multi-workspace `Router` mounting `iroh_blobs::ALPN`,
+/// `DEFAULT_SYNC_ALPN` (when open swarm is enabled), and `PRIVATE_SYNC_ALPN`
+/// (when one or more private workspaces are enabled).
+fn mount_multi_workspace_router(
+    endpoint: &Endpoint,
+    store: &BlobStore,
+    primary_db: Arc<Database>,
+    node_id_str: String,
+    expected_gen: u64,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    battery_pause_override: Option<bool>,
+) -> (Arc<BlobsProtocol>, Router) {
+    let enabled = primary_db.enabled_sync_workspaces();
+    let mut scopes = Vec::with_capacity(enabled.len());
+    let mut open_handler: Option<Arc<CatalogSyncHandler>> = None;
+    let mut private_handlers: Vec<Arc<CatalogSyncHandler>> = Vec::new();
+    let mut private_swarm_ids: Vec<SwarmId> = Vec::new();
+
+    for (secret, ws_db) in enabled {
+        let trimmed = secret.trim();
+        let is_open = trimmed.is_empty();
+        let swarm_id = crate::storage::db::swarm_id_for_secret(trimmed);
+        scopes.push(AuthorizedWorkspaceScope {
+            db: ws_db.clone(),
+            swarm_id,
+            is_open,
+        });
+        if is_open {
+            open_handler = Some(Arc::new(
+                CatalogSyncHandler::new_with_precomputed(
+                    ws_db,
+                    Some(store.clone()),
+                    node_id_str.clone(),
+                    expected_gen,
+                    DEFAULT_SYNC_ALPN.to_vec(),
+                    None,
+                )
+                .with_shutdown_rx(shutdown_rx.clone()),
+            ));
+        } else {
+            let auth_key = crate::p2p::sync::derive_swarm_auth_key(trimmed);
+            private_swarm_ids.push(swarm_id);
+            private_handlers.push(Arc::new(
+                CatalogSyncHandler::new_with_precomputed(
+                    ws_db,
+                    Some(store.clone()),
+                    node_id_str.clone(),
+                    expected_gen,
+                    PRIVATE_SYNC_ALPN.to_vec(),
+                    Some(auth_key),
+                )
+                .with_shutdown_rx(shutdown_rx.clone()),
+            ));
+        }
+    }
+
+    let open_swarm_enabled = open_handler.is_some();
+    let blobs = Arc::new(build_authorized_blobs_protocol(
+        store,
+        primary_db.clone(),
+        scopes,
+        expected_gen,
+    ));
+    let mut guarded_blobs = GuardedBlobsProtocol::new_multi(
+        (*blobs).clone(),
+        primary_db.clone(),
+        expected_gen,
+        open_swarm_enabled,
+        private_swarm_ids,
+    )
+    .with_shutdown_rx(shutdown_rx.clone());
+    if let Some(paused) = battery_pause_override {
+        guarded_blobs = guarded_blobs.with_battery_pause_override(paused);
+    }
+
+    let mut builder = Router::builder(endpoint.clone()).accept(iroh_blobs::ALPN, guarded_blobs);
+    if let Some(open_sync) = open_handler {
+        builder = builder.accept(DEFAULT_SYNC_ALPN.to_vec(), open_sync);
+    }
+    if !private_handlers.is_empty() {
+        let multi_private = Arc::new(
+            MultiPrivateCatalogSyncHandler::new(primary_db, private_handlers, expected_gen)
+                .with_shutdown_rx(shutdown_rx),
+        );
+        builder = builder.accept(PRIVATE_SYNC_ALPN.to_vec(), multi_private);
+    }
+    (blobs, builder.spawn())
+}
+
 impl IrohEngine {
-    /// Update the active sync ALPN and re-spawn the protocol router when switching swarm networks.
+    /// Update the active sync ALPNs and re-spawn the protocol router when switching swarm
+    /// networks or modifying the set of background-synced workspaces.
     pub fn update_network_alpn(&mut self, db: Arc<Database>) {
         // SECURITY (AUDIT-27, F-03): Immediately signal all open pre-switch `iroh_blobs` AND
         // `CatalogSyncHandler` connections to close and clear the authenticated peer set.
@@ -352,31 +545,20 @@ impl IrohEngine {
         crate::p2p::sync::clear_active_peers();
         let expected_gen = db.network_generation();
         let new_alpn = get_sync_alpn(&db);
-        self.sync_alpn = new_alpn.clone();
+        self.sync_alpn = new_alpn;
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         self.router_shutdown = Arc::new(shutdown_tx);
-        // Re-bind the BlobsProtocol request interceptor to the provided active-network DB handle, ALPN, and generation.
-        let blobs = Arc::new(build_authorized_blobs_protocol(
+        let (blobs, running_router) = mount_multi_workspace_router(
+            &self.endpoint,
             &self.store,
-            db.clone(),
-            new_alpn.clone(),
+            db,
+            self.node_id().to_string(),
             expected_gen,
-        ));
-        self.blobs = blobs.clone();
-        let guarded_blobs = GuardedBlobsProtocol::new(
-            (*blobs).clone(),
-            db.clone(),
-            new_alpn.clone(),
-        )
-        .with_shutdown_rx(shutdown_rx.clone());
-        let sync_handler = Arc::new(
-            CatalogSyncHandler::new(db, Some(self.store.clone()), self.node_id().to_string())
-                .with_shutdown_rx(shutdown_rx),
+            shutdown_rx,
+            None,
         );
-        let router = Router::builder(self.endpoint.clone())
-            .accept(iroh_blobs::ALPN, guarded_blobs)
-            .accept(new_alpn, sync_handler);
-        self._router = Arc::new(router.spawn());
+        self.blobs = blobs;
+        self._router = Arc::new(running_router);
     }
     /// Returns true if an error message indicates an incompatible legacy redb v2 file format.
     fn is_legacy_redb_error(err_str: &str) -> bool {
@@ -503,49 +685,28 @@ impl IrohEngine {
             }
         };
 
+        // Pre-warm Argon2id master keys off Tokio worker threads for all enabled private workspaces.
+        for secret in db.enabled_sync_secrets() {
+            if !secret.trim().is_empty() {
+                let _ = crate::p2p::sync::derive_swarm_auth_key_async(secret).await;
+            }
+        }
         let expected_gen = db.network_generation();
-        let secret = db
-            .get_setting("network_secret")
-            .unwrap_or_default()
-            .unwrap_or_default();
-        let sync_alpn = crate::p2p::sync::derive_sync_alpn(&secret);
-        let auth_key = if secret.trim().is_empty() {
-            None
-        } else {
-            Some(crate::p2p::sync::derive_swarm_auth_key_async(secret).await)
-        };
+        let sync_alpn = get_sync_alpn(&db);
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-        let blobs = Arc::new(build_authorized_blobs_protocol(
+        let (blobs, running_router) = mount_multi_workspace_router(
+            &endpoint,
             &store,
             db.clone(),
-            sync_alpn.clone(),
+            node_id.to_string(),
             expected_gen,
-        ));
-        let guarded_blobs = GuardedBlobsProtocol::new(
-            (*blobs).clone(),
-            db.clone(),
-            sync_alpn.clone(),
-        )
-        .with_shutdown_rx(shutdown_rx.clone());
-        let sync_handler = Arc::new(
-            CatalogSyncHandler::new_with_precomputed(
-                db.clone(),
-                Some(store.clone()),
-                node_id.to_string(),
-                expected_gen,
-                sync_alpn.clone(),
-                auth_key,
-            )
-            .with_shutdown_rx(shutdown_rx),
+            shutdown_rx,
+            None,
         );
-        let router = Router::builder(endpoint.clone())
-            .accept(iroh_blobs::ALPN, guarded_blobs)
-            .accept(sync_alpn.clone(), sync_handler);
-        let running_router = router.spawn();
 
         // 4. Spawn background swarm maintenance loop
-        // Periodically connects to discovered nodes and synchronizes workspace catalogs (anti-entropy).
-        // Real-time mutations are broadcast immediately via gossip events; this loop provides reconciliation.
+        // Periodically connects to discovered nodes and synchronizes workspace catalogs (anti-entropy)
+        // across every sync-enabled workspace.
         let bg_endpoint = endpoint.clone();
         let bg_db = db.clone();
         let bg_store = store.clone();
@@ -565,49 +726,59 @@ impl IrohEngine {
                     continue;
                 }
 
-                // Sync with any configured bootstrap/anchor peer
-                if let Ok(Some(bootstrap)) = bg_db.get_setting("bootstrap_peer") {
-                    let trimmed = bootstrap.trim();
-                    if !trimmed.is_empty() {
-                        if let Ok(addr) = crate::commands::peer_cmds::parse_peer_address(trimmed, None) {
-                            let sanitized = crate::p2p::network_profile::sanitize_endpoint_addr(
-                                &bg_db,
-                                addr,
-                                bg_endpoint.addr().relay_urls().cloned(),
-                            );
-                            let _ = tokio::time::timeout(
-                                std::time::Duration::from_secs(30),
-                                sync_catalog_with_peer_if_due(&bg_endpoint, &bg_db, Some(&bg_store), sanitized),
-                            )
-                            .await;
-                        }
-                    }
-                }
-
-                // Also maintain periodic catalog synchronization with all active peers
                 let local_relays: Vec<iroh::RelayUrl> =
                     bg_endpoint.addr().relay_urls().cloned().collect();
-                let active_addrs: Vec<EndpointAddr> = crate::p2p::sync::get_active_peer_ids()
-                    .into_iter()
-                    .filter(|peer_id| *peer_id != bg_endpoint.id())
-                    .map(|peer_id| {
-                        let addr = EndpointAddr::from(peer_id);
-                        crate::p2p::network_profile::sanitize_endpoint_addr(
-                            &bg_db,
-                            addr,
-                            local_relays.iter().cloned(),
-                        )
-                    })
-                    .collect();
-                crate::p2p::sync::sync_catalog_with_peers_if_due(
-                    &bg_endpoint,
-                    &bg_db,
-                    Some(&bg_store),
-                    active_addrs,
-                    crate::p2p::sync::DEFAULT_PEER_SYNC_CONCURRENCY,
-                    crate::p2p::sync::DEFAULT_PEER_SYNC_TIMEOUT,
-                )
-                .await;
+                let current_gen = bg_db.network_generation();
+                let enabled_workspaces = bg_db.enabled_sync_workspaces();
+
+                for (_secret, ws_db) in enabled_workspaces {
+                    // Sync with any configured bootstrap/anchor peer
+                    if let Ok(Some(bootstrap)) = ws_db
+                        .get_setting("bootstrap_peer")
+                        .or_else(|_| bg_db.get_setting("bootstrap_peer"))
+                    {
+                        let trimmed = bootstrap.trim();
+                        if !trimmed.is_empty() {
+                            if let Ok(addr) = crate::commands::peer_cmds::parse_peer_address(trimmed, None) {
+                                let sanitized = crate::p2p::network_profile::sanitize_endpoint_addr(
+                                    &bg_db,
+                                    addr,
+                                    local_relays.iter().cloned(),
+                                );
+                                let _ = tokio::time::timeout(
+                                    std::time::Duration::from_secs(30),
+                                    sync_catalog_with_peer_if_due(&bg_endpoint, &ws_db, Some(&bg_store), sanitized),
+                                )
+                                .await;
+                            }
+                        }
+                    }
+
+                    // Maintain periodic catalog synchronization with active peers in this workspace swarm
+                    let swarm_id = ws_db.swarm_id();
+                    let active_addrs: Vec<EndpointAddr> =
+                        crate::p2p::sync::get_active_peer_ids_for_swarm(swarm_id, current_gen)
+                            .into_iter()
+                            .filter(|peer_id| *peer_id != bg_endpoint.id())
+                            .map(|peer_id| {
+                                let addr = EndpointAddr::from(peer_id);
+                                crate::p2p::network_profile::sanitize_endpoint_addr(
+                                    &bg_db,
+                                    addr,
+                                    local_relays.iter().cloned(),
+                                )
+                            })
+                            .collect();
+                    crate::p2p::sync::sync_catalog_with_peers_if_due(
+                        &bg_endpoint,
+                        &ws_db,
+                        Some(&bg_store),
+                        active_addrs,
+                        crate::p2p::sync::DEFAULT_PEER_SYNC_CONCURRENCY,
+                        crate::p2p::sync::DEFAULT_PEER_SYNC_TIMEOUT,
+                    )
+                    .await;
+                }
             }
         });
 
@@ -638,23 +809,15 @@ impl IrohEngine {
         let expected_gen = db.network_generation();
         let sync_alpn = get_sync_alpn(&db);
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-        let blobs = Arc::new(build_authorized_blobs_protocol(
+        let (blobs, running_router) = mount_multi_workspace_router(
+            &endpoint,
             &store,
-            db.clone(),
-            sync_alpn.clone(),
+            db,
+            node_id.to_string(),
             expected_gen,
-        ));
-        let guarded_blobs = GuardedBlobsProtocol::new((*blobs).clone(), db.clone(), sync_alpn.clone())
-            .with_battery_pause_override(false)
-            .with_shutdown_rx(shutdown_rx.clone());
-        let sync_handler = Arc::new(
-            CatalogSyncHandler::new(db, Some(store.clone()), node_id.to_string())
-                .with_shutdown_rx(shutdown_rx),
+            shutdown_rx,
+            Some(false),
         );
-        let router = Router::builder(endpoint.clone())
-            .accept(iroh_blobs::ALPN, guarded_blobs)
-            .accept(sync_alpn.clone(), sync_handler);
-        let running_router = router.spawn();
 
         IrohEngine {
             endpoint,
@@ -691,23 +854,15 @@ impl IrohEngine {
         let expected_gen = db.network_generation();
         let sync_alpn = get_sync_alpn(&db);
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-        let blobs = Arc::new(build_authorized_blobs_protocol(
+        let (blobs, running_router) = mount_multi_workspace_router(
+            &endpoint,
             &store,
-            db.clone(),
-            sync_alpn.clone(),
+            db,
+            node_id.to_string(),
             expected_gen,
-        ));
-        let guarded_blobs =
-            GuardedBlobsProtocol::new((*blobs).clone(), db.clone(), sync_alpn.clone())
-                .with_shutdown_rx(shutdown_rx.clone());
-        let sync_handler = Arc::new(
-            CatalogSyncHandler::new(db, Some(store.clone()), node_id.to_string())
-                .with_shutdown_rx(shutdown_rx),
+            shutdown_rx,
+            None,
         );
-        let router = Router::builder(endpoint.clone())
-            .accept(iroh_blobs::ALPN, guarded_blobs)
-            .accept(sync_alpn.clone(), sync_handler);
-        let running_router = router.spawn();
 
         Ok(IrohEngine {
             endpoint,
@@ -959,5 +1114,163 @@ mod tests {
         assert!(!IrohEngine::is_legacy_redb_error("Database error: disk full"));
         assert!(!IrohEngine::is_legacy_redb_error("schema migration failed"));
         assert!(!IrohEngine::is_legacy_redb_error("permission denied"));
+    }
+
+    #[tokio::test]
+    async fn multi_workspace_simultaneous_sync_and_peer_scoped_blob_isolation() -> Result<()> {
+        crate::p2p::sync::clear_active_peers();
+
+        // 1. Hub node simultaneously syncing Public (""), Private Alpha, and Private Beta.
+        let hub_dir = TempDir::new()?;
+        let hub_db = Arc::new(Database::open(&hub_dir.path().join("p2pstud.db"))?);
+        hub_db.set_setting("pause_on_battery", "false")?;
+        let hub_store = BlobStore::load(&hub_dir.path().join("blobs")).await?;
+        let hub_secret = SecretKey::generate();
+        let hub_ep = bind_minimal_loopback_endpoint(hub_secret.clone()).await?;
+
+        let public_payload = b"hub-public-syllabus";
+        let public_tag = hub_store.blobs().add_bytes(public_payload.to_vec()).await?;
+        let public_hex = public_tag.hash.to_hex().to_string();
+        upsert_blob(&hub_db, &public_hex, Some("public.txt"), public_payload.len() as u64, true, None)?;
+
+        let alpha_secret = "multi-sync-alpha-2026";
+        hub_db.switch_network(alpha_secret)?;
+        hub_db.set_setting("pause_on_battery", "false")?;
+        let alpha_payload = b"hub-alpha-exam-notes";
+        let alpha_tag = hub_store.blobs().add_bytes(alpha_payload.to_vec()).await?;
+        let alpha_hex = alpha_tag.hash.to_hex().to_string();
+        upsert_blob(&hub_db, &alpha_hex, Some("alpha.txt"), alpha_payload.len() as u64, true, None)?;
+
+        let beta_secret = "multi-sync-beta-2026";
+        hub_db.switch_network(beta_secret)?;
+        hub_db.set_setting("pause_on_battery", "false")?;
+        let beta_payload = b"hub-beta-lab-report";
+        let beta_tag = hub_store.blobs().add_bytes(beta_payload.to_vec()).await?;
+        let beta_hex = beta_tag.hash.to_hex().to_string();
+        upsert_blob(&hub_db, &beta_hex, Some("beta.txt"), beta_payload.len() as u64, true, None)?;
+
+        // View Public while keeping both Private Alpha and Private Beta background-synced.
+        hub_db.switch_network("")?;
+        hub_db.set_workspace_sync_enabled(alpha_secret, true)?;
+        hub_db.set_workspace_sync_enabled(beta_secret, true)?;
+
+        // Pre-warm Argon2id keys before mounting the multi-workspace router.
+        let _ = crate::p2p::sync::derive_swarm_auth_key_async(alpha_secret.to_string()).await;
+        let _ = crate::p2p::sync::derive_swarm_auth_key_async(beta_secret.to_string()).await;
+
+        let mut hub = IrohEngine::new_for_loopback_test(
+            hub_ep,
+            hub_secret,
+            hub_db.clone(),
+            hub_store.clone(),
+        );
+
+        // 2. Spin up three independent peer endpoints: Public, Alpha, Beta.
+        let peer_pub_dir = TempDir::new()?;
+        let peer_pub_db = Arc::new(Database::open(&peer_pub_dir.path().join("p2pstud.db"))?);
+        peer_pub_db.set_setting("network_profile_override", "trusted")?;
+        let peer_pub_ep = bind_minimal_loopback_endpoint(SecretKey::generate()).await?;
+
+        let peer_alpha_dir = TempDir::new()?;
+        let peer_alpha_db = Arc::new(Database::open(&peer_alpha_dir.path().join("p2pstud.db"))?);
+        peer_alpha_db.switch_network(alpha_secret)?;
+        peer_alpha_db.set_setting("network_profile_override", "trusted")?;
+        let peer_alpha_ep = bind_minimal_loopback_endpoint(SecretKey::generate()).await?;
+
+        let peer_beta_dir = TempDir::new()?;
+        let peer_beta_db = Arc::new(Database::open(&peer_beta_dir.path().join("p2pstud.db"))?);
+        peer_beta_db.switch_network(beta_secret)?;
+        peer_beta_db.set_setting("network_profile_override", "trusted")?;
+        let peer_beta_ep = bind_minimal_loopback_endpoint(SecretKey::generate()).await?;
+
+        // 3. All three peers simultaneously sync their own isolated catalog with the single hub!
+        let hub_addr = hub.endpoint.addr();
+        crate::p2p::sync::sync_catalog_with_peer_if_due(&peer_pub_ep, &peer_pub_db, None, hub_addr.clone()).await?;
+        crate::p2p::sync::sync_catalog_with_peer_if_due(&peer_alpha_ep, &peer_alpha_db, None, hub_addr.clone()).await?;
+        crate::p2p::sync::sync_catalog_with_peer_if_due(&peer_beta_ep, &peer_beta_db, None, hub_addr.clone()).await?;
+
+        let has_hash = |db: &Database, hash: &str| -> bool {
+            let conn = db.lock();
+            conn.query_row(
+                "SELECT 1 FROM local_blobs WHERE hash = ?1 LIMIT 1",
+                rusqlite::params![hash],
+                |_| Ok(()),
+            )
+            .is_ok()
+        };
+
+        assert!(has_hash(&peer_pub_db, &public_hex), "Public peer must receive public catalog");
+        assert!(!has_hash(&peer_pub_db, &alpha_hex), "Public peer must NOT see Alpha catalog");
+        assert!(!has_hash(&peer_pub_db, &beta_hex), "Public peer must NOT see Beta catalog");
+
+        assert!(has_hash(&peer_alpha_db, &alpha_hex), "Alpha peer must receive Alpha catalog");
+        assert!(!has_hash(&peer_alpha_db, &beta_hex), "Alpha peer must NOT see Beta catalog");
+        assert!(!has_hash(&peer_alpha_db, &public_hex), "Alpha peer must NOT see Public catalog");
+
+        assert!(has_hash(&peer_beta_db, &beta_hex), "Beta peer must receive Beta catalog");
+        assert!(!has_hash(&peer_beta_db, &alpha_hex), "Beta peer must NOT see Alpha catalog");
+        assert!(!has_hash(&peer_beta_db, &public_hex), "Beta peer must NOT see Public catalog");
+
+        // 4. Peer-scoped blob isolation: each peer can fetch ONLY blobs from swarms it authenticated to!
+        assert_eq!(
+            &try_fetch_blob(&peer_alpha_ep, hub_addr.clone(), alpha_tag.hash).await?[..],
+            alpha_payload
+        );
+        assert!(
+            try_fetch_blob(&peer_alpha_ep, hub_addr.clone(), beta_tag.hash)
+                .await
+                .is_err(),
+            "Peer authenticated to Alpha MUST NOT be able to fetch Beta's blob even while Beta is syncing"
+        );
+
+        assert_eq!(
+            &try_fetch_blob(&peer_beta_ep, hub_addr.clone(), beta_tag.hash).await?[..],
+            beta_payload
+        );
+        assert!(
+            try_fetch_blob(&peer_beta_ep, hub_addr.clone(), alpha_tag.hash)
+                .await
+                .is_err(),
+            "Peer authenticated to Beta MUST NOT be able to fetch Alpha's blob"
+        );
+
+        assert_eq!(
+            &try_fetch_blob(&peer_pub_ep, hub_addr.clone(), public_tag.hash).await?[..],
+            public_payload
+        );
+        assert!(
+            try_fetch_blob(&peer_pub_ep, hub_addr.clone(), alpha_tag.hash)
+                .await
+                .is_err(),
+            "Unauthenticated public peer MUST NOT fetch Alpha's private blob"
+        );
+        assert!(
+            try_fetch_blob(&peer_pub_ep, hub_addr.clone(), beta_tag.hash)
+                .await
+                .is_err(),
+            "Unauthenticated public peer MUST NOT fetch Beta's private blob"
+        );
+
+        // 5. Disabling background sync on Alpha immediately revokes Alpha blob access.
+        hub_db.set_workspace_sync_enabled(alpha_secret, false)?;
+        hub.update_network_alpn(hub_db.clone());
+
+        assert!(
+            try_fetch_blob(&peer_alpha_ep, hub_addr.clone(), alpha_tag.hash)
+                .await
+                .is_err(),
+            "Disabling Alpha background sync must immediately revoke Alpha blob access"
+        );
+
+        // Beta re-authenticates on the new router generation and continues syncing uninterrupted.
+        crate::p2p::sync::clear_active_peers();
+        crate::p2p::sync::sync_catalog_with_peer_if_due(&peer_beta_ep, &peer_beta_db, None, hub_addr.clone()).await?;
+        assert_eq!(
+            &try_fetch_blob(&peer_beta_ep, hub_addr, beta_tag.hash).await?[..],
+            beta_payload
+        );
+
+        crate::p2p::sync::clear_active_peers();
+        Ok(())
     }
 }
