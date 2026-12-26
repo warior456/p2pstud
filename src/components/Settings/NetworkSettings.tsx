@@ -1,4 +1,4 @@
-import React, { useId } from 'react';
+import React, { useId, useState, useMemo } from 'react';
 import {
   Plus,
   Trash2,
@@ -529,7 +529,7 @@ export const ActivePeersCard: React.FC<{ data: NetworkSettingsData }> = ({ data 
 };
 
 export const NetworkSecretCard: React.FC<{ data: NetworkSettingsData }> = ({ data }) => {
-  const { networkSecret, setNetworkSecret, showSecret, setShowSecret, savingSecret, handleSaveSecret } = data;
+  const { networkSecret, setNetworkSecret, showSecret, setShowSecret, savingSecret, handleSaveSecret, secretInputRef } = data;
 
   return (
     <div className="bg-white p-5 sm:p-6 rounded-xl border border-slate-200 shadow-xs space-y-4">
@@ -554,6 +554,7 @@ export const NetworkSecretCard: React.FC<{ data: NetworkSettingsData }> = ({ dat
             <div className="relative mt-1">
               <input
                 {...controlProps}
+                ref={secretInputRef}
                 type={showSecret ? 'text' : 'password'}
                 placeholder="Enter secret passphrase (e.g. course-group-2026)"
                 value={networkSecret}
@@ -660,12 +661,25 @@ export const WorkspacesCard: React.FC<{ data: NetworkSettingsData }> = ({ data }
     setTransferSummary,
     showSecret,
     setShowSecret,
+    focusNetworkSecretInput,
     fetchDatabases,
     handleSwitchDatabase,
     handleDeleteDatabase,
     handleClearActiveDatabase,
     handleExecuteTransfer,
   } = data;
+
+  const [transferSelection, setTransferSelection] = useState<string>('');
+
+  const destinationOptions = useMemo(
+    () => databases.filter((db) => db.network_secret !== transferSource),
+    [databases, transferSource]
+  );
+
+  const sourceWorkspace = useMemo(
+    () => databases.find((db) => db.network_secret === transferSource) ?? null,
+    [databases, transferSource]
+  );
 
   return (
     <div className="bg-white p-5 sm:p-6 rounded-xl border border-slate-200 shadow-xs space-y-4">
@@ -698,14 +712,24 @@ export const WorkspacesCard: React.FC<{ data: NetworkSettingsData }> = ({ data }
           <p className="text-xs text-slate-500 mt-1 leading-relaxed">
             Network secrets automatically provision isolated peer-to-peer databases. Join or create a workspace with a shared network secret to see it listed here.
           </p>
-          <button
-            type="button"
-            onClick={fetchDatabases}
-            className="mt-4 inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition cursor-pointer shadow-2xs"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-            Refresh
-          </button>
+          <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+            <button
+              type="button"
+              onClick={focusNetworkSecretInput}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-lg transition cursor-pointer shadow-2xs"
+            >
+              <Key className="w-3.5 h-3.5" />
+              Join or Create Workspace
+            </button>
+            <button
+              type="button"
+              onClick={fetchDatabases}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition cursor-pointer shadow-2xs"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              Refresh
+            </button>
+          </div>
         </div>
       ) : (
         <div className="space-y-3">
@@ -748,8 +772,12 @@ export const WorkspacesCard: React.FC<{ data: NetworkSettingsData }> = ({ data }
                   <button
                     type="button"
                     onClick={() => {
+                      const candidates = databases.filter(
+                        (candidate) => candidate.network_secret !== db.network_secret
+                      );
                       setTransferSource(db.network_secret);
                       setTransferTarget('');
+                      setTransferSelection(candidates.length > 0 ? '' : '__manual__');
                       setTransferSummary(null);
                     }}
                     className="px-2.5 py-1 text-xs bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg font-medium transition cursor-pointer flex items-center gap-1"
@@ -793,12 +821,19 @@ export const WorkspacesCard: React.FC<{ data: NetworkSettingsData }> = ({ data }
               <ArrowRightLeft className="w-4 h-4 text-indigo-600" />
               Transfer Seedable Files from:{' '}
               <code className="bg-white px-1.5 py-0.5 rounded border border-slate-200">
-                {transferSource ? 'Private Network (hidden)' : 'Default Open Network'}
+                {sourceWorkspace
+                  ? sourceWorkspace.display_name
+                  : transferSource
+                  ? 'Private Network'
+                  : 'Default Open Network'}
               </code>
             </span>
             <button
               type="button"
-              onClick={() => setTransferSource(null)}
+              onClick={() => {
+                setTransferSource(null);
+                setTransferSelection('');
+              }}
               className="text-fg-muted hover:text-slate-600 text-xs cursor-pointer"
             >
               ✕ Cancel
@@ -810,30 +845,67 @@ export const WorkspacesCard: React.FC<{ data: NetworkSettingsData }> = ({ data }
           </p>
 
           <FormField
-            label="Destination Network Passphrase"
+            label="Destination Workspace"
             labelClassName="text-xs font-semibold text-slate-700"
             className="space-y-1.5"
           >
             {(controlProps) => (
-              <div className="relative">
-                <input
-                  {...controlProps}
-                  type={showSecret ? 'text' : 'password'}
-                  placeholder="Enter target network secret (or leave blank for Default Open Network)"
-                  value={transferTarget}
-                  onChange={(e) => setTransferTarget(e.target.value)}
-                  className="w-full text-xs font-mono bg-white border border-slate-200 rounded-lg px-3 py-2 pr-16 focus:border-indigo-500"
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowSecret((v) => !v)}
-                  className="target-min absolute right-2 top-1/2 -translate-y-1/2 px-1.5 text-[11px] text-slate-500 hover:text-slate-700 rounded cursor-pointer"
-                >
-                  {showSecret ? 'Hide' : 'Show'}
-                </button>
-              </div>
+              <select
+                {...controlProps}
+                value={transferSelection}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setTransferSelection(val);
+                  if (val === '__manual__' || val === '') {
+                    setTransferTarget('');
+                  } else if (val.startsWith('known:')) {
+                    const idx = Number(val.slice('known:'.length));
+                    const picked = destinationOptions[idx];
+                    setTransferTarget(picked ? picked.network_secret : '');
+                  }
+                }}
+                className="w-full text-xs bg-white border border-slate-200 rounded-lg px-3 py-2 focus:border-indigo-500"
+              >
+                {destinationOptions.length > 0 && (
+                  <option value="">Select a destination workspace...</option>
+                )}
+                {destinationOptions.map((dest, idx) => (
+                  <option key={dest.db_file || `${dest.display_name}-${idx}`} value={`known:${idx}`}>
+                    {dest.display_name} ({dest.network_secret ? 'Private' : 'Public'})
+                  </option>
+                ))}
+                <option value="__manual__">Enter a new passphrase...</option>
+              </select>
             )}
           </FormField>
+
+          {transferSelection === '__manual__' && (
+            <FormField
+              label="Destination Network Passphrase"
+              labelClassName="text-xs font-semibold text-slate-700"
+              className="space-y-1.5"
+            >
+              {(controlProps) => (
+                <div className="relative">
+                  <input
+                    {...controlProps}
+                    type={showSecret ? 'text' : 'password'}
+                    placeholder="Enter target network secret (or leave blank for Default Open Network)"
+                    value={transferTarget}
+                    onChange={(e) => setTransferTarget(e.target.value)}
+                    className="w-full text-xs font-mono bg-white border border-slate-200 rounded-lg px-3 py-2 pr-16 focus:border-indigo-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowSecret((v) => !v)}
+                    className="target-min absolute right-2 top-1/2 -translate-y-1/2 px-1.5 text-[11px] text-slate-500 hover:text-slate-700 rounded cursor-pointer"
+                  >
+                    {showSecret ? 'Hide' : 'Show'}
+                  </button>
+                </div>
+              )}
+            </FormField>
+          )}
 
           <StatusBanner
             urgency="polite"
@@ -861,7 +933,7 @@ export const WorkspacesCard: React.FC<{ data: NetworkSettingsData }> = ({ data }
           <button
             type="button"
             onClick={handleExecuteTransfer}
-            disabled={transferring}
+            disabled={transferring || (transferSelection === '' && destinationOptions.length > 0)}
             className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-semibold shadow-xs transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
           >
             <ArrowRightLeft className="w-3.5 h-3.5" />
@@ -884,8 +956,8 @@ export function NetworkSettings() {
       <SwarmRendezvousCard data={data} />
       <ConnectPeerCard data={data} />
       <ActivePeersCard data={data} />
-      <WorkspacesCard data={data} />
       <NetworkSecretCard data={data} />
+      <WorkspacesCard data={data} />
       <SwarmRelayCard data={data} />
     </div>
   );

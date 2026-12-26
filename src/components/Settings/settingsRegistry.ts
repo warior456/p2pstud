@@ -32,12 +32,12 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionMeta[] = [
   {
     id: 'network-peers',
     label: 'Network & Peers',
-    description: 'Wi-Fi stealth profiles, Connection Doctor, swarm identity, peers, passphrase, and relay.',
+    description: 'Wi-Fi stealth profiles, Connection Doctor, swarm identity, peers, and relay.',
   },
   {
     id: 'workspaces',
     label: 'Workspaces',
-    description: 'Isolated peer-to-peer network databases, workspace switching, and seedable transfers.',
+    description: 'Join or create private swarms with a passphrase, switch isolated workspaces, and transfer seedable files.',
   },
   {
     id: 'system-backups',
@@ -137,13 +137,6 @@ export const SETTINGS_CARDS: readonly SettingsCardMeta[] = [
       'active swarm peers connected list refresh latency syncing',
   },
   {
-    id: 'network-secret',
-    sectionId: 'network-peers',
-    title: 'P2P Network Passphrase / Swarm Secret',
-    keywords:
-      'p2p network passphrase swarm secret private cohort isolate password',
-  },
-  {
     id: 'swarm-relay',
     sectionId: 'network-peers',
     title: 'Encrypted Swarm Relay',
@@ -152,6 +145,13 @@ export const SETTINGS_CARDS: readonly SettingsCardMeta[] = [
   },
 
   // Workspaces
+  {
+    id: 'network-secret',
+    sectionId: 'workspaces',
+    title: 'P2P Network Passphrase / Swarm Secret',
+    keywords:
+      'p2p network passphrase swarm secret private cohort isolate password join create workspace',
+  },
   {
     id: 'workspaces-manager',
     sectionId: 'workspaces',

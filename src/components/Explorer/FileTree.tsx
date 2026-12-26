@@ -37,6 +37,8 @@ interface FileTreeProps {
   uploadQueue?: UploadItem[];
   isRoot?: boolean;
   currentFolderName?: string;
+  workspaceName?: string;
+  isPrivateWorkspace?: boolean;
   onSelectFile: (file: FileEntry) => void;
   onNavigateFolder: (name: string) => void;
   onNavigateUp?: () => void;
@@ -82,6 +84,8 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
   uploadQueue = [],
   isRoot = true,
   currentFolderName,
+  workspaceName,
+  isPrivateWorkspace = false,
   onSelectFile,
   onNavigateFolder,
   onNavigateUp,
@@ -435,7 +439,7 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
               : favoritesActive
               ? 'No favorites yet'
               : isRoot
-              ? 'Shared Workspace is Empty'
+              ? `${workspaceName || 'Shared Workspace'} is Empty`
               : 'This Folder is Empty'}
           </h3>
           <p className="text-xs text-fg-muted max-w-sm mb-4">
@@ -443,6 +447,8 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
               ? 'Download or pin files from the cloud swarm to make them available offline.'
               : favoritesActive
               ? 'Click the star icon on important study documents to collect them here from every folder.'
+              : isPrivateWorkspace
+              ? 'Drag and drop study files, notes, or PDFs here to share them privately with this cohort.'
               : 'Drag and drop study files, notes, or PDFs here to share them directly across the peer swarm.'}
           </p>
           <div className="flex flex-wrap items-center justify-center gap-2">

@@ -1,13 +1,14 @@
 import React from 'react';
-import { Home, ChevronRight } from 'lucide-react';
+import { Home, ChevronRight, Lock, Globe } from 'lucide-react';
 import { IconButton } from '../ui';
 
 interface BreadcrumbsProps {
   paths: string[];
   onNavigate: (index: number) => void;
+  workspaceMode?: 'public' | 'private';
 }
 
-export const Breadcrumbs: React.FC<BreadcrumbsProps> = ({ paths, onNavigate }) => {
+export const Breadcrumbs: React.FC<BreadcrumbsProps> = ({ paths, onNavigate, workspaceMode }) => {
   return (
     <nav
       aria-label="Breadcrumb"
@@ -28,6 +29,7 @@ export const Breadcrumbs: React.FC<BreadcrumbsProps> = ({ paths, onNavigate }) =
 
         {paths.map((segment, index) => {
           const isCurrent = index === paths.length - 1;
+          const isRootSegment = index === 0;
           return (
             <li key={index} className="flex items-center space-x-1">
               <ChevronRight className="w-4 h-4 text-gray-400" aria-hidden="true" />
@@ -35,13 +37,29 @@ export const Breadcrumbs: React.FC<BreadcrumbsProps> = ({ paths, onNavigate }) =
                 type="button"
                 aria-current={isCurrent ? 'page' : undefined}
                 onClick={() => onNavigate(index)}
-                className={`px-1.5 py-0.5 rounded transition-colors ${
+                className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md transition-colors ${
                   isCurrent
-                    ? 'font-semibold text-gray-900 bg-gray-200 cursor-default'
+                    ? 'font-semibold text-gray-900 bg-gray-200/80 cursor-default'
                     : 'text-gray-600 hover:text-blue-600 hover:bg-gray-200'
                 }`}
               >
-                {segment}
+                <span className="truncate max-w-[220px]">{segment}</span>
+                {isRootSegment && workspaceMode && (
+                  <span
+                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold shrink-0 ${
+                      workspaceMode === 'private'
+                        ? 'bg-indigo-100 text-indigo-700'
+                        : 'bg-amber-100 text-amber-800'
+                    }`}
+                  >
+                    {workspaceMode === 'private' ? (
+                      <Lock className="w-2.5 h-2.5" aria-hidden="true" />
+                    ) : (
+                      <Globe className="w-2.5 h-2.5" aria-hidden="true" />
+                    )}
+                    {workspaceMode === 'private' ? 'Private' : 'Public'}
+                  </span>
+                )}
               </button>
             </li>
           );
