@@ -36,7 +36,7 @@ zip = { version = "9.4.1", default-features = false, features = ["deflate"] }
 # P2P networking
 iroh           = "1.4"
 blake3         = "1"
-argon2         = "0.5"
+argon2         = "0.6"
 iroh-blobs     = "0.104"
 iroh-relay     = { version = "1.4", features = ["server"] }
 iroh-tickets   = "1.0"
