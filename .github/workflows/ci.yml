@@ -17,6 +17,24 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/ci.yml'
+      - '.github/workflows/build.yml'
+  push:
+    branches:
+      - main
+    paths:
+      - 'src/**'
+      - 'index.html'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'postcss.config.js'
+      - 'tsconfig.json'
+      - 'tsconfig.node.json'
+      - 'vite.config.ts'
+      - 'src-tauri/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/ci.yml'
+      - '.github/workflows/build.yml'
   workflow_dispatch:
 
 env:
@@ -74,7 +92,7 @@ jobs:
               src-tauri/*|Cargo.toml|Cargo.lock)
                 RUST=true
                 ;;
-              .github/workflows/ci.yml)
+              .github/workflows/ci.yml|.github/workflows/build.yml)
                 FRONTEND=true
                 RUST=true
                 ;;
