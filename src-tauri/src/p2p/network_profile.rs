@@ -670,6 +670,8 @@ pub fn get_sanitized_our_addr(
 pub fn delete_ssid_rule_db(db: &Database, ssid: &str) -> Result<()> {
     let conn = db.lock();
     conn.execute("DELETE FROM network_ssid_rules WHERE ssid = ?1", params![ssid])?;
+    drop(conn);
+    db.delete_global_ssid_rule(ssid)?;
     Ok(())
 }
 

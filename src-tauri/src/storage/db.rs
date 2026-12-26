@@ -900,6 +900,9 @@ pub struct Database {
     network_switch_lock: Arc<RwLock<()>>,
     conn: Mutex<Connection>,
     data_dir: PathBuf,
+    /// Actual on-disk SQLite file path currently backing `conn` (used by cross-workspace checks
+    /// so `self.conn` is never mistaken for another workspace even if `network_secret` changes in-place).
+    active_db_path: Mutex<PathBuf>,
     active_network_secret: Mutex<String>,
     lock_acquisitions: AtomicUsize,
     network_generation: Arc<AtomicU64>,
@@ -1010,6 +1013,16 @@ impl Database {
         self.persist_global_profile(&guard)
     }
 
+    /// Delete a single SSID rule from the app-global network profile.
+    pub fn delete_global_ssid_rule(&self, ssid: &str) -> Result<()> {
+        let mut guard = self
+            .shared_profile
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.ssid_rules.remove(ssid.trim());
+        self.persist_global_profile(&guard)
+    }
+
     /// Open the SQLite database for the active or default network and run pending migrations.
     pub fn open(path: &Path) -> Result<Self> {
         let data_dir = if path.is_dir() {
@@ -1077,6 +1090,7 @@ impl Database {
             network_switch_lock: Arc::new(RwLock::new(())),
             conn: Mutex::new(conn),
             data_dir,
+            active_db_path: Mutex::new(target_db_file),
             active_network_secret: Mutex::new(initial_secret.clone()),
             lock_acquisitions: AtomicUsize::new(0),
             network_generation: Arc::new(AtomicU64::new(0)),
@@ -1173,6 +1187,7 @@ impl Database {
             network_switch_lock: Arc::clone(&self.network_switch_lock),
             conn: Mutex::new(conn),
             data_dir: self.data_dir.clone(),
+            active_db_path: Mutex::new(target_db_file),
             active_network_secret: Mutex::new(trimmed),
             lock_acquisitions: AtomicUsize::new(0),
             network_generation: Arc::clone(&self.network_generation),
@@ -1193,7 +1208,7 @@ impl Database {
             return false;
         }
         let my_secret = self.active_network_secret();
-        let my_db_path = self.get_network_db_path(&my_secret);
+        let my_db_path = self.active_db_path.lock().unwrap().clone();
         let my_db_name = my_db_path
             .file_name()
             .and_then(|n| n.to_str())
@@ -1682,6 +1697,10 @@ impl Database {
 
             let prev_secret = secret_guard.clone();
             let prev = std::mem::replace(&mut *conn_guard, new_conn);
+            let prev_db_path = {
+                let mut path_guard = self.active_db_path.lock().unwrap();
+                std::mem::replace(&mut *path_guard, target_db_file)
+            };
             *secret_guard = trimmed.clone();
 
             let keep_prev_in_bg = prev_secret != trimmed && sync_guard.contains(&prev_secret);
@@ -1692,6 +1711,7 @@ impl Database {
                         network_switch_lock: Arc::clone(&self.network_switch_lock),
                         conn: Mutex::new(prev),
                         data_dir: self.data_dir.clone(),
+                        active_db_path: Mutex::new(prev_db_path),
                         active_network_secret: Mutex::new(prev_secret),
                         lock_acquisitions: AtomicUsize::new(0),
                         network_generation: Arc::clone(&self.network_generation),
