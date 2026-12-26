@@ -523,14 +523,14 @@ fn mount_multi_workspace_router(
 
     let mut builder = Router::builder(endpoint.clone()).accept(iroh_blobs::ALPN, guarded_blobs);
     if let Some(open_sync) = open_handler {
-        builder = builder.accept(DEFAULT_SYNC_ALPN.to_vec(), open_sync);
+        builder = builder.accept(DEFAULT_SYNC_ALPN, open_sync);
     }
     if !private_handlers.is_empty() {
         let multi_private = Arc::new(
             MultiPrivateCatalogSyncHandler::new(primary_db, private_handlers, expected_gen)
                 .with_shutdown_rx(shutdown_rx),
         );
-        builder = builder.accept(PRIVATE_SYNC_ALPN.to_vec(), multi_private);
+        builder = builder.accept(PRIVATE_SYNC_ALPN, multi_private);
     }
     (blobs, builder.spawn())
 }
@@ -975,6 +975,7 @@ mod tests {
 
     #[tokio::test]
     async fn active_network_blob_authorization_blocks_inactive_swarm_and_blocked_blobs() -> Result<()> {
+        let _sync_test_guard = crate::p2p::sync::global_sync_state_test_lock().lock().await;
         crate::p2p::sync::clear_active_peers();
 
         let dir = TempDir::new()?;
@@ -1118,6 +1119,7 @@ mod tests {
 
     #[tokio::test]
     async fn multi_workspace_simultaneous_sync_and_peer_scoped_blob_isolation() -> Result<()> {
+        let _sync_test_guard = crate::p2p::sync::global_sync_state_test_lock().lock().await;
         crate::p2p::sync::clear_active_peers();
 
         // 1. Hub node simultaneously syncing Public (""), Private Alpha, and Private Beta.

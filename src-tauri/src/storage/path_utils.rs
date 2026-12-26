@@ -48,8 +48,9 @@ pub(crate) fn validate_windows_root_dir(raw: &str) -> std::io::Result<PathBuf> {
         ));
     }
     let p = PathBuf::from(trimmed);
-    if p.components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
+    if trimmed.split(['\\', '/']).any(|seg| seg == "..")
+        || p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
     {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
