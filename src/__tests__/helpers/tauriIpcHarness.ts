@@ -122,6 +122,7 @@ export function createTauriIpcHarness(options: TauriIpcHarnessOptions = {}): Tau
           file_count: 5,
           seedable_file_count: 3,
           is_active: initialSettings.network_secret === '',
+          sync_enabled: initialSettings.network_secret === '',
         },
       ];
 
@@ -184,13 +185,18 @@ export function createTauriIpcHarness(options: TauriIpcHarnessOptions = {}): Tau
   let nextEventId = 1;
 
   const ensureActiveDatabase = (secret: string) => {
+    const multiSyncActive = state.databases.filter((db) => db.sync_enabled).length > 1;
     let found = false;
     for (const db of state.databases) {
       if (db.network_secret === secret) {
         db.is_active = true;
+        db.sync_enabled = true;
         found = true;
       } else {
         db.is_active = false;
+        if (!multiSyncActive) {
+          db.sync_enabled = false;
+        }
       }
     }
     if (!found) {
@@ -201,6 +207,7 @@ export function createTauriIpcHarness(options: TauriIpcHarnessOptions = {}): Tau
         file_count: 0,
         seedable_file_count: 0,
         is_active: true,
+        sync_enabled: true,
       });
     }
   };
@@ -320,6 +327,20 @@ export function createTauriIpcHarness(options: TauriIpcHarnessOptions = {}): Tau
         state.settings.network_secret = secret;
         ensureActiveDatabase(secret);
         return undefined;
+      }
+
+      case 'set_workspace_sync_enabled': {
+        const secret = String(args.secret ?? '');
+        const enabled = Boolean(args.enabled);
+        const target = state.databases.find((db) => db.network_secret === secret);
+        if (!target) {
+          throw new Error('Workspace not found');
+        }
+        if (target.is_active && !enabled) {
+          throw new Error('Cannot disable syncing for the currently active workspace');
+        }
+        target.sync_enabled = enabled;
+        return clone(state.databases);
       }
 
       case 'delete_network_database': {

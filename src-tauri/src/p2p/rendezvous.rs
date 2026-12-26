@@ -216,14 +216,16 @@ impl RendezvousAnnouncement {
     }
 }
 
-/// Derive and cache a memory-hard Argon2id master key for private swarm passphrases.
+/// Derive and cache memory-hard Argon2id master keys for private swarm passphrases.
 ///
-/// Keyed by a domain-separated BLAKE3 digest so the plaintext passphrase is never retained
+/// Keyed by a domain-separated BLAKE3 digest so plaintext passphrases are never retained
 /// in static memory, serialized with a single-flight mutex to avoid duplicate 64 MiB Argon2id
-/// allocations on concurrent cache misses, and zeroizes replaced master keys.
+/// allocations on concurrent cache misses, bounded to 16 simultaneous workspaces, and
+/// zeroizes evicted master keys.
 pub fn derive_swarm_master_key(secret: &str) -> [u8; 32] {
     use std::sync::Mutex;
-    static CACHE: Mutex<Option<([u8; 32], [u8; 32])>> = Mutex::new(None);
+    const MAX_CACHED_SWARM_KEYS: usize = 16;
+    static CACHE: Mutex<Vec<([u8; 32], [u8; 32])>> = Mutex::new(Vec::new());
     static DERIVE_GUARD: Mutex<()> = Mutex::new(());
 
     let clean = secret.trim();
@@ -231,20 +233,22 @@ pub fn derive_swarm_master_key(secret: &str) -> [u8; 32] {
         return blake3::derive_key("p2pstud-open-master-v3", b"open");
     }
     let cache_id = blake3::derive_key("p2pstud-swarm-cache-id-v3", clean.as_bytes());
-    if let Ok(guard) = CACHE.lock() {
-        if let Some((cached_id, key)) = guard.as_ref() {
-            if *cached_id == cache_id {
-                return *key;
-            }
+    if let Ok(mut guard) = CACHE.lock() {
+        if let Some(pos) = guard.iter().position(|(id, _)| *id == cache_id) {
+            let entry = guard.remove(pos);
+            let key = entry.1;
+            guard.push(entry);
+            return key;
         }
     }
 
     let _flight = DERIVE_GUARD.lock();
-    if let Ok(guard) = CACHE.lock() {
-        if let Some((cached_id, key)) = guard.as_ref() {
-            if *cached_id == cache_id {
-                return *key;
-            }
+    if let Ok(mut guard) = CACHE.lock() {
+        if let Some(pos) = guard.iter().position(|(id, _)| *id == cache_id) {
+            let entry = guard.remove(pos);
+            let key = entry.1;
+            guard.push(entry);
+            return key;
         }
     }
 
@@ -254,10 +258,14 @@ pub fn derive_swarm_master_key(secret: &str) -> [u8; 32] {
     kdf.hash_password_into(clean.as_bytes(), b"p2pstud-swarm-kdf-salt-v3", &mut master)
         .expect("argon2id derivation");
     if let Ok(mut guard) = CACHE.lock() {
-        if let Some((_, mut prev_key)) = guard.take() {
+        if let Some(pos) = guard.iter().position(|(id, _)| *id == cache_id) {
+            let (_, mut prev_key) = guard.remove(pos);
             crate::p2p::identity::zeroize_bytes(&mut prev_key);
+        } else if guard.len() >= MAX_CACHED_SWARM_KEYS {
+            let (_, mut evicted_key) = guard.remove(0);
+            crate::p2p::identity::zeroize_bytes(&mut evicted_key);
         }
-        *guard = Some((cache_id, master));
+        guard.push((cache_id, master));
     }
     master
 }
@@ -417,7 +425,10 @@ pub fn get_active_peer_count(db: &Database, our_node_id: &str) -> usize {
             |r| r.get(0),
         )
         .unwrap_or(0);
-    let in_memory = crate::p2p::sync::get_active_peer_ids()
+    let in_memory = crate::p2p::sync::get_active_peer_ids_for_swarm(
+        db.swarm_id(),
+        db.network_generation(),
+    )
         .iter()
         .filter(|id| id.to_string() != our_node_id)
         .count();
@@ -494,8 +505,13 @@ pub fn start_swarm_rendezvous(
         let mut consecutive_errors: u32 = 0;
 
         loop {
-            // Adaptive interval: 15s when searching (0 peers), 60s when peers are connected
-            let peer_count = get_active_peer_count(&db, &our_node_id);
+            // Adaptive interval: 15s when any enabled workspace is searching (0 peers), 60s when all have peers
+            let peer_count = db
+                .enabled_sync_workspaces()
+                .iter()
+                .map(|(_, ws_db)| get_active_peer_count(ws_db, &our_node_id))
+                .min()
+                .unwrap_or(0);
             let base_delay = if peer_count == 0 {
                 Duration::from_secs(15)
             } else {
@@ -735,11 +751,7 @@ pub async fn run_rendezvous_cycle(
         _ => DEFAULT_RENDEZVOUS_SERVERS.to_vec(),
     };
 
-    // 2. Derive topic name and build signed/encrypted announcement off Tokio worker threads (VULN-01, VULN-03).
-    let secret = db
-        .get_setting("network_secret")
-        .unwrap_or_default()
-        .unwrap_or_default();
+    // 2. Snapshot endpoint identity and iterate every enabled sync workspace.
     let our_node_id = endpoint.id().to_string();
     let our_addr = crate::p2p::network_profile::get_sanitized_our_addr(endpoint, db);
     let our_ticket = iroh_tickets::endpoint::EndpointTicket::new(our_addr).to_string();
@@ -748,14 +760,48 @@ pub async fn run_rendezvous_cycle(
         .unwrap_or_default()
         .as_secs();
 
-    let secret_prep = secret.clone();
-    let node_id_prep = our_node_id.clone();
+    let workspaces = db.enabled_sync_workspaces();
+    for (secret, ws_db) in workspaces {
+        run_rendezvous_cycle_for_workspace(
+            client,
+            endpoint,
+            secret_key,
+            &ws_db,
+            &secret,
+            &our_node_id,
+            &our_ticket,
+            now,
+            &servers,
+            store,
+        )
+        .await?;
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_rendezvous_cycle_for_workspace(
+    client: &reqwest::Client,
+    endpoint: &Endpoint,
+    secret_key: &SecretKey,
+    ws_db: &Arc<Database>,
+    secret: &str,
+    our_node_id: &str,
+    our_ticket: &str,
+    now: u64,
+    servers: &[&str],
+    store: &iroh_blobs::store::fs::FsStore,
+) -> Result<()> {
+    let secret_prep = secret.to_string();
+    let node_id_prep = our_node_id.to_string();
+    let ticket_prep = our_ticket.to_string();
     let sk_prep = secret_key.clone();
     let (topic, payload) = tokio::task::spawn_blocking(move || -> Result<(String, String)> {
         let topic = derive_rendezvous_topic(&secret_prep);
         let payload = build_rendezvous_wire_payload(
             node_id_prep,
-            &our_ticket,
+            &ticket_prep,
             now,
             &topic,
             &secret_prep,
@@ -769,7 +815,7 @@ pub async fn run_rendezvous_cycle(
     let mut seen_peers: HashSet<String> = HashSet::new();
     const MAX_DIALS_PER_CYCLE: usize = 6; // Rate limiter prevents dial storms (VULN-04)
 
-    for base in servers {
+    for &base in servers {
         let base_url = base.trim().trim_end_matches('/');
         if base_url.is_empty() {
             continue;
@@ -791,9 +837,9 @@ pub async fn run_rendezvous_cycle(
                 if let Ok(poll_resp) = client.get(&poll_url).send().await {
                     if poll_resp.status().is_success() {
                         let text = read_response_text_capped(poll_resp, MAX_RENDEZVOUS_POLL_BYTES).await;
-                        let secret_poll = secret.clone();
+                        let secret_poll = secret.to_string();
                         let topic_poll = topic.clone();
-                        let our_id_poll = our_node_id.clone();
+                        let our_id_poll = our_node_id.to_string();
                         let (mut peers_to_dial, updated_seen) = tokio::task::spawn_blocking(move || {
                             let candidates = select_poll_peers_for_dial(
                                 &text,
@@ -818,7 +864,7 @@ pub async fn run_rendezvous_cycle(
                         dials_attempted += peers_to_dial.len();
                         if !peers_to_dial.is_empty() {
                             let ep = endpoint.clone();
-                            let db_clone = db.clone();
+                            let db_clone = ws_db.clone();
                             let store_clone = store.clone();
                             let dial_topic = topic.clone();
                             crate::p2p::sync::run_bounded_concurrent(
@@ -848,8 +894,8 @@ pub async fn run_rendezvous_cycle(
                     }
                 }
 
-                // If we already found connected peers, one working server is sufficient for this cycle
-                if get_active_peer_count(db, &our_node_id) > 0 {
+                // If we already found connected peers for this workspace, one working server is sufficient
+                if get_active_peer_count(ws_db, our_node_id) > 0 {
                     break;
                 }
             }

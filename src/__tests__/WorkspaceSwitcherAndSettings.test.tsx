@@ -364,4 +364,138 @@ describe('Live Sidebar Workspace Switcher & Unified Workspaces Settings', () => 
       await screen.findByText(/Cannot switch workspaces while an upload or import is in progress/i)
     ).toBeInTheDocument();
   });
+
+  it('toggles simultaneous background sync on inactive workspaces from the sidebar', async () => {
+    const user = userEvent.setup();
+    let workspaceState = SAMPLE_WORKSPACES.map((w) => ({
+      ...w,
+      sync_enabled: w.is_active,
+    }));
+    const syncCalls: Array<Record<string, unknown> | undefined> = [];
+
+    setupTauriMock({
+      handlers: {
+        list_network_databases: () => workspaceState,
+        set_workspace_sync_enabled: (args) => {
+          syncCalls.push(args);
+          const secret = String(args?.secret ?? '');
+          const enabled = Boolean(args?.enabled);
+          workspaceState = workspaceState.map((w) =>
+            w.network_secret === secret ? { ...w, sync_enabled: enabled } : w
+          );
+          return workspaceState;
+        },
+      },
+    });
+
+    render(<App />);
+
+    const nav = await screen.findByRole('navigation', { name: 'Workspace navigation' });
+    await waitFor(() => {
+      expect(within(nav).getByText('lab-project-2026')).toBeInTheDocument();
+    });
+
+    // Initially only 1 workspace is syncing so the multi-sync pill is hidden
+    expect(within(nav).queryByText(/syncing/i)).not.toBeInTheDocument();
+
+    const syncToggle = within(nav).getByRole('switch', {
+      name: /Enable background sync for lab-project-2026/i,
+    });
+    expect(syncToggle).toHaveAttribute('aria-checked', 'false');
+
+    await user.click(syncToggle);
+
+    expect(syncCalls).toEqual([{ secret: 'lab-project-2026', enabled: true }]);
+    await waitFor(() => {
+      expect(within(nav).getByText('2 syncing')).toBeInTheDocument();
+      expect(
+        within(nav).getByRole('switch', {
+          name: /Pause background sync for lab-project-2026/i,
+        })
+      ).toHaveAttribute('aria-checked', 'true');
+    });
+    expect(
+      screen.getByText(/Background sync enabled for lab-project-2026/i)
+    ).toBeInTheDocument();
+
+    // Pause background sync again
+    await user.click(
+      within(nav).getByRole('switch', {
+        name: /Pause background sync for lab-project-2026/i,
+      })
+    );
+    expect(syncCalls).toEqual([
+      { secret: 'lab-project-2026', enabled: true },
+      { secret: 'lab-project-2026', enabled: false },
+    ]);
+    await waitFor(() => {
+      expect(within(nav).queryByText('2 syncing')).not.toBeInTheDocument();
+    });
+  });
+
+  it('toggles background sync for inactive workspaces in Settings WorkspacesCard', async () => {
+    const user = userEvent.setup();
+    const harness = createTauriIpcHarness({
+      databases: SAMPLE_WORKSPACES.map((w) => ({
+        ...w,
+        sync_enabled: w.is_active,
+      })),
+      settings: {
+        network_secret: 'cs-301-study-group',
+        relay_url: 'https://euc1-1.relay.n0.iroh.link/',
+      },
+    });
+    harness.bind(vi.mocked(invoke), vi.mocked(listen));
+    const baseImpl = vi.mocked(invoke).getMockImplementation();
+    vi.mocked(invoke).mockImplementation((async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'is_autostart_enabled') return false;
+      if (cmd === 'get_cache_directory') return '/tmp/p2pstud-cache';
+      if (cmd === 'list_blocked_files_detailed') return [];
+      if (cmd === 'get_setting') return 'false';
+      return baseImpl ? baseImpl(cmd, args) : undefined;
+    }) as typeof invoke);
+
+    const stats: StorageStats = {
+      used_bytes: 0,
+      quota_bytes: 5_368_709_120,
+      pinned_bytes: 0,
+      peer_count: 1,
+      full_mirror: false,
+      upload_bytes_per_sec: 0,
+      download_bytes_per_sec: 0,
+    };
+
+    const { container } = render(
+      <SettingsWorkbench
+        stats={stats}
+        onBackToFiles={vi.fn()}
+        onRerunOnboarding={vi.fn()}
+        targetSection="workspaces"
+      />
+    );
+
+    const workspacesSection = container.querySelector('section#workspaces') as HTMLElement;
+    await waitFor(() => {
+      expect(within(workspacesSection).getByText('lab-project-2026')).toBeInTheDocument();
+    });
+
+    const switches = within(workspacesSection).getAllByRole('switch');
+    expect(switches).toHaveLength(2); // 2 inactive workspaces
+    expect(switches[1]).toHaveTextContent('Background Sync: Off');
+
+    await user.click(switches[1]);
+
+    await waitFor(() => {
+      expect(within(workspacesSection).getByText('SYNCING')).toBeInTheDocument();
+      expect(switches[1]).toHaveTextContent('Background Sync: On');
+      expect(switches[1]).toHaveAttribute('aria-checked', 'true');
+    });
+
+    expect(harness.getCalls('set_workspace_sync_enabled')).toEqual([
+      {
+        command: 'set_workspace_sync_enabled',
+        args: { secret: 'lab-project-2026', enabled: true },
+      },
+    ]);
+  });
 });

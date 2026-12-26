@@ -51,6 +51,7 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
   // Network Databases & Multi-Swarm Workspaces
   const [databases, setDatabases] = useState<NetworkDatabaseInfo[]>([]);
   const [switchingDb, setSwitchingDb] = useState<string | null>(null);
+  const [togglingSyncDb, setTogglingSyncDb] = useState<string | null>(null);
   const [transferSource, setTransferSource] = useState<string | null>(null);
   const [transferTarget, setTransferTarget] = useState<string>('');
   const [transferring, setTransferring] = useState<boolean>(false);
@@ -207,6 +208,7 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
 
     let unlistenReady: (() => void) | undefined;
     let unlistenSwitched: (() => void) | undefined;
+    let unlistenSyncUpdated: (() => void) | undefined;
     listen('iroh-node-ready', () => {
       loadNetworkInfo();
     })
@@ -233,10 +235,23 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
       })
       .catch(() => {});
 
+    listen('workspace-sync-updated', () => {
+      fetchDatabases();
+    })
+      .then((unlisten) => {
+        if (!active) {
+          unlisten();
+        } else {
+          unlistenSyncUpdated = unlisten;
+        }
+      })
+      .catch(() => {});
+
     return () => {
       active = false;
       if (unlistenReady) unlistenReady();
       if (unlistenSwitched) unlistenSwitched();
+      if (unlistenSyncUpdated) unlistenSyncUpdated();
     };
   }, [fetchProfileAndRules, loadSettingsOnce, fetchDatabases, loadNetworkInfo, loadStaticIdentity]);
 
@@ -324,6 +339,25 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
       alert(`Failed to switch network: ${err}`);
     } finally {
       setSwitchingDb(null);
+    }
+  };
+
+  const handleToggleWorkspaceSync = async (secret: string, enabled: boolean) => {
+    setTogglingSyncDb(secret);
+    try {
+      const updated = await invoke<NetworkDatabaseInfo[]>('set_workspace_sync_enabled', {
+        secret,
+        enabled,
+      });
+      if (Array.isArray(updated)) {
+        setDatabases(updated);
+      } else {
+        await fetchDatabases();
+      }
+    } catch (err) {
+      alert(`Failed to update workspace sync: ${err}`);
+    } finally {
+      setTogglingSyncDb(null);
     }
   };
 
@@ -446,6 +480,7 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
     discoveryMsg,
     databases,
     switchingDb,
+    togglingSyncDb,
     transferSource,
     setTransferSource,
     transferTarget,
@@ -464,6 +499,7 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
     handleConnectPeer,
     handleSaveSecret,
     handleSwitchDatabase,
+    handleToggleWorkspaceSync,
     handleDeleteDatabase,
     handleClearActiveDatabase,
     handleExecuteTransfer,

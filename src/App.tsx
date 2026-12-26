@@ -130,6 +130,7 @@ export default function App() {
   const [showOnboardingModal, setShowOnboardingModal] = useState<boolean>(false);
   const [workspaces, setWorkspaces] = useState<NetworkDatabaseInfo[]>([]);
   const [switchingWorkspaceSecret, setSwitchingWorkspaceSecret] = useState<string | null>(null);
+  const [togglingSyncSecret, setTogglingSyncSecret] = useState<string | null>(null);
   const switchingWorkspaceRef = useRef<string | null>(null);
   const [paths, setPaths] = useState<string[]>(['Default Network (Open Swarm)']);
   const [files, setFiles] = useState<FileEntry[]>([]);
@@ -519,6 +520,12 @@ export default function App() {
           setToastMessage('Switched active workspace');
         }
         setTimeout(() => setToastMessage(null), 4000);
+      })
+    );
+
+    trackUnlisten(
+      listen('workspace-sync-updated', () => {
+        loadWorkspaces();
       })
     );
 
@@ -1232,6 +1239,37 @@ export default function App() {
       }
     },
     [uploadQueue, importingZip, importProgress, closeNavDrawer, loadWorkspaces]
+  );
+
+  const handleToggleWorkspaceSync = useCallback(
+    async (workspace: NetworkDatabaseInfo) => {
+      if (workspace.is_active || togglingSyncSecret !== null) return;
+      const nextEnabled = !(workspace.sync_enabled ?? workspace.is_active);
+      setTogglingSyncSecret(workspace.network_secret);
+      try {
+        const updated = await invoke<NetworkDatabaseInfo[]>('set_workspace_sync_enabled', {
+          secret: workspace.network_secret,
+          enabled: nextEnabled,
+        });
+        if (Array.isArray(updated)) {
+          setWorkspaces(updated);
+        } else {
+          await loadWorkspaces();
+        }
+        setToastMessage(
+          nextEnabled
+            ? `Background sync enabled for ${workspace.display_name}`
+            : `Background sync paused for ${workspace.display_name}`
+        );
+        setTimeout(() => setToastMessage(null), 4000);
+      } catch (err) {
+        setToastMessage(`Failed to update workspace sync: ${err}`);
+        setTimeout(() => setToastMessage(null), 6000);
+      } finally {
+        setTogglingSyncSecret(null);
+      }
+    },
+    [togglingSyncSecret, loadWorkspaces]
   );
 
   const handleNavigateUp = useCallback(() => {
@@ -2067,9 +2105,19 @@ export default function App() {
             <nav aria-label="Workspace navigation" className="space-y-6">
               <div>
                 <div className="flex items-center justify-between px-3">
-                  <span className="text-[11px] font-semibold tracking-wider text-fg-muted uppercase">
-                    Workspaces
-                  </span>
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span className="text-[11px] font-semibold tracking-wider text-fg-muted uppercase">
+                      Workspaces
+                    </span>
+                    {workspaces.filter((w) => w.is_active || w.sync_enabled).length > 1 && (
+                      <span
+                        className="px-1.5 py-0.5 text-[10px] font-semibold rounded-full bg-emerald-100 text-emerald-700 shrink-0"
+                        title="Multiple workspaces are syncing simultaneously in the background"
+                      >
+                        {workspaces.filter((w) => w.is_active || w.sync_enabled).length} syncing
+                      </span>
+                    )}
+                  </div>
                   <button
                     type="button"
                     aria-label="Join or create workspace"
@@ -2095,6 +2143,7 @@ export default function App() {
                           file_count: files.length,
                           seedable_file_count: 0,
                           is_active: true,
+                          sync_enabled: true,
                         },
                       ]
                   ).map((ws) => {
@@ -2102,88 +2151,130 @@ export default function App() {
                     const isPending = switchingWorkspaceSecret === ws.network_secret;
                     const isSwitchBusy = switchingWorkspaceSecret !== null;
                     const isCurrentWorkspace = ws.is_active;
+                    const isSyncing = Boolean(ws.is_active || ws.sync_enabled);
+                    const isTogglingSync = togglingSyncSecret === ws.network_secret;
                     return (
-                      <button
+                      <div
                         key={ws.network_secret || '__default__'}
-                        type="button"
-                        disabled={isSwitchBusy}
-                        aria-current={
-                          isCurrentWorkspace && currentView === 'explorer' ? 'page' : undefined
-                        }
-                        onClick={() => {
-                          if (isCurrentWorkspace) {
-                            setCurrentView('explorer');
-                            handleNavigateBreadcrumbs(0);
-                            closeNavDrawer(true);
-                          } else {
-                            handleSwitchWorkspace(ws);
-                          }
-                        }}
-                        className={`w-full text-left px-2.5 py-2 rounded-lg border transition-colors cursor-pointer select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-1 disabled:cursor-wait ${
+                        className={`flex items-center gap-1 rounded-lg border transition-colors ${
                           isCurrentWorkspace
                             ? 'bg-indigo-50/90 border-indigo-200/80'
-                            : 'border-transparent hover:bg-gray-100'
+                            : isSyncing
+                              ? 'border-emerald-200/70 bg-emerald-50/30 hover:bg-emerald-50/60'
+                              : 'border-transparent hover:bg-gray-100'
                         } ${isSwitchBusy && !isPending ? 'opacity-60' : ''}`}
-                        title={
-                          isCurrentWorkspace
-                            ? `Active workspace: ${ws.display_name} (${isPrivate ? 'Private' : 'Public'})`
-                            : `Switch to ${ws.display_name} (${isPrivate ? 'Private' : 'Public'})`
-                        }
                       >
-                        <div className="flex items-center justify-between gap-1.5">
-                          <div className="flex items-center gap-2 min-w-0">
-                            {isPending ? (
-                              <Loader2
-                                className="w-3.5 h-3.5 text-indigo-600 animate-spin motion-reduce:animate-none shrink-0"
-                                aria-hidden="true"
-                              />
-                            ) : isPrivate ? (
-                              <Lock
-                                className={`w-3.5 h-3.5 shrink-0 ${
-                                  isCurrentWorkspace ? 'text-indigo-600' : 'text-slate-500'
+                        <button
+                          type="button"
+                          disabled={isSwitchBusy}
+                          aria-current={
+                            isCurrentWorkspace && currentView === 'explorer' ? 'page' : undefined
+                          }
+                          onClick={() => {
+                            if (isCurrentWorkspace) {
+                              setCurrentView('explorer');
+                              handleNavigateBreadcrumbs(0);
+                              closeNavDrawer(true);
+                            } else {
+                              handleSwitchWorkspace(ws);
+                            }
+                          }}
+                          className="flex-1 min-w-0 text-left px-2.5 py-2 rounded-lg cursor-pointer select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-1 disabled:cursor-wait"
+                          title={
+                            isCurrentWorkspace
+                              ? `Active workspace: ${ws.display_name} (${isPrivate ? 'Private' : 'Public'})`
+                              : `Switch to ${ws.display_name} (${isPrivate ? 'Private' : 'Public'})`
+                          }
+                        >
+                          <div className="flex items-center justify-between gap-1.5">
+                            <div className="flex items-center gap-2 min-w-0">
+                              {isPending ? (
+                                <Loader2
+                                  className="w-3.5 h-3.5 text-indigo-600 animate-spin motion-reduce:animate-none shrink-0"
+                                  aria-hidden="true"
+                                />
+                              ) : isPrivate ? (
+                                <Lock
+                                  className={`w-3.5 h-3.5 shrink-0 ${
+                                    isCurrentWorkspace ? 'text-indigo-600' : 'text-slate-500'
+                                  }`}
+                                  aria-hidden="true"
+                                />
+                              ) : (
+                                <Globe
+                                  className={`w-3.5 h-3.5 shrink-0 ${
+                                    isCurrentWorkspace ? 'text-indigo-600' : 'text-slate-500'
+                                  }`}
+                                  aria-hidden="true"
+                                />
+                              )}
+                              <span
+                                className={`text-xs truncate ${
+                                  isCurrentWorkspace
+                                    ? 'font-semibold text-indigo-700'
+                                    : 'font-medium text-slate-700'
                                 }`}
-                                aria-hidden="true"
-                              />
-                            ) : (
-                              <Globe
-                                className={`w-3.5 h-3.5 shrink-0 ${
-                                  isCurrentWorkspace ? 'text-indigo-600' : 'text-slate-500'
-                                }`}
-                                aria-hidden="true"
-                              />
-                            )}
+                              >
+                                {ws.display_name}
+                              </span>
+                            </div>
                             <span
-                              className={`text-xs truncate ${
-                                isCurrentWorkspace
-                                  ? 'font-semibold text-indigo-700'
-                                  : 'font-medium text-slate-700'
+                              className={`px-1.5 py-0.5 text-[10px] font-medium rounded-full shrink-0 ${
+                                isPrivate
+                                  ? isCurrentWorkspace
+                                    ? 'bg-indigo-100 text-indigo-700'
+                                    : 'bg-slate-200/80 text-slate-600'
+                                  : 'bg-amber-100/80 text-amber-800'
                               }`}
                             >
-                              {ws.display_name}
+                              {isPrivate ? 'Private' : 'Public'}
                             </span>
                           </div>
-                          <span
-                            className={`px-1.5 py-0.5 text-[10px] font-medium rounded-full shrink-0 ${
-                              isPrivate
-                                ? isCurrentWorkspace
-                                  ? 'bg-indigo-100 text-indigo-700'
-                                  : 'bg-slate-200/80 text-slate-600'
-                                : 'bg-amber-100/80 text-amber-800'
+                          <div
+                            className={`pl-5 mt-0.5 text-[11px] flex items-center gap-1.5 ${
+                              isCurrentWorkspace ? 'text-slate-500' : 'text-slate-400'
                             }`}
                           >
-                            {isPrivate ? 'Private' : 'Public'}
-                          </span>
-                        </div>
-                        <div
-                          className={`pl-5 mt-0.5 text-[11px] ${
-                            isCurrentWorkspace ? 'text-slate-500' : 'text-slate-400'
-                          }`}
-                        >
-                          {isPending
-                            ? 'Switching...'
-                            : `${ws.file_count} ${ws.file_count === 1 ? 'file' : 'files'}`}
-                        </div>
-                      </button>
+                            <span>
+                              {isPending
+                                ? 'Switching...'
+                                : `${ws.file_count} ${ws.file_count === 1 ? 'file' : 'files'}`}
+                            </span>
+                            {!isCurrentWorkspace && isSyncing && !isPending && (
+                              <span className="text-[10px] font-medium text-emerald-700">
+                                • Syncing
+                              </span>
+                            )}
+                          </div>
+                        </button>
+                        {!isCurrentWorkspace && (
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={isSyncing}
+                            aria-label={`${isSyncing ? 'Pause' : 'Enable'} background sync for ${ws.display_name}`}
+                            disabled={togglingSyncSecret !== null || isSwitchBusy}
+                            onClick={() => handleToggleWorkspaceSync(ws)}
+                            className={`mr-1.5 p-1.5 rounded-md transition-colors cursor-pointer shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:opacity-50 ${
+                              isSyncing
+                                ? 'text-emerald-600 bg-emerald-100/80 hover:bg-emerald-200/70'
+                                : 'text-slate-400 hover:text-slate-600 hover:bg-slate-200/60'
+                            }`}
+                            title={
+                              isSyncing
+                                ? `Background sync active for ${ws.display_name} (click to pause)`
+                                : `Enable background sync for ${ws.display_name}`
+                            }
+                          >
+                            <RefreshCw
+                              className={`w-3.5 h-3.5 ${
+                                isTogglingSync ? 'animate-spin motion-reduce:animate-none' : ''
+                              }`}
+                              aria-hidden="true"
+                            />
+                          </button>
+                        )}
+                      </div>
                     );
                   })}
                 </div>

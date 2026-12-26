@@ -1121,16 +1121,63 @@ pub async fn transfer_network_files(
         .map_err(|e| sanitize_ipc_error("Transfer network files", e))
 }
 
+/// Enable or disable background P2P syncing for a specific workspace.
+#[tauri::command]
+pub async fn set_workspace_sync_enabled(
+    secret: String,
+    enabled: bool,
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<Vec<crate::storage::db::NetworkDatabaseInfo>, String> {
+    let trimmed = secret.trim();
+    if enabled && !trimmed.is_empty() {
+        let _ = crate::p2p::sync::derive_swarm_auth_key_async(trimmed.to_string()).await;
+    }
+    state
+        .db
+        .set_workspace_sync_enabled(trimmed, enabled)
+        .map_err(|e| sanitize_ipc_error("Update workspace sync setting", e))?;
+
+    // Refresh the running IrohEngine router so newly enabled/disabled workspaces take effect immediately.
+    {
+        let mut guard = state.engine.write().await;
+        if let Some(engine) = guard.as_mut() {
+            engine.update_network_alpn(state.db.clone());
+        }
+    }
+
+    let _ = app.emit("workspace-sync-updated", ());
+    tracing::info!(
+        is_private = !trimmed.is_empty(),
+        enabled,
+        "Updated workspace background sync state"
+    );
+    state
+        .db
+        .list_network_databases()
+        .map_err(|e| sanitize_ipc_error("List network databases", e))
+}
+
 /// Delete a non-active network database.
 #[tauri::command]
 pub async fn delete_network_database(
     secret: String,
     state: State<'_, AppState>,
+    app: AppHandle,
 ) -> Result<(), String> {
+    let was_sync_enabled = state.db.is_workspace_sync_enabled(&secret);
     state
         .db
         .delete_network_database(&secret)
-        .map_err(|e| sanitize_ipc_error("Delete network database", e))
+        .map_err(|e| sanitize_ipc_error("Delete network database", e))?;
+    if was_sync_enabled {
+        let mut guard = state.engine.write().await;
+        if let Some(engine) = guard.as_mut() {
+            engine.update_network_alpn(state.db.clone());
+        }
+        let _ = app.emit("workspace-sync-updated", ());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
