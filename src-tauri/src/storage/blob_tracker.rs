@@ -262,12 +262,14 @@ pub fn block_blob(db: &Database, hash: &str, reason: Option<&str>) -> Result<()>
         )?;
     }
 
-    // Remove from local metadata
+    // Remove from local metadata in the active workspace
     let _ = delete_blob(db, &hash);
 
-    // Physically delete any cached files from disk
-    let blob_dir = db.resolve_blob_dir();
-    crate::storage::path_utils::delete_blob_files_from_disk(&blob_dir, &hash);
+    // Only physically delete shared cached bytes from disk when no other workspace references this hash.
+    if !db.is_hash_referenced_in_other_workspaces(&hash) {
+        let blob_dir = db.resolve_blob_dir();
+        crate::storage::path_utils::delete_blob_files_from_disk(&blob_dir, &hash);
+    }
     Ok(())
 }
 

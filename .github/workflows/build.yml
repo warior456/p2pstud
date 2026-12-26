@@ -287,11 +287,13 @@ jobs:
             cp -- "$file" "release-files/${base}"
           done < <(find release-artifacts -type f \
             ! -path '*.AppDir/*' \
+            ! -path '*.app/*' \
             ! -name '*.sig' \
             \( \
-              -name '*.deb' -o -name '*.AppImage' -o -name '*.msi' -o \
-              -name '*.exe' -o -name '*.dmg' -o -name '*.tar.gz' -o \
-              -name 'p2pstud-*' -o -name 'anchor-*' \
+              -name 'p2pstud_*.deb' -o -name 'p2pstud_*.AppImage' -o -name 'p2pstud_*.msi' -o \
+              -name 'p2pstud_*-setup.exe' -o -name 'p2pstud_*.dmg' -o -name 'p2pstud_*.tar.gz' -o \
+              -name 'p2pstud-windows-x86_64.exe' -o -name 'p2pstud-linux-x86_64' -o -name 'p2pstud-macos-arm64' -o \
+              -name 'anchor-windows-x86_64.exe' -o -name 'anchor-linux-x86_64' -o -name 'anchor-macos-arm64' \
             \) -print0)
           if [ -z "$(ls -A release-files)" ]; then
             echo "::error::No release assets were collected."

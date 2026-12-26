@@ -694,6 +694,89 @@ impl ProtocolHandler for AnchorWorkspaceAuthHandler {
     }
 }
 
+/// Lightweight public-swarm sync handler mounted on `DEFAULT_SYNC_ALPN` (`/p2pstud/sync/1`)
+/// when the anchor runs without `--workspace-id`, so `connect_peer` and peer liveness probes
+/// succeed instead of failing ALPN negotiation.
+#[derive(Debug, Clone)]
+struct AnchorPublicSyncHandler {
+    our_node_id: Arc<String>,
+    rate_limiter: Arc<AnchorRateLimiter>,
+    stream_semaphore: Arc<Semaphore>,
+}
+
+impl AnchorPublicSyncHandler {
+    const MAX_CONCURRENT_STREAMS: usize = 64;
+    const MAX_MSG_BYTES: usize = 64 * 1024;
+    const IO_TIMEOUT: Duration = Duration::from_secs(15);
+
+    fn new(our_node_id: String, rate_limiter: Arc<AnchorRateLimiter>) -> Self {
+        Self {
+            our_node_id: Arc::new(our_node_id),
+            rate_limiter,
+            stream_semaphore: Arc::new(Semaphore::new(Self::MAX_CONCURRENT_STREAMS)),
+        }
+    }
+}
+
+impl ProtocolHandler for AnchorPublicSyncHandler {
+    fn accept(
+        &self,
+        connection: iroh::endpoint::Connection,
+    ) -> impl Future<Output = std::result::Result<(), iroh::protocol::AcceptError>> + Send {
+        let this = self.clone();
+        async move {
+            let remote_id = connection.remote_id();
+            while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+                if !this.rate_limiter.check(remote_id) {
+                    tracing::warn!(
+                        remote = %remote_id,
+                        "Rate-limited incoming public anchor sync stream"
+                    );
+                    let _ = send.finish();
+                    continue;
+                }
+                let Ok(permit) = this.stream_semaphore.clone().try_acquire_owned() else {
+                    tracing::warn!(
+                        remote = %remote_id,
+                        "Public anchor sync concurrency limit reached; rejecting stream"
+                    );
+                    let _ = send.finish();
+                    continue;
+                };
+
+                let handler = this.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    if let Ok(Ok(bytes)) = tokio::time::timeout(
+                        Self::IO_TIMEOUT,
+                        recv.read_to_end(Self::MAX_MSG_BYTES),
+                    )
+                    .await
+                    {
+                        if let Ok(SyncMessage::NodeAnnounce { .. }) =
+                            serde_json::from_slice::<SyncMessage>(&bytes)
+                        {
+                            let reply = SyncMessage::NodeAnnounce {
+                                node_id: (*handler.our_node_id).clone(),
+                                app_version: env!("CARGO_PKG_VERSION").to_string(),
+                            };
+                            if let Ok(reply_bytes) = serde_json::to_vec(&reply) {
+                                let _ = tokio::time::timeout(
+                                    Self::IO_TIMEOUT,
+                                    send.write_all(&reply_bytes),
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                    let _ = send.finish();
+                });
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Build and spawn the anchor protocol router with guarded blobs and optional private-workspace auth.
 /// Returns `(Router, workspace_auth_enabled)`.
 fn spawn_anchor_router(
@@ -723,9 +806,12 @@ fn spawn_anchor_router(
             .spawn();
         (router, true)
     } else {
+        let public_sync =
+            AnchorPublicSyncHandler::new(endpoint.id().to_string(), Arc::clone(&rate_limiter));
         let guarded_blobs = AnchorBlobsProtocol::new(blobs, None, rate_limiter);
         let router = Router::builder(endpoint)
             .accept(iroh_blobs::ALPN, guarded_blobs)
+            .accept(DEFAULT_SYNC_ALPN, public_sync)
             .spawn();
         (router, false)
     }

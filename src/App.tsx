@@ -821,12 +821,11 @@ export default function App() {
       const selected = await invoke<SelectedFileInfo[] | null>('pick_files_dialog');
       if (selected && selected.length > 0) {
         await handleUploadSelectedFiles(selected);
-        return;
       }
     } catch (err) {
       console.warn('Native file picker dialog error, falling back to input:', err);
+      fileInputRef.current?.click();
     }
-    fileInputRef.current?.click();
   }, [handleUploadSelectedFiles]);
 
   const handleUploadFiles = useCallback(async (selectedFiles: FileList | File[]) => {

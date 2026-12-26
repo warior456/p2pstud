@@ -961,13 +961,27 @@ impl Database {
                 .ssid_rules
                 .insert((*ssid).to_string(), "campus".to_string());
         }
+        let mut had_db_rules = false;
         if let Ok(mut stmt) = conn.prepare("SELECT ssid, profile FROM network_ssid_rules") {
             if let Ok(rows) = stmt.query_map([], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             }) {
                 for (ssid, prof) in rows.flatten() {
+                    if seeded.ssid_rules.get(&ssid).map(String::as_str) != Some(prof.as_str()) {
+                        had_db_rules = true;
+                    }
                     seeded.ssid_rules.insert(ssid, prof);
                 }
+            }
+        }
+        // Persist migrated global profile immediately on first upgrade launch when custom
+        // override/rules exist so switching workspaces before editing never drops them.
+        if (seeded.profile_override.is_some() || had_db_rules)
+            && !data_dir.as_os_str().is_empty()
+            && data_dir.is_dir()
+        {
+            if let Ok(json) = serde_json::to_string_pretty(&seeded) {
+                let _ = Self::write_private_file(&profile_path, json.as_bytes());
             }
         }
         seeded
@@ -999,6 +1013,17 @@ impl Database {
             .ssid_rules
             .get(ssid.trim())
             .cloned()
+    }
+
+    /// Return all SSID rules from the authoritative app-global network profile.
+    pub fn list_global_ssid_rules(&self) -> Vec<(String, String)> {
+        self.shared_profile
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .ssid_rules
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
     }
 
     /// Persist a single SSID rule into the app-global network profile.

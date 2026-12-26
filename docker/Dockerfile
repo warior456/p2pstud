@@ -19,6 +19,7 @@ COPY src-tauri/Cargo.toml src-tauri/Cargo.toml
 RUN mkdir -p src-tauri/src/bin dist && \
     echo 'fn main(){}' > src-tauri/src/main.rs && \
     echo 'fn main(){}' > src-tauri/src/bin/anchor.rs && \
+    echo 'fn main(){}' > src-tauri/src/bin/sign_release.rs && \
     echo '' > src-tauri/src/lib.rs && \
     cargo build --locked --release --bin anchor 2>/dev/null || true
 

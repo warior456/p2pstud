@@ -1463,26 +1463,61 @@ pub async fn check_and_stage_app_update(db: &Database, force: bool) -> Result<Up
                             .iter()
                             .find(|a| {
                                 let name = a.name.to_lowercase();
-                                name.ends_with(".tar.gz") || name.ends_with(".tgz") || name.ends_with(".dmg")
+                                name.starts_with("p2pstud") && name.ends_with(".dmg")
+                            })
+                            .or_else(|| {
+                                release.assets.iter().find(|a| {
+                                    let name = a.name.to_lowercase();
+                                    name.starts_with("p2pstud")
+                                        && (name.ends_with(".tar.gz") || name.ends_with(".tgz"))
+                                })
                             })
                             .cloned()
                     }
                     #[cfg(target_os = "linux")]
                     {
-                        release
-                            .assets
-                            .iter()
-                            .find(|a| {
+                        let running_appimage = std::env::var_os("APPIMAGE")
+                            .map(|v| !v.is_empty())
+                            .unwrap_or(false);
+                        let running_system_pkg = std::env::current_exe()
+                            .ok()
+                            .map(|p| p.starts_with("/usr/") || p.starts_with("/opt/"))
+                            .unwrap_or(false);
+
+                        let find_appimage = || {
+                            release.assets.iter().find(|a| {
                                 let name = a.name.to_lowercase();
-                                (name == "p2pstud-linux-x86_64" || name == "p2pstud") && !name.starts_with("anchor")
+                                name.starts_with("p2pstud") && name.ends_with(".appimage")
                             })
-                            .or_else(|| {
-                                release.assets.iter().find(|a| {
-                                    let name = a.name.to_lowercase();
-                                    (name.ends_with(".appimage") || name.ends_with(".deb")) && !name.starts_with("anchor")
-                                })
+                        };
+                        let find_deb = || {
+                            release.assets.iter().find(|a| {
+                                let name = a.name.to_lowercase();
+                                name.starts_with("p2pstud") && name.ends_with(".deb")
                             })
-                            .cloned()
+                        };
+                        let find_standalone = || {
+                            release.assets.iter().find(|a| {
+                                let name = a.name.to_lowercase();
+                                (name == "p2pstud-linux-x86_64" || name == "p2pstud")
+                                    && !name.starts_with("anchor")
+                            })
+                        };
+
+                        if running_appimage {
+                            find_appimage()
+                                .or_else(find_standalone)
+                                .or_else(find_deb)
+                        } else if running_system_pkg {
+                            find_deb()
+                                .or_else(find_appimage)
+                                .or_else(find_standalone)
+                        } else {
+                            find_standalone()
+                                .or_else(find_appimage)
+                                .or_else(find_deb)
+                        }
+                        .cloned()
                     }
                     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
                     {
@@ -2160,44 +2195,88 @@ pub async fn install_app_update(_app: AppHandle, state: State<'_, AppState>) -> 
                     return Err("Security restriction: Update tar archive contains path traversal entry".to_string());
                 }
             }
-            let _ = std::process::Command::new("tar")
+            let status = std::process::Command::new("tar")
                 .arg("-xzf")
                 .arg(&canonical_installer)
                 .args(["-C", "/Applications"])
-                .status();
-            let _ = std::process::Command::new("open")
+                .status()
+                .map_err(|e| sanitize_ipc_error("Extract update archive", e))?;
+            if !status.success() {
+                return Err(format!("Failed to extract update archive (exit status: {status})"));
+            }
+            std::process::Command::new("open")
                 .arg("/Applications/p2pstud.app")
-                .spawn();
+                .spawn()
+                .map_err(|e| sanitize_ipc_error("Relaunch updated application", e))?;
         } else if lower_installer.ends_with(".dmg") {
             // SECURITY (AUDIT-03): Avoid `sh -c` string interpolation and fixed `/tmp` mountpoint.
-            if let Ok(mount_dir) = tempfile::TempDir::new() {
-                let attach_ok = std::process::Command::new("hdiutil")
-                    .args(["attach", "-nobrowse"])
-                    .arg(&canonical_installer)
-                    .arg("-mountpoint")
-                    .arg(mount_dir.path())
-                    .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false);
-                if attach_ok {
-                    let _ = std::process::Command::new("cp")
-                        .arg("-R")
-                        .arg(mount_dir.path().join("p2pstud.app"))
-                        .arg("/Applications/")
-                        .status();
-                    let _ = std::process::Command::new("hdiutil")
-                        .arg("detach")
-                        .arg(mount_dir.path())
-                        .status();
-                    let _ = std::process::Command::new("open")
-                        .arg("/Applications/p2pstud.app")
-                        .spawn();
-                }
-            }
-        } else {
-            let _ = std::process::Command::new("open")
+            let mount_dir = tempfile::TempDir::new()
+                .map_err(|e| sanitize_ipc_error("Create temporary mount directory", e))?;
+            let attach_status = std::process::Command::new("hdiutil")
+                .args(["attach", "-nobrowse"])
                 .arg(&canonical_installer)
-                .spawn();
+                .arg("-mountpoint")
+                .arg(mount_dir.path())
+                .status()
+                .map_err(|e| sanitize_ipc_error("Mount update DMG", e))?;
+            if !attach_status.success() {
+                return Err(format!(
+                    "Failed to mount update disk image (exit status: {attach_status})"
+                ));
+            }
+            let mounted_app = mount_dir.path().join("p2pstud.app");
+            let install_res = if !mounted_app.is_dir() {
+                Err("Mounted update DMG does not contain p2pstud.app".to_string())
+            } else {
+                let target_app = Path::new("/Applications/p2pstud.app");
+                if target_app.exists() {
+                    if let Err(e) = std::fs::remove_dir_all(target_app) {
+                        Err(sanitize_ipc_error("Replace existing /Applications/p2pstud.app", e))
+                    } else {
+                        std::process::Command::new("cp")
+                            .arg("-R")
+                            .arg(&mounted_app)
+                            .arg("/Applications/")
+                            .status()
+                            .map_err(|e| sanitize_ipc_error("Copy updated app bundle", e))
+                            .and_then(|s| {
+                                if s.success() {
+                                    Ok(())
+                                } else {
+                                    Err(format!("Failed to copy updated app bundle (exit status: {s})"))
+                                }
+                            })
+                    }
+                } else {
+                    std::process::Command::new("cp")
+                        .arg("-R")
+                        .arg(&mounted_app)
+                        .arg("/Applications/")
+                        .status()
+                        .map_err(|e| sanitize_ipc_error("Copy updated app bundle", e))
+                        .and_then(|s| {
+                            if s.success() {
+                                Ok(())
+                            } else {
+                                Err(format!("Failed to copy updated app bundle (exit status: {s})"))
+                            }
+                        })
+                }
+            };
+            let _ = std::process::Command::new("hdiutil")
+                .arg("detach")
+                .arg(mount_dir.path())
+                .status();
+            install_res?;
+            std::process::Command::new("open")
+                .arg("/Applications/p2pstud.app")
+                .spawn()
+                .map_err(|e| sanitize_ipc_error("Relaunch updated application", e))?;
+        } else {
+            std::process::Command::new("open")
+                .arg(&canonical_installer)
+                .spawn()
+                .map_err(|e| sanitize_ipc_error("Open update installer", e))?;
         }
         clear_staged_update_settings(&state.db);
         std::process::exit(0);
@@ -2213,9 +2292,28 @@ pub async fn install_app_update(_app: AppHandle, state: State<'_, AppState>) -> 
         if lower_installer.ends_with(".appimage") {
             std::fs::set_permissions(&canonical_installer, std::fs::Permissions::from_mode(0o700))
                 .map_err(|e| sanitize_ipc_error("Set update installer permissions", e))?;
-            std::process::Command::new(&canonical_installer)
-                .spawn()
-                .map_err(|e| sanitize_ipc_error("Launch updated AppImage", e))?;
+            if let Some(appimage_env) = std::env::var_os("APPIMAGE").filter(|v| !v.is_empty()) {
+                let target_appimage = PathBuf::from(appimage_env);
+                validate_updater_exec_path(&target_appimage.to_string_lossy())?;
+                let sibling_tmp = target_appimage.with_extension("AppImage.new");
+                std::fs::copy(&canonical_installer, &sibling_tmp)
+                    .map_err(|e| sanitize_ipc_error("Stage updated AppImage next to current AppImage", e))?;
+                if let Err(e) = std::fs::set_permissions(&sibling_tmp, std::fs::Permissions::from_mode(0o700)) {
+                    let _ = std::fs::remove_file(&sibling_tmp);
+                    return Err(sanitize_ipc_error("Set staged AppImage permissions", e));
+                }
+                if let Err(e) = std::fs::rename(&sibling_tmp, &target_appimage) {
+                    let _ = std::fs::remove_file(&sibling_tmp);
+                    return Err(sanitize_ipc_error("Replace running AppImage (directory may be read-only)", e));
+                }
+                std::process::Command::new(&target_appimage)
+                    .spawn()
+                    .map_err(|e| sanitize_ipc_error("Restart updated AppImage", e))?;
+            } else {
+                std::process::Command::new(&canonical_installer)
+                    .spawn()
+                    .map_err(|e| sanitize_ipc_error("Launch updated AppImage", e))?;
+            }
         } else if lower_installer.ends_with(".deb") {
             std::process::Command::new("pkexec")
                 .args(["dpkg", "-i"])

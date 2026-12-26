@@ -357,8 +357,10 @@ pub async fn block_file(
     crate::storage::blob_tracker::block_blob(&state.db, &hash, reason.as_deref())
         .map_err(|e| sanitize_ipc_error("Block file", e))?;
 
-    if let Some(store) = resolve_local_store(&state).await {
-        let _ = store.tags().delete(hash.as_bytes()).await;
+    if !state.db.is_hash_referenced_in_other_workspaces(&hash) {
+        if let Some(store) = resolve_local_store(&state).await {
+            let _ = store.tags().delete(hash.as_bytes()).await;
+        }
     }
 
     state.disk_size_cache.mark_dirty();

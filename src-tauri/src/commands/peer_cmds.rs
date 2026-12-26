@@ -568,7 +568,7 @@ pub async fn verify_candidate_remote_seeds(
     while set.join_next().await.is_some() {}
 }
 
-/// Return all files for which this node is the sole known seed in the swarm.
+/// Return all files for which this node is the sole known seed across all enabled workspaces.
 /// Performs live ping verification to verify if remote candidate seeds are actually online.
 #[tauri::command]
 pub async fn get_sole_seed_files(
@@ -579,12 +579,23 @@ pub async fn get_sole_seed_files(
         None => (String::new(), None),
     };
 
-    if let Some(endpoint) = endpoint_opt {
-        verify_candidate_remote_seeds(&endpoint, &state.db, &our_node_id).await;
+    let workspaces = state.db.enabled_sync_workspaces();
+    let mut seen = std::collections::HashSet::new();
+    let mut all_sole_seeds = Vec::new();
+    for (_secret, ws_db) in workspaces {
+        if let Some(ref endpoint) = endpoint_opt {
+            verify_candidate_remote_seeds(endpoint, &ws_db, &our_node_id).await;
+        }
+        let files = crate::storage::blob_tracker::get_sole_seed_files(&ws_db, &our_node_id)
+            .map_err(|e| sanitize_ipc_error("Query sole-seed files", e))?;
+        for f in files {
+            if seen.insert((f.hash.clone(), f.name.clone())) {
+                all_sole_seeds.push(f);
+            }
+        }
     }
 
-    crate::storage::blob_tracker::get_sole_seed_files(&state.db, &our_node_id)
-        .map_err(|e| sanitize_ipc_error("Query sole-seed files", e))
+    Ok(all_sole_seeds)
 }
 
 /// Forcibly probe and sync the swarm catalog, verifying live peers and expiring offline peers.

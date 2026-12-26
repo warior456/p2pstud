@@ -402,11 +402,29 @@ pub fn run() {
                                         has_sole_seeds = true;
                                     }
                                 }
-                                if !has_sole_seeds {
-                                    // Direct shutdown when not the sole active seed for any files
+                                let has_pending_update = db
+                                    .get_setting("update_pending")
+                                    .ok()
+                                    .flatten()
+                                    .as_deref()
+                                    == Some("true")
+                                    && db
+                                        .get_setting("update_installer_path")
+                                        .ok()
+                                        .flatten()
+                                        .map(|p| {
+                                            !p.trim().is_empty()
+                                                && std::path::Path::new(
+                                                    p.trim_start_matches(r"\\?\"),
+                                                )
+                                                .is_file()
+                                        })
+                                        .unwrap_or(false);
+                                if !has_sole_seeds && !has_pending_update {
+                                    // Direct shutdown when not the sole active seed and no staged update awaits install
                                     app_handle_clone.exit(0);
                                 } else {
-                                    // Sole seed: open window and show warning confirmation popup
+                                    // Sole seed or pending update: open window and show quit confirmation modal
                                     if let Some(window) = app_handle_clone.get_webview_window("main") {
                                         let _ = window.show();
                                         let _ = window.unminimize();

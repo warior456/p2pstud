@@ -516,22 +516,33 @@ pub fn save_ssid_rule(db: &Database, ssid: &str, profile: &str) -> Result<()> {
     Ok(())
 }
 
-/// List all saved SSID rules.
+/// List all saved SSID rules from the authoritative app-global network profile,
+/// enriched with `added_at` timestamps from the active workspace database when available.
 pub fn list_all_ssid_rules(db: &Database) -> Result<Vec<SsidRule>> {
-    let conn = db.lock();
-    let mut stmt = conn.prepare("SELECT ssid, profile, added_at FROM network_ssid_rules ORDER BY added_at DESC")?;
-    let rows = stmt.query_map([], |r| {
-        Ok(SsidRule {
-            ssid: r.get(0)?,
-            profile: r.get(1)?,
-            added_at: r.get(2)?,
-        })
-    })?;
-
-    let mut rules = Vec::new();
-    for row in rows {
-        rules.push(row?);
+    let mut timestamps: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+    {
+        let conn = db.lock();
+        let mut stmt = conn.prepare("SELECT ssid, added_at FROM network_ssid_rules")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        for (ssid, added_at) in rows.flatten() {
+            timestamps.insert(ssid, added_at);
+        }
     }
+
+    let mut rules: Vec<SsidRule> = db
+        .list_global_ssid_rules()
+        .into_iter()
+        .map(|(ssid, profile)| {
+            let added_at = timestamps.get(&ssid).copied().unwrap_or(0);
+            SsidRule {
+                ssid,
+                profile,
+                added_at,
+            }
+        })
+        .collect();
+
+    rules.sort_by(|a, b| b.added_at.cmp(&a.added_at).then_with(|| a.ssid.cmp(&b.ssid)));
     Ok(rules)
 }
 
@@ -668,10 +679,11 @@ pub fn get_sanitized_our_addr(
 
 /// Delete an SSID rule.
 pub fn delete_ssid_rule_db(db: &Database, ssid: &str) -> Result<()> {
+    let trimmed = ssid.trim();
     let conn = db.lock();
-    conn.execute("DELETE FROM network_ssid_rules WHERE ssid = ?1", params![ssid])?;
+    conn.execute("DELETE FROM network_ssid_rules WHERE ssid = ?1", params![trimmed])?;
     drop(conn);
-    db.delete_global_ssid_rule(ssid)?;
+    db.delete_global_ssid_rule(trimmed)?;
     Ok(())
 }
 
