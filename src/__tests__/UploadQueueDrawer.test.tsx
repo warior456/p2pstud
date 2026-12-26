@@ -100,9 +100,75 @@ describe('UploadQueueDrawer Component', () => {
     fireEvent.click(retryBtn);
     expect(onRetry).toHaveBeenCalledWith('item-err');
 
+    const errorBar = screen.getByRole('progressbar', {
+      name: /Upload progress for Lab3_Dataset\.csv/i,
+    });
+    expect(errorBar).toHaveAttribute('aria-valuenow', '0');
+
     const dismissErrBtn = screen.getByRole('button', { name: /Dismiss Lab3_Dataset\.csv/i });
     fireEvent.click(dismissErrBtn);
     expect(onDismiss).toHaveBeenCalledWith('item-err');
+  });
+
+  it('renders accurate all-failed and partial-failed headers, subtitles, and aria-valuenow="0" on errors', () => {
+    const { rerender } = render(
+      <UploadQueueDrawer
+        queue={[
+          {
+            id: 'err-1',
+            name: 'Broken.pdf',
+            size_bytes: 1024,
+            status: 'error',
+            error: 'Network timeout',
+          },
+        ]}
+        onDismiss={vi.fn()}
+        onRetry={vi.fn()}
+        onClearAll={vi.fn()}
+      />
+    );
+
+    expect(screen.getByText('1 upload failed')).toBeInTheDocument();
+    expect(screen.getByText('Review error details to retry or dismiss')).toBeInTheDocument();
+    expect(screen.queryByText(/Upload completed/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/All files ready/i)).not.toBeInTheDocument();
+    expect(
+      screen.getByRole('progressbar', { name: /Upload progress for Broken\.pdf/i })
+    ).toHaveAttribute('aria-valuenow', '0');
+
+    rerender(
+      <UploadQueueDrawer
+        queue={[
+          {
+            id: 'ok-1',
+            name: 'Notes.pdf',
+            size_bytes: 2048,
+            status: 'completed',
+          },
+          {
+            id: 'err-1',
+            name: 'Broken.pdf',
+            size_bytes: 1024,
+            status: 'error',
+            error: 'Network timeout',
+          },
+        ]}
+        onDismiss={vi.fn()}
+        onRetry={vi.fn()}
+        onClearAll={vi.fn()}
+      />
+    );
+
+    expect(screen.getByText('1 uploaded · 1 failed')).toBeInTheDocument();
+    expect(
+      screen.getByText(/Some uploads failed — retry or dismiss below/i)
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('progressbar', { name: /Upload progress for Notes\.pdf/i })
+    ).toHaveAttribute('aria-valuenow', '100');
+    expect(
+      screen.getByRole('progressbar', { name: /Upload progress for Broken\.pdf/i })
+    ).toHaveAttribute('aria-valuenow', '0');
   });
 
   it('calls onDismiss when clicking dismiss button on item', () => {

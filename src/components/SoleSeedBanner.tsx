@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { Zap, X } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { SoleSeedFile } from '../types';
 import { useInterval } from '../hooks/useInterval';
 import { areArraysEqual, areShallowEqual } from '../utils/equality';
@@ -30,6 +31,26 @@ export function SoleSeedBanner({ onShowSoleSeeds }: SoleSeedBannerProps) {
 
   useEffect(() => {
     fetchSoleSeeds();
+
+    let active = true;
+    let unlistenSwitched: (() => void) | undefined;
+    listen('network-database-switched', () => {
+      setIsDismissed(false);
+      fetchSoleSeeds();
+    })
+      .then((unlisten) => {
+        if (!active) {
+          unlisten();
+        } else {
+          unlistenSwitched = unlisten;
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+      if (unlistenSwitched) unlistenSwitched();
+    };
   }, [fetchSoleSeeds]);
 
   useInterval(fetchSoleSeeds, 60000);

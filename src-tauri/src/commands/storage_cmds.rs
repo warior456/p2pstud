@@ -312,8 +312,15 @@ fn validate_relay_setting(raw: &str) -> Result<String, String> {
 pub async fn update_app_settings(
     settings: AppSettings,
     state: State<'_, AppState>,
+    app: AppHandle,
 ) -> Result<(), String> {
-    update_app_settings_impl(&state, settings).await
+    let prev_secret = state.db.active_network_secret();
+    let requested_secret = settings.network_secret.trim().to_string();
+    update_app_settings_impl(&state, settings).await?;
+    if requested_secret != prev_secret {
+        let _ = app.emit("network-database-switched", ());
+    }
+    Ok(())
 }
 
 pub(crate) async fn update_app_settings_impl(
@@ -322,21 +329,22 @@ pub(crate) async fn update_app_settings_impl(
 ) -> Result<(), String> {
     let valid_relay = validate_relay_setting(&settings.relay_url)?;
 
-    // SECURITY (AUDIT-51): Switch network database FIRST so all settings below
-    // (relay_url, cache_limit_bytes, full_mirror, onboarding_complete, etc.) are persisted
-    // consistently into the newly active network database rather than split across DBs.
-    let requested_secret = settings.network_secret.trim();
+    // SECURITY (AUDIT-51, HIGH-4): Switch network database FIRST on a blocking worker thread,
+    // pre-warm Argon2id keys off async threads, then remount the P2P router.
+    let requested_secret = settings.network_secret.trim().to_string();
     if requested_secret != state.db.active_network_secret() {
-        if !requested_secret.is_empty() {
-            let _ = crate::p2p::sync::derive_swarm_auth_key_async(requested_secret.to_string()).await;
-        }
-        state
-            .db
-            .switch_network(requested_secret)
+        let db_switch = state.db.clone();
+        let req_clone = requested_secret.clone();
+        tokio::task::spawn_blocking(move || db_switch.switch_network(&req_clone))
+            .await
+            .map_err(|e| sanitize_ipc_error("Switch network database", e))?
             .map_err(|e| sanitize_ipc_error("Switch network database", e))?;
+        let precomputed = crate::p2p::engine::prewarm_enabled_workspace_keys(&state.db).await;
         let mut guard = state.engine.write().await;
         if let Some(engine) = guard.as_mut() {
-            engine.update_network_alpn(state.db.clone());
+            engine
+                .update_network_alpn_with_keys(state.db.clone(), &precomputed)
+                .await;
         }
     }
 
@@ -463,25 +471,28 @@ pub async fn set_network_secret(
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<(), String> {
-    let trimmed = secret.trim();
-    if !trimmed.is_empty() {
-        let _ = crate::p2p::sync::derive_swarm_auth_key_async(trimmed.to_string()).await;
-    }
-    state
-        .db
-        .switch_network(trimmed)
+    let trimmed = secret.trim().to_string();
+    let is_private = !trimmed.is_empty();
+    let db_switch = state.db.clone();
+    tokio::task::spawn_blocking(move || db_switch.switch_network(&trimmed))
+        .await
+        .map_err(|e| sanitize_ipc_error("Switch network database", e))?
         .map_err(|e| sanitize_ipc_error("Switch network database", e))?;
 
-    // Update running IrohEngine with newly derived ALPN and router handler
+    // Pre-warm all enabled private workspace keys off async threads, then remount router (HIGH-4, HIGH-6)
+    let precomputed = crate::p2p::engine::prewarm_enabled_workspace_keys(&state.db).await;
     {
         let mut guard = state.engine.write().await;
         if let Some(engine) = guard.as_mut() {
-            engine.update_network_alpn(state.db.clone());
+            engine
+                .update_network_alpn_with_keys(state.db.clone(), &precomputed)
+                .await;
         }
     }
 
-    let _ = app.emit("network-database-switched", trimmed);
-    tracing::info!(is_private = !trimmed.is_empty(), "Switched network secret and isolated database");
+    // SECURITY (AUDIT-57, MEDIUM-3): Never emit plaintext network_secret in event payloads.
+    let _ = app.emit("network-database-switched", ());
+    tracing::info!(is_private, "Switched network secret and isolated database");
     Ok(())
 }
 
@@ -546,13 +557,27 @@ pub async fn purge_unpinned_cache(state: State<'_, AppState>) -> Result<u64, Str
             tracing::debug!(hash = %blob.hash, "Skipping sole-seed file during cache purge");
             continue;
         }
-        let _ = store.tags().delete(blob.hash.as_bytes()).await;
-        if let Some(name) = &blob.name {
-            let _ = store.tags().delete(name.as_bytes()).await;
-        }
+        let db_check = state.db.clone();
+        let h_check = blob.hash.clone();
+        let referenced_elsewhere = tokio::task::spawn_blocking(move || {
+            db_check.is_hash_referenced_in_other_workspaces(&h_check)
+        })
+        .await
+        .unwrap_or(true);
         let _ = delete_blob(&state.db, &blob.hash);
-        crate::storage::path_utils::delete_blob_files_from_disk(&blob_dir, &blob.hash);
-        freed_bytes += blob.size_bytes;
+        if !referenced_elsewhere {
+            let _ = store.tags().delete(blob.hash.as_bytes()).await;
+            if let Some(name) = &blob.name {
+                let _ = store.tags().delete(name.as_bytes()).await;
+            }
+            let del_dir = blob_dir.clone();
+            let del_hash = blob.hash.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::storage::path_utils::delete_blob_files_from_disk(&del_dir, &del_hash);
+            })
+            .await;
+            freed_bytes += blob.size_bytes;
+        }
     }
 
     // Also clean up any orphaned .data or .obao4 files not in local_blobs
@@ -1082,25 +1107,28 @@ pub async fn switch_network_database(
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<(), String> {
-    let trimmed = secret.trim();
-    if !trimmed.is_empty() {
-        let _ = crate::p2p::sync::derive_swarm_auth_key_async(trimmed.to_string()).await;
-    }
-    state
-        .db
-        .switch_network(trimmed)
+    let trimmed = secret.trim().to_string();
+    let is_private = !trimmed.is_empty();
+    let db_switch = state.db.clone();
+    tokio::task::spawn_blocking(move || db_switch.switch_network(&trimmed))
+        .await
+        .map_err(|e| sanitize_ipc_error("Switch network database", e))?
         .map_err(|e| sanitize_ipc_error("Switch network database", e))?;
 
-    // Update running IrohEngine with newly derived ALPN and router handler
+    // Pre-warm all enabled private workspace keys off async threads, then remount router (HIGH-4, HIGH-6)
+    let precomputed = crate::p2p::engine::prewarm_enabled_workspace_keys(&state.db).await;
     {
         let mut guard = state.engine.write().await;
         if let Some(engine) = guard.as_mut() {
-            engine.update_network_alpn(state.db.clone());
+            engine
+                .update_network_alpn_with_keys(state.db.clone(), &precomputed)
+                .await;
         }
     }
 
-    let _ = app.emit("network-database-switched", trimmed);
-    tracing::info!(is_private = !trimmed.is_empty(), "Switched network database");
+    // SECURITY (AUDIT-57, MEDIUM-3): Never emit plaintext network_secret in event payloads.
+    let _ = app.emit("network-database-switched", ());
+    tracing::info!(is_private, "Switched network database");
     Ok(())
 }
 
@@ -1115,10 +1143,13 @@ pub async fn transfer_network_files(
         Some(e) => e.node_id().to_string(),
         None => "local_node".to_string(),
     };
-    state
-        .db
-        .transfer_files_to_network(&source_secret, &target_secret, &our_node_id)
-        .map_err(|e| sanitize_ipc_error("Transfer network files", e))
+    let db_transfer = state.db.clone();
+    tokio::task::spawn_blocking(move || {
+        db_transfer.transfer_files_to_network(&source_secret, &target_secret, &our_node_id)
+    })
+    .await
+    .map_err(|e| sanitize_ipc_error("Transfer network files", e))?
+    .map_err(|e| sanitize_ipc_error("Transfer network files", e))
 }
 
 /// Enable or disable background P2P syncing for a specific workspace.
@@ -1129,32 +1160,35 @@ pub async fn set_workspace_sync_enabled(
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<Vec<crate::storage::db::NetworkDatabaseInfo>, String> {
-    let trimmed = secret.trim();
-    if enabled && !trimmed.is_empty() {
-        let _ = crate::p2p::sync::derive_swarm_auth_key_async(trimmed.to_string()).await;
-    }
-    state
-        .db
-        .set_workspace_sync_enabled(trimmed, enabled)
+    let trimmed = secret.trim().to_string();
+    let is_private = !trimmed.is_empty();
+    let db_toggle = state.db.clone();
+    tokio::task::spawn_blocking(move || db_toggle.set_workspace_sync_enabled(&trimmed, enabled))
+        .await
+        .map_err(|e| sanitize_ipc_error("Update workspace sync setting", e))?
         .map_err(|e| sanitize_ipc_error("Update workspace sync setting", e))?;
 
     // Refresh the running IrohEngine router so newly enabled/disabled workspaces take effect immediately.
+    let precomputed = crate::p2p::engine::prewarm_enabled_workspace_keys(&state.db).await;
     {
         let mut guard = state.engine.write().await;
         if let Some(engine) = guard.as_mut() {
-            engine.update_network_alpn(state.db.clone());
+            engine
+                .update_network_alpn_with_keys(state.db.clone(), &precomputed)
+                .await;
         }
     }
 
     let _ = app.emit("workspace-sync-updated", ());
     tracing::info!(
-        is_private = !trimmed.is_empty(),
+        is_private,
         enabled,
         "Updated workspace background sync state"
     );
-    state
-        .db
-        .list_network_databases()
+    let db_list = state.db.clone();
+    tokio::task::spawn_blocking(move || db_list.list_network_databases())
+        .await
+        .map_err(|e| sanitize_ipc_error("List network databases", e))?
         .map_err(|e| sanitize_ipc_error("List network databases", e))
 }
 
@@ -1165,16 +1199,29 @@ pub async fn delete_network_database(
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<(), String> {
-    let was_sync_enabled = state.db.is_workspace_sync_enabled(&secret);
-    state
-        .db
-        .delete_network_database(&secret)
-        .map_err(|e| sanitize_ipc_error("Delete network database", e))?;
-    if was_sync_enabled {
-        let mut guard = state.engine.write().await;
-        if let Some(engine) = guard.as_mut() {
-            engine.update_network_alpn(state.db.clone());
+    let db_del = state.db.clone();
+    let secret_del = secret.clone();
+    let generation_bumped =
+        tokio::task::spawn_blocking(move || db_del.delete_network_database(&secret_del))
+            .await
+            .map_err(|e| sanitize_ipc_error("Delete network database", e))?
+            .map_err(|e| sanitize_ipc_error("Delete network database", e))?;
+    if generation_bumped {
+        let precomputed = crate::p2p::engine::prewarm_enabled_workspace_keys(&state.db).await;
+        {
+            let mut guard = state.engine.write().await;
+            if let Some(engine) = guard.as_mut() {
+                engine
+                    .update_network_alpn_with_keys(state.db.clone(), &precomputed)
+                    .await;
+            }
         }
+        // Retry file cleanup now that the old router has shut down and dropped in-flight DB handles (HIGH-5).
+        let db_cleanup = state.db.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            db_cleanup.remove_network_database_files(&secret);
+        })
+        .await;
         let _ = app.emit("workspace-sync-updated", ());
     }
     Ok(())

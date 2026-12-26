@@ -1,6 +1,6 @@
 import React, { useId, useState } from 'react';
 import { UploadCloud, CheckCircle2, AlertCircle, Loader2, X } from 'lucide-react';
-import { UploadItem } from '../../types';
+import { UploadItem, isActiveUploadStage } from '../../types';
 import { formatBytes } from '../../utils/formatters';
 import { DisclosureHeader } from '../ui/DisclosureHeader';
 import { IconButton, ProgressBar, StatusBanner } from '../ui';
@@ -36,7 +36,7 @@ export const UploadQueueDrawer: React.FC<UploadQueueDrawerProps> = ({
 
   if (queue.length === 0) return null;
 
-  const activeCount = queue.filter((item) => item.status === 'preparing' || item.status === 'uploading').length;
+  const activeCount = queue.filter((item) => isActiveUploadStage(item.status)).length;
   const errorCount = queue.filter((item) => item.status === 'error').length;
   const completedCount = queue.filter((item) => item.status === 'completed').length;
 
@@ -46,8 +46,19 @@ export const UploadQueueDrawer: React.FC<UploadQueueDrawerProps> = ({
       : activeCount > 0
       ? `Uploading ${activeCount} ${activeCount === 1 ? 'file' : 'files'}...`
       : errorCount > 0
-      ? `Upload completed with ${errorCount} ${errorCount === 1 ? 'error' : 'errors'}`
+      ? completedCount > 0
+        ? `${completedCount} uploaded · ${errorCount} failed`
+        : `${errorCount} ${errorCount === 1 ? 'upload' : 'uploads'} failed`
       : `${completedCount} ${completedCount === 1 ? 'upload' : 'uploads'} completed`;
+
+  const headerSubtitle =
+    activeCount > 0
+      ? 'Broadcasting directly to campus swarm'
+      : errorCount > 0
+      ? completedCount > 0
+        ? 'Some uploads failed — retry or dismiss below'
+        : 'Review error details to retry or dismiss'
+      : 'All files ready in shared workspace';
 
   return (
     <StatusBanner
@@ -84,7 +95,7 @@ export const UploadQueueDrawer: React.FC<UploadQueueDrawerProps> = ({
         <span className="min-w-0 block">
           <span className="block text-xs font-semibold truncate">{headerTitle}</span>
           <span className="block text-[10px] text-gray-400 truncate">
-            {activeCount > 0 ? 'Broadcasting directly to campus swarm' : 'All files ready in shared workspace'}
+            {headerSubtitle}
           </span>
         </span>
       </DisclosureHeader>
@@ -96,7 +107,7 @@ export const UploadQueueDrawer: React.FC<UploadQueueDrawerProps> = ({
           className="max-h-72 overflow-y-auto space-y-2 bg-gray-50/60 p-2.5"
         >
           {queue.map((item) => {
-            const isActive = item.status === 'preparing' || item.status === 'uploading';
+            const isActive = isActiveUploadStage(item.status);
             const isError = item.status === 'error';
             const stageLabel = getStageLabel(item);
 
@@ -141,7 +152,7 @@ export const UploadQueueDrawer: React.FC<UploadQueueDrawerProps> = ({
                 {/* Progress bar */}
                 <ProgressBar
                   indeterminate={isActive}
-                  value={isActive ? undefined : 100}
+                  value={isActive ? undefined : isError ? 0 : 100}
                   valueText={stageLabel}
                   label={`Upload progress for ${item.name}`}
                   fillWidthPercent={isActive ? undefined : 100}

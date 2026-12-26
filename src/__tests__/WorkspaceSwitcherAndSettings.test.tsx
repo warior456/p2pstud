@@ -23,7 +23,7 @@ import { SettingsWorkbench } from '../components/Settings/SettingsWorkbench';
 const SAMPLE_WORKSPACES: NetworkDatabaseInfo[] = [
   {
     network_secret: 'cs-301-study-group',
-    display_name: 'cs-301-study-group',
+    display_name: 'Private Workspace #cs301',
     db_file: 'p2pstud_cs301.db',
     file_count: 14,
     seedable_file_count: 10,
@@ -39,7 +39,7 @@ const SAMPLE_WORKSPACES: NetworkDatabaseInfo[] = [
   },
   {
     network_secret: 'lab-project-2026',
-    display_name: 'lab-project-2026',
+    display_name: 'Private Workspace #lab26',
     db_file: 'p2pstud_lab2026.db',
     file_count: 5,
     seedable_file_count: 3,
@@ -80,11 +80,11 @@ describe('Live Sidebar Workspace Switcher & Unified Workspaces Settings', () => 
 
     const nav = await screen.findByRole('navigation', { name: 'Workspace navigation' });
     await waitFor(() => {
-      expect(within(nav).getByText('cs-301-study-group')).toBeInTheDocument();
+      expect(within(nav).getByText('Private Workspace #cs301')).toBeInTheDocument();
     });
 
     expect(within(nav).getByText('Default Network (Open Swarm)')).toBeInTheDocument();
-    expect(within(nav).getByText('lab-project-2026')).toBeInTheDocument();
+    expect(within(nav).getByText('Private Workspace #lab26')).toBeInTheDocument();
     expect(within(nav).getByText('14 files')).toBeInTheDocument();
     expect(within(nav).getByText('8 files')).toBeInTheDocument();
     expect(within(nav).getByText('5 files')).toBeInTheDocument();
@@ -93,12 +93,12 @@ describe('Live Sidebar Workspace Switcher & Unified Workspaces Settings', () => 
 
     // Active breadcrumb shows active workspace name + Private badge
     const breadcrumbNav = screen.getByRole('navigation', { name: 'Breadcrumb' });
-    expect(within(breadcrumbNav).getByText('cs-301-study-group')).toBeInTheDocument();
+    expect(within(breadcrumbNav).getByText('Private Workspace #cs301')).toBeInTheDocument();
     expect(within(breadcrumbNav).getByText('Private')).toBeInTheDocument();
 
     // TelemetryBar shows active workspace pill
     expect(
-      screen.getByRole('button', { name: /Workspace: cs-301-study-group \(Private\)/i })
+      screen.getByRole('button', { name: /Workspace: Private Workspace #cs301 \(Private\)/i })
     ).toBeInTheDocument();
   });
 
@@ -133,7 +133,7 @@ describe('Live Sidebar Workspace Switcher & Unified Workspaces Settings', () => 
     // Wait for workspace list and folder to load
     const nav = await screen.findByRole('navigation', { name: 'Workspace navigation' });
     await waitFor(() => {
-      expect(within(nav).getByText('cs-301-study-group')).toBeInTheDocument();
+      expect(within(nav).getByText('Private Workspace #cs301')).toBeInTheDocument();
     });
 
     // Navigate into nested folder, type search text, activate a quick filter
@@ -211,7 +211,7 @@ describe('Live Sidebar Workspace Switcher & Unified Workspaces Settings', () => 
     // Return to explorer and test TelemetryBar pill
     await user.click(screen.getByRole('button', { name: /Back to Files/i }));
     const pill = await screen.findByRole('button', {
-      name: /Workspace: cs-301-study-group \(Private\)/i,
+      name: /Workspace: Private Workspace #cs301 \(Private\)/i,
     });
     await user.click(pill);
 
@@ -294,12 +294,12 @@ describe('Live Sidebar Workspace Switcher & Unified Workspaces Settings', () => 
     const onNavigate = vi.fn();
     render(
       <Breadcrumbs
-        paths={['cs-301-study-group', 'Lectures']}
+        paths={['Private Workspace #cs301', 'Lectures']}
         onNavigate={onNavigate}
         workspaceMode="private"
       />
     );
-    expect(screen.getByText('cs-301-study-group')).toBeInTheDocument();
+    expect(screen.getByText('Private Workspace #cs301')).toBeInTheDocument();
     expect(screen.getByText('Private')).toBeInTheDocument();
 
     const onOpenWorkspaces = vi.fn();
@@ -320,7 +320,7 @@ describe('Live Sidebar Workspace Switcher & Unified Workspaces Settings', () => 
     );
 
     const wsPill = screen.getByRole('button', {
-      name: /Workspace: cs-301-study-group \(Private\)/i,
+      name: /Workspace: Private Workspace #cs301 \(Private\)/i,
     });
     fireEvent.click(wsPill);
     expect(onOpenWorkspaces).toHaveBeenCalledTimes(1);
@@ -341,7 +341,7 @@ describe('Live Sidebar Workspace Switcher & Unified Workspaces Settings', () => 
 
     const nav = await screen.findByRole('navigation', { name: 'Workspace navigation' });
     await waitFor(() => {
-      expect(within(nav).getByText('cs-301-study-group')).toBeInTheDocument();
+      expect(within(nav).getByText('Private Workspace #cs301')).toBeInTheDocument();
     });
 
     // Simulate active import in progress
@@ -356,7 +356,7 @@ describe('Live Sidebar Workspace Switcher & Unified Workspaces Settings', () => 
       status: 'importing',
     });
 
-    const inactiveBtn = within(nav).getByRole('button', { name: /lab-project-2026/i });
+    const inactiveBtn = within(nav).getByRole('button', { name: /Private Workspace #lab26/i });
     fireEvent.click(inactiveBtn);
 
     expect(switchCalls).toHaveLength(0);
@@ -392,14 +392,14 @@ describe('Live Sidebar Workspace Switcher & Unified Workspaces Settings', () => 
 
     const nav = await screen.findByRole('navigation', { name: 'Workspace navigation' });
     await waitFor(() => {
-      expect(within(nav).getByText('lab-project-2026')).toBeInTheDocument();
+      expect(within(nav).getByText('Private Workspace #lab26')).toBeInTheDocument();
     });
 
     // Initially only 1 workspace is syncing so the multi-sync pill is hidden
     expect(within(nav).queryByText(/syncing/i)).not.toBeInTheDocument();
 
     const syncToggle = within(nav).getByRole('switch', {
-      name: /Enable background sync for lab-project-2026/i,
+      name: /Enable background sync for Private Workspace #lab26/i,
     });
     expect(syncToggle).toHaveAttribute('aria-checked', 'false');
 
@@ -410,18 +410,18 @@ describe('Live Sidebar Workspace Switcher & Unified Workspaces Settings', () => 
       expect(within(nav).getByText('2 syncing')).toBeInTheDocument();
       expect(
         within(nav).getByRole('switch', {
-          name: /Pause background sync for lab-project-2026/i,
+          name: /Pause background sync for Private Workspace #lab26/i,
         })
       ).toHaveAttribute('aria-checked', 'true');
     });
     expect(
-      screen.getByText(/Background sync enabled for lab-project-2026/i)
+      screen.getByText(/Background sync enabled for Private Workspace #lab26/i)
     ).toBeInTheDocument();
 
     // Pause background sync again
     await user.click(
       within(nav).getByRole('switch', {
-        name: /Pause background sync for lab-project-2026/i,
+        name: /Pause background sync for Private Workspace #lab26/i,
       })
     );
     expect(syncCalls).toEqual([
@@ -476,7 +476,7 @@ describe('Live Sidebar Workspace Switcher & Unified Workspaces Settings', () => 
 
     const workspacesSection = container.querySelector('section#workspaces') as HTMLElement;
     await waitFor(() => {
-      expect(within(workspacesSection).getByText('lab-project-2026')).toBeInTheDocument();
+      expect(within(workspacesSection).getByText('Private Workspace #lab26')).toBeInTheDocument();
     });
 
     const switches = within(workspacesSection).getAllByRole('switch');
@@ -497,5 +497,226 @@ describe('Live Sidebar Workspace Switcher & Unified Workspaces Settings', () => 
         args: { secret: 'lab-project-2026', enabled: true },
       },
     ]);
+  });
+
+  it('blocks workspace switching during both preparing and uploading stages (F-01)', async () => {
+    let resolveArrayBuffer!: (buf: ArrayBuffer) => void;
+    let resolveUpload!: (hash: string) => void;
+    const switchCalls: Array<Record<string, unknown> | undefined> = [];
+
+    setupTauriMock({
+      handlers: {
+        list_network_databases: () => SAMPLE_WORKSPACES,
+        switch_network_database: (args) => {
+          switchCalls.push(args);
+        },
+        upload_file_bytes: () =>
+          new Promise<string>((resolve) => {
+            resolveUpload = resolve;
+          }),
+      },
+    });
+
+    render(<App />);
+
+    const nav = await screen.findByRole('navigation', { name: 'Workspace navigation' });
+    await waitFor(() => {
+      expect(within(nav).getByText('Private Workspace #cs301')).toBeInTheDocument();
+    });
+
+    // Drop a file whose arrayBuffer() stays pending so the upload stays in 'preparing'
+    const dropTarget = screen.getByText(/Private Workspace #cs301 is Empty/i);
+    const file = new File(['hello'], 'notes.md', { type: 'text/markdown' });
+    Object.defineProperty(file, 'arrayBuffer', {
+      value: () =>
+        new Promise<ArrayBuffer>((resolve) => {
+          resolveArrayBuffer = resolve;
+        }),
+    });
+    fireEvent.drop(dropTarget, { dataTransfer: { files: [file] } });
+
+    expect(await screen.findByText('Preparing file')).toBeInTheDocument();
+
+    // Attempt switch during 'preparing' -> blocked!
+    const targetWsBtn = within(nav).getByRole('button', { name: /Private Workspace #lab26/i });
+    fireEvent.click(targetWsBtn);
+    expect(switchCalls).toHaveLength(0);
+    expect(
+      await screen.findByText(/Cannot switch workspaces while an upload or import is in progress/i)
+    ).toBeInTheDocument();
+
+    // Resolve arrayBuffer -> transitions to 'uploading'
+    resolveArrayBuffer(new TextEncoder().encode('hello').buffer);
+    expect(await screen.findByText('Uploading to swarm')).toBeInTheDocument();
+
+    // Attempt switch during 'uploading' -> still blocked!
+    fireEvent.click(targetWsBtn);
+    expect(switchCalls).toHaveLength(0);
+
+    // Finish upload -> switching is now permitted
+    resolveUpload('hash-ok');
+    expect(await screen.findByText('Uploaded')).toBeInTheDocument();
+  });
+
+  it('clears failed upload queue, closes ZipImportModal, and refreshes SoleSeedBanner on workspace switch (F-02)', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    let activeSecret = 'cs-301-study-group';
+    let soleSeedCalls = 0;
+
+    const mock = setupTauriMock({
+      handlers: {
+        list_network_databases: () =>
+          SAMPLE_WORKSPACES.map((w) => ({
+            ...w,
+            is_active: w.network_secret === activeSecret,
+          })),
+        upload_file_bytes: () => Promise.reject(new Error('Quota exceeded')),
+        get_sole_seed_files: () => {
+          soleSeedCalls += 1;
+          return [];
+        },
+      },
+    });
+
+    render(<App />);
+    const nav = await screen.findByRole('navigation', { name: 'Workspace navigation' });
+    await waitFor(() => {
+      expect(within(nav).getByText('Private Workspace #cs301')).toBeInTheDocument();
+    });
+
+    // Trigger a failed upload so a failed item sits in UploadQueueDrawer
+    const dropTarget = screen.getByText(/Private Workspace #cs301 is Empty/i);
+    const file = new File(['secret-notes'], 'private-exam.pdf', { type: 'application/pdf' });
+    Object.defineProperty(file, 'arrayBuffer', {
+      value: async () => new TextEncoder().encode('secret-notes').buffer,
+    });
+    fireEvent.drop(dropTarget, { dataTransfer: { files: [file] } });
+
+    expect(await screen.findByText(/Quota exceeded/i)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Retry private-exam\.pdf/i })).toBeInTheDocument();
+
+    const soleCallsBeforeSwitch = soleSeedCalls;
+
+    // Emit network-database-switched to public workspace
+    activeSecret = '';
+    await mock.emitEvent('network-database-switched', null);
+
+    await waitFor(() => {
+      // Failed upload item must be cleared so it cannot be retried into the new workspace
+      expect(screen.queryByRole('button', { name: /Retry private-exam\.pdf/i })).not.toBeInTheDocument();
+      expect(soleSeedCalls).toBeGreaterThan(soleCallsBeforeSwitch);
+    });
+    errorSpy.mockRestore();
+  });
+
+  it('masks plaintext private passphrases across sidebar, breadcrumbs, and TelemetryBar when display_name === network_secret (F-03)', async () => {
+    const leakyWorkspaces: NetworkDatabaseInfo[] = [
+      {
+        network_secret: 'my-raw-passphrase-2026',
+        display_name: 'my-raw-passphrase-2026',
+        db_file: 'p2pstud_leaky.db',
+        file_count: 3,
+        seedable_file_count: 2,
+        is_active: true,
+      },
+      {
+        network_secret: '',
+        display_name: 'Default Open Network',
+        db_file: 'p2pstud.db',
+        file_count: 1,
+        seedable_file_count: 1,
+        is_active: false,
+      },
+    ];
+
+    setupTauriMock({
+      handlers: {
+        list_network_databases: () => leakyWorkspaces,
+      },
+    });
+
+    render(<App />);
+
+    const nav = await screen.findByRole('navigation', { name: 'Workspace navigation' });
+    await waitFor(() => {
+      expect(within(nav).getByText('Private Workspace')).toBeInTheDocument();
+    });
+
+    // Plaintext secret must NEVER appear anywhere in the DOM or attributes
+    expect(screen.queryByText(/my-raw-passphrase-2026/)).not.toBeInTheDocument();
+    expect(document.body.innerHTML).not.toContain('my-raw-passphrase-2026');
+
+    const breadcrumbNav = screen.getByRole('navigation', { name: 'Breadcrumb' });
+    expect(within(breadcrumbNav).getByText('Private Workspace')).toBeInTheDocument();
+
+    expect(
+      screen.getByRole('button', { name: /Workspace: Private Workspace \(Private\)/i })
+    ).toBeInTheDocument();
+  });
+
+  it('blocks Settings workspace switching and secret saving when hasActiveTransfer is true (F-04)', async () => {
+    const user = userEvent.setup();
+    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+
+    const harness = createTauriIpcHarness({
+      databases: SAMPLE_WORKSPACES,
+      settings: {
+        network_secret: 'cs-301-study-group',
+        relay_url: 'https://euc1-1.relay.n0.iroh.link/',
+      },
+    });
+    harness.bind(vi.mocked(invoke), vi.mocked(listen));
+    const baseImpl = vi.mocked(invoke).getMockImplementation();
+    vi.mocked(invoke).mockImplementation((async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'is_autostart_enabled') return false;
+      if (cmd === 'get_cache_directory') return '/tmp/p2pstud-cache';
+      if (cmd === 'list_blocked_files_detailed') return [];
+      if (cmd === 'get_setting') return 'false';
+      return baseImpl ? baseImpl(cmd, args) : undefined;
+    }) as typeof invoke);
+
+    const stats: StorageStats = {
+      used_bytes: 0,
+      quota_bytes: 5_368_709_120,
+      pinned_bytes: 0,
+      peer_count: 1,
+      full_mirror: false,
+      upload_bytes_per_sec: 0,
+      download_bytes_per_sec: 0,
+    };
+
+    const { container } = render(
+      <SettingsWorkbench
+        stats={stats}
+        onBackToFiles={vi.fn()}
+        onRerunOnboarding={vi.fn()}
+        targetSection="workspaces"
+        hasActiveTransfer={true}
+      />
+    );
+
+    const workspacesSection = container.querySelector('section#workspaces') as HTMLElement;
+    await waitFor(() => {
+      expect(within(workspacesSection).getByText('Private Workspace #lab26')).toBeInTheDocument();
+    });
+
+    // Clicking Switch Network is blocked with clear message
+    const switchButtons = within(workspacesSection).getAllByRole('button', {
+      name: /Switch Network/i,
+    });
+    await user.click(switchButtons[0]);
+    expect(harness.getCalls('switch_network_database')).toHaveLength(0);
+    expect(alertSpy).toHaveBeenCalledWith(
+      expect.stringContaining('Cannot switch workspaces while an upload or import is in progress')
+    );
+
+    // Submitting Save Network Secret is also blocked
+    await user.click(
+      within(workspacesSection).getByRole('button', { name: /Save Network Secret/i })
+    );
+    expect(harness.getCalls('set_network_secret')).toHaveLength(0);
+    expect(alertSpy).toHaveBeenLastCalledWith(
+      expect.stringContaining('Cannot switch workspaces or change network secret')
+    );
   });
 });

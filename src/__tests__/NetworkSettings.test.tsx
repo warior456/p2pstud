@@ -173,7 +173,7 @@ describe('NetworkSettings workflows', () => {
     // Destination selector lists known workspaces excluding source, plus manual passphrase option
     const destSelect = screen.getByLabelText(/Destination Workspace/i) as HTMLSelectElement;
     const optionTexts = Array.from(destSelect.options).map((o) => o.textContent || '');
-    expect(optionTexts.some((t) => t.includes('Default Open Network'))).toBe(true);
+    expect(optionTexts.some((t) => t.includes('Default Network (Open Swarm)'))).toBe(true);
     expect(optionTexts.some((t) => t.includes('CS Cohort 2026'))).toBe(false);
     expect(optionTexts.some((t) => t.includes('Enter a new passphrase'))).toBe(true);
 
@@ -184,19 +184,28 @@ describe('NetworkSettings workflows', () => {
       /Enter target network secret/i
     ) as HTMLInputElement;
 
-    // Regression check: transferTarget must be empty, NOT prefilled with db.network_secret
+    // Regression check: transferTarget must be empty, NOT prefilled with db.network_secret,
+    // and Execute must be disabled while blank so private files cannot silently dump into public "".
     expect(targetInput.value).toBe('');
     expect(targetInput.type).toBe('password');
+    const executeBtn = screen.getByRole('button', { name: /Execute Seedable File Transfer/i });
+    expect(executeBtn).toBeDisabled();
 
-    // Verify Show / Hide button toggles input type
+    // Verify Show / Hide button toggles only the transfer input (not NetworkSecretCard)
+    const secretCardInput = screen.getByPlaceholderText(
+      /Enter secret passphrase/i
+    ) as HTMLInputElement;
+    expect(secretCardInput.type).toBe('password');
     await user.click(screen.getByRole('button', { name: /^Show$/i }));
     expect(targetInput.type).toBe('text');
+    expect(secretCardInput.type).toBe('password');
     await user.click(screen.getByRole('button', { name: /^Hide$/i }));
     expect(targetInput.type).toBe('password');
 
     // Enter a distinct destination passphrase and execute transfer
     await user.type(targetInput, 'target-cohort-2027');
-    await user.click(screen.getByRole('button', { name: /Execute Seedable File Transfer/i }));
+    expect(executeBtn).toBeEnabled();
+    await user.click(executeBtn);
 
     await waitFor(() => {
       expect(screen.getByText(/Transfer Completed!/i)).toBeInTheDocument();
@@ -211,30 +220,30 @@ describe('NetworkSettings workflows', () => {
     });
   });
 
-  it('transfers seedable files from an active database to a known workspace from the dropdown and blocks same-network manual transfers', async () => {
+  it('transfers seedable files from an active database to a known workspace by stable db_file and disables blank manual passphrase', async () => {
     const user = userEvent.setup();
-    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
 
     render(<NetworkSettings />);
 
     await waitFor(() => {
-      expect(screen.getByText('Default Open Network')).toBeInTheDocument();
+      expect(screen.getByText('Default Network (Open Swarm)')).toBeInTheDocument();
     });
 
-    const activeCard = screen.getByText('Default Open Network').closest('.rounded-xl') as HTMLElement;
+    const activeCard = screen.getByText('Default Network (Open Swarm)').closest('.rounded-xl') as HTMLElement;
     await user.click(within(activeCard).getByRole('button', { name: /Transfer Files\.\.\./i }));
 
     const destSelect = screen.getByLabelText(/Destination Workspace/i) as HTMLSelectElement;
+    const executeBtn = screen.getByRole('button', { name: /Execute Seedable File Transfer/i });
 
-    // Selecting manual passphrase with blank value when source is '' triggers same-network guard
+    // Selecting manual passphrase with blank value disables Execute
     await user.selectOptions(destSelect, '__manual__');
-    await user.click(screen.getByRole('button', { name: /Execute Seedable File Transfer/i }));
-    expect(alertSpy).toHaveBeenCalledWith('Source and target network cannot be the same.');
+    expect(executeBtn).toBeDisabled();
     expect(harness.getCalls('transfer_network_files')).toHaveLength(0);
 
-    // Selecting known workspace CS Cohort 2026 from dropdown succeeds without retyping passphrase
-    await user.selectOptions(destSelect, 'known:0');
-    await user.click(screen.getByRole('button', { name: /Execute Seedable File Transfer/i }));
+    // Selecting known workspace CS Cohort 2026 by stable db_file succeeds without retyping passphrase
+    await user.selectOptions(destSelect, 'p2pstud_cs2026.db');
+    expect(executeBtn).toBeEnabled();
+    await user.click(executeBtn);
 
     await waitFor(() => {
       expect(screen.getByText(/Transfer Completed!/i)).toBeInTheDocument();
@@ -245,5 +254,50 @@ describe('NetworkSettings workflows', () => {
       sourceSecret: '',
       targetSecret: 'super-secret-cohort-2026',
     });
+  });
+
+  it('masks plaintext private passphrases in WorkspacesCard and delete confirmation dialogs (AUDIT-57)', async () => {
+    const user = userEvent.setup();
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
+
+    harness = createTauriIpcHarness({
+      settings: {
+        network_secret: '',
+        relay_url: 'https://euc1-1.relay.n0.iroh.link/',
+      },
+      databases: [
+        {
+          network_secret: '',
+          display_name: 'Default Network (Open Swarm)',
+          db_file: 'p2pstud.db',
+          file_count: 2,
+          seedable_file_count: 1,
+          is_active: true,
+        },
+        {
+          network_secret: 'ultra-secret-passphrase-99',
+          display_name: 'ultra-secret-passphrase-99',
+          db_file: 'p2pstud_ultra99.db',
+          file_count: 3,
+          seedable_file_count: 2,
+          is_active: false,
+        },
+      ],
+    });
+    harness.bind(invokeMock, listenMock);
+
+    render(<NetworkSettings />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Private Workspace')).toBeInTheDocument();
+    });
+    expect(screen.queryByText(/ultra-secret-passphrase-99/)).not.toBeInTheDocument();
+
+    const deleteBtn = screen.getByRole('button', { name: /Delete Database/i });
+    await user.click(deleteBtn);
+
+    expect(confirmSpy).toHaveBeenCalledTimes(1);
+    expect(confirmSpy.mock.calls[0][0]).toContain('Private Workspace');
+    expect(confirmSpy.mock.calls[0][0]).not.toContain('ultra-secret-passphrase-99');
   });
 });

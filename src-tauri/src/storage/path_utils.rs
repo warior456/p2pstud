@@ -26,17 +26,26 @@ const WINDOWS_RESERVED_NAMES: &[&str] = &[
 ];
 
 /// Validate a Windows root directory string (must be an absolute disk path with drive letter
-/// and root separator, rejecting drive-relative paths like `D:` or UNC paths like `\\server\share`).
+/// and root separator, rejecting drive-relative paths like `D:`, UNC paths like `\\server\share`,
+/// ADS colons, traversal/dot/trailing-space segments, and control/Bidi characters).
 #[cfg(any(windows, test))]
 pub(crate) fn validate_windows_root_dir(raw: &str) -> std::io::Result<PathBuf> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.contains('\0') {
+    if raw.is_empty() || raw != raw.trim() || raw.contains('\0') {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "Windows system directory is empty or contains null byte",
+            "Windows system directory is empty, has outer whitespace, or contains null byte",
         ));
     }
-    let bytes = trimmed.as_bytes();
+    if raw
+        .chars()
+        .any(|c| c.is_control() || BIDI_CONTROL_CHARS.contains(&c))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Windows system directory contains control or bidirectional formatting characters",
+        ));
+    }
+    let bytes = raw.as_bytes();
     let has_drive_root = bytes.len() >= 3
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
@@ -44,36 +53,81 @@ pub(crate) fn validate_windows_root_dir(raw: &str) -> std::io::Result<PathBuf> {
     if !has_drive_root {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            format!("Windows system directory '{trimmed}' is not an absolute disk root path"),
+            format!("Windows system directory '{raw}' is not an absolute disk root path"),
         ));
     }
-    if trimmed[3..].split(['\\', '/']).any(|seg| seg == "..") {
+    let rest = raw[3..].trim_end_matches(['\\', '/']);
+    if rest.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "Windows system directory contains traversal segment",
+            "Windows system directory cannot be a bare drive root",
         ));
     }
-    Ok(PathBuf::from(trimmed))
+    if rest.contains(':') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Windows system directory contains illegal colon/ADS delimiter",
+        ));
+    }
+    for seg in rest.split(['\\', '/']) {
+        let stripped = seg.trim_end_matches(['.', ' ']);
+        if seg.is_empty()
+            || seg.ends_with(['.', ' '])
+            || stripped.is_empty()
+            || stripped == "."
+            || stripped == ".."
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Windows system directory contains invalid or traversal segment",
+            ));
+        }
+    }
+    Ok(PathBuf::from(raw))
 }
 
-/// Resolve an absolute Windows system executable path via Win32 `GetWindowsDirectoryW`
-/// (immune to `%SystemRoot%` env var spoofing and drive-relative `D:` overrides, F-05).
+/// Resolve an absolute Windows system executable path via Win32 `GetSystemWindowsDirectoryW`
+/// (immune to `%SystemRoot%` env var spoofing, drive-relative `D:` overrides, and per-user
+/// Terminal Services directory virtualization, F-05).
 #[cfg(windows)]
 pub(crate) fn resolve_windows_system_exe(relative_parts: &[&str]) -> std::io::Result<PathBuf> {
     #[link(name = "kernel32")]
     extern "system" {
-        fn GetWindowsDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
+        fn GetSystemWindowsDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
+    }
+
+    if relative_parts.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "relative_parts cannot be empty",
+        ));
+    }
+    for part in relative_parts {
+        if part.is_empty()
+            || *part == "."
+            || *part == ".."
+            || part.contains(['\\', '/', ':', '\0'])
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("Invalid relative executable path component '{part}'"),
+            ));
+        }
     }
 
     let mut buf = vec![0u16; 512];
-    let len = unsafe { GetWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    let len = unsafe { GetSystemWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
     if len == 0 || len >= buf.len() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Other,
-            "GetWindowsDirectoryW failed to resolve Windows directory",
+        return Err(std::io::Error::other(
+            "GetSystemWindowsDirectoryW failed to resolve system Windows directory",
         ));
     }
-    let win_dir_str = String::from_utf16_lossy(&buf[..len]);
+    let win_dir_str = String::from_utf16(&buf[..len]).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "GetSystemWindowsDirectoryW returned invalid UTF-16",
+        )
+    })?;
     let mut exe = validate_windows_root_dir(&win_dir_str)?;
     for part in relative_parts {
         exe.push(part);
@@ -131,6 +185,15 @@ pub(crate) fn is_symlink_or_junction(path: &Path) -> bool {
             // Drive roots (e.g. `C:\` -> `C:`) cannot be queried via `FindFirstFileW`.
             if wide.is_empty() || wide.ends_with(&[b':' as u16]) {
                 return false;
+            }
+            // Prepend extended-length prefix `\\?\` for paths near/above MAX_PATH so benign
+            // OneDrive/WCI reparse points on deep paths don't fail closed.
+            const EXT_PREFIX: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+            if wide.len() >= 248 && !wide.starts_with(&EXT_PREFIX) {
+                let mut prefixed = Vec::with_capacity(wide.len() + 5);
+                prefixed.extend_from_slice(&EXT_PREFIX);
+                prefixed.extend_from_slice(&wide);
+                wide = prefixed;
             }
             wide.push(0);
 
@@ -504,12 +567,15 @@ pub fn normalize_virtual_path(input: &str, folder_sibling_names: &[&str]) -> Res
     let mut normalized_components = Vec::new();
     for comp in raw_components {
         let trimmed = comp.trim();
-        if trimmed == ".." {
-            return Err("Directory traversal '..' is not allowed".to_string());
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == ".." || trimmed.chars().all(|c| c == '.' || c.is_whitespace()) {
+            return Err("Directory traversal or dot-only path segment is not allowed".to_string());
         }
         let cleaned = trimmed.trim_matches(|c: char| c == '.' || c.is_whitespace());
         if cleaned.is_empty() {
-            continue;
+            return Err("Invalid path component".to_string());
         }
         normalized_components.push(cleaned.to_string());
     }
@@ -551,7 +617,8 @@ pub fn normalize_virtual_path(input: &str, folder_sibling_names: &[&str]) -> Res
     Ok(normalized_path)
 }
 
-/// Recursively calculate the total byte size of all files in a directory.
+/// Recursively calculate the total byte size of all regular files in a directory
+/// without following symlinks (prevents symlink-loop DoS and external size inflation).
 pub fn calculate_dir_size(path: &Path) -> u64 {
     if !path.exists() {
         return 0;
@@ -561,12 +628,18 @@ pub fn calculate_dir_size(path: &Path) -> u64 {
     while let Some(current) = stack.pop() {
         if let Ok(entries) = std::fs::read_dir(&current) {
             for entry in entries.flatten() {
-                if let Ok(meta) = entry.metadata() {
-                    if meta.is_file() {
-                        total += meta.len();
-                    } else if meta.is_dir() {
-                        stack.push(entry.path());
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
+                if ft.is_file() {
+                    if let Ok(meta) = entry.metadata() {
+                        total = total.saturating_add(meta.len());
                     }
+                } else if ft.is_dir() {
+                    stack.push(entry.path());
                 }
             }
         }
@@ -1215,7 +1288,17 @@ mod tests {
         assert!(validate_windows_root_dir("D:").is_err());
         assert!(validate_windows_root_dir("D:Windows").is_err());
         assert!(validate_windows_root_dir(r"\\evil\share").is_err());
+        assert!(validate_windows_root_dir("//evil/share").is_err());
+        assert!(validate_windows_root_dir(r"\\?\C:\Windows").is_err());
         assert!(validate_windows_root_dir(r"C:\Windows\..\evil").is_err());
+        assert!(validate_windows_root_dir(r"C:\Windows\.. \evil").is_err());
+        assert!(validate_windows_root_dir(r"C:\Windows.").is_err());
+        assert!(validate_windows_root_dir(r"C:\Windows:ads").is_err());
+        assert!(validate_windows_root_dir("C:\\Windows\n").is_err());
+        assert!(validate_windows_root_dir("C:\\Windows\u{202E}").is_err());
+        assert!(validate_windows_root_dir("C:\\Windows\0").is_err());
+        assert!(validate_windows_root_dir(r"C:\").is_err());
+        assert!(validate_windows_root_dir(r" C:\Windows").is_err());
         assert!(validate_windows_root_dir("").is_err());
     }
 }

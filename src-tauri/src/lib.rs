@@ -186,6 +186,18 @@ impl AppState {
         }
     }
 
+    /// Revoke any paired approval entry for `path` (e.g. when a `.zip` chosen via native picker
+    /// is consumed by either `import_zip_file` or `upload_file_path`, keeping approvals single-use).
+    pub fn revoke_approved_path_for(&self, purpose: ApprovalPurpose, path: &str) {
+        let normalized = normalize_approval_path(path);
+        if normalized.is_empty() {
+            return;
+        }
+        if let Ok(mut map) = self.approved_paths.lock() {
+            map.remove(&(purpose, normalized));
+        }
+    }
+
     /// Construct an isolated `AppState` backed by a real temporary SQLite `Database`
     /// and initialized `FsStore` for unit and integration tests.
     #[cfg(test)]
@@ -369,11 +381,28 @@ pub fn run() {
                                         guard.as_ref().map(|e| e.endpoint.clone()),
                                     )
                                 };
-                                if let Some(endpoint) = endpoint_opt {
-                                    crate::commands::peer_cmds::verify_candidate_remote_seeds(&endpoint, &db, &our_node_id).await;
+                                let workspaces = db.enabled_sync_workspaces();
+                                let mut has_sole_seeds = false;
+                                for (_secret, ws_db) in workspaces {
+                                    if let Some(ref endpoint) = endpoint_opt {
+                                        crate::commands::peer_cmds::verify_candidate_remote_seeds(
+                                            endpoint,
+                                            &ws_db,
+                                            &our_node_id,
+                                        )
+                                        .await;
+                                    }
+                                    let sole_seeds =
+                                        crate::storage::blob_tracker::get_sole_seed_files(
+                                            &ws_db,
+                                            &our_node_id,
+                                        )
+                                        .unwrap_or_default();
+                                    if !sole_seeds.is_empty() {
+                                        has_sole_seeds = true;
+                                    }
                                 }
-                                let sole_seeds = crate::storage::blob_tracker::get_sole_seed_files(&db, &our_node_id).unwrap_or_default();
-                                if sole_seeds.is_empty() {
+                                if !has_sole_seeds {
                                     // Direct shutdown when not the sole active seed for any files
                                     app_handle_clone.exit(0);
                                 } else {
@@ -781,7 +810,7 @@ mod tests {
         {
             let mut guard = state.engine.write().await;
             if let Some(engine) = guard.as_mut() {
-                engine.update_network_alpn(state.db.clone());
+                engine.update_network_alpn(state.db.clone()).await;
             }
         }
         let post_fix_write_elapsed = write_start.elapsed();

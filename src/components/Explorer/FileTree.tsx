@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useCallback } from 'react';
+import React, { useState, useMemo, useCallback, useEffect, useRef } from 'react';
 import { 
   UploadCloud, 
   Plus, 
@@ -13,9 +13,10 @@ import {
   Download,
   FolderInput,
   Archive,
-  X
+  X,
+  Loader2
 } from 'lucide-react';
-import { FileEntry, UploadItem } from '../../types';
+import { FileEntry, UploadItem, isActiveUploadStage } from '../../types';
 import { isSameNodeId } from '../../utils/nodeId';
 import { formatBytes } from '../../utils/formatters';
 import { FileRow } from './FileRow';
@@ -37,6 +38,8 @@ interface FileTreeProps {
   isRoot?: boolean;
   currentFolderName?: string;
   workspaceName?: string;
+  workspaceKey?: string;
+  workspaceResetNonce?: number;
   isPrivateWorkspace?: boolean;
   onSelectFile: (file: FileEntry) => void;
   onNavigateFolder: (name: string) => void;
@@ -84,6 +87,8 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
   isRoot = true,
   currentFolderName,
   workspaceName,
+  workspaceKey,
+  workspaceResetNonce = 0,
   isPrivateWorkspace = false,
   onSelectFile,
   onNavigateFolder,
@@ -120,6 +125,27 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
   const [starredOnly, setStarredOnly] = useState(false);
   const [internalSelectedHashes, setInternalSelectedHashes] = useState<string[]>([]);
 
+  const prevWorkspaceKeyRef = useRef<string | undefined>(workspaceKey);
+  const prevWorkspaceResetNonceRef = useRef<number>(workspaceResetNonce);
+
+  useEffect(() => {
+    const keySwitched =
+      prevWorkspaceKeyRef.current !== undefined &&
+      workspaceKey !== undefined &&
+      prevWorkspaceKeyRef.current !== workspaceKey;
+    const nonceChanged = workspaceResetNonce !== prevWorkspaceResetNonceRef.current;
+
+    if (keySwitched || nonceChanged) {
+      setOfflineOnly(false);
+      setStarredOnly(false);
+      setInternalSelectedHashes([]);
+    }
+    if (workspaceKey !== undefined) {
+      prevWorkspaceKeyRef.current = workspaceKey;
+    }
+    prevWorkspaceResetNonceRef.current = workspaceResetNonce;
+  }, [workspaceKey, workspaceResetNonce]);
+
   const activeSelected = selectedHashes !== undefined ? selectedHashes : internalSelectedHashes;
 
   const handleDragOver = (e: React.DragEvent) => {
@@ -144,10 +170,7 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
   };
 
   const activeUploads = useMemo(
-    () =>
-      uploadQueue.filter(
-        (item) => item.status === 'preparing' || item.status === 'uploading'
-      ),
+    () => uploadQueue.filter((item) => isActiveUploadStage(item.status)),
     [uploadQueue]
   );
 
@@ -364,8 +387,8 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
           </div>
         </div>
 
-        {/* Action buttons: only show in toolbar when files exist to prevent duplication with empty state buttons */}
-        {filteredFiles.length > 0 && (
+        {/* Action buttons: show when files exist or uploads are active to avoid duplicating empty-state buttons */}
+        {(filteredFiles.length > 0 || activeUploads.length > 0) && (
           <div className="flex flex-wrap items-center gap-2">
             {!isRoot && currentFolderName && onExportFolderZip && (
               <button
@@ -451,6 +474,22 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
               </button>
             )}
           </div>
+        </div>
+      ) : filteredFiles.length === 0 && activeUploads.length > 0 ? (
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex flex-col items-center justify-center flex-1 text-center p-8"
+        >
+          <div className="w-16 h-16 rounded-full bg-blue-50 flex items-center justify-center text-blue-600 mb-4 shadow-xs">
+            <Loader2 className="w-8 h-8 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+          </div>
+          <h3 className="text-base font-semibold text-gray-800 mb-1">
+            Uploading {activeUploads.length} {activeUploads.length === 1 ? 'file' : 'files'}...
+          </h3>
+          <p className="text-xs text-fg-muted max-w-sm">
+            Your files will appear here automatically once uploaded to the workspace. Track status in the upload queue below.
+          </p>
         </div>
       ) : (
         <div className="divide-y divide-gray-100 flex-1">

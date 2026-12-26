@@ -61,7 +61,7 @@ describe('FileRow Component', () => {
     expect(screen.getByText('Seeding')).toBeInTheDocument();
   });
 
-  it('renders Downloading... badge without fabricated percentage when download_progress is absent', () => {
+  it('renders Downloading... badge without fabricated percentage and marks spinner aria-hidden when download_progress is absent', () => {
     const downloadingFile: FileEntry = {
       name: 'Lectures_Week04.mp4',
       hash: 'dl9012',
@@ -73,7 +73,10 @@ describe('FileRow Component', () => {
     render(<FileRow file={downloadingFile} {...dummyProps} />);
 
     expect(screen.getByText('Lectures_Week04.mp4')).toBeInTheDocument();
-    expect(screen.getByText('Downloading...')).toBeInTheDocument();
+    const badge = screen.getByText('Downloading...');
+    expect(badge).toBeInTheDocument();
+    const spinner = badge.querySelector('svg');
+    expect(spinner).toHaveAttribute('aria-hidden', 'true');
     expect(screen.queryByText(/%/)).not.toBeInTheDocument();
   });
 

@@ -5,7 +5,8 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::commands::sanitize_ipc_error;
 use crate::p2p::engine::IrohEngine;
-use crate::p2p::sync::{broadcast_catalog_event, SyncMessage};
+use crate::p2p::sync::{broadcast_catalog_event_with_db, SyncMessage};
+use crate::storage::db::Database;
 use crate::storage::blob_tracker::{
     cast_delete_vote, cast_keep_vote, get_blob, get_seed_count,
     list_all_blobs_filtered_for_node, record_peer_seed, remove_delete_vote, remove_keep_vote,
@@ -40,10 +41,10 @@ async fn resolve_upload_context(
     Ok((store, key.public().to_string(), None))
 }
 
-/// Broadcast a catalog event only when a running engine is available.
-async fn broadcast_catalog_event_opt(engine: &Option<IrohEngine>, msg: SyncMessage) {
+/// Broadcast a catalog event scoped strictly to `db`'s workspace when a running engine is available (CRITICAL-1).
+async fn broadcast_catalog_event_opt(engine: &Option<IrohEngine>, db: &Database, msg: SyncMessage) {
     if let Some(engine) = engine.as_ref() {
-        broadcast_catalog_event(&engine.endpoint, &engine.sync_alpn, msg).await;
+        broadcast_catalog_event_with_db(&engine.endpoint, db, &engine.sync_alpn, msg).await;
     }
 }
 
@@ -162,7 +163,7 @@ async fn publish_catalog_blob(
         is_cached: true,
         ..Default::default()
     };
-    broadcast_catalog_event_opt(engine, SyncMessage::FileAdded(record.clone())).await;
+    broadcast_catalog_event_opt(engine, db, SyncMessage::FileAdded(record.clone())).await;
     Ok(record)
 }
 
@@ -524,8 +525,9 @@ pub(crate) async fn read_file_bytes_impl(
                     &signature_hex,
                 );
 
-                broadcast_catalog_event(
+                broadcast_catalog_event_with_db(
                     &engine.endpoint,
+                    &state.db,
                     &engine.sync_alpn,
                     SyncMessage::SeedingReceipt {
                         hash: hash.clone(),
@@ -541,8 +543,9 @@ pub(crate) async fn read_file_bytes_impl(
         }
 
         // Broadcast to swarm that this node is now actively seeding this blob!
-        broadcast_catalog_event(
+        broadcast_catalog_event_with_db(
             &engine.endpoint,
+            &state.db,
             &engine.sync_alpn,
             SyncMessage::FileSeeded {
                 hash: hash.clone(),
@@ -680,17 +683,27 @@ async fn save_note_impl(
         return Err("Failed to record note deletion tombstone.".to_string());
     }
 
-    if let Some(old_name) = rec.name.as_deref() {
-        if old_name != clean_name {
-            let _ = store.tags().delete(old_name.as_bytes()).await;
+    let referenced_elsewhere = {
+        let db_check = state.db.clone();
+        let h_check = hash.clone();
+        tokio::task::spawn_blocking(move || db_check.is_hash_referenced_in_other_workspaces(&h_check))
+            .await
+            .unwrap_or(true)
+    };
+    if !referenced_elsewhere {
+        if let Some(old_name) = rec.name.as_deref() {
+            if old_name != clean_name {
+                let _ = store.tags().delete(old_name.as_bytes()).await;
+            }
         }
+        let _ = store.tags().delete(hash.as_bytes()).await;
     }
-    let _ = store.tags().delete(hash.as_bytes()).await;
     let _ = store.tags().set(clean_name.as_bytes(), tag_info).await;
 
     if let Some(engine) = engine.as_ref() {
-        broadcast_catalog_event(
+        broadcast_catalog_event_with_db(
             &engine.endpoint,
+            &state.db,
             &engine.sync_alpn,
             SyncMessage::FileDeletedTombstone(tombstone),
         )
@@ -795,13 +808,22 @@ async fn delete_file_impl(
         return Err("Failed to record deletion tombstone.".to_string());
     }
 
-    // 3. Delete blob data tags from local Iroh store
+    // 3. Delete blob data tags from local Iroh store only if no other workspace references the hash (HIGH-1)
     if let Some(store) = resolve_local_store(state).await {
-        let _ = store.tags().delete(hash.as_bytes()).await;
+        let db_check = state.db.clone();
+        let h_check = hash.clone();
+        let referenced_elsewhere = tokio::task::spawn_blocking(move || {
+            db_check.is_hash_referenced_in_other_workspaces(&h_check)
+        })
+        .await
+        .unwrap_or(true);
+        if !referenced_elsewhere {
+            let _ = store.tags().delete(hash.as_bytes()).await;
+        }
     }
 
-    // 4. Broadcast cryptographically signed tombstone deletion event to the entire swarm
-    broadcast_catalog_event_opt(&engine, SyncMessage::FileDeletedTombstone(tombstone)).await;
+    // 4. Broadcast cryptographically signed tombstone deletion event to this workspace's swarm
+    broadcast_catalog_event_opt(&engine, &state.db, SyncMessage::FileDeletedTombstone(tombstone)).await;
     state.disk_size_cache.mark_dirty();
 
     tracing::info!(hash = %hash, "Deleted file from workspace (owner signed tombstone)");
@@ -829,6 +851,7 @@ pub async fn vote_delete_file(
     // Broadcast vote to all connected swarm peers
     broadcast_catalog_event_opt(
         &engine,
+        &state.db,
         SyncMessage::FileVoteDelete {
             hash: hash.clone(),
             voter_node_id: my_node_id.clone(),
@@ -855,6 +878,7 @@ pub async fn unvote_delete_file(
     // Broadcast unvote to all swarm peers
     broadcast_catalog_event_opt(
         &engine,
+        &state.db,
         SyncMessage::FileUnvoteDelete {
             hash: hash.clone(),
             voter_node_id: my_node_id,
@@ -885,6 +909,7 @@ pub async fn vote_keep_file(
     // Broadcast keep vote to all connected swarm peers
     broadcast_catalog_event_opt(
         &engine,
+        &state.db,
         SyncMessage::FileVoteKeep {
             hash: hash.clone(),
             voter_node_id: my_node_id.clone(),
@@ -911,6 +936,7 @@ pub async fn unvote_keep_file(
     // Broadcast unvote to all swarm peers
     broadcast_catalog_event_opt(
         &engine,
+        &state.db,
         SyncMessage::FileUnvoteKeep {
             hash: hash.clone(),
             voter_node_id: my_node_id,
@@ -939,12 +965,22 @@ pub async fn evict_local_file(hash: String, state: State<'_, AppState>) -> Resul
     }
 
     if let Some(store) = resolve_local_store(&state).await {
-        let _ = store.tags().delete(hash.as_bytes()).await;
+        let db_check = state.db.clone();
+        let h_check = hash.clone();
+        let referenced_elsewhere = tokio::task::spawn_blocking(move || {
+            db_check.is_hash_referenced_in_other_workspaces(&h_check)
+        })
+        .await
+        .unwrap_or(true);
+        if !referenced_elsewhere {
+            let _ = store.tags().delete(hash.as_bytes()).await;
+        }
     }
 
     // Broadcast to the swarm that this node is no longer seeding this blob
     broadcast_catalog_event_opt(
         &engine,
+        &state.db,
         SyncMessage::FileUnseeded {
             hash: hash.clone(),
             seeder_node_id: my_node_id,
@@ -990,6 +1026,7 @@ pub async fn move_file(
     // Broadcast file moved event to connected peers
     broadcast_catalog_event_opt(
         &engine,
+        &state.db,
         SyncMessage::FileMoved {
             hash,
             new_name: clean_path,
@@ -1982,10 +2019,16 @@ pub async fn pick_files_dialog(
         let mut list = Vec::new();
         for handle in handles {
             let path = handle.path().to_path_buf();
-            let meta = std::fs::metadata(&path).map_err(|e| format!("cannot read file metadata: {e}"))?;
+            let meta = std::fs::metadata(&path)
+                .map_err(|e| sanitize_ipc_error("Inspect selected file", e))?;
             let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
             let path_str = path.to_string_lossy().to_string();
             state.approve_path_for(crate::ApprovalPurpose::ReadUploadFile, &path_str);
+            // F-07: User-selected .zip files can be either uploaded raw or unpacked via ZipImportModal;
+            // approving both purposes and revoking the pair on consume preserves single-use AUDIT-09.
+            if name.to_ascii_lowercase().ends_with(".zip") {
+                state.approve_path_for(crate::ApprovalPurpose::ReadImportZip, &path_str);
+            }
             list.push(SelectedFileInfo {
                 path: path_str,
                 name,
@@ -2011,10 +2054,13 @@ pub async fn pick_zip_dialog(
 
     if let Some(handle) = file {
         let path = handle.path().to_path_buf();
-        let meta = std::fs::metadata(&path).map_err(|e| format!("cannot read file metadata: {e}"))?;
+        let meta = std::fs::metadata(&path)
+            .map_err(|e| sanitize_ipc_error("Inspect selected ZIP archive", e))?;
         let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
         let path_str = path.to_string_lossy().to_string();
         state.approve_path_for(crate::ApprovalPurpose::ReadImportZip, &path_str);
+        // F-07: Allow ZipImportModal "Upload as Single .zip" on a user-selected ZIP (single-use pair).
+        state.approve_path_for(crate::ApprovalPurpose::ReadUploadFile, &path_str);
         Ok(Some(SelectedFileInfo {
             path: path_str,
             name,
@@ -2526,7 +2572,7 @@ pub async fn import_zip_archive_internal<R: std::io::Read + std::io::Seek + Send
             ..Default::default()
         };
 
-        broadcast_catalog_event_opt(&engine, SyncMessage::FileAdded(record)).await;
+        broadcast_catalog_event_opt(&engine, &state.db, SyncMessage::FileAdded(record)).await;
         summary.files_imported += 1;
         summary.total_bytes += size_bytes;
         state.bandwidth.record_upload(size_bytes);
@@ -2618,10 +2664,12 @@ pub async fn import_zip_file(
     target_folder: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<ZipImportSummary, String> {
-    // SECURITY (AUDIT-09, F-10): Only allow importing ZIP files selected via pick_zip_dialog.
+    // SECURITY (AUDIT-09, F-10, F-07): Only allow importing ZIP files selected via native picker
+    // and revoke paired single-use ReadUploadFile approval upon consumption.
     if !state.consume_approved_path_for(crate::ApprovalPurpose::ReadImportZip, &file_path) {
         return Err("Security restriction: ZIP archive path must be selected via the native file picker.".to_string());
     }
+    state.revoke_approved_path_for(crate::ApprovalPurpose::ReadUploadFile, &file_path);
     let archive_name = std::path::Path::new(&file_path)
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -2673,10 +2721,12 @@ pub async fn upload_file_path(
     target_name: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
-    // SECURITY (AUDIT-09, F-10): Only allow uploading files selected via pick_files_dialog.
+    // SECURITY (AUDIT-09, F-10, F-07): Only allow uploading files selected via native picker
+    // and revoke paired single-use ReadImportZip approval upon consumption.
     if !state.consume_approved_path_for(crate::ApprovalPurpose::ReadUploadFile, &file_path) {
         return Err("Security restriction: File path must be selected via the native file picker.".to_string());
     }
+    state.revoke_approved_path_for(crate::ApprovalPurpose::ReadImportZip, &file_path);
     let path = std::path::Path::new(&file_path);
     let meta = std::fs::metadata(path).map_err(|e| sanitize_ipc_error("Inspect selected file", e))?;
     if !meta.is_file() {
@@ -2773,9 +2823,18 @@ async fn batch_delete_files_impl(
                 Ok(true)
             ) {
                 if let Some(store) = store.as_ref() {
-                    let _ = store.tags().delete(hash.as_bytes()).await;
+                    let db_check = state.db.clone();
+                    let h_check = hash.clone();
+                    let referenced_elsewhere = tokio::task::spawn_blocking(move || {
+                        db_check.is_hash_referenced_in_other_workspaces(&h_check)
+                    })
+                    .await
+                    .unwrap_or(true);
+                    if !referenced_elsewhere {
+                        let _ = store.tags().delete(hash.as_bytes()).await;
+                    }
                 }
-                broadcast_catalog_event_opt(&engine, SyncMessage::FileDeletedTombstone(tombstone)).await;
+                broadcast_catalog_event_opt(&engine, &state.db, SyncMessage::FileDeletedTombstone(tombstone)).await;
                 deleted.push(hash);
             }
         } else {
@@ -2783,6 +2842,7 @@ async fn batch_delete_files_impl(
             if cast_delete_vote(&state.db, &hash, &my_id).is_ok() {
                 broadcast_catalog_event_opt(
                     &engine,
+                    &state.db,
                     SyncMessage::FileVoteDelete {
                         hash: hash.clone(),
                         voter_node_id: my_id.clone(),
@@ -2847,6 +2907,7 @@ pub async fn batch_move_files(
                 if rename_blob(&state.db, &hash, &sanitized).is_ok() {
                     broadcast_catalog_event_opt(
                         &engine,
+                        &state.db,
                         SyncMessage::FileMoved {
                             hash: hash.clone(),
                             new_name: sanitized,
@@ -2878,8 +2939,9 @@ pub async fn rate_file(
     crate::storage::blob_tracker::rate_file(&state.db, &hash, &my_id, rating)
         .map_err(|e| sanitize_ipc_error("Rate file", e))?;
 
-    broadcast_catalog_event(
+    broadcast_catalog_event_with_db(
         &engine.endpoint,
+        &state.db,
         &engine.sync_alpn,
         SyncMessage::FileRated {
             hash,
@@ -2923,8 +2985,9 @@ pub async fn report_dangerous(
     )
     .map_err(|e| sanitize_ipc_error("Submit security report", e))?;
 
-    broadcast_catalog_event(
+    broadcast_catalog_event_with_db(
         &engine.endpoint,
+        &state.db,
         &engine.sync_alpn,
         SyncMessage::FileQuarantineReport {
             hash,
@@ -2965,8 +3028,9 @@ pub async fn create_folder(
     .map_err(|e| sanitize_ipc_error("Create folder", e))?;
 
     if let Some(engine) = engine_opt {
-        broadcast_catalog_event(
+        broadcast_catalog_event_with_db(
             &engine.endpoint,
+            &state.db,
             &engine.sync_alpn,
             SyncMessage::FolderCreated { path: path.clone() },
         )
@@ -3008,16 +3072,26 @@ pub async fn delete_folder(
         )
         .map_err(|e| sanitize_ipc_error("Delete folder", e))?;
 
-        // Prune raw blob storage tags for deleted hashes
+        // Prune raw blob storage tags for deleted hashes only when unreferenced by other workspaces (HIGH-1)
         if let Some(engine) = engine_opt.as_ref() {
             for h in &deleted_hashes {
-                let _ = engine.store.tags().delete(h.as_bytes()).await;
+                let db_check = state.db.clone();
+                let h_check = h.clone();
+                let referenced_elsewhere = tokio::task::spawn_blocking(move || {
+                    db_check.is_hash_referenced_in_other_workspaces(&h_check)
+                })
+                .await
+                .unwrap_or(true);
+                if !referenced_elsewhere {
+                    let _ = engine.store.tags().delete(h.as_bytes()).await;
+                }
             }
 
             // Broadcast deletion tombstones first
             if !tombstones.is_empty() {
-                broadcast_catalog_event(
+                broadcast_catalog_event_with_db(
                     &engine.endpoint,
+                    &state.db,
                     &engine.sync_alpn,
                     SyncMessage::TombstoneDump(tombstones),
                 )
@@ -3025,8 +3099,9 @@ pub async fn delete_folder(
             }
 
             // Broadcast FolderDeleted
-            broadcast_catalog_event(
+            broadcast_catalog_event_with_db(
                 &engine.endpoint,
+                &state.db,
                 &engine.sync_alpn,
                 SyncMessage::FolderDeleted { path: path.clone() },
             )
@@ -3046,8 +3121,9 @@ pub async fn delete_folder(
             .map_err(|e| sanitize_ipc_error("Delete folder", e))?;
 
         if let Some(engine) = state.snapshot_engine().await {
-            broadcast_catalog_event(
+            broadcast_catalog_event_with_db(
                 &engine.endpoint,
+                &state.db,
                 &engine.sync_alpn,
                 SyncMessage::FolderDeleted { path: path.clone() },
             )

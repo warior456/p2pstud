@@ -171,10 +171,10 @@ describe('App upload, drag-and-drop, and ZIP archive workflows', () => {
       });
     });
 
-    it('uploads path-backed files from fallback input via upload_file_path', async () => {
+    it('uploads files from fallback input via upload_file_bytes even if a JS path property exists (AUDIT-09)', async () => {
       const { invokeMock } = setupTauriMock({
         handlers: {
-          upload_file_path: () => 'hash-path',
+          upload_file_bytes: () => 'hash-bytes-safe',
         },
       });
 
@@ -188,11 +188,12 @@ describe('App upload, drag-and-drop, and ZIP archive workflows', () => {
       fireEvent.change(fileInput, { target: { files: [file] } });
 
       await waitFor(() => {
-        expect(invokeMock).toHaveBeenCalledWith('upload_file_path', {
-          filePath: '/home/student/slides.pdf',
-          targetName: 'slides.pdf',
+        expect(invokeMock).toHaveBeenCalledWith('upload_file_bytes', {
+          name: 'slides.pdf',
+          data: Array.from(new TextEncoder().encode('pdf-data')),
         });
       });
+      expect(invokeMock).not.toHaveBeenCalledWith('upload_file_path', expect.anything());
     });
   });
 
@@ -319,6 +320,11 @@ describe('App upload, drag-and-drop, and ZIP archive workflows', () => {
             total_bytes: 4096,
             errors: [],
           }),
+          import_zip_bytes: () => ({
+            files_imported: 2,
+            total_bytes: 4096,
+            errors: [],
+          }),
         },
       });
 
@@ -337,7 +343,7 @@ describe('App upload, drag-and-drop, and ZIP archive workflows', () => {
       });
       expect(screen.queryByRole('button', { name: /Dismiss all uploads/i })).not.toBeInTheDocument();
 
-      // Drop ZIP -> Unpack -> UploadQueueDrawer still stays absent
+      // Drop ZIP -> Unpack -> UploadQueueDrawer still stays absent (and uses import_zip_bytes under AUDIT-09)
       const dropTarget = screen.getByText('Shared Workspace is Empty');
       const zipFile = createFileWithBytes('dropped-pack.zip', 'PK-data', 'application/zip');
       Object.defineProperty(zipFile, 'path', { value: '/tmp/dropped-pack.zip' });
@@ -585,6 +591,94 @@ describe('App upload, drag-and-drop, and ZIP archive workflows', () => {
       });
       expect(errorSpy).toHaveBeenCalled();
       expect(listeners.get('export-progress')?.size ?? 0).toBe(0);
+    });
+  });
+
+  describe('Downloading badge persistence and FileTree uploading placeholder', () => {
+    it('preserves Downloading... badge across list_files refresh polling and restores true pinned state on failure (F-08)', async () => {
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      let rejectDownload!: (err: Error) => void;
+      const downloadPromise = new Promise<string>((_, reject) => {
+        rejectDownload = reject;
+      });
+
+      const pinnedRecord: MockBlobRecord = {
+        hash: '2'.repeat(64),
+        name: 'PinnedExam.pdf',
+        size_bytes: 4096,
+        last_accessed_at: 1700000000,
+        is_pinned: true,
+        owner_node_id: 'a'.repeat(64),
+        is_cached: true,
+      };
+
+      let listCalls = 0;
+      setupTauriMock({
+        files: [pinnedRecord],
+        handlers: {
+          list_files: () => {
+            listCalls += 1;
+            return [pinnedRecord];
+          },
+          download_file_to_downloads: () => downloadPromise,
+        },
+      });
+
+      render(<App />);
+      await screen.findByText('PinnedExam.pdf');
+      expect(screen.getByText('Pinned')).toBeInTheDocument();
+
+      // Trigger Save to Downloads Folder
+      fireEvent.click(screen.getByRole('button', { name: 'Actions for PinnedExam.pdf' }));
+      fireEvent.click(screen.getByRole('menuitem', { name: /Save to Downloads Folder/i }));
+
+      expect(await screen.findByText('Downloading...')).toBeInTheDocument();
+
+      // Trigger a manual catalog refresh (simulating 2s list_files poll while download is still in flight)
+      const callsBeforeRefresh = listCalls;
+      fireEvent.click(
+        screen.getByRole('button', { name: /Refresh Swarm Catalog & Verify Online Seeds/i })
+      );
+      await waitFor(() => {
+        expect(listCalls).toBeGreaterThan(callsBeforeRefresh);
+      });
+
+      // Badge MUST still say Downloading... rather than reverting to Pinned mid-download
+      expect(screen.getByText('Downloading...')).toBeInTheDocument();
+
+      // Reject download -> true backend sync_state ('Pinned') is restored, NOT overwritten to 'Cloud Only'
+      rejectDownload(new Error('Disk full'));
+      await waitFor(() => {
+        expect(screen.getByText('Pinned')).toBeInTheDocument();
+      });
+      expect(screen.queryByText('Cloud Only')).not.toBeInTheDocument();
+      errorSpy.mockRestore();
+    });
+
+    it('renders uploading placeholder and keeps toolbar upload buttons visible when empty workspace has active uploads (F-15)', () => {
+      render(
+        <FileTree
+          files={[]}
+          uploadQueue={[
+            {
+              id: 'u-1',
+              name: 'Syllabus.pdf',
+              size_bytes: 1024,
+              status: 'preparing',
+            },
+          ]}
+          onSelectFile={vi.fn()}
+          onNavigateFolder={vi.fn()}
+          onPin={vi.fn()}
+          onUnpin={vi.fn()}
+          onDownload={vi.fn()}
+          onPreview={vi.fn()}
+          onTriggerUpload={vi.fn()}
+        />
+      );
+
+      expect(screen.getByText(/Uploading 1 file\.\.\./i)).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /Upload File/i })).toBeInTheDocument();
     });
   });
 });

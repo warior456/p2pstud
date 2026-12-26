@@ -14,6 +14,20 @@ use serde::{Deserialize, Serialize};
 const ONBOARDING_COMPLETE_KEY: &str = "onboarding_complete";
 const ONBOARDING_COMPLETE_FILE: &str = "onboarding_complete.txt";
 const SYNC_WORKSPACES_FILE: &str = "sync_workspaces.json";
+const GLOBAL_NETWORK_PROFILE_FILE: &str = "network_profile.json";
+
+/// Hard upper bound on simultaneously sync-enabled workspaces (strictly <= MAX_CACHED_SWARM_KEYS = 16).
+pub const MAX_SYNC_WORKSPACES: usize = 8;
+/// Hard upper bound on workspace passphrase byte length.
+pub const MAX_NETWORK_SECRET_LEN: usize = 512;
+
+/// App-global network profile state shared across active and background workspace handles
+/// so stale per-workspace rules can never clobber Campus Stealth mode (HIGH-2).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct GlobalNetworkProfile {
+    profile_override: Option<String>,
+    ssid_rules: HashMap<String, String>,
+}
 
 /// Opaque 32-byte identifier for a workspace swarm, derived via domain-separated BLAKE3
 /// so plaintext passphrases are never retained in static memory maps.
@@ -29,6 +43,17 @@ pub fn swarm_id_for_secret(secret: &str) -> SwarmId {
     }
 }
 
+/// Derive a non-secret display label for a workspace (AUDIT-57 / F-03: never exposes plaintext passphrase).
+pub fn safe_workspace_display_name(secret: &str) -> String {
+    let trimmed = secret.trim();
+    if trimmed.is_empty() {
+        "Default Network (Open Swarm)".to_string()
+    } else {
+        let sid = swarm_id_for_secret(trimmed);
+        format!("Private Workspace #{}", hex::encode(&sid[..3]))
+    }
+}
+
 /// Default campus Wi-Fi SSIDs pre-seeded with the `campus` stealth profile.
 pub(crate) const DEFAULT_CAMPUS_SSIDS: &[&str] = &[
     "eduroam",
@@ -38,7 +63,7 @@ pub(crate) const DEFAULT_CAMPUS_SSIDS: &[&str] = &[
 ];
 
 /// Information about a network database instance.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct NetworkDatabaseInfo {
     pub network_secret: String,
     pub display_name: String,
@@ -48,6 +73,27 @@ pub struct NetworkDatabaseInfo {
     pub is_active: bool,
     #[serde(default)]
     pub sync_enabled: bool,
+}
+
+impl std::fmt::Debug for NetworkDatabaseInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NetworkDatabaseInfo")
+            .field(
+                "network_secret",
+                &if self.network_secret.is_empty() {
+                    "<public>"
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .field("display_name", &self.display_name)
+            .field("db_file", &self.db_file)
+            .field("file_count", &self.file_count)
+            .field("seedable_file_count", &self.seedable_file_count)
+            .field("is_active", &self.is_active)
+            .field("sync_enabled", &self.sync_enabled)
+            .finish()
+    }
 }
 
 /// Summary of a cross-network file transfer.
@@ -862,9 +908,106 @@ pub struct Database {
     /// Explicit set of workspace secrets enabled for simultaneous background syncing
     /// (persisted to `sync_workspaces.json`). Empty means single-active-workspace mode.
     sync_enabled_secrets: RwLock<HashSet<String>>,
+    /// App-global network profile (override + SSID rules) shared by the primary DB and
+    /// all background workspace handles so stale per-workspace settings never clobber Campus Stealth.
+    shared_profile: Arc<RwLock<GlobalNetworkProfile>>,
 }
 
 impl Database {
+    /// Tighten permissions on an existing sensitive state or SQLite database file (owner-only).
+    fn restrict_existing_private_file(path: &Path) {
+        if !path.exists() {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        }
+        #[cfg(windows)]
+        {
+            let _ = crate::p2p::identity::restrict_file_to_current_user(path);
+        }
+    }
+
+    /// Load or seed the app-global network profile from `network_profile.json` (or initial DB).
+    fn load_or_seed_global_profile(data_dir: &Path, conn: &Connection) -> GlobalNetworkProfile {
+        let profile_path = data_dir.join(GLOBAL_NETWORK_PROFILE_FILE);
+        if profile_path.exists() {
+            Self::restrict_existing_private_file(&profile_path);
+            if let Ok(content) = fs::read_to_string(&profile_path) {
+                if let Ok(parsed) = serde_json::from_str::<GlobalNetworkProfile>(&content) {
+                    return parsed;
+                }
+            }
+        }
+        let mut seeded = GlobalNetworkProfile::default();
+        seeded.profile_override = conn
+            .query_row::<String, _, _>(
+                "SELECT value FROM settings WHERE key = 'network_profile_override'",
+                [],
+                |r| r.get(0),
+            )
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        for ssid in DEFAULT_CAMPUS_SSIDS {
+            seeded
+                .ssid_rules
+                .insert((*ssid).to_string(), "campus".to_string());
+        }
+        if let Ok(mut stmt) = conn.prepare("SELECT ssid, profile FROM network_ssid_rules") {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
+                for (ssid, prof) in rows.flatten() {
+                    seeded.ssid_rules.insert(ssid, prof);
+                }
+            }
+        }
+        seeded
+    }
+
+    fn persist_global_profile(&self, profile: &GlobalNetworkProfile) -> Result<()> {
+        if self.data_dir.as_os_str().is_empty() || !self.data_dir.is_dir() {
+            return Ok(());
+        }
+        let path = self.data_dir.join(GLOBAL_NETWORK_PROFILE_FILE);
+        let json = serde_json::to_string_pretty(profile)?;
+        Self::write_private_file(&path, json.as_bytes())
+    }
+
+    /// Read the app-global manual network profile override (`"campus"` / `"trusted"`).
+    pub fn global_network_profile_override(&self) -> Option<String> {
+        self.shared_profile
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .profile_override
+            .clone()
+    }
+
+    /// Look up an SSID rule from the app-global network profile.
+    pub fn global_ssid_rule(&self, ssid: &str) -> Option<String> {
+        self.shared_profile
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .ssid_rules
+            .get(ssid.trim())
+            .cloned()
+    }
+
+    /// Persist a single SSID rule into the app-global network profile.
+    pub fn set_global_ssid_rule(&self, ssid: &str, profile: &str) -> Result<()> {
+        let mut guard = self
+            .shared_profile
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .ssid_rules
+            .insert(ssid.trim().to_string(), profile.to_string());
+        self.persist_global_profile(&guard)
+    }
+
     /// Open the SQLite database for the active or default network and run pending migrations.
     pub fn open(path: &Path) -> Result<Self> {
         let data_dir = if path.is_dir() {
@@ -873,8 +1016,14 @@ impl Database {
             path.parent().unwrap_or(path).to_path_buf()
         };
 
-        // Determine active network secret from active_network.txt if present
+        // Audit permissions on persisted sensitive state files on startup (MEDIUM-3)
         let active_txt = data_dir.join("active_network.txt");
+        Self::restrict_existing_private_file(&active_txt);
+        Self::restrict_existing_private_file(&data_dir.join("known_networks.json"));
+        let sync_file = data_dir.join(SYNC_WORKSPACES_FILE);
+        Self::restrict_existing_private_file(&sync_file);
+
+        // Determine active network secret from active_network.txt if present
         let initial_secret = if active_txt.exists() {
             fs::read_to_string(&active_txt).unwrap_or_default().trim().to_string()
         } else {
@@ -895,22 +1044,31 @@ impl Database {
 
         let conn = Connection::open(&target_db_file)
             .with_context(|| format!("opening SQLite at {}", target_db_file.display()))?;
+        Self::restrict_existing_private_file(&target_db_file);
 
         apply_migrations_to_conn(&conn)?;
         canonicalize_node_ids_in_conn(&conn)?;
 
-        // Load persisted multi-workspace background sync selection if present
-        let sync_file = data_dir.join(SYNC_WORKSPACES_FILE);
-        let initial_sync_set: HashSet<String> = if sync_file.exists() {
+        // Ensure settings.network_secret matches initial_secret on startup (MEDIUM-4)
+        conn.execute(
+            "INSERT INTO settings(key, value) VALUES('network_secret', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![&initial_secret],
+        )?;
+
+        let shared_profile = Arc::new(RwLock::new(Self::load_or_seed_global_profile(
+            &data_dir, &conn,
+        )));
+
+        // Load persisted multi-workspace background sync selection if present, pruning
+        // nonexistent DB files and enforcing MAX_SYNC_WORKSPACES (HIGH-4, MEDIUM-4).
+        let raw_sync_list: Vec<String> = if sync_file.exists() {
             fs::read_to_string(&sync_file)
                 .ok()
                 .and_then(|content| serde_json::from_str::<Vec<String>>(&content).ok())
                 .unwrap_or_default()
-                .into_iter()
-                .map(|s| s.trim().to_string())
-                .collect()
         } else {
-            HashSet::new()
+            Vec::new()
         };
 
         let db = Database {
@@ -921,8 +1079,52 @@ impl Database {
             lock_acquisitions: AtomicUsize::new(0),
             network_generation: Arc::new(AtomicU64::new(0)),
             background_dbs: RwLock::new(HashMap::new()),
-            sync_enabled_secrets: RwLock::new(initial_sync_set.clone()),
+            sync_enabled_secrets: RwLock::new(HashSet::new()),
+            shared_profile,
         };
+
+        let mut initial_sync_set = HashSet::new();
+        let mut pruned_any = false;
+        for s in raw_sync_list {
+            let trimmed = s.trim().to_string();
+            if trimmed.len() > MAX_NETWORK_SECRET_LEN {
+                pruned_any = true;
+                continue;
+            }
+            if trimmed == initial_secret {
+                initial_sync_set.insert(trimmed);
+                continue;
+            }
+            let bg_path = db.get_network_db_path(&trimmed);
+            if !bg_path.exists() {
+                pruned_any = true;
+                continue;
+            }
+            // Enforce MAX_SYNC_WORKSPACES total (including active workspace)
+            let total_with_active = initial_sync_set.len()
+                + usize::from(!initial_sync_set.contains(&initial_secret));
+            if total_with_active >= MAX_SYNC_WORKSPACES {
+                pruned_any = true;
+                continue;
+            }
+            initial_sync_set.insert(trimmed);
+        }
+        if initial_sync_set.len() <= 1 && initial_sync_set.iter().all(|s| s == &initial_secret) {
+            if !initial_sync_set.is_empty() {
+                pruned_any = true;
+            }
+            initial_sync_set.clear();
+        }
+        {
+            let mut sync_guard = db
+                .sync_enabled_secrets
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            *sync_guard = initial_sync_set.clone();
+        }
+        if pruned_any {
+            let _ = db.persist_sync_workspaces(&initial_sync_set);
+        }
 
         let _ = db.register_known_network(&initial_secret);
         db.migrate_global_onboarding_complete();
@@ -951,12 +1153,13 @@ impl Database {
     }
 
     /// Open a dedicated background `Database` handle for a non-active workspace that shares
-    /// `network_switch_lock` and `network_generation` with the primary `Database`.
+    /// `network_switch_lock`, `network_generation`, and `shared_profile` with the primary `Database`.
     fn open_background_handle(&self, secret: &str) -> Result<Arc<Database>> {
         let trimmed = secret.trim().to_string();
         let target_db_file = self.get_network_db_path(&trimmed);
         let conn = Connection::open(&target_db_file)
             .with_context(|| format!("opening background workspace SQLite at {}", target_db_file.display()))?;
+        Self::restrict_existing_private_file(&target_db_file);
         apply_migrations_to_conn(&conn)?;
         canonicalize_node_ids_in_conn(&conn)?;
         conn.execute(
@@ -973,7 +1176,103 @@ impl Database {
             network_generation: Arc::clone(&self.network_generation),
             background_dbs: RwLock::new(HashMap::new()),
             sync_enabled_secrets: RwLock::new(HashSet::new()),
+            shared_profile: Arc::clone(&self.shared_profile),
         }))
+    }
+
+    /// Fail-closed cross-workspace reference check for the shared `FsStore` (HIGH-1).
+    ///
+    /// Returns `true` if `hash` (case-insensitive) is still referenced in `local_blobs` of ANY
+    /// other workspace database (open background DBs or on-disk `p2pstud*.db` files in `data_dir`),
+    /// OR if an I/O / SQLite error prevents verifying another workspace DB.
+    pub fn is_hash_referenced_in_other_workspaces(&self, hash: &str) -> bool {
+        let lower_hash = hash.trim().to_ascii_lowercase();
+        if lower_hash.is_empty() {
+            return false;
+        }
+        let my_secret = self.active_network_secret();
+        let my_db_path = self.get_network_db_path(&my_secret);
+        let my_db_name = my_db_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+
+        // 1. Check already-open background DB handles first
+        let mut checked_filenames = HashSet::new();
+        checked_filenames.insert(my_db_name.clone());
+        let bg_handles: Vec<(String, Arc<Database>)> = self
+            .background_dbs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(k, v)| (k.clone(), Arc::clone(v)))
+            .collect();
+        for (secret, bg_db) in bg_handles {
+            if secret == my_secret {
+                continue;
+            }
+            if let Some(fname) = self
+                .get_network_db_path(&secret)
+                .file_name()
+                .and_then(|n| n.to_str())
+            {
+                checked_filenames.insert(fname.to_string());
+            }
+            let conn = bg_db.conn.lock().unwrap();
+            let exists: Result<bool, rusqlite::Error> = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM local_blobs WHERE LOWER(hash) = ?1)",
+                params![&lower_hash],
+                |r| r.get(0),
+            );
+            match exists {
+                Ok(true) => return true,
+                Ok(false) => {}
+                Err(_) => return true, // Fail closed
+            }
+        }
+
+        // 2. Scan all other `p2pstud*.db` files in `data_dir` (covers primary DB when called
+        //    from a background handle, plus any inactive/unloaded workspace DBs on disk).
+        if self.data_dir.as_os_str().is_empty() || !self.data_dir.is_dir() {
+            return false;
+        }
+        let Ok(entries) = fs::read_dir(&self.data_dir) else {
+            return true; // Fail closed on directory read error
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return true;
+            };
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !(fname.starts_with("p2pstud") && fname.ends_with(".db")) {
+                continue;
+            }
+            if checked_filenames.contains(fname) {
+                continue;
+            }
+            let Ok(conn) = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            else {
+                return true; // Fail closed if another workspace DB cannot be opened
+            };
+            let exists: Result<bool, rusqlite::Error> = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM local_blobs WHERE LOWER(hash) = ?1)",
+                params![&lower_hash],
+                |r| r.get(0),
+            );
+            match exists {
+                Ok(true) => return true,
+                Ok(false) => {}
+                Err(_) => return true, // Fail closed
+            }
+        }
+        false
     }
 
     /// Persist the explicit multi-workspace sync selection to `sync_workspaces.json`.
@@ -1018,6 +1317,9 @@ impl Database {
     ///   and advances `network_generation` so the P2P router remounts immediately.
     pub fn set_workspace_sync_enabled(&self, secret: &str, enabled: bool) -> Result<()> {
         let trimmed = secret.trim().to_string();
+        if trimmed.len() > MAX_NETWORK_SECRET_LEN {
+            anyhow::bail!("Workspace passphrase exceeds maximum length ({MAX_NETWORK_SECRET_LEN} bytes).");
+        }
 
         let _switch_guard = self
             .network_switch_lock
@@ -1038,6 +1340,15 @@ impl Database {
             .unwrap_or_else(|e| e.into_inner());
 
         if enabled {
+            if trimmed != active && !sync_guard.contains(&trimmed) {
+                let current_total = sync_guard.len()
+                    + usize::from(!sync_guard.contains(&active));
+                if current_total >= MAX_SYNC_WORKSPACES {
+                    anyhow::bail!(
+                        "Cannot enable more than {MAX_SYNC_WORKSPACES} simultaneous workspaces. Disable another workspace first."
+                    );
+                }
+            }
             if trimmed != active && !bg_guard.contains_key(&trimmed) {
                 let bg_db = self.open_background_handle(&trimmed)?;
                 bg_guard.insert(trimmed.clone(), bg_db);
@@ -1312,10 +1623,14 @@ impl Database {
     /// Switch active network database.
     pub fn switch_network(&self, new_secret: &str) -> Result<()> {
         let trimmed = new_secret.trim().to_string();
+        if trimmed.len() > MAX_NETWORK_SECRET_LEN {
+            anyhow::bail!("Workspace passphrase exceeds maximum length ({MAX_NETWORK_SECRET_LEN} bytes).");
+        }
         let target_db_file = self.get_network_db_path(&trimmed);
 
         let new_conn = Connection::open(&target_db_file)
             .with_context(|| format!("opening target database {}", target_db_file.display()))?;
+        Self::restrict_existing_private_file(&target_db_file);
 
         apply_migrations_to_conn(&new_conn)?;
         canonicalize_node_ids_in_conn(&new_conn)?;
@@ -1341,10 +1656,12 @@ impl Database {
         }
 
         // Atomically replace active connection, advance network_generation, and update
-        // active_network_secret + background_dbs under a consistent lock order
-        // (`network_switch_lock` -> `conn` -> `active_network_secret` -> `background_dbs` -> `sync_enabled_secrets`),
-        // then finalize/close the old connection outside the locks.
-        let (old_conn, prev_secret_to_bg) = {
+        // active_network_secret + background_dbs in a SINGLE lock critical section
+        // (`network_switch_lock` -> `conn` -> `active_network_secret` -> `background_dbs` -> `sync_enabled_secrets`).
+        // If `prev_secret` stays background-enabled, move `old_conn` directly into `background_dbs`
+        // (eliminates reopen gap/failure, MEDIUM-4), and do NOT silently enroll `trimmed` into
+        // `sync_enabled_secrets` just for viewing it.
+        let conn_to_close: Option<Connection> = {
             let _switch_guard = self
                 .network_switch_lock
                 .write()
@@ -1352,9 +1669,9 @@ impl Database {
             let mut conn_guard = self.conn.lock().unwrap();
             let mut secret_guard = self.active_network_secret.lock().unwrap();
             let mut bg_guard = self.background_dbs.write().unwrap_or_else(|e| e.into_inner());
-            let mut sync_guard = self
+            let sync_guard = self
                 .sync_enabled_secrets
-                .write()
+                .read()
                 .unwrap_or_else(|e| e.into_inner());
 
             // If the target workspace was open in background_dbs, remove its background handle
@@ -1365,41 +1682,33 @@ impl Database {
             let prev = std::mem::replace(&mut *conn_guard, new_conn);
             *secret_guard = trimmed.clone();
 
-            let keep_prev_in_bg = if !sync_guard.is_empty() {
-                sync_guard.insert(trimmed.clone());
-                let _ = self.persist_sync_workspaces(&sync_guard);
-                prev_secret != trimmed && sync_guard.contains(&prev_secret)
+            let keep_prev_in_bg = prev_secret != trimmed && sync_guard.contains(&prev_secret);
+            let close_opt = if keep_prev_in_bg {
+                bg_guard.insert(
+                    prev_secret.clone(),
+                    Arc::new(Database {
+                        network_switch_lock: Arc::clone(&self.network_switch_lock),
+                        conn: Mutex::new(prev),
+                        data_dir: self.data_dir.clone(),
+                        active_network_secret: Mutex::new(prev_secret),
+                        lock_acquisitions: AtomicUsize::new(0),
+                        network_generation: Arc::clone(&self.network_generation),
+                        background_dbs: RwLock::new(HashMap::new()),
+                        sync_enabled_secrets: RwLock::new(HashSet::new()),
+                        shared_profile: Arc::clone(&self.shared_profile),
+                    }),
+                );
+                None
             } else {
-                false
+                Some(prev)
             };
 
             self.network_generation.fetch_add(1, Ordering::SeqCst);
-            (prev, if keep_prev_in_bg { Some(prev_secret) } else { None })
+            close_opt
         };
-        old_conn.flush_prepared_statement_cache();
-        let _ = old_conn.close();
-
-        // If the previous active workspace remains enabled for background sync, reopen its
-        // dedicated background handle now that the old active connection is closed.
-        if let Some(prev_secret) = prev_secret_to_bg {
-            let _switch_guard = self
-                .network_switch_lock
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            let active_now = self.active_network_secret.lock().unwrap().clone();
-            let mut bg_guard = self.background_dbs.write().unwrap_or_else(|e| e.into_inner());
-            let sync_guard = self
-                .sync_enabled_secrets
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
-            if prev_secret != active_now
-                && sync_guard.contains(&prev_secret)
-                && !bg_guard.contains_key(&prev_secret)
-            {
-                if let Ok(bg_db) = self.open_background_handle(&prev_secret) {
-                    bg_guard.insert(prev_secret, bg_db);
-                }
-            }
+        if let Some(old_conn) = conn_to_close {
+            old_conn.flush_prepared_statement_cache();
+            let _ = old_conn.close();
         }
 
         // Persist active network selection (AUDIT-59: private permissions)
@@ -1449,11 +1758,7 @@ impl Database {
 
             let is_active = secret == active_secret;
             let sync_enabled = is_active || sync_set.contains(&secret);
-            let display_name = if secret.is_empty() {
-                "Default Network (Open Swarm)".to_string()
-            } else {
-                secret.clone()
-            };
+            let display_name = safe_workspace_display_name(&secret);
 
             let (file_count, seedable_file_count) = if is_active {
                 let conn = self.conn.lock().unwrap();
@@ -1541,6 +1846,10 @@ impl Database {
             anyhow::bail!("Source network and target network cannot be identical.");
         }
 
+        if tgt_trimmed.len() > MAX_NETWORK_SECRET_LEN {
+            anyhow::bail!("Target workspace passphrase exceeds maximum length ({MAX_NETWORK_SECRET_LEN} bytes).");
+        }
+
         let src_path = self.get_network_db_path(src_trimmed);
         let tgt_path = self.get_network_db_path(tgt_trimmed);
 
@@ -1548,13 +1857,31 @@ impl Database {
             anyhow::bail!("Source database does not exist: {}", src_path.display());
         }
 
-        // Open target connection if not active
-        let target_conn = Connection::open(&tgt_path)?;
-        apply_migrations_to_conn(&target_conn)?;
-        canonicalize_node_ids_in_conn(&target_conn)?;
-
         // Read candidate files from source
         let source_conn = Connection::open_with_flags(&src_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+
+        // Open target connection (or reuse active connection directly to avoid bumping
+        // network_generation and breaking in-flight P2P routers, HIGH-5).
+        let is_target_active = tgt_trimmed == self.active_network_secret();
+        let mut owned_target_conn = if is_target_active {
+            None
+        } else {
+            let c = Connection::open(&tgt_path)?;
+            Self::restrict_existing_private_file(&tgt_path);
+            apply_migrations_to_conn(&c)?;
+            canonicalize_node_ids_in_conn(&c)?;
+            Some(c)
+        };
+        let active_target_guard = if is_target_active {
+            Some(self.conn.lock().unwrap())
+        } else {
+            None
+        };
+        let target_conn: &Connection = match (&active_target_guard, &mut owned_target_conn) {
+            (Some(guard), _) => guard,
+            (None, Some(conn)) => conn,
+            (None, None) => unreachable!(),
+        };
 
         struct SourceFile {
             hash: String,
@@ -1659,10 +1986,8 @@ impl Database {
             }
         }
 
-        // If target is the currently active database, reload its connection to reflect new records
-        if tgt_trimmed == self.active_network_secret() {
-            let _ = self.switch_network(tgt_trimmed);
-        }
+        drop(active_target_guard);
+        drop(owned_target_conn);
 
         Ok(TransferSummary {
             transferred_count,
@@ -1672,9 +1997,10 @@ impl Database {
     }
 
     /// Delete a non-active network database.
-    pub fn delete_network_database(&self, secret: &str) -> Result<()> {
+    /// Returns `Ok(true)` if `network_generation` was incremented (caller must remount the P2P router).
+    pub fn delete_network_database(&self, secret: &str) -> Result<bool> {
         let trimmed = secret.trim();
-        {
+        let generation_bumped = {
             let _switch_guard = self
                 .network_switch_lock
                 .write()
@@ -1695,17 +2021,15 @@ impl Database {
                 if sync_guard.len() <= 1 && sync_guard.iter().all(|s| s == &active) {
                     sync_guard.clear();
                 }
-                let _ = self.persist_sync_workspaces(&sync_guard);
+                self.persist_sync_workspaces(&sync_guard)?;
                 self.network_generation.fetch_add(1, Ordering::SeqCst);
+                true
+            } else {
+                false
             }
-        }
+        };
 
-        let db_path = self.get_network_db_path(trimmed);
-        if db_path.exists() {
-            let _ = fs::remove_file(&db_path);
-            let _ = fs::remove_file(format!("{}-wal", db_path.display()));
-            let _ = fs::remove_file(format!("{}-shm", db_path.display()));
-        }
+        self.remove_network_database_files(trimmed);
 
         // Update known_networks.json
         let registry_path = self.data_dir.join("known_networks.json");
@@ -1717,7 +2041,19 @@ impl Database {
             let _ = Self::write_private_file(&registry_path, json.as_bytes());
         }
 
-        Ok(())
+        Ok(generation_bumped)
+    }
+
+    /// Best-effort removal of a deleted workspace's SQLite files (`db`, `-wal`, `-shm`).
+    /// Safe to invoke again after P2P router shutdown releases any in-flight `Arc<Database>` clones.
+    pub fn remove_network_database_files(&self, secret: &str) {
+        let trimmed = secret.trim();
+        let db_path = self.get_network_db_path(trimmed);
+        if db_path.exists() {
+            let _ = fs::remove_file(&db_path);
+            let _ = fs::remove_file(format!("{}-wal", db_path.display()));
+            let _ = fs::remove_file(format!("{}-shm", db_path.display()));
+        }
     }
 
     /// Clear all file catalog records, virtual folders, and seeds from the active network database.
@@ -1822,6 +2158,19 @@ impl Database {
             }
             return Ok(());
         }
+        if key == "network_profile_override" {
+            let trimmed_ov = value_to_store.trim().to_string();
+            let mut prof = self
+                .shared_profile
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            prof.profile_override = if trimmed_ov.is_empty() {
+                None
+            } else {
+                Some(trimmed_ov)
+            };
+            let _ = self.persist_global_profile(&prof);
+        }
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO settings(key, value) VALUES(?1, ?2)
@@ -1839,6 +2188,14 @@ impl Database {
                 let _ = fs::remove_file(&path);
             }
         }
+        if key == "network_profile_override" {
+            let mut prof = self
+                .shared_profile
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            prof.profile_override = None;
+            let _ = self.persist_global_profile(&prof);
+        }
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM settings WHERE key = ?1", params![key])?;
         Ok(())
@@ -1847,6 +2204,19 @@ impl Database {
     /// Clear all SSID classification rules and restore the default campus-only seed rows.
     /// Handles pre-Migration 0007 databases gracefully when `network_ssid_rules` does not exist.
     pub fn clear_network_ssid_rules(&self) -> Result<()> {
+        {
+            let mut prof = self
+                .shared_profile
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            prof.profile_override = None;
+            prof.ssid_rules.clear();
+            for ssid in DEFAULT_CAMPUS_SSIDS {
+                prof.ssid_rules
+                    .insert((*ssid).to_string(), "campus".to_string());
+            }
+            let _ = self.persist_global_profile(&prof);
+        }
         let mut conn = self.conn.lock().unwrap();
         let table_exists: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'network_ssid_rules')",
@@ -3523,8 +3893,92 @@ mod tests {
 
         reopened.set_workspace_sync_enabled("course-alpha", true).unwrap();
         assert!(reopened.is_workspace_sync_enabled("course-alpha"));
-        reopened.delete_network_database("course-alpha").unwrap();
+        let bumped = reopened.delete_network_database("course-alpha").unwrap();
+        assert!(bumped, "deleting a sync-enabled workspace must report generation bump");
         assert!(!reopened.is_workspace_sync_enabled("course-alpha"));
         assert_eq!(reopened.enabled_sync_workspaces().len(), 1);
+    }
+
+    #[test]
+    fn test_multi_workspace_security_invariants_and_regressions() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("p2pstud.db");
+        let db = std::sync::Arc::new(Database::open(&db_path).unwrap());
+
+        let secret_a = "super-secret-cohort-alpha-2026";
+        let secret_b = "super-secret-cohort-beta-2026";
+        let shared_hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+        // 1. Seed shared hash in Public and Private Alpha; verify cross-workspace reference guard (HIGH-1)
+        crate::storage::blob_tracker::upsert_blob(&db, shared_hash, Some("shared.pdf"), 100, true, None).unwrap();
+        assert!(!db.is_hash_referenced_in_other_workspaces(shared_hash));
+
+        db.switch_network(secret_a).unwrap();
+        crate::storage::blob_tracker::upsert_blob(&db, shared_hash, Some("shared.pdf"), 100, true, None).unwrap();
+        assert!(
+            db.is_hash_referenced_in_other_workspaces(shared_hash),
+            "Public DB still references shared_hash; must not physically delete from shared FsStore"
+        );
+
+        // 2. AUDIT-57 / F-03 / MEDIUM-3: display_name and Debug must NEVER expose plaintext passphrase
+        let list = db.list_network_databases().unwrap();
+        let alpha_info = list.iter().find(|n| n.network_secret == secret_a).unwrap();
+        assert!(!alpha_info.display_name.contains(secret_a));
+        assert!(alpha_info.display_name.starts_with("Private Workspace #"));
+        let dbg = format!("{alpha_info:?}");
+        assert!(!dbg.contains(secret_a), "Debug output leaked plaintext secret: {dbg}");
+        assert!(dbg.contains("[REDACTED]"));
+
+        // 3. HIGH-2: Background workspace handle shares app-global network profile (cannot clobber Campus)
+        db.set_setting("network_profile_override", "campus").unwrap();
+        db.switch_network("").unwrap();
+        db.set_workspace_sync_enabled(secret_a, true).unwrap();
+        let workspaces = db.enabled_sync_workspaces();
+        let (_, alpha_bg) = workspaces.iter().find(|(s, _)| s == secret_a).unwrap();
+        assert_eq!(
+            alpha_bg.global_network_profile_override().as_deref(),
+            Some("campus")
+        );
+        // Flipping global override on active DB immediately propagates to background handle
+        db.set_setting("network_profile_override", "trusted").unwrap();
+        assert_eq!(
+            alpha_bg.global_network_profile_override().as_deref(),
+            Some("trusted")
+        );
+        db.set_setting("network_profile_override", "campus").unwrap();
+        assert_eq!(
+            alpha_bg.global_network_profile_override().as_deref(),
+            Some("campus")
+        );
+
+        // 4. MEDIUM-4: Switching view to an un-enabled workspace (secret_b) must NOT permanently enroll it
+        db.switch_network(secret_b).unwrap();
+        assert!(db.is_workspace_sync_enabled(secret_b)); // active is syncing while viewed
+        db.switch_network("").unwrap();
+        assert!(
+            !db.is_workspace_sync_enabled(secret_b),
+            "merely viewing secret_b must not enroll it permanently into background sync"
+        );
+        assert!(db.is_workspace_sync_enabled(secret_a));
+
+        // 5. HIGH-5: transfer_files_to_network targeting the active workspace must NOT bump network_generation
+        let gen_before = db.network_generation();
+        let summary = db.transfer_files_to_network(secret_a, "", "node_local").unwrap();
+        assert_eq!(summary.transferred_count, 1);
+        assert_eq!(
+            db.network_generation(),
+            gen_before,
+            "transferring into active DB must not bump network_generation and brick P2P router"
+        );
+
+        // 6. HIGH-4: Enforce MAX_SYNC_WORKSPACES and MAX_NETWORK_SECRET_LEN
+        assert!(db.set_workspace_sync_enabled(&"x".repeat(MAX_NETWORK_SECRET_LEN + 1), true).is_err());
+        for i in 0..(MAX_SYNC_WORKSPACES - 2) {
+            db.set_workspace_sync_enabled(&format!("cap-ws-{i}"), true).unwrap();
+        }
+        assert!(
+            db.set_workspace_sync_enabled("cap-ws-overflow", true).is_err(),
+            "enabling more than MAX_SYNC_WORKSPACES simultaneous workspaces must fail"
+        );
     }
 }

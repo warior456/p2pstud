@@ -8,6 +8,7 @@ import {
   NetworkDatabaseInfo,
   TransferSummary,
   AppSettings,
+  getSafeWorkspaceLabel,
 } from '../../types';
 import { useInterval } from '../../hooks/useInterval';
 import { useAutoSaveSetting } from '../../hooks/useAutoSaveSetting';
@@ -15,10 +16,21 @@ import { areArraysEqual, areShallowEqual } from '../../utils/equality';
 
 export interface UseNetworkSettingsOptions {
   pollDynamic?: boolean;
+  hasActiveTransfer?: boolean;
 }
 
 export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) {
-  const { pollDynamic = true } = options;
+  const { pollDynamic = true, hasActiveTransfer = false } = options;
+  const hasActiveTransferRef = useRef<boolean>(hasActiveTransfer);
+  hasActiveTransferRef.current = hasActiveTransfer;
+  const workspaceActionBusyRef = useRef<boolean>(false);
+  const [workspaceGuardError, setWorkspaceGuardError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!hasActiveTransfer) {
+      setWorkspaceGuardError(null);
+    }
+  }, [hasActiveTransfer]);
   // Network Profile & Stealth
   const [profileInfo, setProfileInfo] = useState<NetworkProfileInfo | null>(null);
   const [ssidRules, setSsidRules] = useState<SsidRule[]>([]);
@@ -225,6 +237,7 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
       fetchDatabases();
       loadSettingsOnce();
       loadStaticIdentity();
+      loadDynamicNetworkInfo();
     })
       .then((unlisten) => {
         if (!active) {
@@ -253,7 +266,14 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
       if (unlistenSwitched) unlistenSwitched();
       if (unlistenSyncUpdated) unlistenSyncUpdated();
     };
-  }, [fetchProfileAndRules, loadSettingsOnce, fetchDatabases, loadNetworkInfo, loadStaticIdentity]);
+  }, [
+    fetchProfileAndRules,
+    loadSettingsOnce,
+    fetchDatabases,
+    loadNetworkInfo,
+    loadStaticIdentity,
+    loadDynamicNetworkInfo,
+  ]);
 
   useInterval(loadDynamicNetworkInfo, pollDynamic ? 3000 : null);
 
@@ -313,6 +333,16 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
 
   const handleSaveSecret = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (hasActiveTransferRef.current) {
+      const msg =
+        'Cannot switch workspaces or change network secret while an upload or import is in progress. Please wait for it to finish.';
+      setWorkspaceGuardError(msg);
+      alert(msg);
+      return;
+    }
+    if (workspaceActionBusyRef.current) return;
+    workspaceActionBusyRef.current = true;
+    setWorkspaceGuardError(null);
     setSavingSecret(true);
     try {
       await invoke('set_network_secret', { secret: networkSecret.trim() });
@@ -322,11 +352,22 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
     } catch (err) {
       alert(`Failed to save network secret: ${err}`);
     } finally {
+      workspaceActionBusyRef.current = false;
       setSavingSecret(false);
     }
   };
 
   const handleSwitchDatabase = async (secret: string) => {
+    if (hasActiveTransferRef.current) {
+      const msg =
+        'Cannot switch workspaces while an upload or import is in progress. Please wait for it to finish.';
+      setWorkspaceGuardError(msg);
+      alert(msg);
+      return;
+    }
+    if (workspaceActionBusyRef.current) return;
+    workspaceActionBusyRef.current = true;
+    setWorkspaceGuardError(null);
     setSwitchingDb(secret);
     try {
       await invoke('switch_network_database', { secret });
@@ -338,11 +379,14 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
     } catch (err) {
       alert(`Failed to switch network: ${err}`);
     } finally {
+      workspaceActionBusyRef.current = false;
       setSwitchingDb(null);
     }
   };
 
   const handleToggleWorkspaceSync = async (secret: string, enabled: boolean) => {
+    if (workspaceActionBusyRef.current) return;
+    workspaceActionBusyRef.current = true;
     setTogglingSyncDb(secret);
     try {
       const updated = await invoke<NetworkDatabaseInfo[]>('set_workspace_sync_enabled', {
@@ -357,13 +401,18 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
     } catch (err) {
       alert(`Failed to update workspace sync: ${err}`);
     } finally {
+      workspaceActionBusyRef.current = false;
       setTogglingSyncDb(null);
     }
   };
 
   const handleDeleteDatabase = async (secret: string) => {
     const target = databases.find((d) => d.network_secret === secret);
-    const label = target ? target.display_name : secret || 'Default Network';
+    const label = target
+      ? getSafeWorkspaceLabel(target)
+      : secret
+        ? 'Private Workspace'
+        : 'Default Network (Open Swarm)';
     if (
       !confirm(
         `Are you sure you want to permanently delete the database for "${label}"? This removes its catalog index and file records.`
@@ -396,7 +445,7 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
 
   const handleExecuteTransfer = async () => {
     if (transferSource === null) return;
-    if (transferSource === transferTarget) {
+    if (transferSource.trim() === transferTarget.trim()) {
       alert('Source and target network cannot be the same.');
       return;
     }
@@ -481,6 +530,9 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
     databases,
     switchingDb,
     togglingSyncDb,
+    hasActiveTransfer,
+    isWorkspaceBusy: switchingDb !== null || togglingSyncDb !== null || savingSecret,
+    workspaceGuardError,
     transferSource,
     setTransferSource,
     transferTarget,

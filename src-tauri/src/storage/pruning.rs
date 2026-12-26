@@ -82,21 +82,26 @@ pub async fn run_lifecycle_pruning_pass(
             continue; // Pinned files are strictly immune to pruning
         }
 
-        // Delete from local blob store tags if present
-        if let Some(eng) = engine {
-            let _ = eng.store.tags().delete(hash_str.as_bytes()).await;
-            if let Some(n) = &name {
-                let _ = eng.store.tags().delete(n.as_bytes()).await;
-            }
-        }
+        // Check whether any other workspace references this hash before purging shared FsStore bytes (HIGH-1)
+        let referenced_elsewhere = db.is_hash_referenced_in_other_workspaces(&hash_str);
 
-        // Physically remove files (.data, .obao4, etc.) from disk on a blocking thread
-        let blob_dir = db.resolve_blob_dir();
-        let hash_owned = hash_str.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            crate::storage::path_utils::delete_blob_files_from_disk(&blob_dir, &hash_owned);
-        })
-        .await;
+        if !referenced_elsewhere {
+            // Delete from local blob store tags if present
+            if let Some(eng) = engine {
+                let _ = eng.store.tags().delete(hash_str.as_bytes()).await;
+                if let Some(n) = &name {
+                    let _ = eng.store.tags().delete(n.as_bytes()).await;
+                }
+            }
+
+            // Physically remove files (.data, .obao4, etc.) from disk on a blocking thread
+            let blob_dir = db.resolve_blob_dir();
+            let hash_owned = hash_str.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::storage::path_utils::delete_blob_files_from_disk(&blob_dir, &hash_owned);
+            })
+            .await;
+        }
 
         // Delete from SQLite
         if delete_blob(db, &hash_str).is_ok() {

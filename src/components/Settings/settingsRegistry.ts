@@ -157,7 +157,7 @@ export const SETTINGS_CARDS: readonly SettingsCardMeta[] = [
     sectionId: 'workspaces',
     title: 'Network Databases & Workspaces',
     keywords:
-      'workspaces network databases isolated switch transfer seedable files clear delete refresh',
+      'workspaces network databases isolated switch transfer seedable files clear delete refresh background sync simultaneous multi-workspace',
   },
 
   // System & Backups

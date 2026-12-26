@@ -12,7 +12,7 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -35,13 +35,9 @@ jobs:
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
-          cache: 'npm'
-
-      - name: Install frontend dependencies
-        run: npm ci
 
       - name: Run npm security audit
-        run: npm audit --audit-level="${NPM_AUDIT_LEVEL}"
+        run: npm audit --package-lock-only --audit-level="${NPM_AUDIT_LEVEL}"
 
   cargo-audit:
     name: Cargo Audit

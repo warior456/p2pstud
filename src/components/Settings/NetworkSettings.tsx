@@ -1,4 +1,4 @@
-import React, { useId, useState, useMemo } from 'react';
+import React, { useId, useState, useMemo, useEffect } from 'react';
 import {
   Plus,
   Trash2,
@@ -22,6 +22,7 @@ import {
   ArrowRightLeft,
   CheckCircle2,
 } from 'lucide-react';
+import { getSafeWorkspaceLabel } from '../../types';
 import { ConnectionDoctor } from '../Onboarding/ConnectionDoctor';
 import { FormField, IconButton, StatusBanner } from '../ui';
 import { SaveStatusPill } from './SaveStatusPill';
@@ -529,7 +530,18 @@ export const ActivePeersCard: React.FC<{ data: NetworkSettingsData }> = ({ data 
 };
 
 export const NetworkSecretCard: React.FC<{ data: NetworkSettingsData }> = ({ data }) => {
-  const { networkSecret, setNetworkSecret, showSecret, setShowSecret, savingSecret, handleSaveSecret, secretInputRef } = data;
+  const {
+    networkSecret,
+    setNetworkSecret,
+    showSecret,
+    setShowSecret,
+    savingSecret,
+    isWorkspaceBusy,
+    hasActiveTransfer,
+    workspaceGuardError,
+    handleSaveSecret,
+    secretInputRef,
+  } = data;
 
   return (
     <div className="bg-white p-5 sm:p-6 rounded-xl border border-slate-200 shadow-xs space-y-4">
@@ -542,6 +554,16 @@ export const NetworkSecretCard: React.FC<{ data: NetworkSettingsData }> = ({ dat
           </p>
         </div>
       </div>
+
+      <StatusBanner
+        urgency="polite"
+        visible={Boolean(hasActiveTransfer || workspaceGuardError)}
+        keepMounted
+        className="p-2.5 rounded-lg text-xs font-medium bg-amber-50 text-amber-800 border border-amber-200"
+      >
+        {workspaceGuardError ||
+          'Workspace switching is paused while an upload or archive import is in progress.'}
+      </StatusBanner>
 
       <form onSubmit={handleSaveSecret} className="space-y-3">
         <FormField
@@ -575,7 +597,7 @@ export const NetworkSecretCard: React.FC<{ data: NetworkSettingsData }> = ({ dat
 
         <button
           type="submit"
-          disabled={savingSecret}
+          disabled={isWorkspaceBusy}
           className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-semibold shadow-xs transition-colors flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
         >
           <Lock className="w-3.5 h-3.5" />
@@ -653,6 +675,9 @@ export const WorkspacesCard: React.FC<{ data: NetworkSettingsData }> = ({ data }
     databases,
     switchingDb,
     togglingSyncDb,
+    isWorkspaceBusy,
+    hasActiveTransfer,
+    workspaceGuardError,
     transferSource,
     setTransferSource,
     transferTarget,
@@ -660,8 +685,6 @@ export const WorkspacesCard: React.FC<{ data: NetworkSettingsData }> = ({ data }
     transferring,
     transferSummary,
     setTransferSummary,
-    showSecret,
-    setShowSecret,
     focusNetworkSecretInput,
     fetchDatabases,
     handleSwitchDatabase,
@@ -672,6 +695,7 @@ export const WorkspacesCard: React.FC<{ data: NetworkSettingsData }> = ({ data }
   } = data;
 
   const [transferSelection, setTransferSelection] = useState<string>('');
+  const [showTransferSecret, setShowTransferSecret] = useState<boolean>(false);
 
   const destinationOptions = useMemo(
     () => databases.filter((db) => db.network_secret !== transferSource),
@@ -682,6 +706,42 @@ export const WorkspacesCard: React.FC<{ data: NetworkSettingsData }> = ({ data }
     () => databases.find((db) => db.network_secret === transferSource) ?? null,
     [databases, transferSource]
   );
+
+  const hasPublicInDestinations = useMemo(
+    () => destinationOptions.some((db) => db.network_secret === ''),
+    [destinationOptions]
+  );
+
+  const showExplicitPublicOption =
+    transferSource !== null && transferSource !== '' && !hasPublicInDestinations;
+
+  // Reset transfer panel if the source database disappears, or clear stale known destination selection.
+  useEffect(() => {
+    if (transferSource !== null && !databases.some((db) => db.network_secret === transferSource)) {
+      setTransferSource(null);
+      setTransferTarget('');
+      setTransferSelection('');
+      setTransferSummary(null);
+      setShowTransferSecret(false);
+    }
+  }, [databases, transferSource, setTransferSource, setTransferTarget, setTransferSummary]);
+
+  useEffect(() => {
+    if (
+      transferSelection &&
+      transferSelection !== '__manual__' &&
+      transferSelection !== '__public__' &&
+      !destinationOptions.some((dest) => dest.db_file === transferSelection)
+    ) {
+      setTransferSelection('');
+      setTransferTarget('');
+    }
+  }, [destinationOptions, transferSelection, setTransferTarget]);
+
+  const isTransferDisabled =
+    transferring ||
+    transferSelection === '' ||
+    (transferSelection === '__manual__' && transferTarget.trim().length === 0);
 
   return (
     <div className="bg-white p-5 sm:p-6 rounded-xl border border-slate-200 shadow-xs space-y-4">
@@ -704,6 +764,16 @@ export const WorkspacesCard: React.FC<{ data: NetworkSettingsData }> = ({ data }
           <RefreshCw className="w-4 h-4" />
         </IconButton>
       </div>
+
+      <StatusBanner
+        urgency="polite"
+        visible={Boolean(hasActiveTransfer || workspaceGuardError)}
+        keepMounted
+        className="p-2.5 rounded-lg text-xs font-medium bg-amber-50 text-amber-800 border border-amber-200"
+      >
+        {workspaceGuardError ||
+          'Workspace switching is paused while an upload or archive import is in progress.'}
+      </StatusBanner>
 
       {databases.length === 0 ? (
         <div className="py-10 text-center max-w-md mx-auto">
@@ -735,119 +805,128 @@ export const WorkspacesCard: React.FC<{ data: NetworkSettingsData }> = ({ data }
         </div>
       ) : (
         <div className="space-y-3">
-          {databases.map((db) => (
-            <div
-              key={db.network_secret || '__default__'}
-              className={`p-4 rounded-xl border transition-all ${
-                db.is_active
-                  ? 'border-indigo-300 bg-indigo-50/40 shadow-xs'
-                  : 'border-slate-200 bg-white hover:border-slate-300'
-              }`}
-            >
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span className="font-semibold text-xs text-slate-900">{db.display_name}</span>
-                    {db.is_active && (
-                      <span className="px-2 py-0.5 bg-indigo-100 text-indigo-700 text-[10px] font-bold rounded-full">
-                        ACTIVE NETWORK
-                      </span>
+          {databases.map((db) => {
+            const safeLabel = getSafeWorkspaceLabel(db);
+            return (
+              <div
+                key={db.db_file || '__default__'}
+                className={`p-4 rounded-xl border transition-all ${
+                  db.is_active
+                    ? 'border-indigo-300 bg-indigo-50/40 shadow-xs'
+                    : 'border-slate-200 bg-white hover:border-slate-300'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="font-semibold text-xs text-slate-900">{safeLabel}</span>
+                      {db.is_active && (
+                        <span className="px-2 py-0.5 bg-indigo-100 text-indigo-700 text-[10px] font-bold rounded-full">
+                          ACTIVE NETWORK
+                        </span>
+                      )}
+                      {!db.is_active && db.sync_enabled && (
+                        <span className="px-2 py-0.5 bg-emerald-100 text-emerald-700 text-[10px] font-bold rounded-full">
+                          SYNCING
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-[11px] font-mono text-fg-muted mt-0.5">
+                      File: {db.db_file} • {db.file_count} total file(s) •{' '}
+                      <strong className="text-emerald-700">{db.seedable_file_count} seedable</strong>
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {!db.is_active && (
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={Boolean(db.sync_enabled)}
+                        disabled={isWorkspaceBusy}
+                        onClick={() =>
+                          handleToggleWorkspaceSync(db.network_secret, !db.sync_enabled)
+                        }
+                        className={`px-2.5 py-1 text-xs rounded-lg font-medium transition cursor-pointer flex items-center gap-1 border disabled:opacity-60 ${
+                          db.sync_enabled
+                            ? 'bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border-emerald-200'
+                            : 'bg-slate-50 hover:bg-slate-100 text-slate-600 border-slate-200'
+                        }`}
+                        title={
+                          db.sync_enabled
+                            ? 'Syncing in background alongside active workspace (click to pause)'
+                            : 'Enable simultaneous background P2P syncing for this workspace'
+                        }
+                      >
+                        <RefreshCw
+                          className={`w-3 h-3 ${
+                            togglingSyncDb === db.network_secret
+                              ? 'animate-spin motion-reduce:animate-none'
+                              : ''
+                          }`}
+                        />
+                        {db.sync_enabled ? 'Background Sync: On' : 'Background Sync: Off'}
+                      </button>
                     )}
-                    {!db.is_active && db.sync_enabled && (
-                      <span className="px-2 py-0.5 bg-emerald-100 text-emerald-700 text-[10px] font-bold rounded-full">
-                        SYNCING
-                      </span>
+                    {!db.is_active && (
+                      <button
+                        type="button"
+                        onClick={() => handleSwitchDatabase(db.network_secret)}
+                        disabled={isWorkspaceBusy}
+                        className="px-2.5 py-1 text-xs bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-medium transition cursor-pointer disabled:opacity-50"
+                      >
+                        {switchingDb === db.network_secret ? 'Switching...' : 'Switch Network'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const candidates = databases.filter(
+                          (candidate) => candidate.network_secret !== db.network_secret
+                        );
+                        const needsExplicitPublic =
+                          db.network_secret !== '' &&
+                          !candidates.some((candidate) => candidate.network_secret === '');
+                        setTransferSource(db.network_secret);
+                        setTransferTarget('');
+                        setTransferSelection(
+                          candidates.length > 0 || needsExplicitPublic ? '' : '__manual__'
+                        );
+                        setTransferSummary(null);
+                        setShowTransferSecret(false);
+                      }}
+                      className="px-2.5 py-1 text-xs bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg font-medium transition cursor-pointer flex items-center gap-1"
+                      title="Transfer files from this network to another"
+                    >
+                      <ArrowRightLeft className="w-3 h-3" />
+                      Transfer Files...
+                    </button>
+                    {db.is_active ? (
+                      <button
+                        type="button"
+                        onClick={handleClearActiveDatabase}
+                        className="px-2.5 py-1 text-xs bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-lg font-medium transition cursor-pointer flex items-center gap-1"
+                        title="Clear and reset all files in this active network"
+                      >
+                        <Trash2 className="w-3.5 h-3.5 text-rose-600" />
+                        Clear Database
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteDatabase(db.network_secret)}
+                        className="px-2.5 py-1 text-xs bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-lg font-medium transition cursor-pointer flex items-center gap-1"
+                        title="Permanently delete this network database"
+                      >
+                        <Trash2 className="w-3.5 h-3.5 text-rose-600" />
+                        Delete Database
+                      </button>
                     )}
                   </div>
-                  <p className="text-[11px] font-mono text-fg-muted mt-0.5">
-                    File: {db.db_file} • {db.file_count} total file(s) •{' '}
-                    <strong className="text-emerald-700">{db.seedable_file_count} seedable</strong>
-                  </p>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2">
-                  {!db.is_active && (
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={Boolean(db.sync_enabled)}
-                      disabled={togglingSyncDb === db.network_secret}
-                      onClick={() =>
-                        handleToggleWorkspaceSync(db.network_secret, !db.sync_enabled)
-                      }
-                      className={`px-2.5 py-1 text-xs rounded-lg font-medium transition cursor-pointer flex items-center gap-1 border disabled:opacity-60 ${
-                        db.sync_enabled
-                          ? 'bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border-emerald-200'
-                          : 'bg-slate-50 hover:bg-slate-100 text-slate-600 border-slate-200'
-                      }`}
-                      title={
-                        db.sync_enabled
-                          ? 'Syncing in background alongside active workspace (click to pause)'
-                          : 'Enable simultaneous background P2P syncing for this workspace'
-                      }
-                    >
-                      <RefreshCw
-                        className={`w-3 h-3 ${
-                          togglingSyncDb === db.network_secret
-                            ? 'animate-spin motion-reduce:animate-none'
-                            : ''
-                        }`}
-                      />
-                      {db.sync_enabled ? 'Background Sync: On' : 'Background Sync: Off'}
-                    </button>
-                  )}
-                  {!db.is_active && (
-                    <button
-                      type="button"
-                      onClick={() => handleSwitchDatabase(db.network_secret)}
-                      disabled={switchingDb === db.network_secret}
-                      className="px-2.5 py-1 text-xs bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-medium transition cursor-pointer"
-                    >
-                      {switchingDb === db.network_secret ? 'Switching...' : 'Switch Network'}
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const candidates = databases.filter(
-                        (candidate) => candidate.network_secret !== db.network_secret
-                      );
-                      setTransferSource(db.network_secret);
-                      setTransferTarget('');
-                      setTransferSelection(candidates.length > 0 ? '' : '__manual__');
-                      setTransferSummary(null);
-                    }}
-                    className="px-2.5 py-1 text-xs bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg font-medium transition cursor-pointer flex items-center gap-1"
-                    title="Transfer files from this network to another"
-                  >
-                    <ArrowRightLeft className="w-3 h-3" />
-                    Transfer Files...
-                  </button>
-                  {db.is_active ? (
-                    <button
-                      type="button"
-                      onClick={handleClearActiveDatabase}
-                      className="px-2.5 py-1 text-xs bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-lg font-medium transition cursor-pointer flex items-center gap-1"
-                      title="Clear and reset all files in this active network"
-                    >
-                      <Trash2 className="w-3.5 h-3.5 text-rose-600" />
-                      Clear Database
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => handleDeleteDatabase(db.network_secret)}
-                      className="px-2.5 py-1 text-xs bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-lg font-medium transition cursor-pointer flex items-center gap-1"
-                      title="Permanently delete this network database"
-                    >
-                      <Trash2 className="w-3.5 h-3.5 text-rose-600" />
-                      Delete Database
-                    </button>
-                  )}
                 </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
 
@@ -859,17 +938,19 @@ export const WorkspacesCard: React.FC<{ data: NetworkSettingsData }> = ({ data }
               Transfer Seedable Files from:{' '}
               <code className="bg-white px-1.5 py-0.5 rounded border border-slate-200">
                 {sourceWorkspace
-                  ? sourceWorkspace.display_name
+                  ? getSafeWorkspaceLabel(sourceWorkspace)
                   : transferSource
-                  ? 'Private Network'
-                  : 'Default Open Network'}
+                  ? 'Private Workspace'
+                  : 'Default Network (Open Swarm)'}
               </code>
             </span>
             <button
               type="button"
               onClick={() => {
                 setTransferSource(null);
+                setTransferTarget('');
                 setTransferSelection('');
+                setShowTransferSecret(false);
               }}
               className="text-fg-muted hover:text-slate-600 text-xs cursor-pointer"
             >
@@ -893,24 +974,26 @@ export const WorkspacesCard: React.FC<{ data: NetworkSettingsData }> = ({ data }
                 onChange={(e) => {
                   const val = e.target.value;
                   setTransferSelection(val);
-                  if (val === '__manual__' || val === '') {
+                  if (val === '__manual__' || val === '' || val === '__public__') {
                     setTransferTarget('');
-                  } else if (val.startsWith('known:')) {
-                    const idx = Number(val.slice('known:'.length));
-                    const picked = destinationOptions[idx];
+                  } else {
+                    const picked = destinationOptions.find((dest) => dest.db_file === val);
                     setTransferTarget(picked ? picked.network_secret : '');
                   }
                 }}
                 className="w-full text-xs bg-white border border-slate-200 rounded-lg px-3 py-2 focus:border-indigo-500"
               >
-                {destinationOptions.length > 0 && (
+                {(destinationOptions.length > 0 || showExplicitPublicOption) && (
                   <option value="">Select a destination workspace...</option>
                 )}
-                {destinationOptions.map((dest, idx) => (
-                  <option key={dest.db_file || `${dest.display_name}-${idx}`} value={`known:${idx}`}>
-                    {dest.display_name} ({dest.network_secret ? 'Private' : 'Public'})
+                {destinationOptions.map((dest) => (
+                  <option key={dest.db_file} value={dest.db_file}>
+                    {getSafeWorkspaceLabel(dest)} ({dest.network_secret ? 'Private' : 'Public'})
                   </option>
                 ))}
+                {showExplicitPublicOption && (
+                  <option value="__public__">Default Network (Open Swarm) (Public)</option>
+                )}
                 <option value="__manual__">Enter a new passphrase...</option>
               </select>
             )}
@@ -926,18 +1009,18 @@ export const WorkspacesCard: React.FC<{ data: NetworkSettingsData }> = ({ data }
                 <div className="relative">
                   <input
                     {...controlProps}
-                    type={showSecret ? 'text' : 'password'}
-                    placeholder="Enter target network secret (or leave blank for Default Open Network)"
+                    type={showTransferSecret ? 'text' : 'password'}
+                    placeholder="Enter target network secret passphrase"
                     value={transferTarget}
                     onChange={(e) => setTransferTarget(e.target.value)}
                     className="w-full text-xs font-mono bg-white border border-slate-200 rounded-lg px-3 py-2 pr-16 focus:border-indigo-500"
                   />
                   <button
                     type="button"
-                    onClick={() => setShowSecret((v) => !v)}
+                    onClick={() => setShowTransferSecret((v) => !v)}
                     className="target-min absolute right-2 top-1/2 -translate-y-1/2 px-1.5 text-[11px] text-slate-500 hover:text-slate-700 rounded cursor-pointer"
                   >
-                    {showSecret ? 'Hide' : 'Show'}
+                    {showTransferSecret ? 'Hide' : 'Show'}
                   </button>
                 </div>
               )}
@@ -970,7 +1053,7 @@ export const WorkspacesCard: React.FC<{ data: NetworkSettingsData }> = ({ data }
           <button
             type="button"
             onClick={handleExecuteTransfer}
-            disabled={transferring || (transferSelection === '' && destinationOptions.length > 0)}
+            disabled={isTransferDisabled}
             className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-semibold shadow-xs transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
           >
             <ArrowRightLeft className="w-3.5 h-3.5" />

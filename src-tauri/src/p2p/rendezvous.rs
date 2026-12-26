@@ -502,36 +502,111 @@ pub fn start_swarm_rendezvous(
         };
 
         let our_node_id = endpoint.id().to_string();
-        let mut consecutive_errors: u32 = 0;
+        let mut next_due_by_swarm: std::collections::HashMap<
+            crate::storage::db::SwarmId,
+            std::time::Instant,
+        > = std::collections::HashMap::new();
+        let mut errors_by_swarm: std::collections::HashMap<crate::storage::db::SwarmId, u32> =
+            std::collections::HashMap::new();
 
         loop {
-            // Adaptive interval: 15s when any enabled workspace is searching (0 peers), 60s when all have peers
-            let peer_count = db
-                .enabled_sync_workspaces()
-                .iter()
-                .map(|(_, ws_db)| get_active_peer_count(ws_db, &our_node_id))
-                .min()
-                .unwrap_or(0);
-            let base_delay = if peer_count == 0 {
-                Duration::from_secs(15)
-            } else {
-                Duration::from_secs(60)
-            };
+            // Per-workspace adaptive cadence (15s when a workspace has 0 peers, 60s when it has
+            // peers, exponential backoff on per-workspace errors) so one solo workspace never forces
+            // HTTP 429 storms on all other workspaces (HIGH-4, LOW-1).
+            let workspaces = db.enabled_sync_workspaces();
+            let active_ids: std::collections::HashSet<crate::storage::db::SwarmId> =
+                workspaces.iter().map(|(_, w)| w.swarm_id()).collect();
+            next_due_by_swarm.retain(|sid, _| active_ids.contains(sid));
+            errors_by_swarm.retain(|sid, _| active_ids.contains(sid));
 
-            let next_delay = match run_rendezvous_cycle(&client, &endpoint, &secret_key, &db, &store).await {
-                Ok(()) => {
-                    consecutive_errors = 0;
-                    base_delay
-                }
-                Err(e) => {
-                    consecutive_errors = consecutive_errors.saturating_add(1);
-                    let backoff_secs = (15u64.saturating_mul(1u64 << consecutive_errors.min(4))).min(300);
-                    tracing::debug!(consecutive_errors, backoff_secs, "Swarm rendezvous cycle notice: {e}");
-                    Duration::from_secs(backoff_secs)
-                }
-            };
+            let now_inst = std::time::Instant::now();
+            let mut due_workspaces = Vec::new();
+            let mut min_wait = Duration::from_secs(60);
 
-            tokio::time::sleep(next_delay).await;
+            for (secret, ws_db) in workspaces {
+                let sid = ws_db.swarm_id();
+                let due_at = next_due_by_swarm.get(&sid).copied().unwrap_or(now_inst);
+                if now_inst >= due_at {
+                    due_workspaces.push((secret, ws_db));
+                } else {
+                    min_wait = min_wait.min(due_at.saturating_duration_since(now_inst));
+                }
+            }
+
+            if !due_workspaces.is_empty() {
+                let ep_addr = endpoint.clone();
+                let db_addr = db.clone();
+                let our_addr = tokio::task::spawn_blocking(move || {
+                    crate::p2p::network_profile::get_sanitized_our_addr(&ep_addr, &db_addr)
+                })
+                .await
+                .unwrap_or_else(|_| endpoint.addr());
+                let our_ticket = iroh_tickets::endpoint::EndpointTicket::new(our_addr).to_string();
+                let now_unix = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+
+                let custom_url = db.get_setting("rendezvous_url").ok().flatten();
+                let servers: Vec<&str> = match custom_url.as_deref().map(str::trim) {
+                    Some(s) if !s.is_empty() => {
+                        if let Err(e) = validate_rendezvous_url(s) {
+                            tracing::warn!("Ignoring unsafe custom rendezvous_url: {e}");
+                            DEFAULT_RENDEZVOUS_SERVERS.to_vec()
+                        } else {
+                            vec![s]
+                        }
+                    }
+                    _ => DEFAULT_RENDEZVOUS_SERVERS.to_vec(),
+                };
+
+                for (secret, ws_db) in due_workspaces {
+                    let sid = ws_db.swarm_id();
+                    let peer_count = get_active_peer_count(&ws_db, &our_node_id);
+                    let base_delay = if peer_count == 0 {
+                        Duration::from_secs(15)
+                    } else {
+                        Duration::from_secs(60)
+                    };
+                    let res = run_rendezvous_cycle_for_workspace(
+                        &client,
+                        &endpoint,
+                        &secret_key,
+                        &ws_db,
+                        &secret,
+                        &our_node_id,
+                        &our_ticket,
+                        now_unix,
+                        &servers,
+                        &store,
+                    )
+                    .await;
+                    let delay = match res {
+                        Ok(()) => {
+                            errors_by_swarm.insert(sid, 0);
+                            base_delay
+                        }
+                        Err(e) => {
+                            let errs = errors_by_swarm
+                                .entry(sid)
+                                .and_modify(|c| *c = c.saturating_add(1))
+                                .or_insert(1);
+                            let backoff_secs =
+                                (15u64.saturating_mul(1u64 << (*errs).min(4))).min(300);
+                            tracing::debug!(
+                                consecutive_errors = *errs,
+                                backoff_secs,
+                                "Swarm rendezvous cycle notice: {e}"
+                            );
+                            Duration::from_secs(backoff_secs)
+                        }
+                    };
+                    next_due_by_swarm.insert(sid, std::time::Instant::now() + delay);
+                    min_wait = min_wait.min(delay);
+                }
+            }
+
+            tokio::time::sleep(min_wait.max(Duration::from_secs(1))).await;
         }
     });
 }
@@ -751,9 +826,16 @@ pub async fn run_rendezvous_cycle(
         _ => DEFAULT_RENDEZVOUS_SERVERS.to_vec(),
     };
 
-    // 2. Snapshot endpoint identity and iterate every enabled sync workspace.
+    // 2. Snapshot endpoint identity off async worker thread and iterate every enabled sync workspace
+    // isolating per-workspace errors so one failing workspace does not abort the rest (HIGH-4, LOW-1).
     let our_node_id = endpoint.id().to_string();
-    let our_addr = crate::p2p::network_profile::get_sanitized_our_addr(endpoint, db);
+    let ep_addr = endpoint.clone();
+    let db_addr = db.clone();
+    let our_addr = tokio::task::spawn_blocking(move || {
+        crate::p2p::network_profile::get_sanitized_our_addr(&ep_addr, &db_addr)
+    })
+    .await
+    .unwrap_or_else(|_| endpoint.addr());
     let our_ticket = iroh_tickets::endpoint::EndpointTicket::new(our_addr).to_string();
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -761,8 +843,10 @@ pub async fn run_rendezvous_cycle(
         .as_secs();
 
     let workspaces = db.enabled_sync_workspaces();
+    let mut last_err: Option<anyhow::Error> = None;
+    let mut any_ok = false;
     for (secret, ws_db) in workspaces {
-        run_rendezvous_cycle_for_workspace(
+        match run_rendezvous_cycle_for_workspace(
             client,
             endpoint,
             secret_key,
@@ -774,9 +858,21 @@ pub async fn run_rendezvous_cycle(
             &servers,
             store,
         )
-        .await?;
+        .await
+        {
+            Ok(()) => any_ok = true,
+            Err(e) => {
+                tracing::debug!(error = %e, "Rendezvous cycle failed for workspace");
+                last_err = Some(e);
+            }
+        }
     }
 
+    if !any_ok {
+        if let Some(e) = last_err {
+            return Err(e);
+        }
+    }
     Ok(())
 }
 

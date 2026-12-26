@@ -5,11 +5,17 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Publish GitHub Release from main (default: build artifacts only)'
+        required: false
+        default: false
+        type: boolean
 
-# Cancel in-progress runs of the same workflow if a new run is triggered
+# Do not cancel in-progress release runs mid-publish
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 # SECURITY (AUDIT-54): Least-privilege workflow-level permissions; write access is scoped
 # strictly to the dedicated `release` job after all matrix builds & tests pass.
@@ -92,7 +98,7 @@ jobs:
       - name: Rust Cache
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: 'src-tauri -> target'
+          workspaces: '. -> target'
 
       - name: Cache Linux apt packages (Ubuntu only)
         if: runner.os == 'Linux'
@@ -106,9 +112,9 @@ jobs:
       - name: Install Linux dependencies (Ubuntu only)
         if: runner.os == 'Linux'
         run: |
-          APT_CACHE_DIR="${{ runner.temp }}/apt-cache"
+          APT_CACHE_DIR="${RUNNER_TEMP}/apt-cache"
           mkdir -p "$APT_CACHE_DIR/partial"
-          chmod -R a+rwx "$APT_CACHE_DIR"
+          sudo chown -R _apt:root "$APT_CACHE_DIR/partial"
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             -o Dir::Cache::archives="$APT_CACHE_DIR" \
@@ -133,6 +139,20 @@ jobs:
       - name: Build Headless Anchor Binary
         run: cargo build --locked --release --bin anchor
 
+      - name: Build Release Signer Binary (Linux only)
+        if: runner.os == 'Linux'
+        run: cargo build --locked --release --bin sign-release
+
+      - name: Validate Embedded Signing Public Key Format
+        shell: bash
+        env:
+          P2PSTUD_RELEASE_SIGNING_PUBKEY: ${{ vars.P2PSTUD_RELEASE_SIGNING_PUBKEY }}
+        run: |
+          if [ -n "$P2PSTUD_RELEASE_SIGNING_PUBKEY" ] && [[ ! "$P2PSTUD_RELEASE_SIGNING_PUBKEY" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "::error::P2PSTUD_RELEASE_SIGNING_PUBKEY must be a 64-character hex Ed25519 public key."
+            exit 1
+          fi
+
       - name: Build Tauri Desktop Client
         shell: bash
         env:
@@ -142,16 +162,29 @@ jobs:
       - name: Export Standalone Intermediary Binaries
         shell: bash
         run: |
+          set -euo pipefail
           mkdir -p dist-bin
+          copy_bin() {
+            local src_rel="$1"
+            local dst="$2"
+            if [ -f "target/release/${src_rel}" ]; then
+              cp "target/release/${src_rel}" "$dst"
+            elif [ -f "src-tauri/target/release/${src_rel}" ]; then
+              cp "src-tauri/target/release/${src_rel}" "$dst"
+            else
+              echo "::error::Expected binary ${src_rel} not found in target/release or src-tauri/target/release"
+              exit 1
+            fi
+          }
           if [ "$RUNNER_OS" = "Windows" ]; then
-            cp target/release/p2pstud.exe dist-bin/p2pstud-windows-x86_64.exe 2>/dev/null || cp src-tauri/target/release/p2pstud.exe dist-bin/p2pstud-windows-x86_64.exe 2>/dev/null || true
-            cp target/release/anchor.exe dist-bin/anchor-windows-x86_64.exe 2>/dev/null || cp src-tauri/target/release/anchor.exe dist-bin/anchor-windows-x86_64.exe 2>/dev/null || true
+            copy_bin p2pstud.exe dist-bin/p2pstud-windows-x86_64.exe
+            copy_bin anchor.exe dist-bin/anchor-windows-x86_64.exe
           elif [ "$RUNNER_OS" = "Linux" ]; then
-            cp target/release/p2pstud dist-bin/p2pstud-linux-x86_64 2>/dev/null || cp src-tauri/target/release/p2pstud dist-bin/p2pstud-linux-x86_64 2>/dev/null || true
-            cp target/release/anchor dist-bin/anchor-linux-x86_64 2>/dev/null || cp src-tauri/target/release/anchor dist-bin/anchor-linux-x86_64 2>/dev/null || true
+            copy_bin p2pstud dist-bin/p2pstud-linux-x86_64
+            copy_bin anchor dist-bin/anchor-linux-x86_64
           elif [ "$RUNNER_OS" = "macOS" ]; then
-            cp target/release/p2pstud dist-bin/p2pstud-macos-arm64 2>/dev/null || cp src-tauri/target/release/p2pstud dist-bin/p2pstud-macos-arm64 2>/dev/null || true
-            cp target/release/anchor dist-bin/anchor-macos-arm64 2>/dev/null || cp src-tauri/target/release/anchor dist-bin/anchor-macos-arm64 2>/dev/null || true
+            copy_bin p2pstud dist-bin/p2pstud-macos-arm64
+            copy_bin anchor dist-bin/anchor-macos-arm64
           fi
 
       - name: Upload Build Artifacts
@@ -162,11 +195,17 @@ jobs:
             dist-bin/
             target/release/bundle/
             src-tauri/target/release/bundle/
-            target/release/anchor
-            target/release/anchor.exe
-            src-tauri/target/release/anchor
-            src-tauri/target/release/anchor.exe
-          if-no-files-found: warn
+          if-no-files-found: error
+
+      - name: Upload Release Signer Binary (Linux only)
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: sign-release-linux-x86_64
+          path: |
+            target/release/sign-release
+            src-tauri/target/release/sign-release
+          retention-days: 1
 
   # SECURITY (AUDIT-40, AUDIT-54): Dedicated single-writer release job eliminates matrix race
   # conditions, generates SHA256SUMS.txt, and attaches SLSA build provenance attestations.
@@ -189,34 +228,119 @@ jobs:
           pattern: p2pstud-*
           path: release-artifacts
 
+      - name: Download release signer binary
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: sign-release-linux-x86_64
+          path: release-signer
+
       - name: Determine Release Tag
         id: release_tag
         shell: bash
+        env:
+          PUBLISH_RELEASE: ${{ inputs.publish_release }}
         run: |
+          set -euo pipefail
           # SECURITY (AUDIT-54): Read GITHUB_REF / GITHUB_EVENT_NAME from env (no expression injection)
+          PKG_VER=$(node -p "require('./package.json').version")
+          TAURI_VER=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          CARGO_VER=$(sed -nE 's/^version = "([^"]+)"/\1/p' src-tauri/Cargo.toml | head -n 1)
+
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            echo "tag=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
-            echo "should_release=true" >> "$GITHUB_OUTPUT"
-          elif [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
-            PKG_VER=$(node -p "require('./package.json').version")
-            echo "tag=v${PKG_VER}" >> "$GITHUB_OUTPUT"
-            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            TAG="${GITHUB_REF#refs/tags/}"
+            SHOULD_RELEASE="true"
+          elif [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" && "$PUBLISH_RELEASE" == "true" ]]; then
+            if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
+              echo "::error::workflow_dispatch publish_release is only permitted from refs/heads/main (got $GITHUB_REF)."
+              exit 1
+            fi
+            TAG="v${PKG_VER}"
+            SHOULD_RELEASE="true"
           else
             echo "should_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
 
-      - name: Collect release assets and generate SHA256SUMS.txt
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Release tag '$TAG' does not match strict semver format."
+            exit 1
+          fi
+          if [[ "$TAG" != "v${PKG_VER}" || "$PKG_VER" != "$TAURI_VER" || "$PKG_VER" != "$CARGO_VER" ]]; then
+            echo "::error::Version mismatch: tag=$TAG package.json=$PKG_VER tauri.conf.json=$TAURI_VER Cargo.toml=$CARGO_VER"
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "should_release=${SHOULD_RELEASE}" >> "$GITHUB_OUTPUT"
+
+      - name: Collect release assets
         if: steps.release_tag.outputs.should_release == 'true'
         shell: bash
         run: |
+          set -euo pipefail
           mkdir -p release-files
-          find release-artifacts -type f \( \
-            -name '*.deb' -o -name '*.AppImage' -o -name '*.msi' -o \
-            -name '*.exe' -o -name '*.dmg' -o -name '*.tar.gz' -o \
-            -name 'p2pstud-*' -o -name 'anchor-*' \
-          \) -exec cp {} release-files/ \;
+          while IFS= read -r -d '' file; do
+            base=$(basename -- "$file")
+            if [ -e "release-files/${base}" ]; then
+              echo "::error::Duplicate release asset filename collision: ${base}"
+              exit 1
+            fi
+            cp -- "$file" "release-files/${base}"
+          done < <(find release-artifacts -type f \
+            ! -path '*.AppDir/*' \
+            ! -name '*.sig' \
+            \( \
+              -name '*.deb' -o -name '*.AppImage' -o -name '*.msi' -o \
+              -name '*.exe' -o -name '*.dmg' -o -name '*.tar.gz' -o \
+              -name 'p2pstud-*' -o -name 'anchor-*' \
+            \) -print0)
+          if [ -z "$(ls -A release-files)" ]; then
+            echo "::error::No release assets were collected."
+            exit 1
+          fi
+
+      - name: Sign and verify release assets (Ed25519 + BLAKE3)
+        if: steps.release_tag.outputs.should_release == 'true'
+        shell: bash
+        env:
+          P2PSTUD_RELEASE_SIGNING_KEY: ${{ secrets.P2PSTUD_RELEASE_SIGNING_KEY }}
+          P2PSTUD_RELEASE_SIGNING_PUBKEY: ${{ vars.P2PSTUD_RELEASE_SIGNING_PUBKEY }}
+        run: |
+          set -euo pipefail
+          if [ -n "$P2PSTUD_RELEASE_SIGNING_KEY" ] && [ -n "$P2PSTUD_RELEASE_SIGNING_PUBKEY" ]; then
+            mapfile -t SIGNERS < <(find release-signer -type f -name sign-release)
+            if [ "${#SIGNERS[@]}" -lt 1 ] || [ ! -f "${SIGNERS[0]}" ]; then
+              echo "::error::sign-release binary missing from release-signer artifact."
+              exit 1
+            fi
+            SIGNER="${SIGNERS[0]}"
+            chmod +x "$SIGNER"
+            shopt -s nullglob
+            ASSETS=()
+            for f in release-files/*; do
+              [[ "$f" == *.sig ]] && continue
+              ASSETS+=("$f")
+            done
+            if [ "${#ASSETS[@]}" -eq 0 ]; then
+              echo "::error::No release assets found to sign."
+              exit 1
+            fi
+            "$SIGNER" sign -- "${ASSETS[@]}"
+            "$SIGNER" verify -- "${ASSETS[@]}"
+          elif [ -n "$P2PSTUD_RELEASE_SIGNING_KEY" ] || [ -n "$P2PSTUD_RELEASE_SIGNING_PUBKEY" ]; then
+            echo "::error::Both P2PSTUD_RELEASE_SIGNING_KEY (secret) and P2PSTUD_RELEASE_SIGNING_PUBKEY (variable) must be set together."
+            exit 1
+          else
+            echo "::warning::Release signing keys not configured; skipping .sig generation (in-app auto-update will remain disabled in this build)."
+          fi
+
+      - name: Generate SHA256SUMS.txt
+        if: steps.release_tag.outputs.should_release == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
           if [ -n "$(ls -A release-files)" ]; then
-            (cd release-files && sha256sum * > SHA256SUMS.txt)
+            (cd release-files && LC_ALL=C sha256sum -- * > ../SHA256SUMS.txt)
+            mv SHA256SUMS.txt release-files/SHA256SUMS.txt
           fi
 
       - name: Attest Build Provenance

@@ -364,7 +364,16 @@ async fn apply_remote_tombstones(
     let applied = accepted_hashes.len();
     if let Some(s) = store {
         for hash in accepted_hashes {
-            let _ = s.tags().delete(hash.as_bytes()).await;
+            let db_ref = db.clone();
+            let h_check = hash.clone();
+            let referenced_elsewhere = tokio::task::spawn_blocking(move || {
+                db_ref.is_hash_referenced_in_other_workspaces(&h_check)
+            })
+            .await
+            .unwrap_or(true);
+            if !referenced_elsewhere {
+                let _ = s.tags().delete(hash.as_bytes()).await;
+            }
         }
     }
     applied
@@ -897,7 +906,16 @@ impl CatalogSyncHandler {
                     .unwrap_or(false);
                 if recorded {
                     if let Some(ref s) = self.store {
-                        let _ = s.tags().delete(hash_clone.as_bytes()).await;
+                        let db_ref = self.db.clone();
+                        let h_check = hash_clone.clone();
+                        let referenced_elsewhere = tokio::task::spawn_blocking(move || {
+                            db_ref.is_hash_referenced_in_other_workspaces(&h_check)
+                        })
+                        .await
+                        .unwrap_or(true);
+                        if !referenced_elsewhere {
+                            let _ = s.tags().delete(hash_clone.as_bytes()).await;
+                        }
                     }
                 }
                 Ok(None)
@@ -1604,6 +1622,7 @@ impl ProtocolHandler for MultiPrivateCatalogSyncHandler {
                 let this = this.clone();
                 let sender_peer = sender_peer.clone();
                 let bound_handler = bound_handler.clone();
+                let conn_for_stream = connection.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
                     let io_timeout = std::time::Duration::from_secs(15);
@@ -1630,20 +1649,25 @@ impl ProtocolHandler for MultiPrivateCatalogSyncHandler {
                                         return;
                                     }
                                     let peer_id_str = sender_peer.as_deref().unwrap_or("");
+                                    // Full scan over all workspaces (constant iteration count; avoids
+                                    // short-circuit index timing leaks, HIGH-3).
                                     let matched = hex::decode(&nonce_hex)
                                         .ok()
                                         .filter(|n| n.len() == 32)
                                         .and_then(|nonce| {
-                                            this.workspaces.iter().find_map(|ws| {
-                                                let key = ws.auth_key.as_ref()?;
-                                                if verify_swarm_auth_mac_with_key(
+                                            this.workspaces.iter().fold(None, |acc, ws| {
+                                                let Some(key) = ws.auth_key.as_ref() else {
+                                                    return acc;
+                                                };
+                                                let ok = verify_swarm_auth_mac_with_key(
                                                     key,
                                                     "client",
                                                     peer_id_str,
                                                     &ws.our_node_id,
                                                     &nonce,
                                                     &client_mac_hex,
-                                                ) {
+                                                );
+                                                if ok && acc.is_none() {
                                                     let server_mac = compute_swarm_auth_mac_with_key(
                                                         key,
                                                         "server",
@@ -1658,7 +1682,7 @@ impl ProtocolHandler for MultiPrivateCatalogSyncHandler {
                                                         },
                                                     ))
                                                 } else {
-                                                    None
+                                                    acc
                                                 }
                                             })
                                         });
@@ -1666,7 +1690,29 @@ impl ProtocolHandler for MultiPrivateCatalogSyncHandler {
                                     match matched {
                                         Some((ws, reply)) => {
                                             if this.primary_db.network_generation() == this.expected_gen {
-                                                *bound_handler.write().await = Some(Arc::clone(&ws));
+                                                // SECURITY (HIGH-3): Bind each /p2pstud/sync/2 QUIC
+                                                // connection to at most ONE SwarmId for its lifetime
+                                                // so interleaved streams can never race across workspaces.
+                                                let rebind_violation = {
+                                                    let mut guard = bound_handler.write().await;
+                                                    match guard.as_ref() {
+                                                        Some(existing) if existing.swarm_id != ws.swarm_id => true,
+                                                        Some(_) => false,
+                                                        None => {
+                                                            *guard = Some(Arc::clone(&ws));
+                                                            false
+                                                        }
+                                                    }
+                                                };
+                                                if rebind_violation {
+                                                    tracing::warn!(
+                                                        remote = %remote_id,
+                                                        "Rejected cross-workspace rebind attempt on /p2pstud/sync/2 connection"
+                                                    );
+                                                    conn_for_stream.close(2u32.into(), b"cross_swarm_rebind");
+                                                    let _ = send.finish();
+                                                    return;
+                                                }
                                                 register_active_peer_for_swarm(
                                                     remote_id,
                                                     ws.swarm_id,
@@ -1703,16 +1749,11 @@ impl ProtocolHandler for MultiPrivateCatalogSyncHandler {
                                     }
                                 }
                                 other_msg => {
+                                    // SECURITY (CRITICAL-1, HIGH-3): Require per-connection SwarmAuthChallenge
+                                    // unconditionally on `/p2pstud/sync/2` (no single-workspace fallback).
                                     let target = {
                                         let guard = bound_handler.read().await;
-                                        if let Some(ref ws) = *guard {
-                                            Some(Arc::clone(ws))
-                                        } else if this.workspaces.len() == 1 {
-                                            // Backwards-compat when only a single private workspace is active.
-                                            Some(Arc::clone(&this.workspaces[0]))
-                                        } else {
-                                            None
-                                        }
+                                        guard.as_ref().map(Arc::clone)
                                     };
                                     if let Some(ws) = target {
                                         if is_authenticated_swarm_peer_for_swarm(
@@ -1745,7 +1786,7 @@ impl ProtocolHandler for MultiPrivateCatalogSyncHandler {
                                     } else {
                                         tracing::warn!(
                                             remote = %remote_id,
-                                            "Rejected unbound sync message on multi-workspace private swarm"
+                                            "Rejected unbound sync message on private swarm (SwarmAuthChallenge required)"
                                         );
                                     }
                                 }
@@ -2817,6 +2858,7 @@ pub async fn sync_catalog_with_peer(
     // SECURITY (F-03): Capture generation and secret BEFORE dialing so a network switch
     // mid-flight can never write open-swarm data or auth entries into the new private swarm.
     let start_gen = db.network_generation();
+    let swarm_id = db.swarm_id();
     let secret = db
         .get_setting("network_secret")
         .unwrap_or_default()
@@ -2846,11 +2888,11 @@ pub async fn sync_catalog_with_peer(
     let connection = match tokio::time::timeout(connect_timeout, endpoint.connect(peer_addr.clone(), &alpn)).await {
         Ok(Ok(c)) => c,
         Ok(Err(e)) => {
-            unregister_active_peer(peer_addr.id);
+            unregister_active_peer_for_swarm(peer_addr.id, swarm_id);
             return Err(e.into());
         }
         Err(_) => {
-            unregister_active_peer(peer_addr.id);
+            unregister_active_peer_for_swarm(peer_addr.id, swarm_id);
             anyhow::bail!("Timed out connecting to peer {peer_id_str}");
         }
     };
@@ -2867,7 +2909,7 @@ pub async fn sync_catalog_with_peer(
             perform_private_swarm_auth_with_key(&connection, key, endpoint.id(), peer_addr.id, io_timeout).await
         {
             tracing::warn!(peer = %peer_id_str, error = %e, "Rejected unauthenticated private-swarm peer during sync");
-            unregister_active_peer(peer_addr.id);
+            unregister_active_peer_for_swarm(peer_addr.id, swarm_id);
             connection.close(2u32.into(), b"unauthorized_swarm_peer");
             return Err(e);
         }
@@ -3163,21 +3205,19 @@ pub async fn broadcast_catalog_event(endpoint: &Endpoint, alpn: &[u8], msg: Sync
     broadcast_catalog_event_inner(endpoint, None, None, None, alpn, msg).await;
 }
 
-/// Broadcast a catalog mutation event to all actively connected swarm peers, performing
-/// mutual private-swarm authentication when `network_secret` is configured so broadcasts
-/// succeed even after a remote peer restarts.
+/// Broadcast a catalog mutation event to peers of the workspace represented by `db`, deriving
+/// the authoritative sync ALPN directly from `db` and performing mutual private-swarm
+/// authentication whenever `network_secret` is configured (CRITICAL-1).
 pub async fn broadcast_catalog_event_with_db(
     endpoint: &Endpoint,
     db: &Database,
-    alpn: &[u8],
+    _alpn_hint: &[u8],
     msg: SyncMessage,
 ) {
     let start_gen = db.network_generation();
     let swarm_id = db.swarm_id();
-    let secret = db
-        .get_setting("network_secret")
-        .unwrap_or_default()
-        .unwrap_or_default();
+    let secret = db.active_network_secret();
+    let alpn = derive_sync_alpn(&secret);
     let auth_key = if secret.trim().is_empty() {
         None
     } else {
@@ -3186,7 +3226,7 @@ pub async fn broadcast_catalog_event_with_db(
     if db.network_generation() != start_gen {
         return;
     }
-    broadcast_catalog_event_inner(endpoint, auth_key, Some(start_gen), Some(swarm_id), alpn, msg).await;
+    broadcast_catalog_event_inner(endpoint, auth_key, Some(start_gen), Some(swarm_id), &alpn, msg).await;
 }
 
 async fn broadcast_catalog_event_inner(
@@ -3304,7 +3344,11 @@ async fn broadcast_catalog_event_inner(
             })
             .await;
             if !matches!(res, Ok(true)) {
-                unregister_active_peer(peer_id);
+                if let Some(sid) = swarm_id {
+                    unregister_active_peer_for_swarm(peer_id, sid);
+                } else {
+                    unregister_active_peer(peer_id);
+                }
             }
         });
     }

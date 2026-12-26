@@ -13,8 +13,8 @@
 
 ## Live Status
 
-- **Current Version:** `v0.2.0`
-- **Last Completed Milestone:** `v0.2.0` Release — Tracks 1–8 security hardening + merged PRs `#88`–`#134` (excluding breaking `#119` Vite 8 plugin bump and `#128` IntelCoreI6 PR), including `rusqlite 0.41` + Rust MSRV `1.89` (`#133`), Windows CI/test fixes (`#130`, `#132`), unified `SettingsWorkbench` (`#124`), local-owner deletion tombstone fix (`#127`), backup command seams & security tests (`#126`), `PdfViewer` a11y flake fix (`#125`), Docker digest pinning + `--locked` CI + PR audit gates (`#134`), and safe npm bumps (`#117`, `#118`, `#120`); see [CHANGELOG.md](./CHANGELOG.md).
+- **Current Version:** `v0.3.0`
+- **Last Completed Milestone:** `v0.3.0` — Squash-merged PRs `#143` (CI push/audit triggers), `#144` (sidebar workspace switcher, unified Workspaces settings, simultaneous multi-workspace P2P sync), and `#145` (truthful transfer stages, ZIP queue leak fixes, upload retry), plus comprehensive security & regression hardening (swarm-scoped authenticated catalog broadcasts, shared-`FsStore` cross-workspace blob-deletion guard, app-global Campus Stealth profile, single-swarm `/p2pstud/sync/2` connection binding, bounded workspace/blob concurrency, clean `Router` shutdown on switch, AUDIT-57 workspace display-name masking & scrubbed backups, cross-workspace frontend retry/ZIP guards, `sign-release` CLI + hardened CI/release workflows); see [CHANGELOG.md](./CHANGELOG.md).
 - **Build & Test Baseline:** `cargo clippy --locked --offline --workspace --all-targets -- -D warnings` (**0 warnings**), `cargo test --locked --offline --workspace --features integration` (**291 passed, 0 failed**: 260 lib, 14 anchor, 5 async_nonblocking, 7 integration, 5 sync_batch_benchmark), `npm run test -- --run` (**41 files, 289 passed, 0 failed**), `npm run build` (**passed**).
 - **Next Action:** Prioritize Signed Peer Exchange (`R2.12`) and Anchor-based rendezvous (`R2.13`) to reduce reliance on public `ntfy` servers.
 

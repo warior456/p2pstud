@@ -53,8 +53,10 @@ pub(crate) async fn list_peers_impl(state: &AppState) -> Result<Vec<PeerInfo>, S
         rows.filter_map(|r| r.ok()).collect()
     };
 
-    // Also include in-memory active swarm peers
-    for p in crate::p2p::sync::get_active_peer_ids() {
+    // Also include in-memory active swarm peers scoped strictly to the active workspace (MEDIUM-1)
+    let active_swarm = state.db.swarm_id();
+    let active_gen = state.db.network_generation();
+    for p in crate::p2p::sync::get_active_peer_ids_for_swarm(active_swarm, active_gen) {
         let s = p.to_string();
         if s != my_node_id && !peer_ids.contains(&s) {
             peer_ids.push(s);
@@ -456,7 +458,7 @@ pub async fn verify_single_peer_online(
                 .is_err()
                 {
                     connection.close(2u32.into(), b"unauthorized_swarm_peer");
-                    crate::p2p::sync::unregister_active_peer(peer_id);
+                    crate::p2p::sync::unregister_active_peer_for_swarm(peer_id, db.swarm_id());
                     return false;
                 }
                 if db.network_generation() != start_gen {
@@ -508,7 +510,7 @@ pub async fn verify_single_peer_online(
                     rusqlite::params![peer_id_str],
                 );
             });
-            crate::p2p::sync::unregister_active_peer(peer_id);
+            crate::p2p::sync::unregister_active_peer_for_swarm(peer_id, db.swarm_id());
             tracing::info!(peer = %peer_id_str, "Peer verified offline (unreachable)");
             false
         }
@@ -620,33 +622,38 @@ pub async fn refresh_swarm_catalog(state: State<'_, AppState>) -> Result<(), Str
     // 2. Perform live verification of all known candidate peers
     verify_candidate_remote_seeds(&endpoint, &db, &our_node_id).await;
 
-    // 3. For all verified active peers, sync catalog concurrently with bounded fan-out
+    // 3. For all verified active peers in each enabled workspace, sync catalog concurrently
+    // scoped strictly to that workspace's swarm (MEDIUM-1)
     let local_relays: Vec<iroh::RelayUrl> = endpoint.addr().relay_urls().cloned().collect();
-    let active_addrs: Vec<iroh::EndpointAddr> = crate::p2p::sync::get_active_peer_ids()
-        .into_iter()
-        .filter(|peer_id| peer_id.to_string() != our_node_id)
-        .map(|peer_id| {
-            let mut addr = iroh::EndpointAddr::from(peer_id);
-            for relay in &local_relays {
-                addr = addr.with_relay_url(relay.clone());
-            }
-            if addr.relay_urls().next().is_none() {
-                if let Ok(relay) = crate::p2p::relay::EU_RELAY_URL.parse::<iroh::RelayUrl>() {
-                    addr = addr.with_relay_url(relay);
-                }
-            }
-            addr
-        })
-        .collect();
-    crate::p2p::sync::sync_catalog_with_peers(
-        &endpoint,
-        &db,
-        Some(&store),
-        active_addrs,
-        crate::p2p::sync::DEFAULT_PEER_SYNC_CONCURRENCY,
-        crate::p2p::sync::DEFAULT_PEER_SYNC_TIMEOUT,
-    )
-    .await;
+    let current_gen = db.network_generation();
+    for (_secret, ws_db) in db.enabled_sync_workspaces() {
+        let active_addrs: Vec<iroh::EndpointAddr> =
+            crate::p2p::sync::get_active_peer_ids_for_swarm(ws_db.swarm_id(), current_gen)
+                .into_iter()
+                .filter(|peer_id| peer_id.to_string() != our_node_id)
+                .map(|peer_id| {
+                    let mut addr = iroh::EndpointAddr::from(peer_id);
+                    for relay in &local_relays {
+                        addr = addr.with_relay_url(relay.clone());
+                    }
+                    if addr.relay_urls().next().is_none() {
+                        if let Ok(relay) = crate::p2p::relay::EU_RELAY_URL.parse::<iroh::RelayUrl>() {
+                            addr = addr.with_relay_url(relay);
+                        }
+                    }
+                    addr
+                })
+                .collect();
+        crate::p2p::sync::sync_catalog_with_peers(
+            &endpoint,
+            &ws_db,
+            Some(&store),
+            active_addrs,
+            crate::p2p::sync::DEFAULT_PEER_SYNC_CONCURRENCY,
+            crate::p2p::sync::DEFAULT_PEER_SYNC_TIMEOUT,
+        )
+        .await;
+    }
 
     Ok(())
 }
@@ -696,7 +703,7 @@ pub async fn reconnect_swarm(app: AppHandle, state: State<'_, AppState>) -> Resu
         }
     }
 
-    let peer_count = engine.peer_count().await;
+    let peer_count = engine.peer_count_for_db(&state.db).await;
     let _ = app.emit(
         "connection-status-changed",
         serde_json::json!({

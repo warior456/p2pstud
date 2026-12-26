@@ -226,20 +226,31 @@ pub async fn run_eviction_pass_with_cache(
                 continue;
             };
 
-            // Remove from iroh-blobs store tags (un-tag so data can be garbage collected).
-            let _ = engine.store.tags().delete(hash_str.as_bytes()).await;
-            if let Some(name) = &blob.name {
-                let _ = engine.store.tags().delete(name.as_bytes()).await;
-            }
+            // Check whether any other workspace still references this hash before purging shared FsStore bytes (HIGH-1).
+            let db_check = db.clone();
+            let h_check = hash_str.to_string();
+            let referenced_elsewhere = tokio::task::spawn_blocking(move || {
+                db_check.is_hash_referenced_in_other_workspaces(&h_check)
+            })
+            .await
+            .unwrap_or(true);
 
             // Remove from our SQLite tracker.
             delete_blob(db, hash_str)?;
-            let del_dir = blob_dir.clone();
-            let del_hash = hash_str.to_string();
-            let _ = tokio::task::spawn_blocking(move || {
-                crate::storage::path_utils::delete_blob_files_from_disk(&del_dir, &del_hash);
-            })
-            .await;
+
+            if !referenced_elsewhere {
+                // Remove from iroh-blobs store tags (un-tag so data can be garbage collected).
+                let _ = engine.store.tags().delete(hash_str.as_bytes()).await;
+                if let Some(name) = &blob.name {
+                    let _ = engine.store.tags().delete(name.as_bytes()).await;
+                }
+                let del_dir = blob_dir.clone();
+                let del_hash = hash_str.to_string();
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::storage::path_utils::delete_blob_files_from_disk(&del_dir, &del_hash);
+                })
+                .await;
+            }
             if let Some(cache) = disk_size_cache {
                 cache.mark_dirty();
             }
@@ -628,7 +639,7 @@ mod tests {
                     {
                         let mut guard = eng_c.write().await;
                         if let Some(e) = guard.as_mut() {
-                            e.update_network_alpn(db_c.clone());
+                            e.update_network_alpn(db_c.clone()).await;
                         }
                     }
                     let _ = db_c.get_setting("network_secret");

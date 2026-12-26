@@ -110,6 +110,34 @@ async fn authorize_hashes_for_peer(
     }
 }
 
+/// Global concurrency cap on in-flight `BlobsProtocol` authorization tasks (MEDIUM-2).
+fn blobs_auth_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
+    static SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(64)))
+}
+
+/// Global concurrency cap on simultaneous incoming `GuardedBlobsProtocol` connections (MEDIUM-2).
+fn blobs_conn_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
+    static SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(256)))
+}
+
+/// Pre-warm Argon2id private-swarm auth keys off Tokio worker threads for all enabled workspaces (HIGH-4).
+pub async fn prewarm_enabled_workspace_keys(
+    db: &Database,
+) -> HashMap<SwarmId, [u8; 32]> {
+    let mut keys = HashMap::new();
+    for secret in db.enabled_sync_secrets() {
+        let trimmed = secret.trim();
+        if !trimmed.is_empty() {
+            let sid = crate::storage::db::swarm_id_for_secret(trimmed);
+            let key = crate::p2p::sync::derive_swarm_auth_key_async(trimmed.to_string()).await;
+            keys.insert(sid, key);
+        }
+    }
+    keys
+}
+
 /// Build a `BlobsProtocol` with an `EventSender` request interceptor bound to all currently
 /// sync-enabled workspace scopes and `expected_gen`. Each incoming request is authorized
 /// strictly against the workspaces that the requesting peer (`connection_id -> EndpointId`)
@@ -152,6 +180,11 @@ fn build_authorized_blobs_protocol(
                     }
                 }
                 ProviderMessage::GetRequestReceived(msg) => {
+                    let Ok(permit) = blobs_auth_semaphore().clone().try_acquire_owned() else {
+                        tracing::warn!("Global blob auth concurrency limit reached; rejecting GetRequest");
+                        let _ = msg.tx.send(Err(AbortReason::Permission)).await;
+                        continue;
+                    };
                     let primary_db = primary_db.clone();
                     let scopes = scopes.clone();
                     let remote_opt = conn_peers
@@ -159,6 +192,7 @@ fn build_authorized_blobs_protocol(
                         .ok()
                         .and_then(|map| map.get(&msg.inner.connection_id).copied());
                     tokio::spawn(async move {
+                        let _permit = permit;
                         let decision = if !msg.inner.request.ranges.is_blob() {
                             // Reject HashSeq child-traversal requests: p2pstud serves raw blobs
                             // only, and HashSeq traversal could otherwise reference child hashes
@@ -192,6 +226,11 @@ fn build_authorized_blobs_protocol(
                     });
                 }
                 ProviderMessage::GetManyRequestReceived(msg) => {
+                    let Ok(permit) = blobs_auth_semaphore().clone().try_acquire_owned() else {
+                        tracing::warn!("Global blob auth concurrency limit reached; rejecting GetManyRequest");
+                        let _ = msg.tx.send(Err(AbortReason::Permission)).await;
+                        continue;
+                    };
                     let primary_db = primary_db.clone();
                     let scopes = scopes.clone();
                     let remote_opt = conn_peers
@@ -199,6 +238,7 @@ fn build_authorized_blobs_protocol(
                         .ok()
                         .and_then(|map| map.get(&msg.inner.connection_id).copied());
                     tokio::spawn(async move {
+                        let _permit = permit;
                         let hashes = msg.inner.request.hashes.clone();
                         let count = hashes.len();
                         let decision = if let Some(remote_id) = remote_opt {
@@ -223,6 +263,11 @@ fn build_authorized_blobs_protocol(
                     });
                 }
                 ProviderMessage::ObserveRequestReceived(msg) => {
+                    let Ok(permit) = blobs_auth_semaphore().clone().try_acquire_owned() else {
+                        tracing::warn!("Global blob auth concurrency limit reached; rejecting ObserveRequest");
+                        let _ = msg.tx.send(Err(AbortReason::Permission)).await;
+                        continue;
+                    };
                     let primary_db = primary_db.clone();
                     let scopes = scopes.clone();
                     let remote_opt = conn_peers
@@ -230,6 +275,7 @@ fn build_authorized_blobs_protocol(
                         .ok()
                         .and_then(|map| map.get(&msg.inner.connection_id).copied());
                     tokio::spawn(async move {
+                        let _permit = permit;
                         let decision = if let Some(remote_id) = remote_opt {
                             authorize_hashes_for_peer(
                                 primary_db,
@@ -361,23 +407,34 @@ impl ProtocolHandler for GuardedBlobsProtocol {
                 return Ok(());
             }
             let remote_id = connection.remote_id();
-            let remaining_auth_ttl = if !this.open_swarm_enabled {
+            let Ok(_conn_permit) = blobs_conn_semaphore().clone().try_acquire_owned() else {
+                tracing::warn!(remote = %remote_id, "Global incoming blob connection cap reached; rejecting connection");
+                connection.close(3u32.into(), b"busy");
+                return Ok(());
+            };
+            let remaining_auth_ttl = if !this.private_swarm_ids.is_empty() {
                 let peer_swarms = crate::p2p::sync::authenticated_swarms_for_peer(
                     remote_id,
                     this.expected_gen,
                 );
+                // Use `.min()` so expiring credentials on any private workspace sever long-lived
+                // multiplexed QUIC connections (MEDIUM-2).
                 let matched_ttl = peer_swarms
                     .into_iter()
                     .filter(|(sid, _)| this.private_swarm_ids.contains(sid))
                     .map(|(_, ttl)| ttl)
-                    .max();
-                match matched_ttl {
-                    Some(ttl) => Some(ttl),
-                    None => {
-                        tracing::warn!(remote = %remote_id, "Rejected unauthenticated or expired blob request on private swarm");
-                        connection.close(2u32.into(), b"unauthorized_swarm_peer");
-                        return Ok(());
+                    .min();
+                if !this.open_swarm_enabled {
+                    match matched_ttl {
+                        Some(ttl) => Some(ttl),
+                        None => {
+                            tracing::warn!(remote = %remote_id, "Rejected unauthenticated or expired blob request on private swarm");
+                            connection.close(2u32.into(), b"unauthorized_swarm_peer");
+                            return Ok(());
+                        }
                     }
+                } else {
+                    matched_ttl
                 }
             } else {
                 None
@@ -434,7 +491,9 @@ impl ProtocolHandler for GuardedBlobsProtocol {
 }
 
 /// A running Iroh node with its blob store.
-/// Clone is cheap (all fields are Arc-wrapped).
+/// Clone is cheap (all fields are Arc-wrapped). The active `Router` lives behind a shared
+/// `Mutex<Option<Router>>` so `update_network_alpn` can explicitly shut down the previous router
+/// even while background tasks hold cloned `IrohEngine` handles (HIGH-6).
 #[derive(Clone)]
 pub struct IrohEngine {
     pub endpoint: Endpoint,
@@ -443,12 +502,13 @@ pub struct IrohEngine {
     pub sync_alpn: Vec<u8>,
     pub secret_key: SecretKey,
     router_shutdown: Arc<tokio::sync::watch::Sender<bool>>,
-    _router: Arc<Router>,
+    router: Arc<tokio::sync::Mutex<Option<Router>>>,
 }
 
 /// Build and spawn a multi-workspace `Router` mounting `iroh_blobs::ALPN`,
 /// `DEFAULT_SYNC_ALPN` (when open swarm is enabled), and `PRIVATE_SYNC_ALPN`
 /// (when one or more private workspaces are enabled).
+#[allow(clippy::too_many_arguments)]
 fn mount_multi_workspace_router(
     endpoint: &Endpoint,
     store: &BlobStore,
@@ -457,6 +517,7 @@ fn mount_multi_workspace_router(
     expected_gen: u64,
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
     battery_pause_override: Option<bool>,
+    precomputed_keys: &HashMap<SwarmId, [u8; 32]>,
 ) -> (Arc<BlobsProtocol>, Router) {
     let enabled = primary_db.enabled_sync_workspaces();
     let mut scopes = Vec::with_capacity(enabled.len());
@@ -486,7 +547,10 @@ fn mount_multi_workspace_router(
                 .with_shutdown_rx(shutdown_rx.clone()),
             ));
         } else {
-            let auth_key = crate::p2p::sync::derive_swarm_auth_key(trimmed);
+            let auth_key = precomputed_keys
+                .get(&swarm_id)
+                .copied()
+                .unwrap_or_else(|| crate::p2p::sync::derive_swarm_auth_key(trimmed));
             private_swarm_ids.push(swarm_id);
             private_handlers.push(Arc::new(
                 CatalogSyncHandler::new_with_precomputed(
@@ -538,11 +602,35 @@ fn mount_multi_workspace_router(
 impl IrohEngine {
     /// Update the active sync ALPNs and re-spawn the protocol router when switching swarm
     /// networks or modifying the set of background-synced workspaces.
-    pub fn update_network_alpn(&mut self, db: Arc<Database>) {
+    ///
+    /// Pre-warms Argon2id auth keys off async worker threads (HIGH-4) and shuts down the
+    /// previous `Router` before spawning the replacement to eliminate dual-router `accept()`
+    /// competition when background tasks still hold cloned `IrohEngine` handles (HIGH-6).
+    pub async fn update_network_alpn(&mut self, db: Arc<Database>) {
+        let precomputed = prewarm_enabled_workspace_keys(&db).await;
+        self.update_network_alpn_with_keys(db, &precomputed).await;
+    }
+
+    /// Update the active sync ALPNs using precomputed private-swarm auth keys.
+    pub async fn update_network_alpn_with_keys(
+        &mut self,
+        db: Arc<Database>,
+        precomputed_keys: &HashMap<SwarmId, [u8; 32]>,
+    ) {
         // SECURITY (AUDIT-27, F-03): Immediately signal all open pre-switch `iroh_blobs` AND
         // `CatalogSyncHandler` connections to close and clear the authenticated peer set.
         let _ = self.router_shutdown.send(true);
         crate::p2p::sync::clear_active_peers();
+
+        // Drop the previous Router (sole owner inside the Mutex) BEFORE spawning the replacement
+        // so its `AbortOnDropHandle` immediately aborts the old accept loop WITHOUT calling
+        // `Router::shutdown()` (which would close the shared `Endpoint`), eliminating dual-router
+        // `endpoint.accept()` competition even while workers hold cloned `IrohEngine` handles (HIGH-6).
+        {
+            let mut guard = self.router.lock().await;
+            drop(guard.take());
+        }
+
         let expected_gen = db.network_generation();
         let new_alpn = get_sync_alpn(&db);
         self.sync_alpn = new_alpn;
@@ -556,9 +644,11 @@ impl IrohEngine {
             expected_gen,
             shutdown_rx,
             None,
+            precomputed_keys,
         );
         self.blobs = blobs;
-        self._router = Arc::new(running_router);
+        let mut guard = self.router.lock().await;
+        *guard = Some(running_router);
     }
     /// Returns true if an error message indicates an incompatible legacy redb v2 file format.
     fn is_legacy_redb_error(err_str: &str) -> bool {
@@ -686,11 +776,7 @@ impl IrohEngine {
         };
 
         // Pre-warm Argon2id master keys off Tokio worker threads for all enabled private workspaces.
-        for secret in db.enabled_sync_secrets() {
-            if !secret.trim().is_empty() {
-                let _ = crate::p2p::sync::derive_swarm_auth_key_async(secret).await;
-            }
-        }
+        let precomputed_keys = prewarm_enabled_workspace_keys(&db).await;
         let expected_gen = db.network_generation();
         let sync_alpn = get_sync_alpn(&db);
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
@@ -702,6 +788,7 @@ impl IrohEngine {
             expected_gen,
             shutdown_rx,
             None,
+            &precomputed_keys,
         );
 
         // 4. Spawn background swarm maintenance loop
@@ -732,11 +819,8 @@ impl IrohEngine {
                 let enabled_workspaces = bg_db.enabled_sync_workspaces();
 
                 for (_secret, ws_db) in enabled_workspaces {
-                    // Sync with any configured bootstrap/anchor peer
-                    if let Ok(Some(bootstrap)) = ws_db
-                        .get_setting("bootstrap_peer")
-                        .or_else(|_| bg_db.get_setting("bootstrap_peer"))
-                    {
+                    // Sync with any configured bootstrap/anchor peer for this workspace
+                    if let Ok(Some(bootstrap)) = ws_db.get_setting("bootstrap_peer") {
                         let trimmed = bootstrap.trim();
                         if !trimmed.is_empty() {
                             if let Ok(addr) = crate::commands::peer_cmds::parse_peer_address(trimmed, None) {
@@ -793,7 +877,7 @@ impl IrohEngine {
             sync_alpn,
             secret_key,
             router_shutdown: Arc::new(shutdown_tx),
-            _router: Arc::new(running_router),
+            router: Arc::new(tokio::sync::Mutex::new(Some(running_router))),
         })
     }
 
@@ -809,6 +893,7 @@ impl IrohEngine {
         let expected_gen = db.network_generation();
         let sync_alpn = get_sync_alpn(&db);
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let empty_keys = HashMap::new();
         let (blobs, running_router) = mount_multi_workspace_router(
             &endpoint,
             &store,
@@ -817,6 +902,7 @@ impl IrohEngine {
             expected_gen,
             shutdown_rx,
             Some(false),
+            &empty_keys,
         );
 
         IrohEngine {
@@ -826,13 +912,19 @@ impl IrohEngine {
             sync_alpn,
             secret_key,
             router_shutdown: Arc::new(shutdown_tx),
-            _router: Arc::new(running_router),
+            router: Arc::new(tokio::sync::Mutex::new(Some(running_router))),
         }
     }
 
     /// Returns the public NodeId (Ed25519 public key) of this node.
     pub fn node_id(&self) -> NodeId {
         self.endpoint.id()
+    }
+
+    /// Returns the number of currently connected peers in the active workspace swarm.
+    pub async fn peer_count_for_db(&self, db: &Database) -> usize {
+        crate::p2p::sync::get_active_peer_ids_for_swarm(db.swarm_id(), db.network_generation())
+            .len()
     }
 
     /// Returns the number of currently connected peers.
@@ -851,6 +943,7 @@ impl IrohEngine {
             .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
             .bind()
             .await?;
+        let precomputed_keys = prewarm_enabled_workspace_keys(&db).await;
         let expected_gen = db.network_generation();
         let sync_alpn = get_sync_alpn(&db);
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
@@ -862,6 +955,7 @@ impl IrohEngine {
             expected_gen,
             shutdown_rx,
             None,
+            &precomputed_keys,
         );
 
         Ok(IrohEngine {
@@ -871,7 +965,7 @@ impl IrohEngine {
             sync_alpn,
             secret_key,
             router_shutdown: Arc::new(shutdown_tx),
-            _router: Arc::new(running_router),
+            router: Arc::new(tokio::sync::Mutex::new(Some(running_router))),
         })
     }
 }
@@ -1021,7 +1115,7 @@ mod tests {
         // 2. Switch to public swarm (same sequence as set_network_secret(""))
         db.switch_network("")?;
         db.set_setting("pause_on_battery", "false")?;
-        victim.update_network_alpn(db.clone());
+        victim.update_network_alpn(db.clone()).await;
 
         // 3. Private swarm-a blob MUST remain blocked after switching to public swarm
         assert!(
@@ -1253,7 +1347,7 @@ mod tests {
 
         // 5. Disabling background sync on Alpha immediately revokes Alpha blob access.
         hub_db.set_workspace_sync_enabled(alpha_secret, false)?;
-        hub.update_network_alpn(hub_db.clone());
+        hub.update_network_alpn(hub_db.clone()).await;
 
         assert!(
             try_fetch_blob(&peer_alpha_ep, hub_addr.clone(), alpha_tag.hash)

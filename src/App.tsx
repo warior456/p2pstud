@@ -29,7 +29,9 @@ import {
   UpdateInfo,
   UpdateDownloadProgress,
   ExportPreflightInfo,
-  SoleSeedFile
+  SoleSeedFile,
+  isActiveUploadStage,
+  getSafeWorkspaceLabel
 } from './types';
 import { useStorageStats } from './hooks/useStorageStats';
 import { usePeerStatus } from './hooks/usePeerStatus';
@@ -91,6 +93,31 @@ export interface QuickFilter {
   isCustom?: boolean;
 }
 
+const MAX_RETRY_FILE_BYTES = 25 * 1024 * 1024; // 25 MiB per file
+const MAX_TOTAL_RETRY_BYTES = 50 * 1024 * 1024; // 50 MiB total across uploadQueue
+
+function getRetainedRetryBytes(queue: UploadItem[], excludeId?: string): number {
+  let total = 0;
+  for (const item of queue) {
+    if (excludeId && item.id === excludeId) continue;
+    if (item.retryFile) {
+      total += item.retryFile.size;
+    } else if (item.retryBytes) {
+      total += item.retryBytes.byteLength;
+    }
+  }
+  return total;
+}
+
+function canRetainRetryPayload(
+  queue: UploadItem[],
+  payloadSize: number,
+  excludeId?: string
+): boolean {
+  if (payloadSize > MAX_RETRY_FILE_BYTES) return false;
+  return getRetainedRetryBytes(queue, excludeId) + payloadSize <= MAX_TOTAL_RETRY_BYTES;
+}
+
 const DEFAULT_QUICK_FILTERS: QuickFilter[] = [
   { id: 'documents', name: 'Documents', extensions: ['.pdf', '.doc', '.docx', '.odt', '.rtf'] },
   { id: 'notes', name: 'Notes', extensions: ['.md', '.txt'] },
@@ -129,9 +156,17 @@ export default function App() {
   const [onboardingComplete, setOnboardingComplete] = useState<boolean | null>(null);
   const [showOnboardingModal, setShowOnboardingModal] = useState<boolean>(false);
   const [workspaces, setWorkspaces] = useState<NetworkDatabaseInfo[]>([]);
-  const [switchingWorkspaceSecret, setSwitchingWorkspaceSecret] = useState<string | null>(null);
-  const [togglingSyncSecret, setTogglingSyncSecret] = useState<string | null>(null);
+  const [switchingWorkspaceDb, setSwitchingWorkspaceDb] = useState<string | null>(null);
+  const [togglingSyncDb, setTogglingSyncDb] = useState<string | null>(null);
   const switchingWorkspaceRef = useRef<string | null>(null);
+  const workspaceGenRef = useRef<number>(0);
+  const [workspaceSwitchNonce, setWorkspaceSwitchNonce] = useState<number>(0);
+  const activeWorkspaceRef = useRef<NetworkDatabaseInfo | null>(null);
+  const downloadingHashesRef = useRef<Set<string>>(new Set());
+  const retryingIdsRef = useRef<Set<string>>(new Set());
+  const pendingRetryDismissIdRef = useRef<string | null>(null);
+  const zipActionInFlightRef = useRef<boolean>(false);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [paths, setPaths] = useState<string[]>(['Default Network (Open Swarm)']);
   const [files, setFiles] = useState<FileEntry[]>([]);
   const [customFolders, setCustomFolders] = useState<string[]>([]);
@@ -170,6 +205,37 @@ export default function App() {
   const pdfLoadRequestIdRef = useRef(0);
   const [networkProfile, setNetworkProfile] = useState<NetworkProfileInfo | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+
+  const showToast = useCallback((msg: string, durationMs = 5000) => {
+    if (toastTimerRef.current !== null) {
+      clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    setToastMessage(msg);
+    if (durationMs > 0) {
+      toastTimerRef.current = setTimeout(() => {
+        toastTimerRef.current = null;
+        setToastMessage(null);
+      }, durationMs);
+    }
+  }, []);
+
+  const dismissToast = useCallback(() => {
+    if (toastTimerRef.current !== null) {
+      clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    setToastMessage(null);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const zipInputRef = useRef<HTMLInputElement>(null);
@@ -321,8 +387,7 @@ export default function App() {
     setNewFilterName('');
     setNewFilterExts('');
     setShowAddFilterModal(false);
-    setToastMessage(`Added quick filter "${name}"`);
-    setTimeout(() => setToastMessage(null), 3000);
+    showToast(`Added quick filter "${name}"`, 3000);
   };
 
   const handleDeleteCustomFilter = (filterId: string, filterName: string, e: React.MouseEvent) => {
@@ -331,8 +396,7 @@ export default function App() {
     if (activeFilterId === filterId) {
       setActiveFilterId(null);
     }
-    setToastMessage(`Removed filter "${filterName}"`);
-    setTimeout(() => setToastMessage(null), 3000);
+    showToast(`Removed filter "${filterName}"`, 3000);
   };
 
   // Listen for backend import progress events
@@ -417,11 +481,21 @@ export default function App() {
     () => workspaces.find((w) => w.is_active) ?? null,
     [workspaces]
   );
+  activeWorkspaceRef.current = activeWorkspace;
   const isPrivateWorkspace = Boolean(activeWorkspace && activeWorkspace.network_secret !== '');
-  const activeWorkspaceName = activeWorkspace?.display_name || 'Default Network (Open Swarm)';
+  const activeWorkspaceName = getSafeWorkspaceLabel(activeWorkspace);
   const breadcrumbPaths = useMemo(
     () => [activeWorkspaceName, ...paths.slice(1)],
     [activeWorkspaceName, paths]
+  );
+  const hasActiveTransfer = useMemo(
+    () =>
+      uploadQueue.some((item) => isActiveUploadStage(item.status)) ||
+      importingZip ||
+      importProgress?.status === 'importing' ||
+      showZipModal ||
+      pendingZipFile !== null,
+    [uploadQueue, importingZip, importProgress, showZipModal, pendingZipFile]
   );
 
   useEffect(() => {
@@ -476,15 +550,13 @@ export default function App() {
     trackUnlisten(
       listen<{ ssid: string }>('network-new-ssid', (e) => {
         refreshNetworkProfile();
-        setToastMessage(`Connected to new network: ${e.payload.ssid}`);
-        setTimeout(() => setToastMessage(null), 5000);
+        showToast(`Connected to new network: ${e.payload.ssid}`, 5000);
       })
     );
 
     trackUnlisten(
       listen<{ hash: string }>('scarcity-replicated', () => {
-        setToastMessage(`Defended rare file! Cached endangered sole-seed file.`);
-        setTimeout(() => setToastMessage(null), 5000);
+        showToast(`Defended rare file! Cached endangered sole-seed file.`, 5000);
         loadWorkspaceFiles();
         refetchStats();
       })
@@ -492,12 +564,21 @@ export default function App() {
 
     trackUnlisten(
       listen('network-database-switched', async () => {
-        const updatedWorkspaces = await loadWorkspaces();
-        const nextActive = updatedWorkspaces.find((w) => w.is_active) ?? null;
-        const nextRootLabel = nextActive?.display_name || 'Default Network (Open Swarm)';
+        workspaceGenRef.current += 1;
+        const gen = workspaceGenRef.current;
+        setWorkspaceSwitchNonce((n) => n + 1);
 
-        // Reset stale explorer navigation, search, filters, selections, and open viewers
-        setPaths([nextRootLabel]);
+        // Immediately clear stale workspace items, upload queue, modals, and open viewers so nothing flashes or leaks across workspaces
+        filesRef.current = [];
+        setFiles([]);
+        customFoldersRef.current = [];
+        setCustomFolders([]);
+        uploadQueueRef.current = [];
+        setUploadQueue([]);
+        pendingRetryDismissIdRef.current = null;
+        setShowZipModal(false);
+        setPendingZipFile(null);
+        setSecurityModalTarget(null);
         setSearchQuery('');
         setActiveFilterId(null);
         setShowAllFavorites(false);
@@ -510,6 +591,14 @@ export default function App() {
         setMarkdownName('');
         setCurrentView((prev) => (prev === 'pdf' || prev === 'markdown' ? 'explorer' : prev));
 
+        const updatedWorkspaces = await loadWorkspaces();
+        if (workspaceGenRef.current !== gen) return;
+
+        const nextActive = updatedWorkspaces.find((w) => w.is_active) ?? null;
+        activeWorkspaceRef.current = nextActive;
+        const nextRootLabel = getSafeWorkspaceLabel(nextActive);
+        setPaths([nextRootLabel]);
+
         loadWorkspaceFiles();
         loadWorkspaceFolders();
         refetchStats();
@@ -517,11 +606,10 @@ export default function App() {
 
         if (nextActive) {
           const modeLabel = nextActive.network_secret ? 'Private' : 'Public';
-          setToastMessage(`Switched workspace to ${nextActive.display_name} (${modeLabel})`);
+          showToast(`Switched workspace to ${nextRootLabel} (${modeLabel})`, 4000);
         } else {
-          setToastMessage('Switched active workspace');
+          showToast('Switched active workspace', 4000);
         }
-        setTimeout(() => setToastMessage(null), 4000);
       })
     );
 
@@ -581,15 +669,23 @@ export default function App() {
   }, []);
 
   const loadWorkspaceFiles = useCallback(async () => {
+    const gen = workspaceGenRef.current;
     try {
       const records = await invoke<BlobRecord[]>('list_files');
+      if (workspaceGenRef.current !== gen) return;
       if (records) {
         const mapped: FileEntry[] = records.map((r) => ({
           name: r.name || `Document-${r.hash.slice(0, 8)}.bin`,
           hash: r.hash,
           size_bytes: r.size_bytes,
           is_dir: false,
-          sync_state: r.is_pinned ? 'pinned' : r.is_cached ? 'cached' : 'cloud_only',
+          sync_state: downloadingHashesRef.current.has(r.hash)
+            ? 'downloading'
+            : r.is_pinned
+            ? 'pinned'
+            : r.is_cached
+            ? 'cached'
+            : 'cloud_only',
           owner_node_id: r.owner_node_id ? (toCanonicalHexNodeId(r.owner_node_id) || r.owner_node_id) : undefined,
           last_accessed_at: r.last_accessed_at,
           delete_votes: r.delete_votes || [],
@@ -625,8 +721,10 @@ export default function App() {
   }, []);
 
   const loadWorkspaceFolders = useCallback(async () => {
+    const gen = workspaceGenRef.current;
     try {
       const folders = await invoke<string[]>('list_folders');
+      if (workspaceGenRef.current !== gen) return;
       if (folders && Array.isArray(folders) && !areStringArraysEqual(customFoldersRef.current, folders)) {
         customFoldersRef.current = folders;
         setCustomFolders(folders);
@@ -653,10 +751,19 @@ export default function App() {
   const handleUploadSelectedFiles = useCallback(async (selected: SelectedFileInfo[]) => {
     if (!selected || selected.length === 0) return;
 
+    const gen = workspaceGenRef.current;
+    const workspaceDbFile = activeWorkspaceRef.current?.db_file;
+
     const zipFiles = selected.filter((f) => f.name.toLowerCase().endsWith('.zip'));
     const regularFiles = selected.filter((f) => !f.name.toLowerCase().endsWith('.zip'));
 
     if (zipFiles.length > 0) {
+      if (zipFiles.length > 1) {
+        showToast(
+          `Only one ZIP archive can be processed at a time. Opening "${zipFiles[0].name}" (${zipFiles.length - 1} other archive(s) skipped).`,
+          6000
+        );
+      }
       const zipFile = zipFiles[0];
       setPendingZipFile({
         name: zipFile.name,
@@ -673,12 +780,13 @@ export default function App() {
       name: currentPrefix ? `${currentPrefix}${f.name}` : f.name,
       size_bytes: f.size_bytes,
       status: 'preparing',
-      sourceKind: 'path',
+      workspaceDbFile,
     }));
 
     setUploadQueue((prev) => [...prev, ...newItems]);
 
     for (let i = 0; i < regularFiles.length; i++) {
+      if (workspaceGenRef.current !== gen) return;
       const f = regularFiles[i];
       const item = newItems[i];
       const targetName = item.name;
@@ -688,11 +796,13 @@ export default function App() {
           prev.map((q) => (q.id === item.id ? { ...q, status: 'uploading' } : q))
         );
         await invoke('upload_file_path', { filePath: f.path, targetName });
+        if (workspaceGenRef.current !== gen) return;
         setUploadQueue((prev) =>
           prev.map((q) => (q.id === item.id ? { ...q, status: 'completed', error: undefined } : q))
         );
       } catch (err) {
         console.error('Failed to upload file by path:', err);
+        if (workspaceGenRef.current !== gen) return;
         setUploadQueue((prev) =>
           prev.map((q) =>
             q.id === item.id ? { ...q, status: 'error', error: String(err) } : q
@@ -701,9 +811,10 @@ export default function App() {
       }
     }
 
+    if (workspaceGenRef.current !== gen) return;
     await loadWorkspaceFiles();
     refetchStats();
-  }, [currentPrefix, loadWorkspaceFiles, refetchStats]);
+  }, [currentPrefix, loadWorkspaceFiles, refetchStats, showToast]);
 
   const handleTriggerUpload = useCallback(async () => {
     try {
@@ -721,68 +832,59 @@ export default function App() {
   const handleUploadFiles = useCallback(async (selectedFiles: FileList | File[]) => {
     if (!selectedFiles || selectedFiles.length === 0) return;
 
+    const gen = workspaceGenRef.current;
+    const workspaceDbFile = activeWorkspaceRef.current?.db_file;
+
     const fileList = Array.from(selectedFiles);
     const zipFiles = fileList.filter((f) => f.name.toLowerCase().endsWith('.zip'));
     const regularFiles = fileList.filter((f) => !f.name.toLowerCase().endsWith('.zip'));
 
     if (zipFiles.length > 0) {
-      const zipFile = zipFiles[0];
-      const filePath = (zipFile as any).path as string | undefined;
-      let data: Uint8Array | undefined = undefined;
-      if (!filePath) {
-        try {
-          const ab = await zipFile.arrayBuffer();
-          data = new Uint8Array(ab);
-        } catch (err) {
-          console.warn('Could not read zip buffer in advance:', err);
-        }
+      if (zipFiles.length > 1) {
+        showToast(
+          `Only one ZIP archive can be processed at a time. Opening "${zipFiles[0].name}" (${zipFiles.length - 1} other archive(s) skipped).`,
+          6000
+        );
       }
+      const zipFile = zipFiles[0];
+      // Lazily read bytes only when the user confirms Unpack / Upload as ZIP (memory-safe & AUDIT-09 compliant).
       setPendingZipFile({
         name: zipFile.name,
         size_bytes: zipFile.size,
-        path: filePath,
         file: zipFile,
-        data,
       });
       setShowZipModal(true);
     }
 
     if (regularFiles.length === 0) return;
 
-    const newItems: UploadItem[] = regularFiles.map((f) => {
-      const filePath = (f as any).path as string | undefined;
-      return {
-        id: `${f.name}-${Date.now()}-${Math.random()}`,
-        name: currentPrefix ? `${currentPrefix}${f.name}` : f.name,
-        size_bytes: f.size,
-        status: 'preparing',
-        sourceKind: filePath ? 'path' : 'bytes',
-        retryFile: filePath ? undefined : f,
-      };
-    });
+    const newItems: UploadItem[] = regularFiles.map((f) => ({
+      id: `${f.name}-${Date.now()}-${Math.random()}`,
+      name: currentPrefix ? `${currentPrefix}${f.name}` : f.name,
+      size_bytes: f.size,
+      status: 'preparing',
+      workspaceDbFile,
+    }));
 
     setUploadQueue((prev) => [...prev, ...newItems]);
 
     for (let i = 0; i < regularFiles.length; i++) {
+      if (workspaceGenRef.current !== gen) return;
       const file = regularFiles[i];
       const item = newItems[i];
       const targetName = item.name;
 
       try {
-        const filePath = (file as any).path as string | undefined;
-        if (filePath) {
-          setUploadQueue((prev) =>
-            prev.map((q) => (q.id === item.id ? { ...q, status: 'uploading' } : q))
-          );
-          await invoke('upload_file_path', { filePath, targetName });
-        } else {
-          const buffer = await file.arrayBuffer();
-          const bytes = Array.from(new Uint8Array(buffer));
-          setUploadQueue((prev) =>
-            prev.map((q) => (q.id === item.id ? { ...q, status: 'uploading' } : q))
-          );
-          await invoke('upload_file_bytes', { name: targetName, data: bytes });
-        }
+        // SECURITY (AUDIT-09): HTML5 drop / <input> files are never pre-approved by native
+        // pick_files_dialog, so always stream bytes via upload_file_bytes.
+        const buffer = await file.arrayBuffer();
+        if (workspaceGenRef.current !== gen) return;
+        const bytes = Array.from(new Uint8Array(buffer));
+        setUploadQueue((prev) =>
+          prev.map((q) => (q.id === item.id ? { ...q, status: 'uploading' } : q))
+        );
+        await invoke('upload_file_bytes', { name: targetName, data: bytes });
+        if (workspaceGenRef.current !== gen) return;
 
         setUploadQueue((prev) =>
           prev.map((q) =>
@@ -793,10 +895,19 @@ export default function App() {
         );
       } catch (err) {
         console.error('Failed to upload file:', err);
+        if (workspaceGenRef.current !== gen) return;
         setUploadQueue((prev) =>
-          prev.map((q) =>
-            q.id === item.id ? { ...q, status: 'error', error: String(err) } : q
-          )
+          prev.map((q) => {
+            if (q.id !== item.id) return q;
+            const retainFile = canRetainRetryPayload(prev, file.size, item.id) ? file : undefined;
+            return {
+              ...q,
+              status: 'error',
+              error: String(err),
+              retryFile: retainFile,
+              retryBytes: undefined,
+            };
+          })
         );
       }
     }
@@ -805,12 +916,18 @@ export default function App() {
       fileInputRef.current.value = '';
     }
 
+    if (workspaceGenRef.current !== gen) return;
     await loadWorkspaceFiles();
     refetchStats();
-  }, [currentPrefix, loadWorkspaceFiles, refetchStats]);
+  }, [currentPrefix, loadWorkspaceFiles, refetchStats, showToast]);
 
   const handleFileInputChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files.length > 0) {
+      const dismissId = pendingRetryDismissIdRef.current;
+      pendingRetryDismissIdRef.current = null;
+      if (dismissId) {
+        setUploadQueue((prev) => prev.filter((q) => q.id !== dismissId));
+      }
       await handleUploadFiles(e.target.files);
     }
   };
@@ -835,28 +952,19 @@ export default function App() {
   const handleZipInputChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const filePath = (file as any).path as string | undefined;
-    let data: Uint8Array | undefined = undefined;
-    if (!filePath) {
-      try {
-        const ab = await file.arrayBuffer();
-        data = new Uint8Array(ab);
-      } catch (err) {
-        console.warn('Could not read zip buffer in handleZipInputChange:', err);
-      }
-    }
+    // Lazily read bytes only when user confirms Unpack / Upload as ZIP (memory-safe & AUDIT-09 compliant).
     setPendingZipFile({
       name: file.name,
       size_bytes: file.size,
-      path: filePath,
       file,
-      data,
     });
     setShowZipModal(true);
   };
 
   const handleExecuteZipUnpack = async () => {
-    if (!pendingZipFile) return;
+    if (!pendingZipFile || zipActionInFlightRef.current) return;
+    zipActionInFlightRef.current = true;
+    const gen = workspaceGenRef.current;
     const target = pendingZipFile;
     setShowZipModal(false);
     setImportingZip(true);
@@ -875,17 +983,11 @@ export default function App() {
       const targetFolder = currentPrefix.replace(/\/$/, '') || null;
       let summary: ZipImportSummary;
 
-      const resolvedPath = target.path || (target.file ? (target.file as any).path : undefined);
-      if (resolvedPath) {
+      // Only use paths explicitly approved via pick_zip_dialog / pick_files_dialog (AUDIT-09).
+      if (target.path) {
         // High-performance streaming disk import for multi-GB ZIPs (BufReader, zero webview RAM)
         summary = await invoke<ZipImportSummary>('import_zip_file', {
-          filePath: resolvedPath,
-          targetFolder,
-        });
-      } else if (target.data) {
-        const bytes = Array.from(target.data);
-        summary = await invoke<ZipImportSummary>('import_zip_bytes', {
-          data: bytes,
+          filePath: target.path,
           targetFolder,
         });
       } else if (target.file) {
@@ -895,16 +997,23 @@ export default function App() {
           data: bytes,
           targetFolder,
         });
+      } else if (target.data) {
+        const bytes = Array.from(target.data);
+        summary = await invoke<ZipImportSummary>('import_zip_bytes', {
+          data: bytes,
+          targetFolder,
+        });
       } else {
         throw new Error('No valid ZIP file target provided');
       }
 
+      if (workspaceGenRef.current !== gen) return;
       const mb = (summary.total_bytes / (1024 * 1024)).toFixed(2);
       let msg = `Successfully imported ${summary.files_imported} file(s) (${mb} MB) from ${target.name}.`;
       if (summary.errors && summary.errors.length > 0) {
         msg += `\n\n${summary.errors.length} file(s) skipped:\n` + summary.errors.slice(0, 3).join('\n');
       }
-      setToastMessage(msg);
+      showToast(msg, 7000);
       setImportProgress({
         archive_name: target.name,
         current_entry: summary.files_imported,
@@ -938,6 +1047,7 @@ export default function App() {
       }, 5000);
       alert(`ZIP import failed: ${err}`);
     } finally {
+      zipActionInFlightRef.current = false;
       setImportingZip(false);
       setPendingZipFile(null);
       if (zipInputRef.current) {
@@ -950,11 +1060,13 @@ export default function App() {
   };
 
   const handleExecuteUploadAsZip = async () => {
-    if (!pendingZipFile) return;
+    if (!pendingZipFile || zipActionInFlightRef.current) return;
+    zipActionInFlightRef.current = true;
+    const gen = workspaceGenRef.current;
+    const workspaceDbFile = activeWorkspaceRef.current?.db_file;
     const target = pendingZipFile;
     setShowZipModal(false);
     const targetName = currentPrefix ? `${currentPrefix}${target.name}` : target.name;
-    const resolvedPath = target.path || (target.file ? (target.file as any).path : undefined);
     const queueId = `${target.name}-${Date.now()}-${Math.random()}`;
 
     setUploadQueue((prev) => [
@@ -964,27 +1076,27 @@ export default function App() {
         name: targetName,
         size_bytes: target.size_bytes || 0,
         status: 'preparing',
-        sourceKind: resolvedPath ? 'path' : 'bytes',
-        retryFile: resolvedPath ? undefined : target.file,
-        retryBytes: resolvedPath ? undefined : target.data,
+        workspaceDbFile,
       },
     ]);
 
     try {
-      if (resolvedPath) {
+      // Only use paths explicitly approved via pick_zip_dialog / pick_files_dialog (AUDIT-09).
+      if (target.path) {
         setUploadQueue((prev) =>
           prev.map((q) => (q.id === queueId ? { ...q, status: 'uploading' } : q))
         );
-        await invoke('upload_file_path', { filePath: resolvedPath, targetName });
-      } else if (target.data) {
-        const bytes = Array.from(target.data);
+        await invoke('upload_file_path', { filePath: target.path, targetName });
+      } else if (target.file) {
+        const buffer = await target.file.arrayBuffer();
+        if (workspaceGenRef.current !== gen) return;
+        const bytes = Array.from(new Uint8Array(buffer));
         setUploadQueue((prev) =>
           prev.map((q) => (q.id === queueId ? { ...q, status: 'uploading' } : q))
         );
         await invoke('upload_file_bytes', { name: targetName, data: bytes });
-      } else if (target.file) {
-        const buffer = await target.file.arrayBuffer();
-        const bytes = Array.from(new Uint8Array(buffer));
+      } else if (target.data) {
+        const bytes = Array.from(target.data);
         setUploadQueue((prev) =>
           prev.map((q) => (q.id === queueId ? { ...q, status: 'uploading' } : q))
         );
@@ -992,6 +1104,8 @@ export default function App() {
       } else {
         throw new Error('No upload source is available for this archive.');
       }
+
+      if (workspaceGenRef.current !== gen) return;
       setUploadQueue((prev) =>
         prev.map((q) =>
           q.id === queueId
@@ -999,17 +1113,40 @@ export default function App() {
             : q
         )
       );
-      setToastMessage(`Uploaded archive "${target.name}" as single file.`);
+      showToast(`Uploaded archive "${target.name}" as single file.`, 5000);
       await loadWorkspaceFiles();
       refetchStats();
     } catch (err) {
       console.error('Failed to upload archive as single file:', err);
-      setUploadQueue((prev) =>
-        prev.map((q) =>
-          q.id === queueId ? { ...q, status: 'error', error: String(err) } : q
-        )
-      );
+      if (workspaceGenRef.current === gen) {
+        setUploadQueue((prev) =>
+          prev.map((q) => {
+            if (q.id !== queueId) return q;
+            let retryFile: File | undefined;
+            let retryBytes: Uint8Array | undefined;
+            if (!target.path) {
+              if (target.file) {
+                retryFile = canRetainRetryPayload(prev, target.file.size, queueId)
+                  ? target.file
+                  : undefined;
+              } else if (target.data) {
+                retryBytes = canRetainRetryPayload(prev, target.data.byteLength, queueId)
+                  ? target.data
+                  : undefined;
+              }
+            }
+            return {
+              ...q,
+              status: 'error',
+              error: String(err),
+              retryFile,
+              retryBytes,
+            };
+          })
+        );
+      }
     } finally {
+      zipActionInFlightRef.current = false;
       setPendingZipFile(null);
       if (zipInputRef.current) {
         zipInputRef.current.value = '';
@@ -1053,18 +1190,19 @@ export default function App() {
       const unlistenExportProgress = await listen<{ done: number; total: number }>(
         'export-progress',
         (event) => {
-          setToastMessage(
-            `Exporting "${folderNameOrPath}" to ZIP archive... (${event.payload.done}/${event.payload.total})`
+          showToast(
+            `Exporting "${folderNameOrPath}" to ZIP archive... (${event.payload.done}/${event.payload.total})`,
+            0
           );
         }
       );
       try {
-        setToastMessage(`Exporting "${folderNameOrPath}" to ZIP archive...`);
+        showToast(`Exporting "${folderNameOrPath}" to ZIP archive...`, 0);
         await invoke('export_folder_zip', {
           virtualPath,
           destPath: savePath,
         });
-        setToastMessage(`Successfully exported folder to:\n${savePath}`);
+        showToast(`Successfully exported folder to:\n${savePath}`, 7000);
       } finally {
         unlistenExportProgress();
       }
@@ -1072,13 +1210,13 @@ export default function App() {
       console.error('Failed to export folder ZIP:', err);
       alert(`Folder export failed: ${err}`);
     }
-  }, [currentPrefix]);
+  }, [currentPrefix, showToast]);
 
   const handleClassifyNetwork = async (ssid: string, profile: 'campus' | 'trusted') => {
     try {
       await invoke('add_ssid_rule', { ssid, profile });
       await refreshNetworkProfile();
-      setToastMessage(`Network "${ssid}" classified as ${profile === 'campus' ? 'Campus Stealth' : 'Trusted'}.`);
+      showToast(`Network "${ssid}" classified as ${profile === 'campus' ? 'Campus Stealth' : 'Trusted'}.`, 5000);
     } catch (err) {
       alert(`Failed to save network rule: ${err}`);
     }
@@ -1086,30 +1224,30 @@ export default function App() {
 
   const handleApplyUpdateOnRestart = async () => {
     try {
-      setToastMessage('Downloading update package...');
+      showToast('Downloading update package...', 0);
       await invoke('download_app_update');
       setIsUpdatePending(true);
       setAvailableUpdate(null);
       setDownloadProgress(null);
-      setToastMessage('Update downloaded! It will install when you restart or update.');
+      showToast('Update downloaded! It will install when you restart or update.', 6000);
     } catch (err) {
       setDownloadProgress(null);
-      setToastMessage(`Failed to stage update: ${err}`);
+      showToast(`Failed to stage update: ${err}`, 6000);
     }
   };
 
   const handleUpdateAndRestartNow = async () => {
     try {
       setIsUpdatingNow(true);
-      setToastMessage('Downloading update package...');
+      showToast('Downloading update package...', 0);
       await invoke('download_app_update');
-      setToastMessage('Download verified! Applying update...');
+      showToast('Download verified! Applying update...', 0);
       setIsUpdatePending(true);
       setDownloadProgress(null);
       await invoke('confirm_app_exit', { installUpdate: true });
     } catch (err) {
       setDownloadProgress(null);
-      setToastMessage(`Failed to apply update: ${err}`);
+      showToast(`Failed to apply update: ${err}`, 6000);
     } finally {
       setIsUpdatingNow(false);
     }
@@ -1198,10 +1336,10 @@ export default function App() {
       (f) => f.owner_node_id && !isSameNodeId(f.owner_node_id, nodeId)
     );
     if (foreignFiles.length > 0) {
-      setToastMessage(
-        `Cannot delete "${folderName}": it contains ${foreignFiles.length} file(s) uploaded by other peers. Only their owner can remove them.`
+      showToast(
+        `Cannot delete "${folderName}": it contains ${foreignFiles.length} file(s) uploaded by other peers. Only their owner can remove them.`,
+        8000
       );
-      setTimeout(() => setToastMessage(null), 8000);
       return;
     }
 
@@ -1224,10 +1362,9 @@ export default function App() {
       await loadWorkspaceFolders();
       refetchStats();
     } catch (err) {
-      setToastMessage(`Failed to delete folder: ${err}`);
-      setTimeout(() => setToastMessage(null), 8000);
+      showToast(`Failed to delete folder: ${err}`, 8000);
     }
-  }, [currentPrefix, nodeId, loadWorkspaceFiles, loadWorkspaceFolders, refetchStats]);
+  }, [currentPrefix, nodeId, loadWorkspaceFiles, loadWorkspaceFolders, refetchStats, showToast]);
 
   const handleNavigateFolder = useCallback((folderName: string) => {
     setPaths((prev) => [...prev, folderName]);
@@ -1248,43 +1385,57 @@ export default function App() {
 
   const handleSwitchWorkspace = useCallback(
     async (workspace: NetworkDatabaseInfo) => {
-      if (switchingWorkspaceRef.current !== null) return;
+      if (switchingWorkspaceRef.current !== null || togglingSyncDb !== null) return;
 
       const hasActiveUpload =
-        uploadQueue.some((item) => item.status === 'reading' || item.status === 'uploading') ||
+        uploadQueueRef.current.some((item) => isActiveUploadStage(item.status)) ||
         importingZip ||
-        importProgress?.status === 'importing';
+        importProgress?.status === 'importing' ||
+        showZipModal ||
+        pendingZipFile !== null;
 
       if (hasActiveUpload) {
-        setToastMessage(
-          'Cannot switch workspaces while an upload or import is in progress. Please wait for it to finish.'
+        showToast(
+          'Cannot switch workspaces while an upload or import is in progress. Please wait for it to finish.',
+          5000
         );
-        setTimeout(() => setToastMessage(null), 5000);
         return;
       }
 
-      switchingWorkspaceRef.current = workspace.network_secret;
-      setSwitchingWorkspaceSecret(workspace.network_secret);
+      const dbKey = workspace.db_file || '__default__';
+      switchingWorkspaceRef.current = dbKey;
+      setSwitchingWorkspaceDb(dbKey);
       try {
         await invoke('switch_network_database', { secret: workspace.network_secret });
+        setCurrentView('explorer');
         closeNavDrawer(true);
         await loadWorkspaces();
       } catch (err) {
-        setToastMessage(`Failed to switch workspace: ${err}`);
-        setTimeout(() => setToastMessage(null), 6000);
+        showToast(`Failed to switch workspace: ${err}`, 6000);
       } finally {
         switchingWorkspaceRef.current = null;
-        setSwitchingWorkspaceSecret(null);
+        setSwitchingWorkspaceDb(null);
       }
     },
-    [uploadQueue, importingZip, importProgress, closeNavDrawer, loadWorkspaces]
+    [
+      togglingSyncDb,
+      importingZip,
+      importProgress,
+      showZipModal,
+      pendingZipFile,
+      closeNavDrawer,
+      loadWorkspaces,
+      showToast,
+    ]
   );
 
   const handleToggleWorkspaceSync = useCallback(
     async (workspace: NetworkDatabaseInfo) => {
-      if (workspace.is_active || togglingSyncSecret !== null) return;
+      if (workspace.is_active || togglingSyncDb !== null || switchingWorkspaceRef.current !== null) return;
       const nextEnabled = !(workspace.sync_enabled ?? workspace.is_active);
-      setTogglingSyncSecret(workspace.network_secret);
+      const dbKey = workspace.db_file || '__default__';
+      const safeLabel = getSafeWorkspaceLabel(workspace);
+      setTogglingSyncDb(dbKey);
       try {
         const updated = await invoke<NetworkDatabaseInfo[]>('set_workspace_sync_enabled', {
           secret: workspace.network_secret,
@@ -1295,20 +1446,19 @@ export default function App() {
         } else {
           await loadWorkspaces();
         }
-        setToastMessage(
+        showToast(
           nextEnabled
-            ? `Background sync enabled for ${workspace.display_name}`
-            : `Background sync paused for ${workspace.display_name}`
+            ? `Background sync enabled for ${safeLabel}`
+            : `Background sync paused for ${safeLabel}`,
+          4000
         );
-        setTimeout(() => setToastMessage(null), 4000);
       } catch (err) {
-        setToastMessage(`Failed to update workspace sync: ${err}`);
-        setTimeout(() => setToastMessage(null), 6000);
+        showToast(`Failed to update workspace sync: ${err}`, 6000);
       } finally {
-        setTogglingSyncSecret(null);
+        setTogglingSyncDb(null);
       }
     },
-    [togglingSyncSecret, loadWorkspaces]
+    [togglingSyncDb, loadWorkspaces, showToast]
   );
 
   const handleNavigateUp = useCallback(() => {
@@ -1318,65 +1468,107 @@ export default function App() {
   }, []);
 
   const handleDismissUpload = (id: string) => {
+    if (pendingRetryDismissIdRef.current === id) {
+      pendingRetryDismissIdRef.current = null;
+    }
     setUploadQueue((prev) => prev.filter((item) => item.id !== id));
   };
 
   const handleRetryUpload = useCallback(async (id: string) => {
+    if (retryingIdsRef.current.has(id)) return;
     const item = uploadQueueRef.current.find((q) => q.id === id);
     if (!item || item.status !== 'error') return;
 
-    if (item.retryFile || item.retryBytes) {
-      setUploadQueue((prev) =>
-        prev.map((q) => (q.id === id ? { ...q, status: 'preparing', error: undefined } : q))
+    const currentDbFile = activeWorkspaceRef.current?.db_file;
+    if (item.workspaceDbFile && item.workspaceDbFile !== currentDbFile) {
+      showToast(
+        'Cannot retry upload from a different workspace. Switch back to the original workspace or re-upload the file here.',
+        6000
       );
-
-      try {
-        let bytes: number[];
-        if (item.retryBytes) {
-          bytes = Array.from(item.retryBytes);
-        } else {
-          const buffer = await item.retryFile!.arrayBuffer();
-          bytes = Array.from(new Uint8Array(buffer));
-        }
-
-        setUploadQueue((prev) =>
-          prev.map((q) => (q.id === id ? { ...q, status: 'uploading' } : q))
-        );
-        await invoke('upload_file_bytes', { name: item.name, data: bytes });
-
-        setUploadQueue((prev) =>
-          prev.map((q) =>
-            q.id === id
-              ? { ...q, status: 'completed', error: undefined, retryFile: undefined, retryBytes: undefined }
-              : q
-          )
-        );
-        await loadWorkspaceFiles();
-        refetchStats();
-      } catch (err) {
-        console.error('Retry upload failed:', err);
-        setUploadQueue((prev) =>
-          prev.map((q) => (q.id === id ? { ...q, status: 'error', error: String(err) } : q))
-        );
-      }
       return;
     }
 
-    // Native path uploads consume their one-time AUDIT-09 approval token on the first attempt;
-    // re-open the native picker so the student can re-select the file without weakening path security.
+    retryingIdsRef.current.add(id);
+    const gen = workspaceGenRef.current;
+
     try {
-      const selected = await invoke<SelectedFileInfo[] | null>('pick_files_dialog');
-      if (selected && selected.length > 0) {
-        setUploadQueue((prev) => prev.filter((q) => q.id !== id));
-        await handleUploadSelectedFiles(selected);
+      if (item.retryFile || item.retryBytes) {
+        setUploadQueue((prev) =>
+          prev.map((q) => (q.id === id ? { ...q, status: 'preparing', error: undefined } : q))
+        );
+
+        try {
+          let bytes: number[];
+          if (item.retryFile) {
+            const buffer = await item.retryFile.arrayBuffer();
+            if (workspaceGenRef.current !== gen) return;
+            bytes = Array.from(new Uint8Array(buffer));
+          } else {
+            bytes = Array.from(item.retryBytes!);
+          }
+
+          setUploadQueue((prev) =>
+            prev.map((q) => (q.id === id ? { ...q, status: 'uploading' } : q))
+          );
+          await invoke('upload_file_bytes', { name: item.name, data: bytes });
+          if (workspaceGenRef.current !== gen) return;
+
+          setUploadQueue((prev) =>
+            prev.map((q) =>
+              q.id === id
+                ? { ...q, status: 'completed', error: undefined, retryFile: undefined, retryBytes: undefined }
+                : q
+            )
+          );
+          await loadWorkspaceFiles();
+          refetchStats();
+        } catch (err) {
+          console.error('Retry upload failed:', err);
+          if (workspaceGenRef.current !== gen) return;
+          setUploadQueue((prev) =>
+            prev.map((q) => {
+              if (q.id !== id) return q;
+              const payloadSize = q.retryFile
+                ? q.retryFile.size
+                : q.retryBytes
+                ? q.retryBytes.byteLength
+                : 0;
+              const keepPayload = payloadSize > 0 && canRetainRetryPayload(prev, payloadSize, id);
+              return {
+                ...q,
+                status: 'error',
+                error: String(err),
+                retryFile: keepPayload ? q.retryFile : undefined,
+                retryBytes: keepPayload && !q.retryFile ? q.retryBytes : undefined,
+              };
+            })
+          );
+        }
+        return;
       }
-    } catch (err) {
-      console.warn('Native file picker dialog error during retry, falling back to input:', err);
-      fileInputRef.current?.click();
+
+      // Native path uploads consume their one-time AUDIT-09 approval token on the first attempt;
+      // re-open the native picker so the student can re-select the file without weakening path security.
+      try {
+        const selected = await invoke<SelectedFileInfo[] | null>('pick_files_dialog');
+        if (workspaceGenRef.current !== gen) return;
+        if (selected && selected.length > 0) {
+          setUploadQueue((prev) => prev.filter((q) => q.id !== id));
+          await handleUploadSelectedFiles(selected);
+        }
+      } catch (err) {
+        console.warn('Native file picker dialog error during retry, falling back to input:', err);
+        if (workspaceGenRef.current !== gen) return;
+        pendingRetryDismissIdRef.current = id;
+        fileInputRef.current?.click();
+      }
+    } finally {
+      retryingIdsRef.current.delete(id);
     }
-  }, [handleUploadSelectedFiles, loadWorkspaceFiles, refetchStats]);
+  }, [handleUploadSelectedFiles, loadWorkspaceFiles, refetchStats, showToast]);
 
   const handleClearUploadQueue = () => {
+    pendingRetryDismissIdRef.current = null;
     setUploadQueue([]);
   };
 
@@ -1401,40 +1593,34 @@ export default function App() {
   }, []);
 
   const handleDownload = useCallback(async (hash: string) => {
+    if (downloadingHashesRef.current.has(hash)) return;
     const file = filesByHashRef.current.get(hash);
     if (!file) return;
 
-    setFiles((prev) =>
-      prev.map((f) =>
-        f.hash === hash ? { ...f, sync_state: 'downloading', download_progress: undefined } : f
-      )
-    );
+    downloadingHashesRef.current.add(hash);
+    setFiles((prev) => {
+      const next = prev.map((f) =>
+        f.hash === hash ? { ...f, sync_state: 'downloading' as const, download_progress: undefined } : f
+      );
+      filesRef.current = next;
+      return next;
+    });
 
     try {
       const savedPath = await invoke<string>('download_file_to_downloads', {
         hash,
         fileName: file.name,
       });
-      setFiles((prev) =>
-        prev.map((f) =>
-          f.hash === hash
-            ? { ...f, sync_state: f.sync_state === 'pinned' ? 'pinned' : 'cached', download_progress: undefined }
-            : f
-        )
-      );
-      setToastMessage(`Saved "${file.name}" to ${savedPath}`);
-      setTimeout(() => setToastMessage(null), 7000);
+      showToast(`Saved "${file.name}" to ${savedPath}`, 7000);
       refetchStats();
-      await loadWorkspaceFiles();
     } catch (err) {
       console.error('Download error:', err);
-      setToastMessage(`Download failed for "${file.name}": ${err}`);
-      setTimeout(() => setToastMessage(null), 6000);
-      setFiles((prev) =>
-        prev.map((f) => (f.hash === hash ? { ...f, sync_state: 'cloud_only', download_progress: undefined } : f))
-      );
+      showToast(`Download failed for "${file.name}": ${err}`, 6000);
+    } finally {
+      downloadingHashesRef.current.delete(hash);
+      await loadWorkspaceFiles();
     }
-  }, [refetchStats, loadWorkspaceFiles]);
+  }, [refetchStats, loadWorkspaceFiles, showToast]);
 
   const handleBatchDelete = useCallback(async (hashes: string[]) => {
     if (!hashes || hashes.length === 0) return;
@@ -1463,14 +1649,14 @@ export default function App() {
 
     try {
       const deleted = await invoke<string[]>('batch_delete_files', { hashes });
-      setToastMessage(`Processed deletion/votes for ${deleted.length} file(s).`);
+      showToast(`Processed deletion/votes for ${deleted.length} file(s).`, 5000);
       setSelectedHashes([]);
       await loadWorkspaceFiles();
       refetchStats();
     } catch (err) {
       alert(`Batch delete error: ${err}`);
     }
-  }, [nodeId, loadWorkspaceFiles, refetchStats]);
+  }, [nodeId, loadWorkspaceFiles, refetchStats, showToast]);
 
   const handleBatchMove = useCallback(async (hashes: string[]) => {
     if (!hashes || hashes.length === 0) return;
@@ -1507,14 +1693,14 @@ export default function App() {
         hashes,
         targetFolder: destination.trim(),
       });
-      setToastMessage(`Moved ${moved.length} file(s) to "${destination.trim() || 'Root'}".`);
+      showToast(`Moved ${moved.length} file(s) to "${destination.trim() || 'Root'}".`, 5000);
       setSelectedHashes([]);
       await loadWorkspaceFiles();
       await loadWorkspaceFolders();
     } catch (err) {
       alert(`Batch move error: ${err}`);
     }
-  }, [currentPrefix, loadWorkspaceFiles, loadWorkspaceFolders]);
+  }, [currentPrefix, loadWorkspaceFiles, loadWorkspaceFolders, showToast]);
 
   const handleBatchDownload = useCallback(async (hashes: string[]) => {
     if (!hashes || hashes.length === 0) return;
@@ -1532,10 +1718,10 @@ export default function App() {
     const safeCandidates = selectedFiles.filter((f) => !f.is_quarantined);
     if (safeCandidates.length === 0) {
       if (quarantined.length > 0) {
-        setToastMessage(
-          `Skipped ${quarantined.length} quarantined file(s) during batch download for safety.`
+        showToast(
+          `Skipped ${quarantined.length} quarantined file(s) during batch download for safety.`,
+          5000
         );
-        setTimeout(() => setToastMessage(null), 5000);
       }
       return;
     }
@@ -1555,11 +1741,11 @@ export default function App() {
 
     const skipSuffix =
       quarantined.length > 0 ? ` (skipped ${quarantined.length} quarantined)` : '';
-    setToastMessage(`Starting download of ${safeCandidates.length} file(s)${skipSuffix}...`);
+    showToast(`Starting download of ${safeCandidates.length} file(s)${skipSuffix}...`, 0);
     for (const file of safeCandidates) {
       await handleDownload(file.hash);
     }
-  }, [handleDownload]);
+  }, [handleDownload, showToast]);
 
   const handleDelete = useCallback(async (hash: string) => {
     const file = filesByHashRef.current.get(hash);
@@ -1746,14 +1932,12 @@ export default function App() {
         if (bytes.length > 0) {
           setPdfData(bytes);
         } else {
-          setToastMessage(`"${file.name}" is empty or could not be read.`);
-          setTimeout(() => setToastMessage(null), 5000);
+          showToast(`"${file.name}" is empty or could not be read.`, 5000);
         }
       } catch (err) {
         if (pdfLoadRequestIdRef.current !== requestId) return;
         console.error(err);
-        setToastMessage(`Could not open "${file.name}". It may not be cached and no peers are online.`);
-        setTimeout(() => setToastMessage(null), 5000);
+        showToast(`Could not open "${file.name}". It may not be cached and no peers are online.`, 5000);
       } finally {
         if (pdfLoadRequestIdRef.current === requestId) {
           setPdfLoading(false);
@@ -1764,10 +1948,9 @@ export default function App() {
       setMarkdownName(file.name);
       setCurrentView('markdown');
     } else {
-      setToastMessage(`Preview is not available for "${file.name}". Use Download to save it.`);
-      setTimeout(() => setToastMessage(null), 5000);
+      showToast(`Preview is not available for "${file.name}". Use Download to save it.`, 5000);
     }
-  }, []);
+  }, [showToast]);
 
   const handlePreview = useCallback((hash: string) => {
     const f = filesByHashRef.current.get(hash);
@@ -1807,26 +1990,22 @@ export default function App() {
       });
       if (!destPath) return;
       await invoke('export_file', { hash, destPath });
-      setToastMessage(`Saved a copy to ${destPath}`);
-      setTimeout(() => setToastMessage(null), 7000);
+      showToast(`Saved a copy to ${destPath}`, 7000);
     } catch (err) {
-      setToastMessage(`Could not save "${file.name}": ${err}`);
-      setTimeout(() => setToastMessage(null), 6000);
+      showToast(`Could not save "${file.name}": ${err}`, 6000);
     }
-  }, []);
+  }, [showToast]);
 
   const handleOpenExternal = useCallback(async (hash: string) => {
     const file = filesByHashRef.current.get(hash);
     if (!file) return;
     try {
-      setToastMessage(`Opening "${file.name}" in your system viewer...`);
+      showToast(`Opening "${file.name}" in your system viewer...`, 4000);
       await invoke<string>('open_file_with_default_app', { hash, fileName: file.name });
-      setTimeout(() => setToastMessage(null), 4000);
     } catch (err) {
-      setToastMessage(`Could not open "${file.name}": ${err}`);
-      setTimeout(() => setToastMessage(null), 6000);
+      showToast(`Could not open "${file.name}": ${err}`, 6000);
     }
-  }, []);
+  }, [showToast]);
 
   const handleRate = useCallback(async (hash: string, rating: 1 | -1) => {
     try {
@@ -2044,7 +2223,7 @@ export default function App() {
               onClick={() => {
                 if (nodeId) {
                   navigator.clipboard.writeText(nodeId);
-                  setToastMessage(`Copied Node ID to clipboard: ${nodeId.slice(0, 16)}...`);
+                  showToast(`Copied Node ID to clipboard: ${nodeId.slice(0, 16)}...`, 4000);
                 }
               }}
               className="text-[10px] font-mono text-fg-muted hover:text-blue-600 truncate max-w-[160px] sm:max-w-[200px] text-left cursor-pointer transition-colors block"
@@ -2153,7 +2332,7 @@ export default function App() {
         <IconButton
           label="Dismiss notification"
           title="Dismiss"
-          onClick={() => setToastMessage(null)}
+          onClick={dismissToast}
           className="ml-auto text-blue-200 hover:text-white select-none"
         >
           ✕
@@ -2242,14 +2421,16 @@ export default function App() {
                       ]
                   ).map((ws) => {
                     const isPrivate = ws.network_secret !== '';
-                    const isPending = switchingWorkspaceSecret === ws.network_secret;
-                    const isSwitchBusy = switchingWorkspaceSecret !== null;
+                    const dbKey = ws.db_file || '__default__';
+                    const safeLabel = getSafeWorkspaceLabel(ws);
+                    const isPending = switchingWorkspaceDb === dbKey;
+                    const isSwitchBusy = switchingWorkspaceDb !== null || togglingSyncDb !== null;
                     const isCurrentWorkspace = ws.is_active;
                     const isSyncing = Boolean(ws.is_active || ws.sync_enabled);
-                    const isTogglingSync = togglingSyncSecret === ws.network_secret;
+                    const isTogglingSync = togglingSyncDb === dbKey;
                     return (
                       <div
-                        key={ws.network_secret || '__default__'}
+                        key={dbKey}
                         className={`flex items-center gap-1 rounded-lg border transition-colors ${
                           isCurrentWorkspace
                             ? 'bg-indigo-50/90 border-indigo-200/80'
@@ -2276,8 +2457,8 @@ export default function App() {
                           className="flex-1 min-w-0 text-left px-2.5 py-2 rounded-lg cursor-pointer select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-1 disabled:cursor-wait"
                           title={
                             isCurrentWorkspace
-                              ? `Active workspace: ${ws.display_name} (${isPrivate ? 'Private' : 'Public'})`
-                              : `Switch to ${ws.display_name} (${isPrivate ? 'Private' : 'Public'})`
+                              ? `Active workspace: ${safeLabel} (${isPrivate ? 'Private' : 'Public'})`
+                              : `Switch to ${safeLabel} (${isPrivate ? 'Private' : 'Public'})`
                           }
                         >
                           <div className="flex items-center justify-between gap-1.5">
@@ -2309,7 +2490,7 @@ export default function App() {
                                     : 'font-medium text-slate-700'
                                 }`}
                               >
-                                {ws.display_name}
+                                {safeLabel}
                               </span>
                             </div>
                             <span
@@ -2346,8 +2527,8 @@ export default function App() {
                             type="button"
                             role="switch"
                             aria-checked={isSyncing}
-                            aria-label={`${isSyncing ? 'Pause' : 'Enable'} background sync for ${ws.display_name}`}
-                            disabled={togglingSyncSecret !== null || isSwitchBusy}
+                            aria-label={`${isSyncing ? 'Pause' : 'Enable'} background sync for ${safeLabel}`}
+                            disabled={isSwitchBusy}
                             onClick={() => handleToggleWorkspaceSync(ws)}
                             className={`mr-1.5 p-1.5 rounded-md transition-colors cursor-pointer shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:opacity-50 ${
                               isSyncing
@@ -2356,8 +2537,8 @@ export default function App() {
                             }`}
                             title={
                               isSyncing
-                                ? `Background sync active for ${ws.display_name} (click to pause)`
-                                : `Enable background sync for ${ws.display_name}`
+                                ? `Background sync active for ${safeLabel} (click to pause)`
+                                : `Enable background sync for ${safeLabel}`
                             }
                           >
                             <RefreshCw
@@ -2510,7 +2691,7 @@ export default function App() {
                   setPaths([activeWorkspaceName]);
                   const hashes = soleSeeds.map((s) => s.hash);
                   setSelectedHashes(hashes);
-                  setToastMessage(`Highlighted ${soleSeeds.length} rare/sole-seeded file(s) across your workspace.`);
+                  showToast(`Highlighted ${soleSeeds.length} rare/sole-seeded file(s) across your workspace.`, 5000);
                 }
               } catch (err) {
                 console.warn('Failed to display sole seeds:', err);
@@ -2607,7 +2788,9 @@ export default function App() {
                 uploadQueue={uploadQueue}
                 isRoot={paths.length <= 1}
                 currentFolderName={paths.length > 1 ? paths[paths.length - 1] : undefined}
-                workspaceName={activeWorkspace?.display_name}
+                workspaceName={activeWorkspace ? getSafeWorkspaceLabel(activeWorkspace) : undefined}
+                workspaceKey={activeWorkspace?.db_file}
+                workspaceResetNonce={workspaceSwitchNonce}
                 isPrivateWorkspace={isPrivateWorkspace}
                 onSelectFile={handleSelectFile}
                 onNavigateFolder={handleNavigateFolder}
@@ -2700,6 +2883,7 @@ export default function App() {
               onRerunOnboarding={() => setShowOnboardingModal(true)}
               targetSection={settingsSection}
               targetSectionNonce={settingsSectionNonce}
+              hasActiveTransfer={hasActiveTransfer}
             />
           )}
         </main>

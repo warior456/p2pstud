@@ -37,6 +37,7 @@ export interface SettingsWorkbenchProps {
   onRerunOnboarding: () => void;
   targetSection?: SettingsSectionId;
   targetSectionNonce?: number;
+  hasActiveTransfer?: boolean;
 }
 
 export const SettingsWorkbench: React.FC<SettingsWorkbenchProps> = ({
@@ -46,6 +47,7 @@ export const SettingsWorkbench: React.FC<SettingsWorkbenchProps> = ({
   onRerunOnboarding,
   targetSection = 'storage-cache',
   targetSectionNonce = 0,
+  hasActiveTransfer = false,
 }) => {
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [activeSection, setActiveSection] = useState<SettingsSectionId>(targetSection);
@@ -54,7 +56,10 @@ export const SettingsWorkbench: React.FC<SettingsWorkbenchProps> = ({
   const sectionRefs = useRef<Partial<Record<SettingsSectionId, HTMLElement | null>>>({});
 
   // Single shared network/workspaces state instance for both Network & Peers and Workspaces sections
-  const networkData = useNetworkSettingsData({ pollDynamic: activeSection === 'network-peers' });
+  const networkData = useNetworkSettingsData({
+    pollDynamic: activeSection === 'network-peers',
+    hasActiveTransfer,
+  });
 
   const matchingCardIds = useMemo(() => {
     const matched = new Set<string>();

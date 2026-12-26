@@ -23,14 +23,18 @@ export interface FileEntry {
 
 export type UploadStage = 'preparing' | 'uploading' | 'completed' | 'error';
 
+export function isActiveUploadStage(status: UploadStage): boolean {
+  return status === 'preparing' || status === 'uploading';
+}
+
 export interface UploadItem {
   id: string;
   name: string;
   size_bytes: number;
   status: UploadStage;
   error?: string;
-  /** Indicates whether the upload originated from in-memory bytes or a native approved path. */
-  sourceKind?: 'bytes' | 'path';
+  /** Database filename of the workspace active when this upload was initiated. */
+  workspaceDbFile?: string;
   /** Retained in-memory File for direct retry via upload_file_bytes. */
   retryFile?: File;
   /** Retained raw bytes for direct retry via upload_file_bytes (e.g. single-file ZIP upload). */
@@ -68,6 +72,26 @@ export interface NetworkDatabaseInfo {
   seedable_file_count: number;
   is_active: boolean;
   sync_enabled?: boolean;
+}
+
+/**
+ * Defense-in-depth workspace label helper (AUDIT-57):
+ * - Always returns `'Default Network (Open Swarm)'` for the public open swarm (`!ws.network_secret`).
+ * - Masks `display_name` to `'Private Workspace'` whenever a private workspace's `display_name`
+ *   is empty or equals its plaintext `network_secret`.
+ */
+export function getSafeWorkspaceLabel(
+  ws: Pick<NetworkDatabaseInfo, 'network_secret' | 'display_name'> | null | undefined
+): string {
+  if (!ws || !ws.network_secret) {
+    return 'Default Network (Open Swarm)';
+  }
+  const trimmedName = (ws.display_name || '').trim();
+  const trimmedSecret = ws.network_secret.trim();
+  if (!trimmedName || trimmedName === trimmedSecret) {
+    return 'Private Workspace';
+  }
+  return trimmedName;
 }
 
 export interface TransferSummary {

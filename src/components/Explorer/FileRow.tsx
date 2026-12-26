@@ -204,7 +204,10 @@ export const FileRow: React.FC<FileRowProps> = React.memo(({
       case 'downloading':
         return (
           <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium bg-orange-50 text-orange-700 border border-orange-200/70 whitespace-nowrap">
-            <Loader2 className="w-3.5 h-3.5 text-orange-500 animate-spin motion-reduce:animate-none" />
+            <Loader2
+              className="w-3.5 h-3.5 text-orange-500 animate-spin motion-reduce:animate-none"
+              aria-hidden="true"
+            />
             {typeof file.download_progress === 'number'
               ? `${file.download_progress}%`
               : 'Downloading...'}

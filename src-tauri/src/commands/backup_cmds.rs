@@ -122,10 +122,46 @@ pub(crate) async fn export_app_backup_impl(
             let _ = std::fs::create_dir_all(parent);
         }
 
-        // 1. Checkpoint WAL to flush pending writes before streaming DB file
+        // 1. Snapshot active database into an owner-private temporary SQLite file via the
+        // online backup API and scrub plaintext `network_secret` / untrusted settings so
+        // portable backup ZIPs never export workspace passphrases (MEDIUM-3).
+        let temp_parent = db_path.parent().unwrap_or_else(|| Path::new("."));
+        let tmp_snapshot = tempfile::Builder::new()
+            .prefix(".p2pstud_export.")
+            .suffix(".db")
+            .tempfile_in(temp_parent)
+            .map_err(|e| sanitize_ipc_error("Stage backup snapshot", e))?;
+        #[cfg(unix)]
         {
-            let conn = db_for_checkpoint.lock();
-            let _ = conn.execute_batch("PRAGMA wal_checkpoint(FULL);");
+            use std::os::unix::fs::PermissionsExt;
+            tmp_snapshot
+                .as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| sanitize_ipc_error("Secure backup snapshot", e))?;
+        }
+        #[cfg(windows)]
+        {
+            crate::p2p::identity::restrict_file_to_current_user(tmp_snapshot.path())
+                .map_err(|e| sanitize_ipc_error("Secure backup snapshot", e))?;
+        }
+        let snapshot_path = tmp_snapshot.into_temp_path();
+        {
+            let mut snap_conn = rusqlite::Connection::open(&snapshot_path)
+                .map_err(|e| sanitize_ipc_error("Open backup snapshot database", e))?;
+            {
+                let src_conn = db_for_checkpoint.lock();
+                let _ = src_conn.execute_batch("PRAGMA wal_checkpoint(FULL);");
+                let backup = rusqlite::backup::Backup::new(&src_conn, &mut snap_conn)
+                    .map_err(|e| sanitize_ipc_error("Initialize catalog backup snapshot", e))?;
+                backup
+                    .run_to_completion(50, std::time::Duration::from_millis(5), None)
+                    .map_err(|e| sanitize_ipc_error("Copy catalog backup snapshot", e))?;
+            }
+            let _ = snap_conn.execute(
+                "DELETE FROM settings WHERE key IN ('network_secret', 'relay_url', 'rendezvous_url', 'network_profile_override', 'auto_host_public_files')",
+                [],
+            );
+            let _ = snap_conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         }
 
         let file = File::create(&dest_clone)
@@ -133,9 +169,9 @@ pub(crate) async fn export_app_backup_impl(
         let mut zip = ZipWriter::new(file);
         let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
 
-        // SECURITY (TRACK-7): Never export raw unencrypted `iroh_secret.key` into portable backups.
-        // Stream `p2pstud.db` in bounded 64 KB chunks to stay well within the 120 MB RAM budget.
-        let mut db_file = File::open(&db_path)
+        // SECURITY (TRACK-7, MEDIUM-3): Never export raw unencrypted `iroh_secret.key` or
+        // plaintext `network_secret` into portable backups. Stream the scrubbed snapshot in 64 KB chunks.
+        let mut db_file = File::open(&snapshot_path)
             .map_err(|e| sanitize_ipc_error("Open catalog database for backup", e))?;
         zip.start_file("p2pstud.db", options)
             .map_err(|e| sanitize_ipc_error("Write catalog database to backup", e))?;
@@ -958,6 +994,9 @@ fn validate_update_download_url(raw: &str) -> Result<reqwest::Url, String> {
     if parsed.username() != "" || parsed.password().is_some() {
         return Err("Update URL must not contain credentials".to_string());
     }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("Update URL must not contain query parameters or fragments".to_string());
+    }
     match parsed.host_str() {
         Some("github.com") => {
             if !parsed.path().starts_with("/warior456/p2pstud/releases/download/") {
@@ -1593,6 +1632,12 @@ pub(crate) async fn download_app_update_impl(
 
     let asset_name = sanitize_update_asset_name(&raw_asset_name)
         .ok_or_else(|| "Stored update asset name is unsafe; please check for updates again.".to_string())?;
+    if !validated_url.path().ends_with(&format!("/{asset_name}")) {
+        return Err(
+            "Stored update download URL filename does not match expected release asset name; please check for updates again."
+                .to_string(),
+        );
+    }
 
     let updates_dir = data_dir.join("updates");
     tokio::fs::create_dir_all(&updates_dir)

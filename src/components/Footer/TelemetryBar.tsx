@@ -1,5 +1,11 @@
 import { Users, Database, Shield, Wifi, PackageOpen, Lock, Globe } from 'lucide-react';
-import { StorageStats, NetworkProfileInfo, ImportProgress, NetworkDatabaseInfo } from '../../types';
+import {
+  StorageStats,
+  NetworkProfileInfo,
+  ImportProgress,
+  NetworkDatabaseInfo,
+  getSafeWorkspaceLabel,
+} from '../../types';
 import { formatGigabytes, formatSpeed } from '../../utils/formatters';
 
 interface TelemetryBarProps {
@@ -82,12 +88,13 @@ export const TelemetryBar: React.FC<TelemetryBarProps> = ({
             {(() => {
               const isPrivate = activeWorkspace.network_secret !== '';
               const modeLabel = isPrivate ? 'Private' : 'Public';
+              const safeLabel = getSafeWorkspaceLabel(activeWorkspace);
               return (
                 <button
                   type="button"
                   onClick={onOpenWorkspacesSettings}
                   className="target-min inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-slate-800/90 hover:bg-slate-700/90 border border-slate-700 text-slate-200 text-[11px] font-medium transition-colors cursor-pointer select-none max-w-[260px]"
-                  title={`Active workspace: ${activeWorkspace.display_name} (${isPrivate ? 'Private isolated swarm' : 'Public open swarm'}). Click to manage workspaces.`}
+                  title={`Active workspace: ${safeLabel} (${isPrivate ? 'Private isolated swarm' : 'Public open swarm'}). Click to manage workspaces.`}
                 >
                   {isPrivate ? (
                     <Lock className="w-3 h-3 text-indigo-400 shrink-0" aria-hidden="true" />
@@ -95,7 +102,7 @@ export const TelemetryBar: React.FC<TelemetryBarProps> = ({
                     <Globe className="w-3 h-3 text-amber-400 shrink-0" aria-hidden="true" />
                   )}
                   <span className="truncate">
-                    Workspace: {activeWorkspace.display_name} ({modeLabel})
+                    Workspace: {safeLabel} ({modeLabel})
                   </span>
                 </button>
               );

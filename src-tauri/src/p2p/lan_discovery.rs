@@ -175,49 +175,73 @@ pub fn start_lan_discovery(
         let broadcast_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, LAN_DISCOVERY_PORT));
         let loopback_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, LAN_DISCOVERY_PORT));
 
+        let mut next_due_by_swarm: std::collections::HashMap<
+            crate::storage::db::SwarmId,
+            std::time::Instant,
+        > = std::collections::HashMap::new();
+
         loop {
-            // Offload blocking OS SSID detection (`netsh`/`iwgetid`), SQLite lookup, and Argon2id (VULN-01, Track 8).
+            // Offload blocking OS SSID detection (`netsh`/`iwgetid`), SQLite lookup, and Argon2id (VULN-01, Track 8, HIGH-4).
             let db_prof = db_send.clone();
+            let ep_for_addr = ep_send.clone();
             let node_id_for_count = node_id_broadcast.clone();
-            let our_addr = get_sanitized_our_addr(&ep_send, &db_send);
-            let our_ticket = iroh_tickets::endpoint::EndpointTicket::new(our_addr).to_string();
             let sk_for_sign = sk_send.clone();
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs();
+            let now_inst = std::time::Instant::now();
+            let mut due_map = next_due_by_swarm.clone();
 
-            let (is_campus, next_delay, payloads) = tokio::task::spawn_blocking(move || {
-                let (profile, _) =
-                    resolve_network_profile(&db_prof, get_cached_or_detect_ssid().as_deref());
-                let is_campus = is_campus_stealth(profile, is_campus_stealth_active());
-                let workspaces = db_prof.enabled_sync_workspaces();
-                let peer_count = workspaces
-                    .iter()
-                    .map(|(_, ws_db)| get_active_peer_count(ws_db, &node_id_for_count))
-                    .min()
-                    .unwrap_or(0);
-                let next_delay = broadcast_delay(is_campus, peer_count);
-                let mut payloads = Vec::with_capacity(workspaces.len());
-                for (secret, _) in workspaces {
-                    let masked_ticket = obfuscate_ticket(&our_ticket, &secret);
-                    let topic = derive_rendezvous_topic(&secret);
-                    let announcement = RendezvousAnnouncement::sign_for_channel(
-                        CHANNEL_LAN_V3,
-                        node_id_for_count.clone(),
-                        masked_ticket,
-                        now,
-                        &topic,
-                        &sk_for_sign,
-                    );
-                    if let Ok(payload) = serde_json::to_vec(&announcement) {
-                        payloads.push(payload);
+            let (is_campus, next_delay, payloads, updated_due_map) =
+                tokio::task::spawn_blocking(move || {
+                    let our_addr = get_sanitized_our_addr(&ep_for_addr, &db_prof);
+                    let our_ticket =
+                        iroh_tickets::endpoint::EndpointTicket::new(our_addr).to_string();
+                    let (profile, _) =
+                        resolve_network_profile(&db_prof, get_cached_or_detect_ssid().as_deref());
+                    let is_campus = is_campus_stealth(profile, is_campus_stealth_active());
+                    let workspaces = db_prof.enabled_sync_workspaces();
+                    let active_ids: std::collections::HashSet<crate::storage::db::SwarmId> =
+                        workspaces.iter().map(|(_, w)| w.swarm_id()).collect();
+                    due_map.retain(|sid, _| active_ids.contains(sid));
+
+                    let mut payloads = Vec::new();
+                    let mut min_wait = Duration::from_secs(15);
+                    for (idx, (secret, ws_db)) in workspaces.into_iter().enumerate() {
+                        let sid = ws_db.swarm_id();
+                        let peer_count = get_active_peer_count(&ws_db, &node_id_for_count);
+                        let ws_delay = broadcast_delay(is_campus, peer_count);
+                        let due_at = due_map.get(&sid).copied().unwrap_or(now_inst);
+                        if now_inst >= due_at {
+                            let masked_ticket = obfuscate_ticket(&our_ticket, &secret);
+                            let topic = derive_rendezvous_topic(&secret);
+                            // Add minor per-workspace timestamp offset (0..N seconds) to reduce
+                            // exact-timestamp correlation across simultaneous LAN announcements (LOW-1).
+                            let ann_ts = now.saturating_sub(idx as u64);
+                            let announcement = RendezvousAnnouncement::sign_for_channel(
+                                CHANNEL_LAN_V3,
+                                node_id_for_count.clone(),
+                                masked_ticket,
+                                ann_ts,
+                                &topic,
+                                &sk_for_sign,
+                            );
+                            if let Ok(payload) = serde_json::to_vec(&announcement) {
+                                payloads.push(payload);
+                            }
+                            due_map.insert(sid, now_inst + ws_delay);
+                            min_wait = min_wait.min(ws_delay);
+                        } else {
+                            min_wait = min_wait.min(due_at.saturating_duration_since(now_inst));
+                        }
                     }
-                }
-                (is_campus, next_delay, payloads)
-            })
-            .await
-            .unwrap_or((true, Duration::from_secs(15), Vec::new()));
+                    let next_delay = min_wait.max(Duration::from_secs(1));
+                    (is_campus, next_delay, payloads, due_map)
+                })
+                .await
+                .unwrap_or((true, Duration::from_secs(15), Vec::new(), next_due_by_swarm));
+            next_due_by_swarm = updated_due_map;
 
             // Dynamically rebind socket when transitioning between Campus (loopback-only) and Trusted.
             let desired_ip = if is_campus {

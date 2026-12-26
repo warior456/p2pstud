@@ -237,20 +237,12 @@ pub fn is_current_lecture_hours() -> bool {
     is_lecture_hours_at(now.weekday(), now.hour())
 }
 
-/// Look up a profile rule for an SSID in SQLite.
+/// Look up a profile rule for an SSID using the app-global network profile (HIGH-2).
 pub fn get_rule_for_ssid(db: &Database, ssid: &str) -> Result<Option<NetworkProfile>> {
-    let conn = db.lock();
-    let profile_str: Result<String, rusqlite::Error> = conn.query_row(
-        "SELECT profile FROM network_ssid_rules WHERE ssid = ?1",
-        params![ssid],
-        |r| r.get(0),
-    );
-
-    match profile_str {
-        Ok(s) => Ok(NetworkProfile::from_str_opt(&s)),
-        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-        Err(e) => Err(e.into()),
+    if let Some(s) = db.global_ssid_rule(ssid) {
+        return Ok(NetworkProfile::from_str_opt(&s));
     }
+    Ok(None)
 }
 
 /// Check if an SSID matches the automatic campus / metered mobile hotspot heuristic.
@@ -275,12 +267,12 @@ pub fn is_ssid_classified(db: &Database, ssid: &str) -> bool {
     is_auto_campus_ssid(ssid) || get_rule_for_ssid(db, ssid).unwrap_or(None).is_some()
 }
 
-/// Resolve the active profile based on manual override or detected SSID.
+/// Resolve the active profile based on the app-global manual override or detected SSID (HIGH-2).
 pub fn resolve_network_profile(
     db: &Database,
     current_ssid: Option<&str>,
 ) -> (NetworkProfile, Option<String>) {
-    if let Ok(Some(ov)) = db.get_setting("network_profile_override") {
+    if let Some(ov) = db.global_network_profile_override() {
         let ov_trimmed = ov.trim().to_lowercase();
         if ov_trimmed == "campus" {
             set_campus_stealth_flag(true);
@@ -519,6 +511,8 @@ pub fn save_ssid_rule(db: &Database, ssid: &str, profile: &str) -> Result<()> {
          ON CONFLICT(ssid) DO UPDATE SET profile = excluded.profile, added_at = excluded.added_at",
         params![ssid.trim(), valid_profile, now],
     )?;
+    drop(conn);
+    db.set_global_ssid_rule(ssid.trim(), valid_profile)?;
     Ok(())
 }
 

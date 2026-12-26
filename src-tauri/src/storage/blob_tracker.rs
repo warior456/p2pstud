@@ -486,8 +486,8 @@ pub fn record_deletion_tombstone_ext(db: &Database, tombstone: &DeletionTombston
     // 4. Remove blob metadata from local_blobs tracker
     delete_blob(db, &tombstone.hash)?;
 
-    // 5. Physically delete cached files from disk only for local origin or previously known local blobs
-    if is_local_origin || had_local_blob {
+    // 5. Physically delete cached files from disk only if no other workspace references the hash (HIGH-1)
+    if (is_local_origin || had_local_blob) && !db.is_hash_referenced_in_other_workspaces(&tombstone.hash) {
         let blob_dir = db.resolve_blob_dir();
         crate::storage::path_utils::delete_blob_files_from_disk(&blob_dir, &tombstone.hash);
     }
@@ -1811,11 +1811,14 @@ pub fn ingest_remote_tombstones_batch(
         tx.commit()?;
     }
 
-    // Physically delete cached files from disk after releasing db.lock().
+    // Physically delete cached files from disk after releasing db.lock(), preserving blobs
+    // still referenced by any other workspace in the shared FsStore (HIGH-1).
     if !disk_purge_hashes.is_empty() {
         let blob_dir = db.resolve_blob_dir();
         for hash in &disk_purge_hashes {
-            crate::storage::path_utils::delete_blob_files_from_disk(&blob_dir, hash);
+            if !db.is_hash_referenced_in_other_workspaces(hash) {
+                crate::storage::path_utils::delete_blob_files_from_disk(&blob_dir, hash);
+            }
         }
     }
 

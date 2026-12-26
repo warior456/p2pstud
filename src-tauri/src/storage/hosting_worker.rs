@@ -111,16 +111,19 @@ async fn enforce_post_download_quota(
                 rusqlite::params![actual_size as i64, &missing.hash],
             );
         }
-        let _ = store.tags().delete(missing.hash.as_bytes()).await;
-        if let Some(name) = &missing.name {
-            let _ = store.tags().delete(name.as_bytes()).await;
+        let referenced_elsewhere = db.is_hash_referenced_in_other_workspaces(&missing.hash);
+        if !referenced_elsewhere {
+            let _ = store.tags().delete(missing.hash.as_bytes()).await;
+            if let Some(name) = &missing.name {
+                let _ = store.tags().delete(name.as_bytes()).await;
+            }
+            let blob_dir = db.resolve_blob_dir();
+            let hash_owned = missing.hash.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::storage::path_utils::delete_blob_files_from_disk(&blob_dir, &hash_owned);
+            })
+            .await;
         }
-        let blob_dir = db.resolve_blob_dir();
-        let hash_owned = missing.hash.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            crate::storage::path_utils::delete_blob_files_from_disk(&blob_dir, &hash_owned);
-        })
-        .await;
         return false;
     }
     true
