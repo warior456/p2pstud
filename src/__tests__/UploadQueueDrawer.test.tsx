@@ -10,14 +10,12 @@ describe('UploadQueueDrawer Component', () => {
       id: 'item-1',
       name: 'LectureNotes.pdf',
       size_bytes: 5242880,
-      progress: 65,
       status: 'uploading',
     },
     {
       id: 'item-2',
       name: 'Dataset.csv',
       size_bytes: 1048576,
-      progress: 100,
       status: 'completed',
     },
   ];
@@ -29,16 +27,82 @@ describe('UploadQueueDrawer Component', () => {
     expect(container.firstChild).toBeNull();
   });
 
-  it('renders active uploads and file items', () => {
+  it('renders active uploads with truthful stage labels and zero fabricated percentages', () => {
     render(
-      <UploadQueueDrawer queue={mockQueue} onDismiss={vi.fn()} onClearAll={vi.fn()} />
+      <UploadQueueDrawer
+        queue={[
+          {
+            id: 'item-prep',
+            name: 'Outline.docx',
+            size_bytes: 2048,
+            status: 'preparing',
+          },
+          ...mockQueue,
+        ]}
+        onDismiss={vi.fn()}
+        onClearAll={vi.fn()}
+      />
     );
 
-    expect(screen.getByText(/Uploading 1 file\.\.\./i)).toBeInTheDocument();
+    expect(screen.getByText(/Uploading 2 files\.\.\./i)).toBeInTheDocument();
+    expect(screen.getByText('Outline.docx')).toBeInTheDocument();
     expect(screen.getByText('LectureNotes.pdf')).toBeInTheDocument();
     expect(screen.getByText('Dataset.csv')).toBeInTheDocument();
-    expect(screen.getByText(/65%/i)).toBeInTheDocument();
-    expect(screen.getByText(/100%/i)).toBeInTheDocument();
+    expect(screen.getByText('Preparing file')).toBeInTheDocument();
+    expect(screen.getByText('Uploading to swarm')).toBeInTheDocument();
+    expect(screen.getByText('Uploaded')).toBeInTheDocument();
+    expect(screen.queryByText(/%/)).not.toBeInTheDocument();
+
+    const activeBar = screen.getByRole('progressbar', { name: /Upload progress for LectureNotes\.pdf/i });
+    expect(activeBar).not.toHaveAttribute('aria-valuenow');
+    const completedBar = screen.getByRole('progressbar', { name: /Upload progress for Dataset\.csv/i });
+    expect(completedBar).toHaveAttribute('aria-valuenow', '100');
+  });
+
+  it('renders wrapped error details with title tooltip and Retry button beside Dismiss', () => {
+    const onRetry = vi.fn();
+    const onDismiss = vi.fn();
+    const longError =
+      'Disk quota exceeded: free space in Cache & Quota settings or pick a smaller file.';
+
+    render(
+      <UploadQueueDrawer
+        queue={[
+          {
+            id: 'item-1',
+            name: 'Midterm_Slides.pdf',
+            size_bytes: 42800000,
+            status: 'uploading',
+          },
+          {
+            id: 'item-err',
+            name: 'Lab3_Dataset.csv',
+            size_bytes: 64200000,
+            status: 'error',
+            error: longError,
+          },
+        ]}
+        onDismiss={onDismiss}
+        onRetry={onRetry}
+        onClearAll={vi.fn()}
+      />
+    );
+
+    expect(screen.getByText('Uploading 1 file · 1 failed')).toBeInTheDocument();
+
+    const errorText = screen.getByText(longError);
+    expect(errorText).toHaveAttribute('title', longError);
+    expect(errorText).not.toHaveClass('truncate');
+    expect(errorText).not.toHaveClass('max-w-[200px]');
+    expect(errorText).toHaveClass('break-words');
+
+    const retryBtn = screen.getByRole('button', { name: /Retry Lab3_Dataset\.csv/i });
+    fireEvent.click(retryBtn);
+    expect(onRetry).toHaveBeenCalledWith('item-err');
+
+    const dismissErrBtn = screen.getByRole('button', { name: /Dismiss Lab3_Dataset\.csv/i });
+    fireEvent.click(dismissErrBtn);
+    expect(onDismiss).toHaveBeenCalledWith('item-err');
   });
 
   it('calls onDismiss when clicking dismiss button on item', () => {

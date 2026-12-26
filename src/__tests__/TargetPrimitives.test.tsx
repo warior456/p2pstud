@@ -225,7 +225,6 @@ describe('Target-size UI Primitives', () => {
                 id: 'u1',
                 name: 'slides.pdf',
                 size_bytes: 1024,
-                progress: 50,
                 status: 'uploading',
               },
             ]}

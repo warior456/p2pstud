@@ -303,6 +303,138 @@ describe('App upload, drag-and-drop, and ZIP archive workflows', () => {
           screen.getByText('Uploaded archive "bundle.zip" as single file.')
         ).toBeInTheDocument();
       });
+
+      expect(screen.getByText('Uploaded')).toBeInTheDocument();
+      expect(screen.queryByText(/10%|30%|65%/)).not.toBeInTheDocument();
+    });
+
+    it('leaves zero items in UploadQueueDrawer when canceling or unpacking a .zip file', async () => {
+      setupTauriMock({
+        handlers: {
+          pick_files_dialog: () => [
+            { path: '/tmp/course-pack.zip', name: 'course-pack.zip', size_bytes: 10240 },
+          ],
+          import_zip_file: () => ({
+            files_imported: 2,
+            total_bytes: 4096,
+            errors: [],
+          }),
+        },
+      });
+
+      render(<App />);
+      await screen.findByText('P2P Shared Cloud');
+
+      // Pick ZIP -> open modal -> UploadQueueDrawer must NOT have an orphaned item
+      fireEvent.click(screen.getAllByRole('button', { name: /Upload File/i })[0]);
+      expect(await screen.findByText('Import ZIP Archive')).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: /Dismiss all uploads/i })).not.toBeInTheDocument();
+
+      // Cancel modal -> UploadQueueDrawer stays absent
+      fireEvent.click(screen.getByRole('button', { name: /Cancel/i }));
+      await waitFor(() => {
+        expect(screen.queryByText('Import ZIP Archive')).not.toBeInTheDocument();
+      });
+      expect(screen.queryByRole('button', { name: /Dismiss all uploads/i })).not.toBeInTheDocument();
+
+      // Drop ZIP -> Unpack -> UploadQueueDrawer still stays absent
+      const dropTarget = screen.getByText('Shared Workspace is Empty');
+      const zipFile = createFileWithBytes('dropped-pack.zip', 'PK-data', 'application/zip');
+      Object.defineProperty(zipFile, 'path', { value: '/tmp/dropped-pack.zip' });
+      fireEvent.drop(dropTarget, { dataTransfer: { files: [zipFile] } });
+      expect(await screen.findByText('Import ZIP Archive')).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: /Dismiss all uploads/i })).not.toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: /Unpack & Import All Files into Folder/i }));
+      await waitFor(() => {
+        expect(screen.getByText(/Successfully imported 2 file\(s\)/i)).toBeInTheDocument();
+      });
+      expect(screen.queryByRole('button', { name: /Dismiss all uploads/i })).not.toBeInTheDocument();
+    });
+
+    it('shows indeterminate stage label without fabricated percentages and retries failed in-memory uploads via upload_file_bytes', async () => {
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      let attempt = 0;
+      let resolveSecondAttempt!: (val: string) => void;
+      const secondAttemptPromise = new Promise<string>((resolve) => {
+        resolveSecondAttempt = resolve;
+      });
+
+      const { invokeMock } = setupTauriMock({
+        handlers: {
+          upload_file_bytes: () => {
+            attempt += 1;
+            if (attempt === 1) {
+              return Promise.reject(new Error('Disk quota exceeded: free space in Cache & Quota settings'));
+            }
+            return secondAttemptPromise;
+          },
+        },
+      });
+
+      render(<App />);
+      const dropTarget = await screen.findByText('Shared Workspace is Empty');
+      const file = createFileWithBytes('lab-dataset.csv', 'a,b,c\n1,2,3', 'text/csv');
+
+      fireEvent.drop(dropTarget, { dataTransfer: { files: [file] } });
+
+      // First attempt fails -> error message shown unwrapped with Retry button
+      expect(
+        await screen.findByText(/Disk quota exceeded: free space in Cache & Quota settings/i)
+      ).toBeInTheDocument();
+      expect(screen.queryByText(/10%|30%|65%/)).not.toBeInTheDocument();
+
+      const retryBtn = screen.getByRole('button', { name: /Retry lab-dataset\.csv/i });
+      fireEvent.click(retryBtn);
+
+      // Second attempt in-flight -> indeterminate progressbar & Uploading to swarm
+      expect(await screen.findByText('Uploading to swarm')).toBeInTheDocument();
+      const bar = screen.getByRole('progressbar', { name: /Upload progress for lab-dataset\.csv/i });
+      expect(bar).not.toHaveAttribute('aria-valuenow');
+      // Only one progressbar (UploadQueueDrawer), zero duplicates in FileTree
+      expect(screen.getAllByRole('progressbar')).toHaveLength(1);
+
+      resolveSecondAttempt('hash-retry-ok');
+
+      expect(await screen.findByText('Uploaded')).toBeInTheDocument();
+      expect(
+        invokeMock.mock.calls.filter(([cmd]) => cmd === 'upload_file_bytes')
+      ).toHaveLength(2);
+      errorSpy.mockRestore();
+    });
+
+    it('re-opens native pick_files_dialog when retrying a failed path-based upload (AUDIT-09)', async () => {
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      let pickCount = 0;
+
+      const { invokeMock } = setupTauriMock({
+        handlers: {
+          pick_files_dialog: () => {
+            pickCount += 1;
+            return [{ path: '/tmp/notes.pdf', name: 'notes.pdf', size_bytes: 4096 }];
+          },
+          upload_file_path: () => {
+            if (pickCount === 1) {
+              return Promise.reject(new Error('Swarm offline'));
+            }
+            return 'hash-reselected';
+          },
+        },
+      });
+
+      render(<App />);
+      await screen.findByText('P2P Shared Cloud');
+
+      fireEvent.click(screen.getAllByRole('button', { name: /Upload File/i })[0]);
+      expect(await screen.findByText(/Swarm offline/i)).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: /Retry notes\.pdf/i }));
+
+      expect(await screen.findByText('Uploaded')).toBeInTheDocument();
+      expect(
+        invokeMock.mock.calls.filter(([cmd]) => cmd === 'pick_files_dialog')
+      ).toHaveLength(2);
+      errorSpy.mockRestore();
     });
   });
 

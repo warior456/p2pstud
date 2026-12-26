@@ -4,7 +4,6 @@ import {
   Plus, 
   FolderPlus, 
   ArrowLeft, 
-  Loader2, 
   AlertTriangle, 
   Shield, 
   Trash2, 
@@ -21,7 +20,7 @@ import { isSameNodeId } from '../../utils/nodeId';
 import { formatBytes } from '../../utils/formatters';
 import { FileRow } from './FileRow';
 import { TargetCheckbox } from '../ui/TargetCheckbox';
-import { ProgressBar, StatusBanner } from '../ui';
+import { StatusBanner } from '../ui';
 
 interface FileTreeProps {
   files: FileEntry[];
@@ -143,7 +142,7 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
   const activeUploads = useMemo(
     () =>
       uploadQueue.filter(
-        (item) => item.status === 'reading' || item.status === 'uploading'
+        (item) => item.status === 'preparing' || item.status === 'uploading'
       ),
     [uploadQueue]
   );
@@ -395,34 +394,6 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
           </div>
         )}
       </div>
-
-      {/* Live Uploading Progress Rows */}
-      {activeUploads.length > 0 && (
-        <div className="bg-blue-50/40 border-b border-blue-100 divide-y divide-blue-100/60">
-          {activeUploads.map((item) => (
-            <div key={item.id} className="px-4 py-2.5 flex items-center justify-between gap-3">
-              <div className="flex items-center gap-2.5 overflow-hidden flex-1">
-                <Loader2 className="w-4 h-4 text-blue-600 animate-spin shrink-0" />
-                <div className="flex flex-col truncate flex-1">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-gray-800 truncate">{item.name}</span>
-                    <span className="text-[10px] text-blue-600 font-mono font-medium">{item.progress}%</span>
-                  </div>
-                  <ProgressBar
-                    value={item.progress}
-                    label={`Uploading ${item.name}`}
-                    className="w-full bg-blue-200/60 h-1.5 rounded-full mt-1 overflow-hidden"
-                    indicatorClassName="bg-blue-600 h-full transition-all duration-300"
-                  />
-                </div>
-              </div>
-              <div className="text-[10px] text-fg-muted font-mono shrink-0">
-                {formatBytes(item.size_bytes)}
-              </div>
-            </div>
-          ))}
-        </div>
-      )}
 
       {filteredFiles.length === 0 && activeUploads.length === 0 ? (
         <div className="flex flex-col items-center justify-center flex-1 text-center p-8">

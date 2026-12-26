@@ -21,13 +21,20 @@ export interface FileEntry {
   is_starred?: boolean;
 }
 
+export type UploadStage = 'preparing' | 'uploading' | 'completed' | 'error';
+
 export interface UploadItem {
   id: string;
   name: string;
   size_bytes: number;
-  progress: number; // 0-100
-  status: 'reading' | 'uploading' | 'completed' | 'error';
+  status: UploadStage;
   error?: string;
+  /** Indicates whether the upload originated from in-memory bytes or a native approved path. */
+  sourceKind?: 'bytes' | 'path';
+  /** Retained in-memory File for direct retry via upload_file_bytes. */
+  retryFile?: File;
+  /** Retained raw bytes for direct retry via upload_file_bytes (e.g. single-file ZIP upload). */
+  retryBytes?: Uint8Array;
 }
 
 export interface StorageStats {

@@ -8,12 +8,27 @@ import { IconButton, ProgressBar, StatusBanner } from '../ui';
 interface UploadQueueDrawerProps {
   queue: UploadItem[];
   onDismiss: (id: string) => void;
+  onRetry?: (id: string) => void;
   onClearAll: () => void;
 }
+
+const getStageLabel = (item: UploadItem): string => {
+  switch (item.status) {
+    case 'preparing':
+      return 'Preparing file';
+    case 'uploading':
+      return 'Uploading to swarm';
+    case 'completed':
+      return 'Uploaded';
+    case 'error':
+      return item.error || 'Upload failed';
+  }
+};
 
 export const UploadQueueDrawer: React.FC<UploadQueueDrawerProps> = ({
   queue,
   onDismiss,
+  onRetry,
   onClearAll,
 }) => {
   const [isCollapsed, setIsCollapsed] = useState(false);
@@ -21,9 +36,18 @@ export const UploadQueueDrawer: React.FC<UploadQueueDrawerProps> = ({
 
   if (queue.length === 0) return null;
 
-  const activeCount = queue.filter((item) => item.status === 'reading' || item.status === 'uploading').length;
+  const activeCount = queue.filter((item) => item.status === 'preparing' || item.status === 'uploading').length;
   const errorCount = queue.filter((item) => item.status === 'error').length;
   const completedCount = queue.filter((item) => item.status === 'completed').length;
+
+  const headerTitle =
+    activeCount > 0 && errorCount > 0
+      ? `Uploading ${activeCount} ${activeCount === 1 ? 'file' : 'files'} · ${errorCount} failed`
+      : activeCount > 0
+      ? `Uploading ${activeCount} ${activeCount === 1 ? 'file' : 'files'}...`
+      : errorCount > 0
+      ? `Upload completed with ${errorCount} ${errorCount === 1 ? 'error' : 'errors'}`
+      : `${completedCount} ${completedCount === 1 ? 'upload' : 'uploads'} completed`;
 
   return (
     <StatusBanner
@@ -58,13 +82,7 @@ export const UploadQueueDrawer: React.FC<UploadQueueDrawerProps> = ({
           )}
         </span>
         <span className="min-w-0 block">
-          <span className="block text-xs font-semibold truncate">
-            {activeCount > 0
-              ? `Uploading ${activeCount} ${activeCount === 1 ? 'file' : 'files'}...`
-              : errorCount > 0
-              ? `Upload completed with ${errorCount} errors`
-              : `${completedCount} ${completedCount === 1 ? 'upload' : 'uploads'} completed`}
-          </span>
+          <span className="block text-xs font-semibold truncate">{headerTitle}</span>
           <span className="block text-[10px] text-gray-400 truncate">
             {activeCount > 0 ? 'Broadcasting directly to campus swarm' : 'All files ready in shared workspace'}
           </span>
@@ -75,80 +93,121 @@ export const UploadQueueDrawer: React.FC<UploadQueueDrawerProps> = ({
       {!isCollapsed && (
         <div
           id={drawerBodyId}
-          className="max-h-64 overflow-y-auto divide-y divide-gray-100 bg-gray-50/60 p-2"
+          className="max-h-72 overflow-y-auto space-y-2 bg-gray-50/60 p-2.5"
         >
-          {queue.map((item) => (
-            <div
-              key={item.id}
-              className="p-2.5 bg-white rounded-lg shadow-xs mb-1.5 border border-gray-100 flex flex-col gap-1.5 transition-all"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 overflow-hidden">
-                  {item.status === 'reading' || item.status === 'uploading' ? (
-                    <Loader2 className="w-4 h-4 text-blue-600 animate-spin shrink-0" />
-                  ) : item.status === 'completed' ? (
-                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                  ) : (
-                    <AlertCircle className="w-4 h-4 text-red-500 shrink-0" />
-                  )}
-                  <span className="text-xs font-medium text-gray-800 truncate" title={item.name}>
-                    {item.name}
-                  </span>
-                </div>
+          {queue.map((item) => {
+            const isActive = item.status === 'preparing' || item.status === 'uploading';
+            const isError = item.status === 'error';
+            const stageLabel = getStageLabel(item);
 
-                <div className="flex items-center gap-2 shrink-0">
-                  <span className="text-[10px] text-fg-muted font-mono">
-                    {formatBytes(item.size_bytes)}
-                  </span>
-                  <IconButton
-                    label={`Dismiss ${item.name}`}
-                    title="Dismiss"
-                    onClick={() => onDismiss(item.id)}
-                    className="text-fg-icon hover:text-gray-600 rounded transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </IconButton>
-                </div>
-              </div>
-
-              {/* Progress bar */}
-              <ProgressBar
-                value={item.status === 'completed' ? 100 : item.progress}
-                label={`Upload progress for ${item.name}`}
-                fillWidthPercent={item.status === 'error' || item.status === 'completed' ? 100 : undefined}
-                className="w-full bg-gray-100 h-1.5 rounded-full overflow-hidden"
-                indicatorClassName={`h-full transition-all duration-300 ${
-                  item.status === 'completed'
-                    ? 'bg-emerald-500 w-full'
-                    : item.status === 'error'
-                    ? 'bg-red-500 w-full'
-                    : 'bg-blue-600'
+            return (
+              <div
+                key={item.id}
+                className={`p-3 bg-white rounded-lg shadow-xs border flex flex-col gap-1.5 transition-all ${
+                  isError ? 'border-red-200/90' : 'border-gray-200/90'
                 }`}
-              />
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    {isActive ? (
+                      <Loader2 className="w-4 h-4 text-blue-600 animate-spin motion-reduce:animate-none shrink-0" />
+                    ) : item.status === 'completed' ? (
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                    ) : (
+                      <AlertCircle className="w-4 h-4 text-red-500 shrink-0" />
+                    )}
+                    <span className="text-xs font-semibold text-gray-800 truncate" title={item.name}>
+                      {item.name}
+                    </span>
+                  </div>
 
-              {/* Status footer message */}
-              <div className="flex items-center justify-between text-[10px]">
-                <span
-                  className={
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span className="text-[11px] text-fg-muted font-mono">
+                      {formatBytes(item.size_bytes)}
+                    </span>
+                    {!isError && (
+                      <IconButton
+                        label={`Dismiss ${item.name}`}
+                        title="Dismiss"
+                        onClick={() => onDismiss(item.id)}
+                        className="text-fg-icon hover:text-gray-600 rounded transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </IconButton>
+                    )}
+                  </div>
+                </div>
+
+                {/* Progress bar */}
+                <ProgressBar
+                  indeterminate={isActive}
+                  value={isActive ? undefined : 100}
+                  valueText={stageLabel}
+                  label={`Upload progress for ${item.name}`}
+                  fillWidthPercent={isActive ? undefined : 100}
+                  className={`w-full h-1.5 rounded-full overflow-hidden ${
                     item.status === 'completed'
-                      ? 'text-emerald-600 font-medium'
-                      : item.status === 'error'
-                      ? 'text-red-500 font-medium truncate max-w-[200px]'
-                      : 'text-fg-muted'
-                  }
-                >
-                  {item.status === 'reading'
-                    ? 'Reading file into memory...'
-                    : item.status === 'uploading'
-                    ? 'Importing into Iroh & syncing swarm...'
-                    : item.status === 'completed'
-                    ? 'Uploaded successfully'
-                    : item.error || 'Upload failed'}
-                </span>
-                <span className="text-fg-muted font-mono">{item.progress}%</span>
+                      ? 'bg-emerald-100'
+                      : isError
+                      ? 'bg-red-100'
+                      : 'bg-blue-100'
+                  }`}
+                  indicatorClassName={`h-full rounded-full ${
+                    item.status === 'completed'
+                      ? 'bg-emerald-500 transition-all duration-300'
+                      : isError
+                      ? 'bg-red-500 transition-all duration-300'
+                      : 'bg-blue-600'
+                  }`}
+                />
+
+                {/* Status footer message */}
+                {isError ? (
+                  <div className="flex items-start justify-between gap-2 pt-0.5">
+                    <p
+                      title={stageLabel}
+                      className="text-[11px] text-red-600 font-medium leading-snug break-words whitespace-normal min-w-0 flex-1"
+                    >
+                      {stageLabel}
+                    </p>
+                    <div className="flex items-center gap-1 shrink-0 pt-0.5">
+                      {onRetry && (
+                        <button
+                          type="button"
+                          onClick={() => onRetry(item.id)}
+                          aria-label={`Retry ${item.name}`}
+                          title={`Retry ${item.name}`}
+                          className="px-2 py-0.5 rounded border border-slate-300 hover:bg-slate-50 text-[11px] font-medium text-slate-700 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+                        >
+                          Retry
+                        </button>
+                      )}
+                      <IconButton
+                        label={`Dismiss ${item.name}`}
+                        title="Dismiss"
+                        onClick={() => onDismiss(item.id)}
+                        className="p-0.5 text-fg-icon hover:text-gray-600 hover:bg-slate-100 rounded transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </IconButton>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span
+                      className={
+                        item.status === 'completed'
+                          ? 'text-emerald-600 font-medium'
+                          : 'text-fg-muted'
+                      }
+                    >
+                      {stageLabel}
+                    </span>
+                  </div>
+                )}
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
     </StatusBanner>

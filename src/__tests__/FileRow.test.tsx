@@ -61,6 +61,22 @@ describe('FileRow Component', () => {
     expect(screen.getByText('Seeding')).toBeInTheDocument();
   });
 
+  it('renders Downloading... badge without fabricated percentage when download_progress is absent', () => {
+    const downloadingFile: FileEntry = {
+      name: 'Lectures_Week04.mp4',
+      hash: 'dl9012',
+      size_bytes: 480 * 1024 * 1024,
+      is_dir: false,
+      sync_state: 'downloading',
+    };
+
+    render(<FileRow file={downloadingFile} {...dummyProps} />);
+
+    expect(screen.getByText('Lectures_Week04.mp4')).toBeInTheDocument();
+    expect(screen.getByText('Downloading...')).toBeInTheDocument();
+    expect(screen.queryByText(/%/)).not.toBeInTheDocument();
+  });
+
   it('renders delete vote count badge when marked for deletion', () => {
     const votedFile: FileEntry = {
       name: 'Old-Exam.pdf',

@@ -103,6 +103,9 @@ describe('App core workflows', () => {
         ).toBeInTheDocument();
       });
 
+      expect(screen.getByText('Downloading...')).toBeInTheDocument();
+      expect(screen.queryByText('25%')).not.toBeInTheDocument();
+
       resolveDownload('/Users/student/Downloads/lecture1.pdf');
 
       await waitFor(() => {

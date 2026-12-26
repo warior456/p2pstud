@@ -1,8 +1,10 @@
 import React from 'react';
 
 export interface ProgressBarProps {
-  /** Current numeric progress value. Clamped between min and max. */
-  value: number;
+  /** Current numeric progress value. Clamped between min and max. Omit (or set indeterminate) when progress is unknown. */
+  value?: number;
+  /** Render an indeterminate animated track and omit aria-valuenow. */
+  indeterminate?: boolean;
   /** Minimum progress value. Defaults to 0. */
   min?: number;
   /** Maximum progress value. Defaults to 100. */
@@ -23,6 +25,7 @@ export interface ProgressBarProps {
 
 export const ProgressBar: React.FC<ProgressBarProps> = ({
   value,
+  indeterminate = false,
   min = 0,
   max = 100,
   label,
@@ -32,9 +35,13 @@ export const ProgressBar: React.FC<ProgressBarProps> = ({
   indicatorClassName = 'bg-blue-600 h-full rounded-full transition-all duration-150',
   fillWidthPercent,
 }) => {
+  const isIndeterminate = indeterminate || value === undefined;
   const safeMin = Number.isFinite(min) ? min : 0;
   const safeMax = Number.isFinite(max) && max > safeMin ? max : safeMin + 100;
-  const clamped = Math.min(safeMax, Math.max(safeMin, Number.isFinite(value) ? value : safeMin));
+  const clamped = Math.min(
+    safeMax,
+    Math.max(safeMin, value !== undefined && Number.isFinite(value) ? value : safeMin)
+  );
   const roundedValue = Math.round(clamped);
   const computedPercent = ((clamped - safeMin) / (safeMax - safeMin)) * 100;
   const widthPercent =
@@ -45,17 +52,21 @@ export const ProgressBar: React.FC<ProgressBarProps> = ({
   return (
     <div
       role="progressbar"
-      aria-valuemin={safeMin}
-      aria-valuemax={safeMax}
-      aria-valuenow={roundedValue}
+      aria-valuemin={isIndeterminate ? undefined : safeMin}
+      aria-valuemax={isIndeterminate ? undefined : safeMax}
+      aria-valuenow={isIndeterminate ? undefined : roundedValue}
       aria-label={label}
       aria-labelledby={labelledBy}
       aria-valuetext={valueText}
       className={className}
     >
       <div
-        className={indicatorClassName}
-        style={{ width: `${widthPercent}%` }}
+        className={
+          isIndeterminate
+            ? `${indicatorClassName} animate-indeterminate motion-reduce:animate-none`
+            : indicatorClassName
+        }
+        style={isIndeterminate ? undefined : { width: `${widthPercent}%` }}
       />
     </div>
   );
