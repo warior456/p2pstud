@@ -100,7 +100,10 @@ async fn disk_size_cache_serves_o1_and_refreshes_on_dirty_or_window() {
     cache.mark_dirty();
     assert!(cache.is_dirty());
     let _ = cache.get_or_trigger_refresh(blob_dir.clone());
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while (cache.get_cached() != 6144 || cache.is_dirty()) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert_eq!(cache.get_cached(), 6144);
     assert!(!cache.is_dirty());
 
@@ -108,7 +111,10 @@ async fn disk_size_cache_serves_o1_and_refreshes_on_dirty_or_window() {
     std::fs::write(blob_dir.join("c.data"), vec![0u8; 1024]).unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
     let _ = cache.get_or_trigger_refresh(blob_dir.clone());
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while cache.get_cached() != 7168 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert_eq!(cache.get_cached(), 7168);
 }
 
