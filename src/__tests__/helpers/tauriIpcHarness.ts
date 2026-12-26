@@ -182,10 +182,14 @@ export function createTauriIpcHarness(options: TauriIpcHarnessOptions = {}): Tau
   const customHandlers = new Map<string, TauriCommandHandler>();
   const queuedFailures = new Map<string, Array<string | Error>>();
   const listeners = new Map<string, Set<TauriEventCallback<any>>>();
+  const backgroundSyncSecrets = new Set<string>(
+    state.databases
+      .filter((db) => !db.is_active && db.sync_enabled)
+      .map((db) => db.network_secret)
+  );
   let nextEventId = 1;
 
   const ensureActiveDatabase = (secret: string) => {
-    const multiSyncActive = state.databases.filter((db) => db.sync_enabled).length > 1;
     let found = false;
     for (const db of state.databases) {
       if (db.network_secret === secret) {
@@ -194,15 +198,14 @@ export function createTauriIpcHarness(options: TauriIpcHarnessOptions = {}): Tau
         found = true;
       } else {
         db.is_active = false;
-        if (!multiSyncActive) {
-          db.sync_enabled = false;
-        }
+        db.sync_enabled = backgroundSyncSecrets.has(db.network_secret);
       }
     }
     if (!found) {
       state.databases.push({
         network_secret: secret,
         display_name: makeDisplayName(secret),
+        custom_name: null,
         db_file: makeDbFile(secret),
         file_count: 0,
         seedable_file_count: 0,
@@ -244,9 +247,24 @@ export function createTauriIpcHarness(options: TauriIpcHarnessOptions = {}): Tau
       }
 
       case 'set_network_secret': {
-        const secret = String(args.secret ?? '');
+        const secret = String(args.secret ?? '').trim();
+        const name = args.name !== undefined ? String(args.name).trim() : '';
+        if (name && (!secret || name === secret)) {
+          throw new Error(
+            !secret
+              ? 'Cannot assign a custom name to the default open network.'
+              : 'Workspace name cannot match the secret passphrase (to avoid exposing your passphrase on screen).'
+          );
+        }
         state.settings.network_secret = secret;
         ensureActiveDatabase(secret);
+        if (secret && name) {
+          const target = state.databases.find((db) => db.network_secret === secret);
+          if (target) {
+            target.custom_name = name;
+            target.display_name = name;
+          }
+        }
         return undefined;
       }
 
@@ -339,12 +357,46 @@ export function createTauriIpcHarness(options: TauriIpcHarnessOptions = {}): Tau
         if (target.is_active && !enabled) {
           throw new Error('Cannot disable syncing for the currently active workspace');
         }
-        target.sync_enabled = enabled;
+        if (enabled) {
+          backgroundSyncSecrets.add(secret);
+        } else {
+          backgroundSyncSecrets.delete(secret);
+        }
+        target.sync_enabled = target.is_active || backgroundSyncSecrets.has(secret);
+        return clone(state.databases);
+      }
+
+      case 'set_workspace_name': {
+        const secret = String(args.secret ?? '').trim();
+        const rawName = String(args.name ?? '').trim();
+        if (!secret) {
+          throw new Error('Cannot assign a custom name to the default open network.');
+        }
+        if (rawName.length > 64) {
+          throw new Error('Workspace name cannot exceed 64 characters.');
+        }
+        if (rawName && rawName === secret) {
+          throw new Error(
+            'Workspace name cannot match the secret passphrase (to avoid exposing your passphrase on screen).'
+          );
+        }
+        const target = state.databases.find((db) => db.network_secret === secret);
+        if (!target) {
+          throw new Error('Workspace not found');
+        }
+        if (rawName) {
+          target.custom_name = rawName;
+          target.display_name = rawName;
+        } else {
+          target.custom_name = null;
+          target.display_name = makeDisplayName(secret);
+        }
         return clone(state.databases);
       }
 
       case 'delete_network_database': {
         const secret = String(args.secret ?? '');
+        backgroundSyncSecrets.delete(secret);
         state.databases = state.databases.filter((db) => db.network_secret !== secret);
         return undefined;
       }

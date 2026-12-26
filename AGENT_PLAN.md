@@ -13,9 +13,9 @@
 
 ## Live Status
 
-- **Current Version:** `v0.3.0`
-- **Last Completed Milestone:** `v0.3.0` — Squash-merged PRs `#143` (CI push/audit triggers), `#144` (sidebar workspace switcher, unified Workspaces settings, simultaneous multi-workspace P2P sync), and `#145` (truthful transfer stages, ZIP queue leak fixes, upload retry), plus comprehensive security & regression hardening (swarm-scoped authenticated catalog broadcasts, shared-`FsStore` cross-workspace blob-deletion guard, app-global Campus Stealth profile, single-swarm `/p2pstud/sync/2` connection binding, bounded workspace/blob concurrency, clean `Router` shutdown on switch, AUDIT-57 workspace display-name masking & scrubbed backups, cross-workspace frontend retry/ZIP guards, `sign-release` CLI + hardened CI/release workflows); see [CHANGELOG.md](./CHANGELOG.md).
-- **Build & Test Baseline:** `cargo clippy --locked --offline --workspace --all-targets -- -D warnings` (**0 warnings**), `cargo test --locked --offline --workspace --features integration` (**291 passed, 0 failed**: 260 lib, 14 anchor, 5 async_nonblocking, 7 integration, 5 sync_batch_benchmark), `npm run test -- --run` (**41 files, 289 passed, 0 failed**), `npm run build` (**passed**).
+- **Current Version:** `v0.3.1`
+- **Last Completed Milestone:** `v0.3.1` — Fixed multi-workspace background-sync bug where enabling background sync on another workspace and switching to it implicitly enabled background sync on the previously active workspace, and added assignable local display names for private workspaces (persisted via opaque BLAKE3 swarm ID in `workspace_names.json` with AUDIT-57 passphrase-equality, length, control-char, and Bidi/RTLO guards, plus inline rename in Sidebar and Settings and optional name input on join/create); see [CHANGELOG.md](./CHANGELOG.md).
+- **Build & Test Baseline:** `cargo clippy --locked --offline --workspace --all-targets --features integration -- -D warnings` (**0 warnings**), GitHub CI full Rust + Frontend test matrix & signed `v0.3.1` multi-platform release verification.
 - **Next Action:** Prioritize Signed Peer Exchange (`R2.12`) and Anchor-based rendezvous (`R2.13`) to reduce reliance on public `ntfy` servers.
 
 ---

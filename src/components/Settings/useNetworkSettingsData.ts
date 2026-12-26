@@ -48,6 +48,7 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
   const [peerInput, setPeerInput] = useState<string>('');
   const [peerRelayInput, setPeerRelayInput] = useState<string>('');
   const [networkSecret, setNetworkSecret] = useState<string>('');
+  const [workspaceName, setWorkspaceName] = useState<string>('');
   const [savingSecret, setSavingSecret] = useState<boolean>(false);
   const [showSecret, setShowSecret] = useState<boolean>(false);
   const [connectStatus, setConnectStatus] = useState<{ msg: string; isError: boolean } | null>(null);
@@ -64,6 +65,7 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
   const [databases, setDatabases] = useState<NetworkDatabaseInfo[]>([]);
   const [switchingDb, setSwitchingDb] = useState<string | null>(null);
   const [togglingSyncDb, setTogglingSyncDb] = useState<string | null>(null);
+  const [renamingDb, setRenamingDb] = useState<string | null>(null);
   const [transferSource, setTransferSource] = useState<string | null>(null);
   const [transferTarget, setTransferTarget] = useState<string>('');
   const [transferring, setTransferring] = useState<boolean>(false);
@@ -345,7 +347,14 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
     setWorkspaceGuardError(null);
     setSavingSecret(true);
     try {
-      await invoke('set_network_secret', { secret: networkSecret.trim() });
+      const trimmedSecret = networkSecret.trim();
+      const trimmedName = workspaceName.trim();
+      if (trimmedSecret && trimmedName) {
+        await invoke('set_network_secret', { secret: trimmedSecret, name: trimmedName });
+      } else {
+        await invoke('set_network_secret', { secret: trimmedSecret });
+      }
+      setWorkspaceName('');
       await fetchDatabases();
       await loadStaticIdentity();
       alert('P2P Network Secret saved! Active workspace database switched.');
@@ -403,6 +412,34 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
     } finally {
       workspaceActionBusyRef.current = false;
       setTogglingSyncDb(null);
+    }
+  };
+
+  const handleRenameWorkspace = async (
+    secret: string,
+    name: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (workspaceActionBusyRef.current) {
+      return { ok: false, error: 'Another workspace operation is in progress.' };
+    }
+    workspaceActionBusyRef.current = true;
+    setRenamingDb(secret);
+    try {
+      const updated = await invoke<NetworkDatabaseInfo[]>('set_workspace_name', {
+        secret,
+        name,
+      });
+      if (Array.isArray(updated)) {
+        setDatabases(updated);
+      } else {
+        await fetchDatabases();
+      }
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: String(err) };
+    } finally {
+      workspaceActionBusyRef.current = false;
+      setRenamingDb(null);
     }
   };
 
@@ -515,6 +552,8 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
     setPeerRelayInput,
     networkSecret,
     setNetworkSecret,
+    workspaceName,
+    setWorkspaceName,
     savingSecret,
     showSecret,
     setShowSecret,
@@ -530,8 +569,10 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
     databases,
     switchingDb,
     togglingSyncDb,
+    renamingDb,
     hasActiveTransfer,
-    isWorkspaceBusy: switchingDb !== null || togglingSyncDb !== null || savingSecret,
+    isWorkspaceBusy:
+      switchingDb !== null || togglingSyncDb !== null || renamingDb !== null || savingSecret,
     workspaceGuardError,
     transferSource,
     setTransferSource,
@@ -552,6 +593,7 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
     handleSaveSecret,
     handleSwitchDatabase,
     handleToggleWorkspaceSync,
+    handleRenameWorkspace,
     handleDeleteDatabase,
     handleClearActiveDatabase,
     handleExecuteTransfer,

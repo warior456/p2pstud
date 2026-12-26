@@ -465,19 +465,38 @@ pub async fn set_warn_metered(
 }
 
 /// Update the P2P network secret / workspace passphrase and isolate its database.
+/// Optionally assigns a local display name when joining/creating a private workspace.
 #[tauri::command]
 pub async fn set_network_secret(
     secret: String,
+    name: Option<String>,
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<(), String> {
     let trimmed = secret.trim().to_string();
     let is_private = !trimmed.is_empty();
+    let requested_name = name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(str::to_string);
+    if let Some(ref custom_name) = requested_name {
+        crate::storage::db::validate_workspace_name(&trimmed, custom_name)
+            .map_err(|e| e.to_string())?;
+    }
+
     let db_switch = state.db.clone();
-    tokio::task::spawn_blocking(move || db_switch.switch_network(&trimmed))
-        .await
-        .map_err(|e| sanitize_ipc_error("Switch network database", e))?
-        .map_err(|e| sanitize_ipc_error("Switch network database", e))?;
+    let secret_for_switch = trimmed.clone();
+    tokio::task::spawn_blocking(move || {
+        db_switch.switch_network(&secret_for_switch)?;
+        if let Some(custom_name) = requested_name {
+            db_switch.set_workspace_name(&secret_for_switch, &custom_name)?;
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await
+    .map_err(|e| sanitize_ipc_error("Switch network database", e))?
+    .map_err(|e| sanitize_ipc_error("Switch network database", e))?;
 
     // Pre-warm all enabled private workspace keys off async threads, then remount router (HIGH-4, HIGH-6)
     let precomputed = crate::p2p::engine::prewarm_enabled_workspace_keys(&state.db).await;
@@ -1190,6 +1209,34 @@ pub async fn set_workspace_sync_enabled(
         .await
         .map_err(|e| sanitize_ipc_error("List network databases", e))?
         .map_err(|e| sanitize_ipc_error("List network databases", e))
+}
+
+/// Assign or clear (when blank) a local friendly display name for a private workspace.
+#[tauri::command]
+pub async fn set_workspace_name(
+    secret: String,
+    name: String,
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<Vec<crate::storage::db::NetworkDatabaseInfo>, String> {
+    let trimmed_secret = secret.trim().to_string();
+    // Validate synchronously first so deterministic user-facing validation errors pass through cleanly.
+    let validated = crate::storage::db::validate_workspace_name(&trimmed_secret, &name)
+        .map_err(|e| e.to_string())?;
+    let has_custom_name = validated.is_some();
+
+    let db_rename = state.db.clone();
+    tokio::task::spawn_blocking(move || {
+        db_rename.set_workspace_name(&trimmed_secret, &name)?;
+        db_rename.list_network_databases()
+    })
+    .await
+    .map_err(|e| sanitize_ipc_error("Update workspace name", e))?
+    .map_err(|e| sanitize_ipc_error("Update workspace name", e))
+    .inspect(|_| {
+        let _ = app.emit("workspace-sync-updated", ());
+        tracing::info!(has_custom_name, "Updated private workspace display name");
+    })
 }
 
 /// Delete a non-active network database.

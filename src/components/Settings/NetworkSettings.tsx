@@ -21,6 +21,8 @@ import {
   Database as DatabaseIcon,
   ArrowRightLeft,
   CheckCircle2,
+  Pencil,
+  X,
 } from 'lucide-react';
 import { getSafeWorkspaceLabel } from '../../types';
 import { ConnectionDoctor } from '../Onboarding/ConnectionDoctor';
@@ -533,6 +535,8 @@ export const NetworkSecretCard: React.FC<{ data: NetworkSettingsData }> = ({ dat
   const {
     networkSecret,
     setNetworkSecret,
+    workspaceName,
+    setWorkspaceName,
     showSecret,
     setShowSecret,
     savingSecret,
@@ -542,6 +546,8 @@ export const NetworkSecretCard: React.FC<{ data: NetworkSettingsData }> = ({ dat
     handleSaveSecret,
     secretInputRef,
   } = data;
+
+  const isPrivateSecret = networkSecret.trim().length > 0;
 
   return (
     <div className="bg-white p-5 sm:p-6 rounded-xl border border-slate-200 shadow-xs space-y-4">
@@ -592,6 +598,30 @@ export const NetworkSecretCard: React.FC<{ data: NetworkSettingsData }> = ({ dat
                 {showSecret ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
               </IconButton>
             </div>
+          )}
+        </FormField>
+
+        <FormField
+          label="Workspace Name (Optional)"
+          labelClassName="text-xs font-semibold text-slate-700"
+          description="Friendly local label for this private workspace (never shared over the network and must differ from your passphrase)."
+          descriptionClassName="text-[11px] text-fg-muted mt-1"
+        >
+          {(controlProps) => (
+            <input
+              {...controlProps}
+              type="text"
+              maxLength={64}
+              disabled={!isPrivateSecret || isWorkspaceBusy}
+              placeholder={
+                isPrivateSecret
+                  ? 'e.g. Algorithms CS301, Thesis Team'
+                  : 'Enter a secret passphrase above to assign a workspace name'
+              }
+              value={isPrivateSecret ? workspaceName : ''}
+              onChange={(e) => setWorkspaceName(e.target.value)}
+              className="w-full mt-1 text-xs bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 focus:bg-white focus:border-indigo-500 transition-all disabled:opacity-50"
+            />
           )}
         </FormField>
 
@@ -675,6 +705,7 @@ export const WorkspacesCard: React.FC<{ data: NetworkSettingsData }> = ({ data }
     databases,
     switchingDb,
     togglingSyncDb,
+    renamingDb,
     isWorkspaceBusy,
     hasActiveTransfer,
     workspaceGuardError,
@@ -689,6 +720,7 @@ export const WorkspacesCard: React.FC<{ data: NetworkSettingsData }> = ({ data }
     fetchDatabases,
     handleSwitchDatabase,
     handleToggleWorkspaceSync,
+    handleRenameWorkspace,
     handleDeleteDatabase,
     handleClearActiveDatabase,
     handleExecuteTransfer,
@@ -696,6 +728,33 @@ export const WorkspacesCard: React.FC<{ data: NetworkSettingsData }> = ({ data }
 
   const [transferSelection, setTransferSelection] = useState<string>('');
   const [showTransferSecret, setShowTransferSecret] = useState<boolean>(false);
+  const [editingSecret, setEditingSecret] = useState<string | null>(null);
+  const [editingNameDraft, setEditingNameDraft] = useState<string>('');
+  const [renameError, setRenameError] = useState<string | null>(null);
+
+  const startRename = (secret: string, currentCustomName?: string | null) => {
+    setEditingSecret(secret);
+    setEditingNameDraft(currentCustomName ?? '');
+    setRenameError(null);
+  };
+
+  const cancelRename = () => {
+    setEditingSecret(null);
+    setEditingNameDraft('');
+    setRenameError(null);
+  };
+
+  const submitRename = async (e: React.FormEvent, secret: string) => {
+    e.preventDefault();
+    setRenameError(null);
+    const result = await handleRenameWorkspace(secret, editingNameDraft);
+    if (result.ok) {
+      setEditingSecret(null);
+      setEditingNameDraft('');
+    } else {
+      setRenameError(result.error || 'Failed to rename workspace.');
+    }
+  };
 
   const destinationOptions = useMemo(
     () => databases.filter((db) => db.network_secret !== transferSource),
@@ -714,6 +773,14 @@ export const WorkspacesCard: React.FC<{ data: NetworkSettingsData }> = ({ data }
 
   const showExplicitPublicOption =
     transferSource !== null && transferSource !== '' && !hasPublicInDestinations;
+
+  useEffect(() => {
+    if (editingSecret !== null && !databases.some((db) => db.network_secret === editingSecret)) {
+      setEditingSecret(null);
+      setEditingNameDraft('');
+      setRenameError(null);
+    }
+  }, [databases, editingSecret]);
 
   // Reset transfer panel if the source database disappears, or clear stale known destination selection.
   useEffect(() => {
@@ -807,6 +874,9 @@ export const WorkspacesCard: React.FC<{ data: NetworkSettingsData }> = ({ data }
         <div className="space-y-3">
           {databases.map((db) => {
             const safeLabel = getSafeWorkspaceLabel(db);
+            const isPrivate = db.network_secret !== '';
+            const isEditingThis = isPrivate && editingSecret === db.network_secret;
+            const isSavingThisRename = renamingDb === db.network_secret;
             return (
               <div
                 key={db.db_file || '__default__'}
@@ -817,20 +887,82 @@ export const WorkspacesCard: React.FC<{ data: NetworkSettingsData }> = ({ data }
                 }`}
               >
                 <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div>
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span className="font-semibold text-xs text-slate-900">{safeLabel}</span>
-                      {db.is_active && (
-                        <span className="px-2 py-0.5 bg-indigo-100 text-indigo-700 text-[10px] font-bold rounded-full">
-                          ACTIVE NETWORK
-                        </span>
-                      )}
-                      {!db.is_active && db.sync_enabled && (
-                        <span className="px-2 py-0.5 bg-emerald-100 text-emerald-700 text-[10px] font-bold rounded-full">
-                          SYNCING
-                        </span>
-                      )}
-                    </div>
+                  <div className="min-w-0 flex-1">
+                    {isEditingThis ? (
+                      <form
+                        onSubmit={(e) => submitRename(e, db.network_secret)}
+                        className="space-y-1.5 max-w-md"
+                      >
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="text"
+                            aria-label="Workspace name"
+                            maxLength={64}
+                            autoFocus
+                            disabled={isSavingThisRename}
+                            value={editingNameDraft}
+                            onChange={(e) => setEditingNameDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Escape') {
+                                e.preventDefault();
+                                cancelRename();
+                              }
+                            }}
+                            placeholder="Workspace name (leave blank to reset)"
+                            className="flex-1 min-w-0 bg-white border border-indigo-300 rounded-lg px-2.5 py-1 text-xs text-slate-900 placeholder-slate-400 focus:border-indigo-500"
+                          />
+                          <button
+                            type="submit"
+                            disabled={isSavingThisRename}
+                            className="px-2.5 py-1 text-xs bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-medium transition cursor-pointer inline-flex items-center gap-1 disabled:opacity-50"
+                          >
+                            <Check className="w-3 h-3" />
+                            Save
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isSavingThisRename}
+                            onClick={cancelRename}
+                            className="px-2 py-1 text-xs bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg font-medium transition cursor-pointer inline-flex items-center gap-1 disabled:opacity-50"
+                          >
+                            <X className="w-3 h-3" />
+                            Cancel
+                          </button>
+                        </div>
+                        {renameError && (
+                          <p role="alert" className="text-[11px] font-medium text-red-600">
+                            {renameError}
+                          </p>
+                        )}
+                      </form>
+                    ) : (
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="font-semibold text-xs text-slate-900">{safeLabel}</span>
+                        {isPrivate && (
+                          <button
+                            type="button"
+                            disabled={isWorkspaceBusy}
+                            onClick={() => startRename(db.network_secret, db.custom_name)}
+                            aria-label={`Rename ${safeLabel}`}
+                            title="Assign or edit local workspace name"
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[11px] font-medium text-slate-500 hover:text-indigo-700 hover:bg-indigo-50 rounded-md transition cursor-pointer disabled:opacity-50"
+                          >
+                            <Pencil className="w-3 h-3" />
+                            <span>Rename</span>
+                          </button>
+                        )}
+                        {db.is_active && (
+                          <span className="px-2 py-0.5 bg-indigo-100 text-indigo-700 text-[10px] font-bold rounded-full">
+                            ACTIVE NETWORK
+                          </span>
+                        )}
+                        {!db.is_active && db.sync_enabled && (
+                          <span className="px-2 py-0.5 bg-emerald-100 text-emerald-700 text-[10px] font-bold rounded-full">
+                            SYNCING
+                          </span>
+                        )}
+                      </div>
+                    )}
                     <p className="text-[11px] font-mono text-fg-muted mt-0.5">
                       File: {db.db_file} • {db.file_count} total file(s) •{' '}
                       <strong className="text-emerald-700">{db.seedable_file_count} seedable</strong>

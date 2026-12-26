@@ -67,6 +67,7 @@ export interface ConnectionStatus {
 export interface NetworkDatabaseInfo {
   network_secret: string;
   display_name: string;
+  custom_name?: string | null;
   db_file: string;
   file_count: number;
   seedable_file_count: number;

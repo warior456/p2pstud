@@ -719,4 +719,244 @@ describe('Live Sidebar Workspace Switcher & Unified Workspaces Settings', () => 
       expect.stringContaining('Cannot switch workspaces or change network secret')
     );
   });
+
+  it('does not enable background sync on the previous workspace when switching to a background-synced workspace', async () => {
+    const user = userEvent.setup();
+    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+
+    const harness = createTauriIpcHarness({
+      databases: SAMPLE_WORKSPACES.map((w) => ({
+        ...w,
+        sync_enabled: w.is_active,
+      })),
+      settings: {
+        network_secret: 'cs-301-study-group',
+        relay_url: 'https://euc1-1.relay.n0.iroh.link/',
+      },
+    });
+    harness.bind(vi.mocked(invoke), vi.mocked(listen));
+    const baseImpl = vi.mocked(invoke).getMockImplementation();
+    vi.mocked(invoke).mockImplementation((async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'is_autostart_enabled') return false;
+      if (cmd === 'get_cache_directory') return '/tmp/p2pstud-cache';
+      if (cmd === 'list_blocked_files_detailed') return [];
+      if (cmd === 'get_setting') return 'false';
+      return baseImpl ? baseImpl(cmd, args) : undefined;
+    }) as typeof invoke);
+
+    const stats: StorageStats = {
+      used_bytes: 0,
+      quota_bytes: 5_368_709_120,
+      pinned_bytes: 0,
+      peer_count: 1,
+      full_mirror: false,
+      upload_bytes_per_sec: 0,
+      download_bytes_per_sec: 0,
+    };
+
+    const { container } = render(
+      <SettingsWorkbench
+        stats={stats}
+        onBackToFiles={vi.fn()}
+        onRerunOnboarding={vi.fn()}
+        targetSection="workspaces"
+      />
+    );
+
+    const workspacesSection = container.querySelector('section#workspaces') as HTMLElement;
+    await waitFor(() => {
+      expect(within(workspacesSection).getByText('Private Workspace #lab26')).toBeInTheDocument();
+    });
+
+    // Enable background sync on Private Workspace #lab26 (while cs-301-study-group is active)
+    const switchesBefore = within(workspacesSection).getAllByRole('switch');
+    await user.click(switchesBefore[1]);
+    await waitFor(() => {
+      expect(switchesBefore[1]).toHaveAttribute('aria-checked', 'true');
+    });
+
+    // Switch active workspace to Private Workspace #lab26
+    const switchButtons = within(workspacesSection).getAllByRole('button', {
+      name: /Switch Network/i,
+    });
+    await user.click(switchButtons[1]);
+
+    // The workspace we just left (cs-301-study-group) must NOT have background sync enabled
+    await waitFor(() => {
+      const switchesAfter = within(workspacesSection).getAllByRole('switch');
+      expect(switchesAfter).toHaveLength(2);
+      expect(switchesAfter[0]).toHaveAttribute('aria-checked', 'false');
+      expect(switchesAfter[0]).toHaveTextContent('Background Sync: Off');
+      expect(switchesAfter[1]).toHaveAttribute('aria-checked', 'false');
+      expect(switchesAfter[1]).toHaveTextContent('Background Sync: Off');
+    });
+    expect(within(workspacesSection).queryByText('SYNCING')).not.toBeInTheDocument();
+    alertSpy.mockRestore();
+  });
+
+  it('assigns a name when joining a private workspace and renames/resets private workspaces in Settings', async () => {
+    const user = userEvent.setup();
+    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+
+    const harness = createTauriIpcHarness({
+      databases: SAMPLE_WORKSPACES.map((w) => ({
+        ...w,
+        custom_name: null,
+        sync_enabled: w.is_active,
+      })),
+      settings: {
+        network_secret: 'cs-301-study-group',
+        relay_url: 'https://euc1-1.relay.n0.iroh.link/',
+      },
+    });
+    harness.bind(vi.mocked(invoke), vi.mocked(listen));
+    const baseImpl = vi.mocked(invoke).getMockImplementation();
+    vi.mocked(invoke).mockImplementation((async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'is_autostart_enabled') return false;
+      if (cmd === 'get_cache_directory') return '/tmp/p2pstud-cache';
+      if (cmd === 'list_blocked_files_detailed') return [];
+      if (cmd === 'get_setting') return 'false';
+      return baseImpl ? baseImpl(cmd, args) : undefined;
+    }) as typeof invoke);
+
+    const stats: StorageStats = {
+      used_bytes: 0,
+      quota_bytes: 5_368_709_120,
+      pinned_bytes: 0,
+      peer_count: 1,
+      full_mirror: false,
+      upload_bytes_per_sec: 0,
+      download_bytes_per_sec: 0,
+    };
+
+    const { container } = render(
+      <SettingsWorkbench
+        stats={stats}
+        onBackToFiles={vi.fn()}
+        onRerunOnboarding={vi.fn()}
+        targetSection="workspaces"
+      />
+    );
+
+    const workspacesSection = container.querySelector('section#workspaces') as HTMLElement;
+    await waitFor(() => {
+      expect(within(workspacesSection).getByText('Private Workspace #lab26')).toBeInTheDocument();
+    });
+
+    // Public open swarm must NOT have a Rename button
+    expect(
+      within(workspacesSection).queryByRole('button', {
+        name: /Rename Default Network \(Open Swarm\)/i,
+      })
+    ).not.toBeInTheDocument();
+
+    // Rename Private Workspace #lab26 inline
+    await user.click(
+      within(workspacesSection).getByRole('button', { name: /Rename Private Workspace #lab26/i })
+    );
+    const renameInput = within(workspacesSection).getByRole('textbox', { name: /^Workspace name$/i });
+
+    // Reject matching passphrase with inline alert (AUDIT-57)
+    fireEvent.change(renameInput, { target: { value: 'lab-project-2026' } });
+    await user.click(within(workspacesSection).getByRole('button', { name: /^Save$/i }));
+    expect(
+      await within(workspacesSection).findByRole('alert')
+    ).toHaveTextContent(/cannot match the secret passphrase/i);
+
+    // Save a valid custom name
+    fireEvent.change(renameInput, { target: { value: 'Physics Lab Team' } });
+    await user.click(within(workspacesSection).getByRole('button', { name: /^Save$/i }));
+
+    await waitFor(() => {
+      expect(within(workspacesSection).getByText('Physics Lab Team')).toBeInTheDocument();
+    });
+    expect(harness.getCalls('set_workspace_name')).toContainEqual({
+      command: 'set_workspace_name',
+      args: { secret: 'lab-project-2026', name: 'Physics Lab Team' },
+    });
+
+    // Clear the custom name back to default
+    await user.click(
+      within(workspacesSection).getByRole('button', { name: /Rename Physics Lab Team/i })
+    );
+    const resetInput = within(workspacesSection).getByRole('textbox', { name: /^Workspace name$/i });
+    fireEvent.change(resetInput, { target: { value: '' } });
+    await user.click(within(workspacesSection).getByRole('button', { name: /^Save$/i }));
+    await waitFor(() => {
+      expect(within(workspacesSection).queryByText('Physics Lab Team')).not.toBeInTheDocument();
+    });
+
+    // Join a new private workspace with an assigned name via NetworkSecretCard
+    const secretInput = within(workspacesSection).getByPlaceholderText(/Enter secret passphrase/i);
+    fireEvent.change(secretInput, { target: { value: 'discrete-math-2026' } });
+    const nameInput = within(workspacesSection).getByLabelText(/Workspace Name \(Optional\)/i);
+    fireEvent.change(nameInput, { target: { value: 'Discrete Math' } });
+    await user.click(within(workspacesSection).getByRole('button', { name: /Save Network Secret/i }));
+
+    await waitFor(() => {
+      expect(within(workspacesSection).getByText('Discrete Math')).toBeInTheDocument();
+    });
+    expect(harness.getCalls('set_network_secret')).toContainEqual({
+      command: 'set_network_secret',
+      args: { secret: 'discrete-math-2026', name: 'Discrete Math' },
+    });
+    alertSpy.mockRestore();
+  });
+
+  it('renames a private workspace inline from the sidebar and updates breadcrumbs and TelemetryBar', async () => {
+    const user = userEvent.setup();
+    let workspaceState: NetworkDatabaseInfo[] = SAMPLE_WORKSPACES.map((w) => ({
+      ...w,
+      custom_name: null,
+      sync_enabled: w.is_active,
+    }));
+    const renameCalls: Array<Record<string, unknown> | undefined> = [];
+
+    setupTauriMock({
+      handlers: {
+        list_network_databases: () => workspaceState,
+        set_workspace_name: (args) => {
+          renameCalls.push(args);
+          const secret = String(args?.secret ?? '');
+          const name = String(args?.name ?? '').trim();
+          workspaceState = workspaceState.map((w) =>
+            w.network_secret === secret
+              ? {
+                  ...w,
+                  custom_name: name || null,
+                  display_name: name || 'Private Workspace #cs301',
+                }
+              : w
+          );
+          return workspaceState;
+        },
+      },
+    });
+
+    render(<App />);
+
+    const nav = await screen.findByRole('navigation', { name: 'Workspace navigation' });
+    await waitFor(() => {
+      expect(within(nav).getByText('Private Workspace #cs301')).toBeInTheDocument();
+    });
+
+    const renameButtons = within(nav).getAllByRole('button', { name: /^Rename workspace$/i });
+    // Two private workspaces have rename buttons; public open swarm does not
+    expect(renameButtons).toHaveLength(2);
+
+    await user.click(renameButtons[0]);
+    const input = within(nav).getByRole('textbox', { name: /Workspace name/i });
+    await user.type(input, 'Algorithms CS301');
+    await user.click(within(nav).getByRole('button', { name: /Save workspace name/i }));
+
+    expect(renameCalls).toEqual([{ secret: 'cs-301-study-group', name: 'Algorithms CS301' }]);
+    await waitFor(() => {
+      expect(within(nav).getByText('Algorithms CS301')).toBeInTheDocument();
+      const breadcrumbNav = screen.getByRole('navigation', { name: 'Breadcrumb' });
+      expect(within(breadcrumbNav).getByText('Algorithms CS301')).toBeInTheDocument();
+      expect(
+        screen.getByRole('button', { name: /Workspace: Algorithms CS301 \(Private\)/i })
+      ).toBeInTheDocument();
+    });
+  });
 });

@@ -17,7 +17,9 @@ import {
   Loader2,
   Menu,
   Lock,
-  Globe
+  Globe,
+  Pencil,
+  Check
 } from 'lucide-react';
 import { 
   FileEntry, 
@@ -158,6 +160,9 @@ export default function App() {
   const [workspaces, setWorkspaces] = useState<NetworkDatabaseInfo[]>([]);
   const [switchingWorkspaceDb, setSwitchingWorkspaceDb] = useState<string | null>(null);
   const [togglingSyncDb, setTogglingSyncDb] = useState<string | null>(null);
+  const [renamingWorkspaceDb, setRenamingWorkspaceDb] = useState<string | null>(null);
+  const [renameWorkspaceDraft, setRenameWorkspaceDraft] = useState<string>('');
+  const [savingWorkspaceRename, setSavingWorkspaceRename] = useState<boolean>(false);
   const switchingWorkspaceRef = useRef<string | null>(null);
   const workspaceGenRef = useRef<number>(0);
   const [workspaceSwitchNonce, setWorkspaceSwitchNonce] = useState<number>(0);
@@ -579,6 +584,8 @@ export default function App() {
         setShowZipModal(false);
         setPendingZipFile(null);
         setSecurityModalTarget(null);
+        setRenamingWorkspaceDb(null);
+        setRenameWorkspaceDraft('');
         setSearchQuery('');
         setActiveFilterId(null);
         setShowAllFavorites(false);
@@ -1458,6 +1465,48 @@ export default function App() {
       }
     },
     [togglingSyncDb, loadWorkspaces, showToast]
+  );
+
+  const handleStartRenameWorkspace = useCallback((workspace: NetworkDatabaseInfo) => {
+    if (!workspace.network_secret) return;
+    const dbKey = workspace.db_file || '__default__';
+    setRenamingWorkspaceDb(dbKey);
+    setRenameWorkspaceDraft(workspace.custom_name ?? '');
+  }, []);
+
+  const handleCancelRenameWorkspace = useCallback(() => {
+    setRenamingWorkspaceDb(null);
+    setRenameWorkspaceDraft('');
+  }, []);
+
+  const handleSaveRenameWorkspace = useCallback(
+    async (workspace: NetworkDatabaseInfo) => {
+      if (!workspace.network_secret || savingWorkspaceRename) return;
+      setSavingWorkspaceRename(true);
+      try {
+        const updated = await invoke<NetworkDatabaseInfo[]>('set_workspace_name', {
+          secret: workspace.network_secret,
+          name: renameWorkspaceDraft,
+        });
+        if (Array.isArray(updated)) {
+          setWorkspaces(updated);
+        } else {
+          await loadWorkspaces();
+        }
+        const trimmed = renameWorkspaceDraft.trim();
+        setRenamingWorkspaceDb(null);
+        setRenameWorkspaceDraft('');
+        showToast(
+          trimmed ? `Renamed workspace to "${trimmed}"` : 'Reset workspace name to default',
+          4000
+        );
+      } catch (err) {
+        showToast(`Failed to rename workspace: ${err}`, 6000);
+      } finally {
+        setSavingWorkspaceRename(false);
+      }
+    },
+    [savingWorkspaceRename, renameWorkspaceDraft, loadWorkspaces, showToast]
   );
 
   const handleNavigateUp = useCallback(() => {
@@ -2427,6 +2476,56 @@ export default function App() {
                     const isCurrentWorkspace = ws.is_active;
                     const isSyncing = Boolean(ws.is_active || ws.sync_enabled);
                     const isTogglingSync = togglingSyncDb === dbKey;
+                    const isRenamingThis = isPrivate && renamingWorkspaceDb === dbKey;
+                    if (isRenamingThis) {
+                      return (
+                        <form
+                          key={dbKey}
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            handleSaveRenameWorkspace(ws);
+                          }}
+                          className="flex items-center gap-1 rounded-lg border border-indigo-300 bg-white px-2 py-1.5"
+                        >
+                          <input
+                            type="text"
+                            aria-label="Workspace name"
+                            maxLength={64}
+                            autoFocus
+                            disabled={savingWorkspaceRename}
+                            value={renameWorkspaceDraft}
+                            onChange={(e) => setRenameWorkspaceDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Escape') {
+                                e.preventDefault();
+                                handleCancelRenameWorkspace();
+                              }
+                            }}
+                            placeholder="Workspace name"
+                            className="flex-1 min-w-0 text-xs bg-transparent text-slate-900 placeholder-slate-400"
+                          />
+                          <button
+                            type="submit"
+                            aria-label="Save workspace name"
+                            disabled={savingWorkspaceRename}
+                            className="p-1 rounded text-indigo-600 hover:bg-indigo-50 cursor-pointer disabled:opacity-50"
+                            title="Save workspace name"
+                          >
+                            <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                          </button>
+                          <button
+                            type="button"
+                            aria-label="Cancel rename"
+                            disabled={savingWorkspaceRename}
+                            onClick={handleCancelRenameWorkspace}
+                            className="p-1 rounded text-slate-400 hover:text-slate-600 hover:bg-slate-100 cursor-pointer disabled:opacity-50"
+                            title="Cancel"
+                          >
+                            <X className="w-3.5 h-3.5" aria-hidden="true" />
+                          </button>
+                        </form>
+                      );
+                    }
                     return (
                       <div
                         key={dbKey}
@@ -2521,6 +2620,20 @@ export default function App() {
                             )}
                           </div>
                         </button>
+                        {isPrivate && (
+                          <button
+                            type="button"
+                            aria-label="Rename workspace"
+                            disabled={isSwitchBusy || savingWorkspaceRename}
+                            onClick={() => handleStartRenameWorkspace(ws)}
+                            className={`p-1.5 rounded-md transition-colors cursor-pointer shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:opacity-50 text-slate-400 hover:text-indigo-600 hover:bg-indigo-100/60 ${
+                              isCurrentWorkspace ? 'mr-1.5' : ''
+                            }`}
+                            title={`Rename ${safeLabel}`}
+                          >
+                            <Pencil className="w-3 h-3" aria-hidden="true" />
+                          </button>
+                        )}
                         {!isCurrentWorkspace && (
                           <button
                             type="button"

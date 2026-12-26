@@ -15,11 +15,14 @@ const ONBOARDING_COMPLETE_KEY: &str = "onboarding_complete";
 const ONBOARDING_COMPLETE_FILE: &str = "onboarding_complete.txt";
 const SYNC_WORKSPACES_FILE: &str = "sync_workspaces.json";
 const GLOBAL_NETWORK_PROFILE_FILE: &str = "network_profile.json";
+const WORKSPACE_NAMES_FILE: &str = "workspace_names.json";
 
 /// Hard upper bound on simultaneously sync-enabled workspaces (strictly <= MAX_CACHED_SWARM_KEYS = 16).
 pub const MAX_SYNC_WORKSPACES: usize = 8;
 /// Hard upper bound on workspace passphrase byte length.
 pub const MAX_NETWORK_SECRET_LEN: usize = 512;
+/// Hard upper bound on user-assigned private workspace display names (Unicode scalar values).
+pub const MAX_WORKSPACE_NAME_LEN: usize = 64;
 
 /// App-global network profile state shared across active and background workspace handles
 /// so stale per-workspace rules can never clobber Campus Stealth mode (HIGH-2).
@@ -54,6 +57,50 @@ pub fn safe_workspace_display_name(secret: &str) -> String {
     }
 }
 
+fn is_forbidden_workspace_name_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{061C}'
+        )
+}
+
+/// Validate a user-assigned display name for a private workspace.
+/// Returns `Ok(None)` when `name` is empty/whitespace (clears custom name back to default).
+pub fn validate_workspace_name(secret: &str, name: &str) -> Result<Option<String>> {
+    let trimmed_secret = secret.trim();
+    if trimmed_secret.is_empty() {
+        anyhow::bail!("Cannot assign a custom name to the default open network.");
+    }
+    if trimmed_secret.len() > MAX_NETWORK_SECRET_LEN {
+        anyhow::bail!(
+            "Workspace passphrase exceeds maximum length ({MAX_NETWORK_SECRET_LEN} bytes)."
+        );
+    }
+    let trimmed_name = name.trim();
+    if trimmed_name.is_empty() {
+        return Ok(None);
+    }
+    if trimmed_name.chars().count() > MAX_WORKSPACE_NAME_LEN {
+        anyhow::bail!("Workspace name cannot exceed {MAX_WORKSPACE_NAME_LEN} characters.");
+    }
+    if trimmed_name.chars().any(is_forbidden_workspace_name_char) {
+        anyhow::bail!(
+            "Workspace name contains unsupported control or bidirectional formatting characters."
+        );
+    }
+    if trimmed_name == trimmed_secret {
+        anyhow::bail!(
+            "Workspace name cannot match the secret passphrase (to avoid exposing your passphrase on screen)."
+        );
+    }
+    Ok(Some(trimmed_name.to_string()))
+}
+
 /// Default campus Wi-Fi SSIDs pre-seeded with the `campus` stealth profile.
 pub(crate) const DEFAULT_CAMPUS_SSIDS: &[&str] = &[
     "eduroam",
@@ -67,6 +114,8 @@ pub(crate) const DEFAULT_CAMPUS_SSIDS: &[&str] = &[
 pub struct NetworkDatabaseInfo {
     pub network_secret: String,
     pub display_name: String,
+    #[serde(default)]
+    pub custom_name: Option<String>,
     pub db_file: String,
     pub file_count: usize,
     pub seedable_file_count: usize,
@@ -87,6 +136,7 @@ impl std::fmt::Debug for NetworkDatabaseInfo {
                 },
             )
             .field("display_name", &self.display_name)
+            .field("custom_name", &self.custom_name)
             .field("db_file", &self.db_file)
             .field("file_count", &self.file_count)
             .field("seedable_file_count", &self.seedable_file_count)
@@ -914,6 +964,9 @@ pub struct Database {
     /// App-global network profile (override + SSID rules) shared by the primary DB and
     /// all background workspace handles so stale per-workspace settings never clobber Campus Stealth.
     shared_profile: Arc<RwLock<GlobalNetworkProfile>>,
+    /// User-assigned friendly names for private workspaces, keyed by opaque `hex(swarm_id)`
+    /// (persisted to `workspace_names.json` with owner-only permissions; never stores secrets).
+    workspace_names: Arc<RwLock<HashMap<String, String>>>,
 }
 
 impl Database {
@@ -1048,6 +1101,88 @@ impl Database {
         self.persist_global_profile(&guard)
     }
 
+    /// Load persisted user-assigned private workspace names from `workspace_names.json`.
+    fn load_workspace_names(data_dir: &Path) -> HashMap<String, String> {
+        let path = data_dir.join(WORKSPACE_NAMES_FILE);
+        if !path.exists() {
+            return HashMap::new();
+        }
+        Self::restrict_existing_private_file(&path);
+        let Ok(content) = fs::read_to_string(&path) else {
+            return HashMap::new();
+        };
+        let Ok(raw) = serde_json::from_str::<HashMap<String, String>>(&content) else {
+            return HashMap::new();
+        };
+        raw.into_iter()
+            .filter_map(|(k, v)| {
+                let k_norm = k.trim().to_ascii_lowercase();
+                let v_trimmed = v.trim().to_string();
+                if k_norm.len() == 64
+                    && k_norm.bytes().all(|b| b.is_ascii_hexdigit())
+                    && !v_trimmed.is_empty()
+                    && v_trimmed.chars().count() <= MAX_WORKSPACE_NAME_LEN
+                    && !v_trimmed.chars().any(is_forbidden_workspace_name_char)
+                {
+                    Some((k_norm, v_trimmed))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    fn persist_workspace_names(&self, names: &HashMap<String, String>) -> Result<()> {
+        if self.data_dir.as_os_str().is_empty() || !self.data_dir.is_dir() {
+            return Ok(());
+        }
+        let path = self.data_dir.join(WORKSPACE_NAMES_FILE);
+        if names.is_empty() {
+            if path.exists() {
+                let _ = fs::remove_file(&path);
+            }
+            return Ok(());
+        }
+        let sorted: std::collections::BTreeMap<&String, &String> = names.iter().collect();
+        let json = serde_json::to_string_pretty(&sorted)?;
+        Self::write_private_file(&path, json.as_bytes())
+    }
+
+    /// Return the user-assigned display name for a private workspace, if any.
+    pub fn get_workspace_name(&self, secret: &str) -> Option<String> {
+        let trimmed = secret.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let key = hex::encode(swarm_id_for_secret(trimmed));
+        self.workspace_names
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .filter(|name| name.as_str() != trimmed)
+            .cloned()
+    }
+
+    /// Assign or clear (when `name` is blank) a local display name for a private workspace.
+    pub fn set_workspace_name(&self, secret: &str, name: &str) -> Result<Option<String>> {
+        let validated = validate_workspace_name(secret, name)?;
+        let key = hex::encode(swarm_id_for_secret(secret.trim()));
+        let mut guard = self
+            .workspace_names
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        match &validated {
+            Some(label) => {
+                guard.insert(key, label.clone());
+            }
+            None => {
+                guard.remove(&key);
+            }
+        }
+        self.persist_workspace_names(&guard)?;
+        Ok(validated)
+    }
+
     /// Open the SQLite database for the active or default network and run pending migrations.
     pub fn open(path: &Path) -> Result<Self> {
         let data_dir = if path.is_dir() {
@@ -1099,6 +1234,7 @@ impl Database {
         let shared_profile = Arc::new(RwLock::new(Self::load_or_seed_global_profile(
             &data_dir, &conn,
         )));
+        let workspace_names = Arc::new(RwLock::new(Self::load_workspace_names(&data_dir)));
 
         // Load persisted multi-workspace background sync selection if present, pruning
         // nonexistent DB files and enforcing MAX_SYNC_WORKSPACES (HIGH-4, MEDIUM-4).
@@ -1122,39 +1258,32 @@ impl Database {
             background_dbs: RwLock::new(HashMap::new()),
             sync_enabled_secrets: RwLock::new(HashSet::new()),
             shared_profile,
+            workspace_names,
         };
 
         let mut initial_sync_set = HashSet::new();
         let mut pruned_any = false;
+        let max_background = MAX_SYNC_WORKSPACES.saturating_sub(1);
         for s in raw_sync_list {
             let trimmed = s.trim().to_string();
             if trimmed.len() > MAX_NETWORK_SECRET_LEN {
                 pruned_any = true;
                 continue;
             }
-            if trimmed == initial_secret {
-                initial_sync_set.insert(trimmed);
-                continue;
+            if trimmed != initial_secret {
+                let bg_path = db.get_network_db_path(&trimmed);
+                if !bg_path.exists() {
+                    pruned_any = true;
+                    continue;
+                }
             }
-            let bg_path = db.get_network_db_path(&trimmed);
-            if !bg_path.exists() {
-                pruned_any = true;
-                continue;
-            }
-            // Enforce MAX_SYNC_WORKSPACES total (including active workspace)
-            let total_with_active = initial_sync_set.len()
-                + usize::from(!initial_sync_set.contains(&initial_secret));
-            if total_with_active >= MAX_SYNC_WORKSPACES {
+            // Enforce MAX_SYNC_WORKSPACES - 1 background-opted workspaces so that
+            // active + background never exceeds MAX_SYNC_WORKSPACES across any switch.
+            if !initial_sync_set.contains(&trimmed) && initial_sync_set.len() >= max_background {
                 pruned_any = true;
                 continue;
             }
             initial_sync_set.insert(trimmed);
-        }
-        if initial_sync_set.len() <= 1 && initial_sync_set.iter().all(|s| s == &initial_secret) {
-            if !initial_sync_set.is_empty() {
-                pruned_any = true;
-            }
-            initial_sync_set.clear();
         }
         {
             let mut sync_guard = db
@@ -1219,6 +1348,7 @@ impl Database {
             background_dbs: RwLock::new(HashMap::new()),
             sync_enabled_secrets: RwLock::new(HashSet::new()),
             shared_profile: Arc::clone(&self.shared_profile),
+            workspace_names: Arc::clone(&self.workspace_names),
         }))
     }
 
@@ -1355,8 +1485,9 @@ impl Database {
     /// - The currently active (viewed) workspace is always syncing and cannot be disabled until
     ///   the user switches to another workspace.
     /// - Enabling a non-active workspace opens a persistent SQLite handle in `background_dbs`,
-    ///   records both the active workspace and the newly enabled workspace in `sync_workspaces.json`,
-    ///   and advances `network_generation` so the P2P router remounts immediately.
+    ///   records ONLY the requested workspace in `sync_workspaces.json` (never implicitly
+    ///   enrolling the currently active workspace), and advances `network_generation` so the
+    ///   P2P router remounts immediately.
     pub fn set_workspace_sync_enabled(&self, secret: &str, enabled: bool) -> Result<()> {
         let trimmed = secret.trim().to_string();
         if trimmed.len() > MAX_NETWORK_SECRET_LEN {
@@ -1382,30 +1513,23 @@ impl Database {
             .unwrap_or_else(|e| e.into_inner());
 
         if enabled {
-            if trimmed != active && !sync_guard.contains(&trimmed) {
-                let current_total = sync_guard.len()
-                    + usize::from(!sync_guard.contains(&active));
-                if current_total >= MAX_SYNC_WORKSPACES {
-                    anyhow::bail!(
-                        "Cannot enable more than {MAX_SYNC_WORKSPACES} simultaneous workspaces. Disable another workspace first."
-                    );
-                }
+            let max_background = MAX_SYNC_WORKSPACES.saturating_sub(1);
+            if !sync_guard.contains(&trimmed) && sync_guard.len() >= max_background {
+                anyhow::bail!(
+                    "Cannot enable more than {MAX_SYNC_WORKSPACES} simultaneous workspaces. Disable another workspace first."
+                );
             }
             if trimmed != active && !bg_guard.contains_key(&trimmed) {
                 let bg_db = self.open_background_handle(&trimmed)?;
                 bg_guard.insert(trimmed.clone(), bg_db);
             }
-            // Ensure active workspace stays enabled when transitioning into multi-workspace mode.
-            sync_guard.insert(active);
+            // Only enroll the requested workspace in background sync; switching away from
+            // `active` later must NOT silently enable background sync on `active`.
             sync_guard.insert(trimmed.clone());
             let _ = self.register_known_network(&trimmed);
         } else {
             sync_guard.remove(&trimmed);
             bg_guard.remove(&trimmed);
-            // If only the active workspace remains, collapse cleanly back to single-workspace mode.
-            if sync_guard.len() <= 1 && sync_guard.iter().all(|s| s == &active) {
-                sync_guard.clear();
-            }
         }
 
         self.persist_sync_workspaces(&sync_guard)?;
@@ -1743,6 +1867,7 @@ impl Database {
                         background_dbs: RwLock::new(HashMap::new()),
                         sync_enabled_secrets: RwLock::new(HashSet::new()),
                         shared_profile: Arc::clone(&self.shared_profile),
+                        workspace_names: Arc::clone(&self.workspace_names),
                     }),
                 );
                 None
@@ -1805,7 +1930,10 @@ impl Database {
 
             let is_active = secret == active_secret;
             let sync_enabled = is_active || sync_set.contains(&secret);
-            let display_name = safe_workspace_display_name(&secret);
+            let custom_name = self.get_workspace_name(&secret);
+            let display_name = custom_name
+                .clone()
+                .unwrap_or_else(|| safe_workspace_display_name(&secret));
 
             let (file_count, seedable_file_count) = if is_active {
                 let conn = self.conn.lock().unwrap();
@@ -1856,6 +1984,7 @@ impl Database {
             results.push(NetworkDatabaseInfo {
                 network_secret: secret,
                 display_name,
+                custom_name,
                 db_file,
                 file_count,
                 seedable_file_count,
@@ -2065,9 +2194,6 @@ impl Database {
                 .unwrap_or_else(|e| e.into_inner());
             let removed_sync = sync_guard.remove(trimmed);
             if removed_bg || removed_sync {
-                if sync_guard.len() <= 1 && sync_guard.iter().all(|s| s == &active) {
-                    sync_guard.clear();
-                }
                 self.persist_sync_workspaces(&sync_guard)?;
                 self.network_generation.fetch_add(1, Ordering::SeqCst);
                 true
@@ -2077,6 +2203,18 @@ impl Database {
         };
 
         self.remove_network_database_files(trimmed);
+
+        // Remove any custom display name stored for the deleted private workspace.
+        if !trimmed.is_empty() {
+            let key = hex::encode(swarm_id_for_secret(trimmed));
+            let mut names_guard = self
+                .workspace_names
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if names_guard.remove(&key).is_some() {
+                let _ = self.persist_workspace_names(&names_guard);
+            }
+        }
 
         // Update known_networks.json
         let registry_path = self.data_dir.join("known_networks.json");
@@ -3917,9 +4055,29 @@ mod tests {
         // Disabling the currently active workspace must be rejected.
         assert!(db.set_workspace_sync_enabled("", false).is_err());
 
-        // Switching active view to course-alpha keeps public syncing in the background.
+        // Switching active view to course-alpha MUST NOT implicitly enable background sync on
+        // the workspace we just left (""). Only course-alpha was explicitly opted in.
         db.switch_network("course-alpha").unwrap();
         assert_eq!(db.active_network_secret(), "course-alpha");
+        assert!(db.is_workspace_sync_enabled("course-alpha"));
+        assert!(
+            !db.is_workspace_sync_enabled(""),
+            "switching to a background-synced workspace must not implicitly enable background sync on the previous workspace"
+        );
+        assert_eq!(db.enabled_sync_workspaces().len(), 1);
+        let list_after_switch = db.list_network_databases().unwrap();
+        let pub_after = list_after_switch.iter().find(|n| n.network_secret.is_empty()).unwrap();
+        assert!(!pub_after.is_active && !pub_after.sync_enabled);
+
+        // Switching back to public preserves course-alpha's explicit background sync opt-in.
+        db.switch_network("").unwrap();
+        assert!(db.is_workspace_sync_enabled(""));
+        assert!(db.is_workspace_sync_enabled("course-alpha"));
+        assert_eq!(db.enabled_sync_workspaces().len(), 2);
+
+        // Explicitly enabling background sync on public while viewing course-alpha keeps BOTH syncing across restart.
+        db.switch_network("course-alpha").unwrap();
+        db.set_workspace_sync_enabled("", true).unwrap();
         assert!(db.is_workspace_sync_enabled("course-alpha"));
         assert!(db.is_workspace_sync_enabled(""));
         assert_eq!(db.enabled_sync_workspaces().len(), 2);
@@ -3932,18 +4090,91 @@ mod tests {
         assert!(reopened.is_workspace_sync_enabled(""));
         assert_eq!(reopened.enabled_sync_workspaces().len(), 2);
 
-        // Switch back to public and disable course-alpha; then re-enable and delete course-alpha.
+        // Switch back to public, disable course-alpha, and disable public? Public is active so disable course-alpha only.
         reopened.switch_network("").unwrap();
         reopened.set_workspace_sync_enabled("course-alpha", false).unwrap();
         assert!(!reopened.is_workspace_sync_enabled("course-alpha"));
         assert_eq!(reopened.enabled_sync_workspaces().len(), 1);
 
+        // Restarting while active ("") is in sync_workspaces.json keeps "" opted-in if we later switch away.
         reopened.set_workspace_sync_enabled("course-alpha", true).unwrap();
         assert!(reopened.is_workspace_sync_enabled("course-alpha"));
         let bumped = reopened.delete_network_database("course-alpha").unwrap();
         assert!(bumped, "deleting a sync-enabled workspace must report generation bump");
         assert!(!reopened.is_workspace_sync_enabled("course-alpha"));
         assert_eq!(reopened.enabled_sync_workspaces().len(), 1);
+    }
+
+    #[test]
+    fn test_private_workspace_assignable_names_validation_persistence_and_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("p2pstud.db");
+        let db = std::sync::Arc::new(Database::open(&db_path).unwrap());
+
+        let secret_a = "cs301-passphrase-2026";
+        let secret_b = "thesis-passphrase-2026";
+        db.switch_network(secret_a).unwrap();
+        db.switch_network(secret_b).unwrap();
+        db.switch_network("").unwrap();
+
+        // Default names before assignment
+        let initial = db.list_network_databases().unwrap();
+        let a_init = initial.iter().find(|n| n.network_secret == secret_a).unwrap();
+        assert!(a_init.custom_name.is_none());
+        assert!(a_init.display_name.starts_with("Private Workspace #"));
+
+        // Validation guards: open swarm, passphrase equality (AUDIT-57), length, control & Bidi/RTLO
+        assert!(db.set_workspace_name("", "Public Alias").is_err());
+        assert!(db.set_workspace_name(secret_a, secret_a).is_err());
+        assert!(db.set_workspace_name(secret_a, &"A".repeat(MAX_WORKSPACE_NAME_LEN + 1)).is_err());
+        assert!(db.set_workspace_name(secret_a, "Bad\nName").is_err());
+        assert!(db.set_workspace_name(secret_a, "Spoof\u{202E}fdp").is_err());
+        assert!(db.set_workspace_name(secret_a, "Spoof\u{2066}iso").is_err());
+
+        // Assign custom names to both private workspaces
+        let assigned = db.set_workspace_name(secret_a, "  Algorithms CS301  ").unwrap();
+        assert_eq!(assigned.as_deref(), Some("Algorithms CS301"));
+        db.set_workspace_name(secret_b, "Thesis Lab").unwrap();
+
+        let listed = db.list_network_databases().unwrap();
+        let a_info = listed.iter().find(|n| n.network_secret == secret_a).unwrap();
+        let b_info = listed.iter().find(|n| n.network_secret == secret_b).unwrap();
+        assert_eq!(a_info.display_name, "Algorithms CS301");
+        assert_eq!(a_info.custom_name.as_deref(), Some("Algorithms CS301"));
+        assert_eq!(b_info.display_name, "Thesis Lab");
+        assert_eq!(b_info.custom_name.as_deref(), Some("Thesis Lab"));
+
+        // Verify workspace_names.json persists across restart and NEVER stores plaintext secrets
+        let names_json = fs::read_to_string(dir.path().join(WORKSPACE_NAMES_FILE)).unwrap();
+        assert!(!names_json.contains(secret_a));
+        assert!(!names_json.contains(secret_b));
+        assert!(names_json.contains("Algorithms CS301"));
+
+        drop(db);
+        let reopened = std::sync::Arc::new(Database::open(&db_path).unwrap());
+        assert_eq!(
+            reopened.get_workspace_name(secret_a).as_deref(),
+            Some("Algorithms CS301")
+        );
+        assert_eq!(
+            reopened.get_workspace_name(secret_b).as_deref(),
+            Some("Thesis Lab")
+        );
+
+        // Clearing name with empty/whitespace reverts to safe default
+        assert_eq!(reopened.set_workspace_name(secret_a, "   ").unwrap(), None);
+        let after_clear = reopened.list_network_databases().unwrap();
+        let a_cleared = after_clear.iter().find(|n| n.network_secret == secret_a).unwrap();
+        assert!(a_cleared.custom_name.is_none());
+        assert!(a_cleared.display_name.starts_with("Private Workspace #"));
+
+        // Deleting a private workspace removes its stored custom name
+        reopened.delete_network_database(secret_b).unwrap();
+        assert!(reopened.get_workspace_name(secret_b).is_none());
+        assert!(
+            !dir.path().join(WORKSPACE_NAMES_FILE).exists(),
+            "workspace_names.json should be removed once all custom names are cleared/deleted"
+        );
     }
 
     #[test]
