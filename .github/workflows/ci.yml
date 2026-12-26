@@ -185,7 +185,7 @@ jobs:
         run: |
           set -o pipefail
           set +e
-          cargo clippy --locked --workspace --all-targets -- -D warnings 2>&1 | tee cargo-clippy.log
+          cargo clippy --locked --workspace --all-targets --features integration -- -D warnings 2>&1 | tee cargo-clippy.log
           rc=$?
           set -e
           if [ "$rc" -ne 0 ]; then

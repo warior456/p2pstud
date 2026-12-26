@@ -366,7 +366,7 @@ mod integration {
         assert_application_close_code(conn, 4, b"network_switched").await;
 
         // 2. IrohEngine::update_network_alpn clears active + authenticated peers and updates sync_alpn
-        engine.update_network_alpn(db_a.clone());
+        engine.update_network_alpn(db_a.clone()).await;
         assert_eq!(engine.sync_alpn, alpn_v2);
         assert!(
             !is_authenticated_swarm_peer(endpoint_b.id()),
