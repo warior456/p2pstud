@@ -136,6 +136,8 @@ export default function App() {
   const [files, setFiles] = useState<FileEntry[]>([]);
   const [customFolders, setCustomFolders] = useState<string[]>([]);
   const [uploadQueue, setUploadQueue] = useState<UploadItem[]>([]);
+  const uploadQueueRef = useRef<UploadItem[]>([]);
+  uploadQueueRef.current = uploadQueue;
   const [selectedHash, setSelectedHash] = useState<string | null>(null);
   const [currentView, setCurrentView] = useState<'explorer' | 'pdf' | 'markdown' | 'settings'>('explorer');
   const [settingsSection, setSettingsSection] = useState<SettingsSectionId>('storage-cache');
@@ -651,44 +653,49 @@ export default function App() {
   const handleUploadSelectedFiles = useCallback(async (selected: SelectedFileInfo[]) => {
     if (!selected || selected.length === 0) return;
 
-    const newItems: UploadItem[] = selected.map((f) => ({
+    const zipFiles = selected.filter((f) => f.name.toLowerCase().endsWith('.zip'));
+    const regularFiles = selected.filter((f) => !f.name.toLowerCase().endsWith('.zip'));
+
+    if (zipFiles.length > 0) {
+      const zipFile = zipFiles[0];
+      setPendingZipFile({
+        name: zipFile.name,
+        size_bytes: zipFile.size_bytes,
+        path: zipFile.path,
+      });
+      setShowZipModal(true);
+    }
+
+    if (regularFiles.length === 0) return;
+
+    const newItems: UploadItem[] = regularFiles.map((f) => ({
       id: `${f.name}-${Date.now()}-${Math.random()}`,
       name: currentPrefix ? `${currentPrefix}${f.name}` : f.name,
       size_bytes: f.size_bytes,
-      progress: 10,
-      status: 'reading',
+      status: 'preparing',
+      sourceKind: 'path',
     }));
 
     setUploadQueue((prev) => [...prev, ...newItems]);
 
-    for (let i = 0; i < selected.length; i++) {
-      const f = selected[i];
+    for (let i = 0; i < regularFiles.length; i++) {
+      const f = regularFiles[i];
       const item = newItems[i];
       const targetName = item.name;
 
-      if (f.name.toLowerCase().endsWith('.zip')) {
-        setPendingZipFile({
-          name: f.name,
-          size_bytes: f.size_bytes,
-          path: f.path,
-        });
-        setShowZipModal(true);
-        continue;
-      }
-
       try {
         setUploadQueue((prev) =>
-          prev.map((q) => (q.id === item.id ? { ...q, progress: 65, status: 'uploading' } : q))
+          prev.map((q) => (q.id === item.id ? { ...q, status: 'uploading' } : q))
         );
         await invoke('upload_file_path', { filePath: f.path, targetName });
         setUploadQueue((prev) =>
-          prev.map((q) => (q.id === item.id ? { ...q, progress: 100, status: 'completed' } : q))
+          prev.map((q) => (q.id === item.id ? { ...q, status: 'completed', error: undefined } : q))
         );
       } catch (err) {
         console.error('Failed to upload file by path:', err);
         setUploadQueue((prev) =>
           prev.map((q) =>
-            q.id === item.id ? { ...q, progress: 100, status: 'error', error: String(err) } : q
+            q.id === item.id ? { ...q, status: 'error', error: String(err) } : q
           )
         );
       }
@@ -715,77 +722,86 @@ export default function App() {
     if (!selectedFiles || selectedFiles.length === 0) return;
 
     const fileList = Array.from(selectedFiles);
-    const newItems: UploadItem[] = fileList.map((f) => ({
-      id: `${f.name}-${Date.now()}-${Math.random()}`,
-      name: currentPrefix ? `${currentPrefix}${f.name}` : f.name,
-      size_bytes: f.size,
-      progress: 10,
-      status: 'reading',
-    }));
+    const zipFiles = fileList.filter((f) => f.name.toLowerCase().endsWith('.zip'));
+    const regularFiles = fileList.filter((f) => !f.name.toLowerCase().endsWith('.zip'));
+
+    if (zipFiles.length > 0) {
+      const zipFile = zipFiles[0];
+      const filePath = (zipFile as any).path as string | undefined;
+      let data: Uint8Array | undefined = undefined;
+      if (!filePath) {
+        try {
+          const ab = await zipFile.arrayBuffer();
+          data = new Uint8Array(ab);
+        } catch (err) {
+          console.warn('Could not read zip buffer in advance:', err);
+        }
+      }
+      setPendingZipFile({
+        name: zipFile.name,
+        size_bytes: zipFile.size,
+        path: filePath,
+        file: zipFile,
+        data,
+      });
+      setShowZipModal(true);
+    }
+
+    if (regularFiles.length === 0) return;
+
+    const newItems: UploadItem[] = regularFiles.map((f) => {
+      const filePath = (f as any).path as string | undefined;
+      return {
+        id: `${f.name}-${Date.now()}-${Math.random()}`,
+        name: currentPrefix ? `${currentPrefix}${f.name}` : f.name,
+        size_bytes: f.size,
+        status: 'preparing',
+        sourceKind: filePath ? 'path' : 'bytes',
+        retryFile: filePath ? undefined : f,
+      };
+    });
 
     setUploadQueue((prev) => [...prev, ...newItems]);
 
-    for (let i = 0; i < fileList.length; i++) {
-      const file = fileList[i];
+    for (let i = 0; i < regularFiles.length; i++) {
+      const file = regularFiles[i];
       const item = newItems[i];
       const targetName = item.name;
 
-      // If user uploaded a ZIP file, prompt with security & extraction warning modal
-      if (file.name.toLowerCase().endsWith('.zip')) {
-        const filePath = (file as any).path as string | undefined;
-        let data: Uint8Array | undefined = undefined;
-        if (!filePath) {
-          try {
-            const ab = await file.arrayBuffer();
-            data = new Uint8Array(ab);
-          } catch (err) {
-            console.warn('Could not read zip buffer in advance:', err);
-          }
-        }
-        setPendingZipFile({
-          name: file.name,
-          size_bytes: file.size,
-          path: filePath,
-          file,
-          data,
-        });
-        setShowZipModal(true);
-        continue;
-      }
-
       try {
-        setUploadQueue((prev) =>
-          prev.map((q) => (q.id === item.id ? { ...q, progress: 30, status: 'reading' } : q))
-        );
         const filePath = (file as any).path as string | undefined;
         if (filePath) {
           setUploadQueue((prev) =>
-            prev.map((q) => (q.id === item.id ? { ...q, progress: 65, status: 'uploading' } : q))
+            prev.map((q) => (q.id === item.id ? { ...q, status: 'uploading' } : q))
           );
           await invoke('upload_file_path', { filePath, targetName });
         } else {
           const buffer = await file.arrayBuffer();
           const bytes = Array.from(new Uint8Array(buffer));
           setUploadQueue((prev) =>
-            prev.map((q) => (q.id === item.id ? { ...q, progress: 65, status: 'uploading' } : q))
+            prev.map((q) => (q.id === item.id ? { ...q, status: 'uploading' } : q))
           );
           await invoke('upload_file_bytes', { name: targetName, data: bytes });
         }
 
         setUploadQueue((prev) =>
-          prev.map((q) => (q.id === item.id ? { ...q, progress: 100, status: 'completed' } : q))
+          prev.map((q) =>
+            q.id === item.id
+              ? { ...q, status: 'completed', error: undefined, retryFile: undefined, retryBytes: undefined }
+              : q
+          )
         );
       } catch (err) {
         console.error('Failed to upload file:', err);
         setUploadQueue((prev) =>
           prev.map((q) =>
-            q.id === item.id ? { ...q, progress: 100, status: 'error', error: String(err) } : q
+            q.id === item.id ? { ...q, status: 'error', error: String(err) } : q
           )
         );
       }
     }
 
-    if (fileInputRef.current && !fileList.some((f) => f.name.toLowerCase().endsWith('.zip'))) {
+    if (fileInputRef.current && zipFiles.length === 0) {
       fileInputRef.current.value = '';
     }
 
@@ -939,37 +955,60 @@ export default function App() {
     setShowZipModal(false);
     const targetName = currentPrefix ? `${currentPrefix}${target.name}` : target.name;
     const resolvedPath = target.path || (target.file ? (target.file as any).path : undefined);
+    const queueId = `${target.name}-${Date.now()}-${Math.random()}`;
+
+    setUploadQueue((prev) => [
+      ...prev,
+      {
+        id: queueId,
+        name: targetName,
+        size_bytes: target.size_bytes || 0,
+        status: 'preparing',
+        sourceKind: resolvedPath ? 'path' : 'bytes',
+        retryFile: resolvedPath ? undefined : target.file,
+        retryBytes: resolvedPath ? undefined : target.data,
+      },
+    ]);
+
     try {
       if (resolvedPath) {
+        setUploadQueue((prev) =>
+          prev.map((q) => (q.id === queueId ? { ...q, status: 'uploading' } : q))
+        );
         await invoke('upload_file_path', { filePath: resolvedPath, targetName });
       } else if (target.data) {
         const bytes = Array.from(target.data);
+        setUploadQueue((prev) =>
+          prev.map((q) => (q.id === queueId ? { ...q, status: 'uploading' } : q))
+        );
         await invoke('upload_file_bytes', { name: targetName, data: bytes });
       } else if (target.file) {
         const buffer = await target.file.arrayBuffer();
         const bytes = Array.from(new Uint8Array(buffer));
+        setUploadQueue((prev) =>
+          prev.map((q) => (q.id === queueId ? { ...q, status: 'uploading' } : q))
+        );
         await invoke('upload_file_bytes', { name: targetName, data: bytes });
       } else {
         throw new Error('No upload source is available for this archive.');
       }
+      setUploadQueue((prev) =>
+        prev.map((q) =>
+          q.id === queueId
+            ? { ...q, status: 'completed', error: undefined, retryFile: undefined, retryBytes: undefined }
+            : q
+        )
+      );
       setToastMessage(`Uploaded archive "${target.name}" as single file.`);
-      setImportProgress({
-        archive_name: target.name,
-        current_entry: 1,
-        total_entries: 1,
-        bytes_processed: target.size_bytes || 0,
-        total_bytes: target.size_bytes || 0,
-        current_file: 'Completed',
-        bytes_per_sec: 0,
-        status: 'completed',
-      });
       await loadWorkspaceFiles();
       refetchStats();
-      setTimeout(() => {
-        setImportProgress((curr) => (curr?.status === 'completed' ? null : curr));
-      }, 3500);
     } catch (err) {
-      alert(`Upload failed: ${err}`);
+      console.error('Failed to upload archive as single file:', err);
+      setUploadQueue((prev) =>
+        prev.map((q) =>
+          q.id === queueId ? { ...q, status: 'error', error: String(err) } : q
+        )
+      );
     } finally {
       setPendingZipFile(null);
       if (zipInputRef.current) {
@@ -1282,6 +1321,61 @@ export default function App() {
     setUploadQueue((prev) => prev.filter((item) => item.id !== id));
   };
 
+  const handleRetryUpload = useCallback(async (id: string) => {
+    const item = uploadQueueRef.current.find((q) => q.id === id);
+    if (!item || item.status !== 'error') return;
+
+    if (item.retryFile || item.retryBytes) {
+      setUploadQueue((prev) =>
+        prev.map((q) => (q.id === id ? { ...q, status: 'preparing', error: undefined } : q))
+      );
+
+      try {
+        let bytes: number[];
+        if (item.retryBytes) {
+          bytes = Array.from(item.retryBytes);
+        } else {
+          const buffer = await item.retryFile!.arrayBuffer();
+          bytes = Array.from(new Uint8Array(buffer));
+        }
+
+        setUploadQueue((prev) =>
+          prev.map((q) => (q.id === id ? { ...q, status: 'uploading' } : q))
+        );
+        await invoke('upload_file_bytes', { name: item.name, data: bytes });
+
+        setUploadQueue((prev) =>
+          prev.map((q) =>
+            q.id === id
+              ? { ...q, status: 'completed', error: undefined, retryFile: undefined, retryBytes: undefined }
+              : q
+          )
+        );
+        await loadWorkspaceFiles();
+        refetchStats();
+      } catch (err) {
+        console.error('Retry upload failed:', err);
+        setUploadQueue((prev) =>
+          prev.map((q) => (q.id === id ? { ...q, status: 'error', error: String(err) } : q))
+        );
+      }
+      return;
+    }
+
+    // Native path uploads consume their one-time AUDIT-09 approval token on the first attempt;
+    // re-open the native picker so the student can re-select the file without weakening path security.
+    try {
+      const selected = await invoke<SelectedFileInfo[] | null>('pick_files_dialog');
+      if (selected && selected.length > 0) {
+        setUploadQueue((prev) => prev.filter((q) => q.id !== id));
+        await handleUploadSelectedFiles(selected);
+      }
+    } catch (err) {
+      console.warn('Native file picker dialog error during retry, falling back to input:', err);
+      fileInputRef.current?.click();
+    }
+  }, [handleUploadSelectedFiles, loadWorkspaceFiles, refetchStats]);
+
   const handleClearUploadQueue = () => {
     setUploadQueue([]);
   };
@@ -1312,7 +1406,7 @@ export default function App() {
 
     setFiles((prev) =>
       prev.map((f) =>
-        f.hash === hash ? { ...f, sync_state: 'downloading', download_progress: 25 } : f
+        f.hash === hash ? { ...f, sync_state: 'downloading', download_progress: undefined } : f
       )
     );
 
@@ -1324,7 +1418,7 @@ export default function App() {
       setFiles((prev) =>
         prev.map((f) =>
           f.hash === hash
-            ? { ...f, sync_state: f.sync_state === 'pinned' ? 'pinned' : 'cached' }
+            ? { ...f, sync_state: f.sync_state === 'pinned' ? 'pinned' : 'cached', download_progress: undefined }
             : f
         )
       );
@@ -1337,7 +1431,7 @@ export default function App() {
       setToastMessage(`Download failed for "${file.name}": ${err}`);
       setTimeout(() => setToastMessage(null), 6000);
       setFiles((prev) =>
-        prev.map((f) => (f.hash === hash ? { ...f, sync_state: 'cloud_only' } : f))
+        prev.map((f) => (f.hash === hash ? { ...f, sync_state: 'cloud_only', download_progress: undefined } : f))
       );
     }
   }, [refetchStats, loadWorkspaceFiles]);
@@ -2615,6 +2709,7 @@ export default function App() {
       <UploadQueueDrawer
         queue={uploadQueue}
         onDismiss={handleDismissUpload}
+        onRetry={handleRetryUpload}
         onClearAll={handleClearUploadQueue}
       />
 

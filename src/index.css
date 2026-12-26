@@ -100,3 +100,32 @@ html, body, #root {
   scroll-behavior: auto !important;
 }
 
+@keyframes indeterminate-progress {
+  0% {
+    transform: translateX(-100%);
+  }
+  50% {
+    transform: translateX(60%);
+  }
+  100% {
+    transform: translateX(250%);
+  }
+}
+
+.animate-indeterminate {
+  width: 45%;
+  animation: indeterminate-progress 1.6s infinite ease-in-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-indeterminate {
+    width: 100%;
+    transform: none;
+  }
+}
+
+[data-reduce-motion="true"] .animate-indeterminate {
+  width: 100%;
+  transform: none;
+}
+

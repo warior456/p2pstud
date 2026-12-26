@@ -203,9 +203,11 @@ export const FileRow: React.FC<FileRowProps> = React.memo(({
         );
       case 'downloading':
         return (
-          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-medium bg-orange-50 text-orange-700">
-            <Loader2 className="w-3.5 h-3.5 text-orange-500 animate-spin" />
-            {file.download_progress ?? 0}%
+          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium bg-orange-50 text-orange-700 border border-orange-200/70 whitespace-nowrap">
+            <Loader2 className="w-3.5 h-3.5 text-orange-500 animate-spin motion-reduce:animate-none" />
+            {typeof file.download_progress === 'number'
+              ? `${file.download_progress}%`
+              : 'Downloading...'}
           </span>
         );
     }
@@ -709,7 +711,7 @@ export const FileRow: React.FC<FileRowProps> = React.memo(({
           {formatBytes(file.size_bytes)}
         </span>
 
-        <div className="w-24 flex justify-end">
+        <div className="min-w-28 shrink-0 flex justify-end">
           {file.is_dir ? (
             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-medium bg-gray-100 text-gray-600">
               Folder

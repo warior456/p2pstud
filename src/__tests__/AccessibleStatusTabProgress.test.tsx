@@ -84,6 +84,16 @@ describe('Shared Accessible UI Primitives', () => {
       rerender(<ProgressBar value={-10} label="Upload progress" />);
       expect(bar).toHaveAttribute('aria-valuenow', '0');
     });
+
+    it('supports indeterminate mode by omitting aria-valuenow and rendering animated track with reduce-motion guard', () => {
+      render(<ProgressBar indeterminate label="Uploading slides.pdf" valueText="Uploading to swarm" />);
+      const bar = screen.getByRole('progressbar', { name: 'Uploading slides.pdf' });
+      expect(bar).not.toHaveAttribute('aria-valuenow');
+      expect(bar).toHaveAttribute('aria-valuetext', 'Uploading to swarm');
+      const trackIndicator = bar.firstElementChild as HTMLElement;
+      expect(trackIndicator).toHaveClass('animate-indeterminate');
+      expect(trackIndicator).toHaveClass('motion-reduce:animate-none');
+    });
   });
 
   describe('Tabs', () => {
@@ -241,7 +251,7 @@ describe('Migrated Views Accessibility Verification', () => {
     });
   });
 
-  it('FileTree exposes alert banner for pending deletions, aria-pressed on filter toggles, and ProgressBar for uploads', async () => {
+  it('FileTree exposes alert banner for pending deletions, aria-pressed on filter toggles, and does not duplicate UploadQueueDrawer rows', async () => {
     const user = userEvent.setup();
     const futureTs = Math.floor(Date.now() / 1000) + 3600;
     const files: FileEntry[] = [
@@ -259,7 +269,6 @@ describe('Migrated Views Accessibility Verification', () => {
         id: 'u1',
         name: 'slides.pdf',
         size_bytes: 4096,
-        progress: 72,
         status: 'uploading',
       },
     ];
@@ -290,8 +299,10 @@ describe('Migrated Views Accessibility Verification', () => {
     await user.click(starredBtn);
     expect(starredBtn).toHaveAttribute('aria-pressed', 'true');
 
-    const bar = screen.getByRole('progressbar', { name: /Uploading slides\.pdf/i });
-    expect(bar).toHaveAttribute('aria-valuenow', '72');
+    // Active uploads are rendered exclusively in UploadQueueDrawer, not duplicated in FileTree
+    expect(screen.queryByRole('progressbar', { name: /Uploading slides\.pdf/i })).not.toBeInTheDocument();
+    // Empty-state guard remains active while an upload is in progress
+    expect(screen.queryByText(/Shared Workspace is Empty/i)).not.toBeInTheDocument();
   });
 
   it('FileRow exposes aria-pressed on Star and Defend toggles and aria-expanded/aria-haspopup on menu trigger', async () => {
@@ -337,7 +348,7 @@ describe('Migrated Views Accessibility Verification', () => {
     expect(menuTrigger).toHaveAttribute('aria-expanded', 'true');
   });
 
-  it('UploadQueueDrawer exposes status live region, disclosure aria-expanded, and ProgressBar', () => {
+  it('UploadQueueDrawer exposes status live region, disclosure aria-expanded, and indeterminate ProgressBar', () => {
     render(
       <UploadQueueDrawer
         queue={[
@@ -345,7 +356,6 @@ describe('Migrated Views Accessibility Verification', () => {
             id: 'q1',
             name: 'homework.pdf',
             size_bytes: 5000,
-            progress: 40,
             status: 'uploading',
           },
         ]}
@@ -360,7 +370,8 @@ describe('Migrated Views Accessibility Verification', () => {
       'true'
     );
     const bar = screen.getByRole('progressbar', { name: /Upload progress for homework\.pdf/i });
-    expect(bar).toHaveAttribute('aria-valuenow', '40');
+    expect(bar).not.toHaveAttribute('aria-valuenow');
+    expect(bar).toHaveAttribute('aria-valuetext', 'Uploading to swarm');
   });
 
   it('BandwidthSettings keeps polite live region mounted and announces auto-save confirmation', async () => {
