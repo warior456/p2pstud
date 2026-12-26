@@ -941,16 +941,18 @@ impl Database {
                 }
             }
         }
-        let mut seeded = GlobalNetworkProfile::default();
-        seeded.profile_override = conn
-            .query_row::<String, _, _>(
-                "SELECT value FROM settings WHERE key = 'network_profile_override'",
-                [],
-                |r| r.get(0),
-            )
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty());
+        let mut seeded = GlobalNetworkProfile {
+            profile_override: conn
+                .query_row::<String, _, _>(
+                    "SELECT value FROM settings WHERE key = 'network_profile_override'",
+                    [],
+                    |r| r.get(0),
+                )
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty()),
+            ssid_rules: HashMap::new(),
+        };
         for ssid in DEFAULT_CAMPUS_SSIDS {
             seeded
                 .ssid_rules

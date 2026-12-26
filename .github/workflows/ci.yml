@@ -182,7 +182,17 @@ jobs:
 
       - name: Run Rust clippy lint gate
         shell: bash
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+        run: |
+          set -o pipefail
+          set +e
+          cargo clippy --locked --workspace --all-targets -- -D warnings 2>&1 | tee cargo-clippy.log
+          rc=$?
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            summary=$(grep -E "error(\[|:)|warning:" cargo-clippy.log | head -n 40 | tr '\r\n' ' ' | cut -c1-3500)
+            echo "::error title=Cargo Clippy Failure (${RUNNER_OS})::${summary}"
+            exit "$rc"
+          fi
 
       - name: Run Rust unit and loopback integration tests
         shell: bash

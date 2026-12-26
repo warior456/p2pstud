@@ -587,14 +587,14 @@ fn mount_multi_workspace_router(
 
     let mut builder = Router::builder(endpoint.clone()).accept(iroh_blobs::ALPN, guarded_blobs);
     if let Some(open_sync) = open_handler {
-        builder = builder.accept(DEFAULT_SYNC_ALPN.to_vec(), open_sync);
+        builder = builder.accept(DEFAULT_SYNC_ALPN, open_sync);
     }
     if !private_handlers.is_empty() {
         let multi_private = Arc::new(
             MultiPrivateCatalogSyncHandler::new(primary_db, private_handlers, expected_gen)
                 .with_shutdown_rx(shutdown_rx),
         );
-        builder = builder.accept(PRIVATE_SYNC_ALPN.to_vec(), multi_private);
+        builder = builder.accept(PRIVATE_SYNC_ALPN, multi_private);
     }
     (blobs, builder.spawn())
 }

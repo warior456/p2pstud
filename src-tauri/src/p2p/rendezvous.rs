@@ -550,7 +550,7 @@ pub fn start_swarm_rendezvous(
                 let custom_url = db.get_setting("rendezvous_url").ok().flatten();
                 let servers: Vec<&str> = match custom_url.as_deref().map(str::trim) {
                     Some(s) if !s.is_empty() => {
-                        if let Err(e) = validate_rendezvous_url(s) {
+                        if let Err(e) = crate::p2p::relay::validate_https_remote_url(s) {
                             tracing::warn!("Ignoring unsafe custom rendezvous_url: {e}");
                             DEFAULT_RENDEZVOUS_SERVERS.to_vec()
                         } else {
