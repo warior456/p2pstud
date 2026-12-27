@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { render, screen, waitFor, within, act } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { createTauriIpcHarness, type TauriIpcHarness } from './helpers/tauriIpcHarness';
 
@@ -60,6 +60,7 @@ describe('NetworkSettings workflows', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
@@ -299,5 +300,305 @@ describe('NetworkSettings workflows', () => {
     expect(confirmSpy).toHaveBeenCalledTimes(1);
     expect(confirmSpy.mock.calls[0][0]).toContain('Private Workspace');
     expect(confirmSpy.mock.calls[0][0]).not.toContain('ultra-secret-passphrase-99');
+  });
+
+  it('triggers swarm discovery on demand and displays both success and error feedback', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+
+    render(<NetworkSettings />);
+
+    const discoverBtn = screen.getByRole('button', { name: /Discover Peers Now/i });
+    await waitFor(() => {
+      expect(harness.getCalls('list_peers').length).toBeGreaterThanOrEqual(1);
+    });
+
+    // Success path
+    await user.click(discoverBtn);
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Presence announced! Polling for swarm peers\.\.\./i)
+      ).toBeInTheDocument();
+    });
+    expect(harness.getCalls('trigger_swarm_discovery')).toHaveLength(1);
+
+    // Advance past the 2000ms cooldown so button re-enables and follow-up poll runs
+    await act(async () => {
+      vi.advanceTimersByTime(2100);
+      await Promise.resolve();
+    });
+    expect(discoverBtn).toBeEnabled();
+
+    // Error path
+    harness.failNext('trigger_swarm_discovery', 'Rendezvous server unreachable');
+    await user.click(discoverBtn);
+
+    await waitFor(() => {
+      const alerts = screen.getAllByRole('alert');
+      expect(
+        alerts.some((el) => /Discovery trigger failed:.*Rendezvous server unreachable/i.test(el.textContent || ''))
+      ).toBe(true);
+    });
+    expect(harness.getCalls('trigger_swarm_discovery')).toHaveLength(2);
+
+    await act(async () => {
+      vi.advanceTimersByTime(2100);
+      await Promise.resolve();
+    });
+  });
+
+  it('connects peers without relay URL, with relay URL, and surfaces connection errors', async () => {
+    const user = userEvent.setup();
+
+    render(<NetworkSettings />);
+
+    await waitFor(() => {
+      expect(screen.getByText(/No peers currently connected/i)).toBeInTheDocument();
+    });
+
+    const peerInput = screen.getByLabelText(/Peer \/ Anchor Ticket or Node ID/i) as HTMLInputElement;
+    const relayInput = screen.getByLabelText(/Relay URL \(Optional for raw Node ID\)/i) as HTMLInputElement;
+    const connectBtn = screen.getByRole('button', { name: /Add Peer \/ Anchor to Swarm/i });
+
+    // Connect without relay URL
+    const peerOneId = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    await user.type(peerInput, peerOneId);
+    await user.click(connectBtn);
+
+    await waitFor(() => {
+      expect(screen.getByText(/Successfully connected and initiated sync!/i)).toBeInTheDocument();
+    });
+    expect(harness.getCalls('connect_peer')).toHaveLength(1);
+    expect(harness.getCalls('connect_peer')[0].args).toEqual({
+      nodeId: peerOneId,
+      nodeAddrOrTicket: peerOneId,
+      relayUrl: null,
+    });
+    expect(peerInput.value).toBe('');
+    expect(relayInput.value).toBe('');
+
+    // Connect with explicit relay URL
+    const peerTwoId = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+    await user.type(peerInput, peerTwoId);
+    await user.type(relayInput, 'https://custom-relay.example/');
+    await user.click(connectBtn);
+
+    await waitFor(() => {
+      expect(harness.getCalls('connect_peer')).toHaveLength(2);
+      expect(screen.getByText('https://custom-relay.example/')).toBeInTheDocument();
+    });
+    expect(harness.getCalls('connect_peer')[1].args).toEqual({
+      nodeId: peerTwoId,
+      nodeAddrOrTicket: peerTwoId,
+      relayUrl: 'https://custom-relay.example/',
+    });
+
+    // Error path
+    harness.failNext('connect_peer', 'Invalid peer ticket format');
+    await user.type(peerInput, 'bad-ticket');
+    await user.click(connectBtn);
+
+    await waitFor(() => {
+      const alerts = screen.getAllByRole('alert');
+      expect(
+        alerts.some((el) => /Invalid peer ticket format/i.test(el.textContent || ''))
+      ).toBe(true);
+    });
+    expect(harness.getCalls('connect_peer')).toHaveLength(3);
+  });
+
+  it('saves network secrets with and without a workspace name and handles errors', async () => {
+    const user = userEvent.setup();
+    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+
+    render(<NetworkSettings />);
+
+    await waitFor(() => {
+      expect(screen.getByText('CS Cohort 2026')).toBeInTheDocument();
+    });
+
+    const secretInput = screen.getByLabelText(/Network Secret Passphrase/i) as HTMLInputElement;
+    const workspaceNameInput = screen.getByLabelText(/Workspace Name \(Optional\)/i) as HTMLInputElement;
+    const saveSecretBtn = screen.getByRole('button', { name: /Save Network Secret/i });
+
+    // Save private secret with custom workspace name
+    await user.type(secretInput, 'physics-lab-secret');
+    await user.type(workspaceNameInput, 'Physics Lab 2026');
+    await user.click(saveSecretBtn);
+
+    await waitFor(() => {
+      expect(alertSpy).toHaveBeenCalledWith(
+        'P2P Network Secret saved! Active workspace database switched.'
+      );
+    });
+    expect(harness.getCalls('set_network_secret')).toHaveLength(1);
+    expect(harness.getCalls('set_network_secret')[0].args).toEqual({
+      secret: 'physics-lab-secret',
+      name: 'Physics Lab 2026',
+    });
+    expect(screen.getByText('Physics Lab 2026')).toBeInTheDocument();
+
+    // Save private secret without workspace name
+    await user.clear(secretInput);
+    await user.type(secretInput, 'math-study-group');
+    await user.click(saveSecretBtn);
+
+    await waitFor(() => {
+      expect(harness.getCalls('set_network_secret')).toHaveLength(2);
+    });
+    expect(harness.getCalls('set_network_secret')[1].args).toEqual({
+      secret: 'math-study-group',
+    });
+
+    // Error path
+    harness.failNext('set_network_secret', 'Key derivation failed');
+    await user.clear(secretInput);
+    await user.type(secretInput, 'failing-secret');
+    await user.click(saveSecretBtn);
+
+    await waitFor(() => {
+      expect(alertSpy).toHaveBeenLastCalledWith(
+        expect.stringMatching(/Failed to save network secret:.*Key derivation failed/i)
+      );
+    });
+  });
+
+  it('handles delete_network_database cancel, confirm, and error paths', async () => {
+    const user = userEvent.setup();
+    const confirmSpy = vi.spyOn(window, 'confirm');
+    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+
+    render(<NetworkSettings />);
+
+    await waitFor(() => {
+      expect(screen.getByText('CS Cohort 2026')).toBeInTheDocument();
+    });
+
+    const deleteBtn = screen.getByRole('button', { name: /Delete Database/i });
+
+    // Cancel -> does not invoke delete_network_database
+    confirmSpy.mockReturnValueOnce(false);
+    await user.click(deleteBtn);
+
+    expect(confirmSpy).toHaveBeenCalledTimes(1);
+    expect(harness.getCalls('delete_network_database')).toHaveLength(0);
+    expect(screen.getByText('CS Cohort 2026')).toBeInTheDocument();
+
+    // Error -> alerts user and keeps database listed
+    harness.failNext('delete_network_database', 'Database file in use');
+    confirmSpy.mockReturnValueOnce(true);
+    await user.click(deleteBtn);
+
+    await waitFor(() => {
+      expect(alertSpy).toHaveBeenCalledWith(
+        expect.stringMatching(/Failed to delete database:.*Database file in use/i)
+      );
+    });
+    expect(harness.getCalls('delete_network_database')).toHaveLength(1);
+    expect(screen.getByText('CS Cohort 2026')).toBeInTheDocument();
+
+    // Confirm -> deletes database and refreshes list
+    confirmSpy.mockReturnValueOnce(true);
+    await user.click(deleteBtn);
+
+    await waitFor(() => {
+      expect(screen.queryByText('CS Cohort 2026')).not.toBeInTheDocument();
+    });
+    expect(harness.getCalls('delete_network_database')).toHaveLength(2);
+    expect(harness.getCalls('delete_network_database')[1].args).toEqual({
+      secret: 'super-secret-cohort-2026',
+    });
+  });
+
+  it('handles clear_active_database cancel, confirm, and error paths', async () => {
+    const user = userEvent.setup();
+    const confirmSpy = vi.spyOn(window, 'confirm');
+    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+
+    render(<NetworkSettings />);
+
+    await waitFor(() => {
+      expect(screen.getByText(/6 total file\(s\)/i)).toBeInTheDocument();
+    });
+
+    const clearBtn = screen.getByRole('button', { name: /Clear Database/i });
+
+    // Cancel -> does not invoke clear_active_database
+    confirmSpy.mockReturnValueOnce(false);
+    await user.click(clearBtn);
+
+    expect(confirmSpy).toHaveBeenCalledTimes(1);
+    expect(harness.getCalls('clear_active_database')).toHaveLength(0);
+    expect(screen.getByText(/6 total file\(s\)/i)).toBeInTheDocument();
+
+    // Error -> alerts failure
+    harness.failNext('clear_active_database', 'SQLite database busy');
+    confirmSpy.mockReturnValueOnce(true);
+    await user.click(clearBtn);
+
+    await waitFor(() => {
+      expect(alertSpy).toHaveBeenCalledWith(
+        expect.stringMatching(/Failed to clear database:.*SQLite database busy/i)
+      );
+    });
+    expect(harness.getCalls('clear_active_database')).toHaveLength(1);
+    expect(screen.getByText(/6 total file\(s\)/i)).toBeInTheDocument();
+
+    // Confirm -> clears active database and resets count to 0
+    confirmSpy.mockReturnValueOnce(true);
+    await user.click(clearBtn);
+
+    await waitFor(() => {
+      expect(alertSpy).toHaveBeenLastCalledWith('Active network database has been cleared.');
+      expect(screen.getByText(/0 total file\(s\)/i)).toBeInTheDocument();
+    });
+    expect(harness.getCalls('clear_active_database')).toHaveLength(2);
+  });
+
+  it('saves custom relay URLs, supports preset reset, and alerts on set_relay_url errors', async () => {
+    const user = userEvent.setup();
+    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+
+    render(<NetworkSettings />);
+
+    const relayInput = screen.getByLabelText(/Relay Server URL/i) as HTMLInputElement;
+    const saveRelayBtn = screen.getByRole('button', { name: /Save Relay Configuration/i });
+    const resetPresetBtn = screen.getByRole('button', { name: /Reset to Official EU Relay/i });
+
+    await waitFor(() => {
+      expect(relayInput.value).toBe('https://euc1-1.relay.n0.iroh.link/');
+    });
+
+    // Save custom relay URL
+    await user.clear(relayInput);
+    await user.type(relayInput, 'https://custom-eu.relay.example/');
+    await user.click(saveRelayBtn);
+
+    await waitFor(() => {
+      expect(alertSpy).toHaveBeenCalledWith(
+        'Relay URL saved. Active connection will use the new relay.'
+      );
+    });
+    expect(harness.getCalls('set_relay_url')).toHaveLength(1);
+    expect(harness.getCalls('set_relay_url')[0].args).toEqual({
+      relayUrl: 'https://custom-eu.relay.example/',
+    });
+    expect(harness.state.settings.relay_url).toBe('https://custom-eu.relay.example/');
+
+    // Preset button restores official EU relay URL
+    await user.click(resetPresetBtn);
+    expect(relayInput.value).toBe('https://euc1-1.relay.n0.iroh.link/');
+
+    // Error path
+    harness.failNext('set_relay_url', 'Invalid relay URL scheme');
+    await user.click(saveRelayBtn);
+
+    await waitFor(() => {
+      expect(alertSpy).toHaveBeenLastCalledWith(
+        expect.stringMatching(/Failed to save relay URL:.*Invalid relay URL scheme/i)
+      );
+    });
+    expect(harness.getCalls('set_relay_url')).toHaveLength(2);
   });
 });

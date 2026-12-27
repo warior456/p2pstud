@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import {
   Archive,
   Download,
@@ -27,37 +27,49 @@ export function SoftwareUpdatesCard() {
   const [downloadProgress, setDownloadProgress] = useState<UpdateDownloadProgress | null>(null);
   const [updateActionMsg, setUpdateActionMsg] = useState<string | null>(null);
 
-  const fetchUpdateStatus = async () => {
+  const fetchUpdateStatus = useCallback(async (isActive: () => boolean = () => true) => {
     try {
       const info = await invoke<UpdateInfo>('check_app_update', { force: false });
+      if (!isActive()) return;
       setUpdateInfo(info);
     } catch (err) {
       console.warn('Could not check update status:', err);
     }
     try {
       const swarmInfo = await invoke<{ median_version?: string }>('get_swarm_version_info');
+      if (!isActive()) return;
       if (swarmInfo?.median_version) {
         setSwarmMedian(swarmInfo.median_version);
       }
     } catch {
       // ignore
     }
-  };
+  }, []);
 
   useEffect(() => {
-    fetchUpdateStatus();
+    let active = true;
+    void fetchUpdateStatus(() => active);
 
     let unlisten: (() => void) | undefined;
     listen<UpdateDownloadProgress>('update-download-progress', (e) => {
-      setDownloadProgress(e.payload);
-    }).then((un) => {
-      unlisten = un;
-    });
+      if (active) {
+        setDownloadProgress(e.payload);
+      }
+    })
+      .then((un) => {
+        if (!active) {
+          un();
+        } else {
+          unlisten = un;
+        }
+      })
+      .catch(() => {});
 
     return () => {
+      active = false;
       if (unlisten) unlisten();
     };
-  }, []);
+  }, [fetchUpdateStatus]);
 
   const handleCheckUpdateNow = async () => {
     setIsCheckingUpdate(true);
@@ -264,12 +276,14 @@ export function ExportBackupCard() {
         targetPath = chosen;
         setDestPath(chosen);
       }
-      const savedPath = await invoke<string>(
-        'export_app_backup',
-        includeIdentity
-          ? { destPath: targetPath, identityPassphrase: passphrase }
-          : { destPath: targetPath }
-      );
+      const savedPath = includeIdentity
+        ? await invoke<string>('export_app_backup', {
+            destPath: targetPath,
+            identityPassphrase: passphrase,
+          })
+        : await invoke<string>('export_app_backup', {
+            destPath: targetPath,
+          });
       setExportMessage(
         includeIdentity
           ? `Backup successfully saved to: ${savedPath} (includes encrypted identity key).`
@@ -509,14 +523,20 @@ export function RestoreBackupCard() {
     setIsRestoring(true);
     setRestoreMessage(null);
     try {
-      const invokeArgs: Record<string, unknown> = { filePath: restorePath.trim() };
-      if (willRestoreEncryptedIdentity) {
-        invokeArgs.identityPassphrase = restorePassphrase;
-      }
-      if (skipIdentityRestore) {
-        invokeArgs.skipIdentity = true;
-      }
-      const msg = await invoke<string>('restore_app_backup', invokeArgs);
+      const trimmedRestorePath = restorePath.trim();
+      const msg = willRestoreEncryptedIdentity
+        ? await invoke<string>('restore_app_backup', {
+            filePath: trimmedRestorePath,
+            identityPassphrase: restorePassphrase,
+          })
+        : skipIdentityRestore
+          ? await invoke<string>('restore_app_backup', {
+              filePath: trimmedRestorePath,
+              skipIdentity: true,
+            })
+          : await invoke<string>('restore_app_backup', {
+              filePath: trimmedRestorePath,
+            });
       setRestoreMessage(msg);
       setRestoreSuccess(true);
       setRestorePath('');
@@ -573,7 +593,7 @@ export function RestoreBackupCard() {
             <button
               type="button"
               onClick={handleRestoreBackup}
-              disabled={isRestoring || isInspecting || !restorePath.trim()}
+              disabled={isRestoring || isInspecting || !restorePath.trim() || !archiveInfo}
               className="px-4 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 shadow-2xs transition cursor-pointer"
             >
               <Upload className="w-3.5 h-3.5" />

@@ -36,7 +36,7 @@ zip = { version = "9.4.1", default-features = false, features = ["deflate"] }
 # P2P networking
 iroh           = "1.4"
 blake3         = "1"
-argon2         = "0.5"
+argon2         = "0.6"
 chacha20poly1305 = "0.10"
 iroh-blobs     = "0.104"
 iroh-relay     = { version = "1.4", features = ["server"] }
@@ -69,6 +69,8 @@ tracing-subscriber  = { version = "0.3", features = ["env-filter"] }
 
 # Utilities
 bytes          = "1"
+crc32fast      = "1"
+img-parts      = "0.4"
 rand           = "0.10"
 unicode-normalization = "0.1"
 tempfile       = "3"

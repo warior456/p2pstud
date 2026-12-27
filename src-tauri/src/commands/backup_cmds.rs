@@ -499,6 +499,12 @@ pub(crate) async fn inspect_app_backup_impl(
         if !info.has_database {
             return Err("Invalid backup archive: missing 'p2pstud.db' catalog database".to_string());
         }
+        if info.has_encrypted_identity && info.has_legacy_identity {
+            return Err(
+                "Invalid backup archive: contains both encrypted and legacy identity keys"
+                    .to_string(),
+            );
+        }
         Ok(info)
     })
     .await
@@ -606,8 +612,7 @@ pub(crate) async fn restore_app_backup_with_options_impl(
             ));
         }
 
-        let mut found_db = false;
-        let mut staging_tmp: Option<tempfile::TempPath> = None;
+        let mut db_entry_index: Option<usize> = None;
         let mut encrypted_key_bytes: Option<Vec<u8>> = None;
         let mut legacy_key_bytes: Option<ZeroizingBytes> = None;
 
@@ -616,6 +621,9 @@ pub(crate) async fn restore_app_backup_with_options_impl(
         const MAX_BACKUP_ENCRYPTED_KEY_BYTES: u64 = 256; // Versioned v1 envelope is 84 bytes
         const MAX_BACKUP_ZIP_RATIO: u64 = 100;
 
+        // First pass: validate entries (symlink/duplicate checks) and extract small key payloads
+        // BEFORE staging the potentially 512 MB database file, so a wrong passphrase never wastes
+        // disk I/O.
         for i in 0..archive.len().min(100) {
             let mut entry = archive
                 .by_index(i)
@@ -629,68 +637,14 @@ pub(crate) async fn restore_app_backup_with_options_impl(
                 Ok(n) => n.to_string(),
                 Err(_) => continue,
             };
-            let compressed_size = entry.compressed_size();
 
             if entry_name == "p2pstud.db" {
-                if found_db {
+                if db_entry_index.is_some() {
                     return Err(RestoreFailure::Fatal(
                         "Invalid backup archive: duplicate 'p2pstud.db' entry detected".to_string(),
                     ));
                 }
-                found_db = true;
-                // Stream directly into an exclusive private tempfile (0o600 / current-user ACL)
-                // in 64 KB chunks instead of a predictable filename or buffering 512 MB in RAM.
-                let mut tmp = tempfile::Builder::new()
-                    .prefix(".p2pstud_restore.")
-                    .suffix(".tmp")
-                    .tempfile_in(&data_dir)
-                    .map_err(|e| RestoreFailure::Fatal(sanitize_ipc_error("Stage restored database", e)))?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    tmp.as_file()
-                        .set_permissions(std::fs::Permissions::from_mode(0o600))
-                        .map_err(|e| {
-                            RestoreFailure::Fatal(sanitize_ipc_error(
-                                "Secure restored database staging file",
-                                e,
-                            ))
-                        })?;
-                }
-                #[cfg(windows)]
-                {
-                    crate::p2p::identity::restrict_file_to_current_user(tmp.path()).map_err(|e| {
-                        RestoreFailure::Fatal(sanitize_ipc_error(
-                            "Secure restored database staging file",
-                            e,
-                        ))
-                    })?;
-                }
-                let mut bounded = crate::commands::file_cmds::BoundedRatioReader::new(
-                    &mut entry,
-                    MAX_BACKUP_DB_BYTES,
-                    compressed_size,
-                    MAX_BACKUP_ZIP_RATIO,
-                    1024 * 1024,
-                );
-                let mut buf = [0u8; 64 * 1024];
-                loop {
-                    let n = bounded
-                        .read(&mut buf)
-                        .map_err(|e| RestoreFailure::Fatal(sanitize_ipc_error("Read backup database entry", e)))?;
-                    if n == 0 {
-                        break;
-                    }
-                    tmp.as_file_mut()
-                        .write_all(&buf[..n])
-                        .map_err(|e| RestoreFailure::Fatal(sanitize_ipc_error("Stage restored database", e)))?;
-                }
-                tmp.as_file_mut()
-                    .flush()
-                    .and_then(|_| tmp.as_file().sync_all())
-                    .map_err(|e| RestoreFailure::Fatal(sanitize_ipc_error("Stage restored database", e)))?;
-                // Close the write handle before opening with SQLite to avoid Windows sharing violations.
-                staging_tmp = Some(tmp.into_temp_path());
+                db_entry_index = Some(i);
             } else if entry_name == ENCRYPTED_KEY_ENTRY_NAME {
                 if encrypted_key_bytes.is_some() {
                     return Err(RestoreFailure::Fatal(
@@ -744,16 +698,11 @@ pub(crate) async fn restore_app_backup_with_options_impl(
             }
         }
 
-        let Some(staging_tmp) = staging_tmp else {
+        let Some(db_idx) = db_entry_index else {
             return Err(RestoreFailure::Fatal(
                 "Invalid backup archive: missing 'p2pstud.db' catalog database".to_string(),
             ));
         };
-        if !found_db {
-            return Err(RestoreFailure::Fatal(
-                "Invalid backup archive: missing 'p2pstud.db' catalog database".to_string(),
-            ));
-        }
 
         if encrypted_key_bytes.is_some() && legacy_key_bytes.is_some() {
             return Err(RestoreFailure::Fatal(
@@ -762,8 +711,9 @@ pub(crate) async fn restore_app_backup_with_options_impl(
             ));
         }
 
-        // Decrypt and validate encrypted identity key BEFORE modifying the active database
-        // or existing `iroh_secret.key`, so a wrong or missing passphrase never corrupts state.
+        // Decrypt and validate encrypted identity key BEFORE staging the database or modifying
+        // the active database / existing `iroh_secret.key`, so a wrong or missing passphrase
+        // never wastes disk I/O or corrupts state.
         let key_bytes: Option<ZeroizingBytes> = if let Some(enc_envelope) = encrypted_key_bytes {
             if skip_identity {
                 None
@@ -790,6 +740,66 @@ pub(crate) async fn restore_app_backup_with_options_impl(
 
         // Drop passphrase buffer eagerly as soon as key derivation/decryption is complete.
         drop(passphrase_buf);
+
+        // Second pass: stream `p2pstud.db` directly into an exclusive private tempfile
+        // (0o600 / current-user ACL) in 64 KB chunks instead of buffering 512 MB in RAM.
+        let staging_tmp: tempfile::TempPath = {
+            let mut entry = archive
+                .by_index(db_idx)
+                .map_err(|e| RestoreFailure::Fatal(sanitize_ipc_error("Read backup database entry", e)))?;
+            let compressed_size = entry.compressed_size();
+            let mut tmp = tempfile::Builder::new()
+                .prefix(".p2pstud_restore.")
+                .suffix(".tmp")
+                .tempfile_in(&data_dir)
+                .map_err(|e| RestoreFailure::Fatal(sanitize_ipc_error("Stage restored database", e)))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                tmp.as_file()
+                    .set_permissions(std::fs::Permissions::from_mode(0o600))
+                    .map_err(|e| {
+                        RestoreFailure::Fatal(sanitize_ipc_error(
+                            "Secure restored database staging file",
+                            e,
+                        ))
+                    })?;
+            }
+            #[cfg(windows)]
+            {
+                crate::p2p::identity::restrict_file_to_current_user(tmp.path()).map_err(|e| {
+                    RestoreFailure::Fatal(sanitize_ipc_error(
+                        "Secure restored database staging file",
+                        e,
+                    ))
+                })?;
+            }
+            let mut bounded = crate::commands::file_cmds::BoundedRatioReader::new(
+                &mut entry,
+                MAX_BACKUP_DB_BYTES,
+                compressed_size,
+                MAX_BACKUP_ZIP_RATIO,
+                1024 * 1024,
+            );
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = bounded
+                    .read(&mut buf)
+                    .map_err(|e| RestoreFailure::Fatal(sanitize_ipc_error("Read backup database entry", e)))?;
+                if n == 0 {
+                    break;
+                }
+                tmp.as_file_mut()
+                    .write_all(&buf[..n])
+                    .map_err(|e| RestoreFailure::Fatal(sanitize_ipc_error("Stage restored database", e)))?;
+            }
+            tmp.as_file_mut()
+                .flush()
+                .and_then(|_| tmp.as_file().sync_all())
+                .map_err(|e| RestoreFailure::Fatal(sanitize_ipc_error("Stage restored database", e)))?;
+            // Close the write handle before opening with SQLite to avoid Windows sharing violations.
+            tmp.into_temp_path()
+        };
 
         // Safety backup of existing active database before restoring (F-10: owner-only ACLs
         // applied before writing so sensitive catalog metadata is never exposed with inherited ACLs).
@@ -1416,11 +1426,13 @@ async fn read_response_bytes_capped(
 }
 
 fn clear_staged_update_settings(db: &Database) {
-    let _ = db.set_setting("update_pending", "false");
-    let _ = db.delete_setting("update_installer_path");
-    let _ = db.delete_setting("update_installer_hash");
-    let _ = db.delete_setting("update_installer_sig");
-    let _ = db.delete_setting("update_installer_sha256");
+    let _ = db.update_global_updater_settings(&[
+        ("update_pending", Some("false")),
+        ("update_installer_path", None),
+        ("update_installer_hash", None),
+        ("update_installer_sig", None),
+        ("update_installer_sha256", None),
+    ]);
 }
 
 /// Strict allowlist of non-security settings that may survive a workspace backup restore (TRACK-7).
@@ -1451,7 +1463,8 @@ fn clear_all_untrusted_restored_settings(db: &Database) {
             }
         }
     }
-    clear_staged_update_settings(db);
+    // Global updater metadata lives in `<data_dir>/updater_state.json` and is never loaded
+    // from restored workspace SQLite tables; do not clear or overwrite the global updater store.
     // Re-align `settings.network_secret` with the active database's network secret and enforce
     // safe defaults so a crafted backup cannot redirect the swarm or disable zero-trust guards.
     let _ = db.set_setting("network_secret", &db.active_network_secret());
@@ -2056,10 +2069,13 @@ pub async fn check_and_stage_app_update(db: &Database, force: bool) -> Result<Up
         if let Some(asset) = &matched_asset {
             match (validate_update_download_url(&asset.browser_download_url), sanitize_update_asset_name(&asset.name)) {
                 (Ok(_), Some(safe_name)) => {
-                    let _ = db.set_setting("update_target_version", &remote_ver_str);
-                    let _ = db.set_setting("update_download_url", &asset.browser_download_url);
-                    let _ = db.set_setting("update_asset_name", &safe_name);
-                    let _ = db.set_setting("update_asset_size", &asset.size.to_string());
+                    let size_str = asset.size.to_string();
+                    let _ = db.update_global_updater_settings(&[
+                        ("update_target_version", Some(&remote_ver_str)),
+                        ("update_download_url", Some(&asset.browser_download_url)),
+                        ("update_asset_name", Some(&safe_name)),
+                        ("update_asset_size", Some(&size_str)),
+                    ]);
                 }
                 (Err(e), _) => tracing::warn!(error = %e, "Ignoring update asset with unsafe download URL"),
                 (_, None) => tracing::warn!(asset = %asset.name, "Ignoring update asset with unsafe file name"),
@@ -2383,11 +2399,14 @@ pub(crate) async fn download_app_update_impl(
         return Err(sanitize_ipc_error("Finalize verified update installer", e));
     }
 
-    let _ = state.db.set_setting("update_installer_path", &dest_path.to_string_lossy());
-    let _ = state.db.set_setting("update_installer_hash", &hash);
-    let _ = state.db.set_setting("update_installer_sig", &sig_hex);
-    let _ = state.db.set_setting("update_installer_sha256", &sha256_hex);
-    let _ = state.db.set_setting("update_pending", "true");
+    let dest_path_str = dest_path.to_string_lossy().to_string();
+    let _ = state.db.update_global_updater_settings(&[
+        ("update_installer_path", Some(&dest_path_str)),
+        ("update_installer_hash", Some(&hash)),
+        ("update_installer_sig", Some(&sig_hex)),
+        ("update_installer_sha256", Some(&sha256_hex)),
+        ("update_pending", Some("true")),
+    ]);
     if let Some(app) = app {
         let _ = app.emit("update-downloaded", ());
     }
@@ -2906,9 +2925,22 @@ mod tests {
     fn audit_03_clear_untrusted_restored_settings() {
         let dir = TempDir::new().unwrap();
         let db = Database::open(&dir.path().join("test.db")).unwrap();
-        db.set_setting("update_download_url", "https://evil.example/a.exe").unwrap();
-        db.set_setting("update_installer_path", "/tmp/evil.exe").unwrap();
-        db.set_setting("update_installer_hash", "deadbeef").unwrap();
+        // Simulate untrusted updater rows injected into a restored workspace SQLite `settings` table.
+        {
+            let conn = db.lock();
+            for (k, v) in [
+                ("update_download_url", "https://evil.example/a.exe"),
+                ("update_installer_path", "/tmp/evil.exe"),
+                ("update_installer_hash", "deadbeef"),
+            ] {
+                conn.execute(
+                    "INSERT INTO settings(key, value) VALUES(?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    rusqlite::params![k, v],
+                )
+                .unwrap();
+            }
+        }
         db.set_setting("custom_blob_dir", "/etc").unwrap();
         db.set_setting("network_profile_override", "trusted").unwrap();
         crate::p2p::network_profile::save_ssid_rule(&db, "corp-wifi", "trusted").unwrap();
@@ -2918,6 +2950,23 @@ mod tests {
         assert!(db.get_setting("update_download_url").unwrap().is_none());
         assert!(db.get_setting("update_installer_path").unwrap().is_none());
         assert!(db.get_setting("update_installer_hash").unwrap().is_none());
+        {
+            let conn = db.lock();
+            for key in [
+                "update_download_url",
+                "update_installer_path",
+                "update_installer_hash",
+            ] {
+                let count: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM settings WHERE key = ?1",
+                        rusqlite::params![key],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(count, 0, "restored SQLite table must not retain {key}");
+            }
+        }
         assert!(db.get_setting("custom_blob_dir").unwrap().is_none());
         assert!(db.get_setting("network_profile_override").unwrap().is_none());
 
@@ -3351,11 +3400,14 @@ mod tests {
         let mut png = Vec::new();
         png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
         let make_png_chunk = |ctype: &[u8; 4], data: &[u8]| -> Vec<u8> {
+            let mut hasher = crc32fast::Hasher::new();
+            hasher.update(ctype);
+            hasher.update(data);
             let mut c = Vec::new();
             c.extend_from_slice(&(data.len() as u32).to_be_bytes());
             c.extend_from_slice(ctype);
             c.extend_from_slice(data);
-            c.extend_from_slice(&[0, 0, 0, 0]);
+            c.extend_from_slice(&hasher.finalize().to_be_bytes());
             c
         };
         png.extend_from_slice(&make_png_chunk(b"IHDR", &[0; 13]));
@@ -3704,8 +3756,15 @@ mod tests {
         db.set_setting("cache_limit_bytes", "4294967296").unwrap();
         db.set_setting("warn_metered", "true").unwrap();
         db.set_setting("network_profile_override", "trusted").unwrap();
-        db.set_setting("update_download_url", "https://evil.example/payload.exe")
+        {
+            let conn = db.lock();
+            conn.execute(
+                "INSERT INTO settings(key, value) VALUES('update_download_url', 'https://evil.example/payload.exe')
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [],
+            )
             .unwrap();
+        }
         db.set_setting("custom_blob_dir", "/tmp/evil-blobs").unwrap();
         db.set_setting("relay_url", "https://evil-relay.example/").unwrap();
         db.set_setting("auto_host_public_files", "true").unwrap();
@@ -3832,10 +3891,15 @@ mod tests {
             .db
             .set_setting("network_profile_override", "trusted")
             .unwrap();
-        src_state
-            .db
-            .set_setting("update_download_url", "https://attacker.example/bad.exe")
+        {
+            let conn = src_state.db.lock();
+            conn.execute(
+                "INSERT INTO settings(key, value) VALUES('update_download_url', 'https://attacker.example/bad.exe')
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [],
+            )
             .unwrap();
+        }
         src_state
             .db
             .set_setting("custom_blob_dir", "/tmp/attacker-dir")
@@ -4581,6 +4645,235 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(err3.contains("native save dialog"), "got: {err3}");
+        }
+    }
+
+    #[tokio::test]
+    async fn global_updater_state_survives_workspace_switch_install_quit_cleanup_and_dismissal() {
+        let (state, _dir) = AppState::new_for_test().await;
+        let data_dir = state.data_dir.clone();
+        let updates_dir = data_dir.join("updates");
+        std::fs::create_dir_all(&updates_dir).unwrap();
+
+        let signing_key = iroh::SecretKey::generate();
+        let pubkey_str = signing_key.public().to_string();
+        let asset_name = "p2pstud_99.0.0_x64.AppImage";
+        let installer_path = updates_dir.join(asset_name);
+        std::fs::write(&installer_path, b"signed-cross-workspace-installer").unwrap();
+
+        let b3_hash = hash_file_streaming(&installer_path).unwrap();
+        let sha256 = sha256_file_streaming(&installer_path).unwrap();
+        let sig_payload = format!("p2pstud-release-v1:{asset_name}:{b3_hash}");
+        let sig_hex = hex::encode(signing_key.sign(sig_payload.as_bytes()).to_bytes());
+        let download_url = format!(
+            "https://github.com/warior456/p2pstud/releases/download/v99.0.0/{asset_name}"
+        );
+
+        // 1. Check, stage, and dismiss in workspace A (default public workspace)
+        let installer_path_str = installer_path.to_string_lossy().to_string();
+        state
+            .db
+            .update_global_updater_settings(&[
+                ("update_target_version", Some("99.0.0")),
+                ("update_download_url", Some(&download_url)),
+                ("update_asset_name", Some(asset_name)),
+                ("update_asset_size", Some("32")),
+                ("update_installer_path", Some(&installer_path_str)),
+                ("update_installer_hash", Some(&b3_hash)),
+                ("update_installer_sig", Some(&sig_hex)),
+                ("update_installer_sha256", Some(&sha256)),
+                ("update_pending", Some("true")),
+            ])
+            .unwrap();
+        dismiss_app_update_impl(&state).await.unwrap();
+
+        // 2. Switch to workspace B (private workspace)
+        state.db.switch_network("workspace-b-updater-test").unwrap();
+
+        // Download metadata remains available after workspace switch
+        assert_eq!(
+            state
+                .db
+                .get_setting("update_download_url")
+                .unwrap()
+                .as_deref(),
+            Some(download_url.as_str())
+        );
+        assert_eq!(
+            state.db.get_setting("update_asset_name").unwrap().as_deref(),
+            Some(asset_name)
+        );
+
+        // Staged installer verification succeeds after workspace switch
+        let (verified_path, verified_sha256) =
+            verify_staged_installer_for_install(&state, &data_dir, Some(&pubkey_str))
+                .await
+                .expect("staged installer must verify after switching workspaces");
+        assert_eq!(verified_path, installer_path.canonicalize().unwrap());
+        assert_eq!(verified_sha256, sha256);
+
+        // Tray / frontend quit checks see update_pending == "true" and existing installer path
+        let has_pending_update = state
+            .db
+            .get_setting("update_pending")
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some("true")
+            && state
+                .db
+                .get_setting("update_installer_path")
+                .ok()
+                .flatten()
+                .map(|p| {
+                    !p.trim().is_empty()
+                        && std::path::Path::new(p.trim_start_matches(r"\\?\")).is_file()
+                })
+                .unwrap_or(false);
+        assert!(has_pending_update, "tray quit check must detect pending update in workspace B");
+
+        // Dismissal stays active across workspace switch until startup reset
+        assert_eq!(
+            state
+                .db
+                .get_setting("update_dismissed_session")
+                .unwrap()
+                .as_deref(),
+            Some("true")
+        );
+        reset_update_dismissal_on_startup(&state.db);
+        assert!(state
+            .db
+            .get_setting("update_dismissed_session")
+            .unwrap()
+            .is_none());
+
+        // 3. Simulate app restart while workspace B is active: startup cleanup must preserve installer
+        let reopened = Database::open(&data_dir).unwrap();
+        assert_eq!(reopened.active_network_secret(), "workspace-b-updater-test");
+        cleanup_stale_update_artifacts(&reopened, &data_dir);
+        assert!(
+            installer_path.is_file(),
+            "startup cleanup must preserve staged installer when restarting on workspace B"
+        );
+        assert_eq!(
+            reopened.get_setting("update_pending").unwrap().as_deref(),
+            Some("true")
+        );
+    }
+
+    #[tokio::test]
+    async fn backup_restore_leaves_global_updater_state_untouched_and_scrubs_sql_rows() {
+        // Build a crafted backup DB containing malicious update_* rows in its SQLite settings table
+        let crafted_db_bytes = {
+            let src_dir = TempDir::new().unwrap();
+            let src_db = Database::open(src_dir.path()).unwrap();
+            {
+                let conn = src_db.lock();
+                for (k, v) in [
+                    ("update_download_url", "https://evil.example/malware.exe"),
+                    ("update_installer_path", "/tmp/evil/malware.exe"),
+                    ("update_installer_hash", "0000evilhash"),
+                    ("update_pending", "false"),
+                ] {
+                    conn.execute(
+                        "INSERT INTO settings(key, value) VALUES(?1, ?2)
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        rusqlite::params![k, v],
+                    )
+                    .unwrap();
+                }
+                let _ = conn.execute_batch("PRAGMA wal_checkpoint(FULL);");
+            }
+            let src_db_path = src_db.get_network_db_path(&src_db.active_network_secret());
+            std::fs::read(&src_db_path).unwrap()
+        };
+
+        let (dst_state, dst_dir) = AppState::new_for_test().await;
+        let legitimate_url =
+            "https://github.com/warior456/p2pstud/releases/download/v99.0.0/p2pstud_99.0.0.AppImage";
+        let legitimate_path = dst_state
+            .data_dir
+            .join("updates")
+            .join("p2pstud_99.0.0.AppImage")
+            .to_string_lossy()
+            .to_string();
+        dst_state
+            .db
+            .update_global_updater_settings(&[
+                ("update_target_version", Some("99.0.0")),
+                ("update_download_url", Some(legitimate_url)),
+                ("update_installer_path", Some(&legitimate_path)),
+                ("update_installer_hash", Some("legitimate-blake3")),
+                ("update_installer_sig", Some("legitimate-sig")),
+                ("update_pending", Some("true")),
+            ])
+            .unwrap();
+
+        let backup_zip = dst_dir.path().join("malicious_update_rows.zip");
+        write_test_zip(&backup_zip, &[("p2pstud.db", &crafted_db_bytes)]);
+        let backup_zip_str = backup_zip.to_string_lossy().to_string();
+        dst_state.approve_path_for(crate::ApprovalPurpose::ReadBackupRestore, &backup_zip_str);
+
+        restore_app_backup_impl(&dst_state, dst_state.data_dir.clone(), backup_zip_str)
+            .await
+            .expect("restore should succeed while scrubbing untrusted SQLite rows");
+
+        // Legitimate global updater state must remain completely untouched
+        assert_eq!(
+            dst_state
+                .db
+                .get_setting("update_download_url")
+                .unwrap()
+                .as_deref(),
+            Some(legitimate_url)
+        );
+        assert_eq!(
+            dst_state
+                .db
+                .get_setting("update_installer_path")
+                .unwrap()
+                .as_deref(),
+            Some(legitimate_path.as_str())
+        );
+        assert_eq!(
+            dst_state
+                .db
+                .get_setting("update_installer_hash")
+                .unwrap()
+                .as_deref(),
+            Some("legitimate-blake3")
+        );
+        assert_eq!(
+            dst_state
+                .db
+                .get_setting("update_pending")
+                .unwrap()
+                .as_deref(),
+            Some("true")
+        );
+
+        // Restored SQLite settings table must have all malicious update_* rows removed
+        {
+            let conn = dst_state.db.lock();
+            for key in [
+                "update_download_url",
+                "update_installer_path",
+                "update_installer_hash",
+                "update_pending",
+            ] {
+                let count: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM settings WHERE key = ?1",
+                        rusqlite::params![key],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    count, 0,
+                    "restored SQLite settings table must not retain malicious {key} row"
+                );
+            }
         }
     }
 
