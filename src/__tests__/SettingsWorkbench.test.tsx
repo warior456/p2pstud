@@ -229,4 +229,125 @@ describe('SettingsWorkbench', () => {
 
     expect(systemRailBtn).toHaveAttribute('aria-current', 'location');
   });
+
+  it('clears active search filter and scrolls to a hidden target section once it remounts', async () => {
+    const user = userEvent.setup();
+    const scrolledSections: string[] = [];
+    const scrollSpy = vi.fn(function (this: Element) {
+      scrolledSections.push(this.id);
+    });
+    Element.prototype.scrollIntoView = scrollSpy;
+
+    const onBackToFiles = vi.fn();
+    const onRerunOnboarding = vi.fn();
+
+    const { rerender } = render(
+      <SettingsWorkbench
+        stats={MOCK_STATS}
+        onBackToFiles={onBackToFiles}
+        onRerunOnboarding={onRerunOnboarding}
+        targetSection="storage-cache"
+        targetSectionNonce={0}
+      />
+    );
+
+    // Filter down to System Startup only, unmounting Network & Peers
+    const searchInput = screen.getByLabelText(/Search settings/i) as HTMLInputElement;
+    await user.type(searchInput, 'autostart');
+    expect(searchInput.value).toBe('autostart');
+    expect(document.getElementById('network-peers')).toBeNull();
+
+    scrollSpy.mockClear();
+    scrolledSections.length = 0;
+
+    // Trigger an external jump (e.g. OfflineBanner / TelemetryBar) to the hidden section
+    rerender(
+      <SettingsWorkbench
+        stats={MOCK_STATS}
+        onBackToFiles={onBackToFiles}
+        onRerunOnboarding={onRerunOnboarding}
+        targetSection="network-peers"
+        targetSectionNonce={1}
+      />
+    );
+
+    await waitFor(() => {
+      expect(searchInput.value).toBe('');
+      expect(document.getElementById('network-peers')).not.toBeNull();
+      expect(scrollSpy).toHaveBeenCalledTimes(1);
+    });
+
+    expect(scrolledSections).toEqual(['network-peers']);
+    const rail = screen.getByRole('navigation', { name: /Settings sections/i });
+    const networkRailBtn = within(rail).getByRole('button', { name: /Network & Peers/i });
+    expect(networkRailBtn).toHaveAttribute('aria-current', 'location');
+  });
+
+  it('waits for search to clear before scrolling when target section is already visible during search, and supports repeated unfiltered jumps', async () => {
+    const user = userEvent.setup();
+    const scrollObservations: Array<{ id: string; mountedSectionCount: number }> = [];
+    const scrollSpy = vi.fn(function (this: Element) {
+      scrollObservations.push({
+        id: this.id,
+        mountedSectionCount: document.querySelectorAll('section[id]').length,
+      });
+    });
+    Element.prototype.scrollIntoView = scrollSpy;
+
+    const onBackToFiles = vi.fn();
+    const onRerunOnboarding = vi.fn();
+
+    const { rerender } = render(
+      <SettingsWorkbench
+        stats={MOCK_STATS}
+        onBackToFiles={onBackToFiles}
+        onRerunOnboarding={onRerunOnboarding}
+        targetSection="storage-cache"
+        targetSectionNonce={0}
+      />
+    );
+
+    // Filter to "autostart" so system-backups is currently visible while sections above it are unmounted
+    const searchInput = screen.getByLabelText(/Search settings/i) as HTMLInputElement;
+    await user.type(searchInput, 'autostart');
+    expect(document.querySelectorAll('section[id]').length).toBe(1);
+    expect(document.getElementById('system-backups')).not.toBeNull();
+
+    scrollSpy.mockClear();
+    scrollObservations.length = 0;
+
+    // Jump to system-backups while filtered -> must wait until all 5 sections remount
+    rerender(
+      <SettingsWorkbench
+        stats={MOCK_STATS}
+        onBackToFiles={onBackToFiles}
+        onRerunOnboarding={onRerunOnboarding}
+        targetSection="system-backups"
+        targetSectionNonce={1}
+      />
+    );
+
+    await waitFor(() => {
+      expect(searchInput.value).toBe('');
+      expect(scrollSpy).toHaveBeenCalledTimes(1);
+    });
+
+    expect(scrollObservations).toEqual([{ id: 'system-backups', mountedSectionCount: 5 }]);
+
+    // Repeated jump to the same section while unfiltered must still scroll
+    rerender(
+      <SettingsWorkbench
+        stats={MOCK_STATS}
+        onBackToFiles={onBackToFiles}
+        onRerunOnboarding={onRerunOnboarding}
+        targetSection="system-backups"
+        targetSectionNonce={2}
+      />
+    );
+
+    await waitFor(() => {
+      expect(scrollSpy).toHaveBeenCalledTimes(2);
+    });
+    expect(scrollObservations[1]).toEqual({ id: 'system-backups', mountedSectionCount: 5 });
+  });
 });
