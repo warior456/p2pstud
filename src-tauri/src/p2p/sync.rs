@@ -3209,9 +3209,33 @@ pub async fn sync_catalog_with_peer_if_due_with_cooldown(
     Ok(PeerSyncOutcome::Synced)
 }
 
+/// Build the `EndpointAddr` used when broadcasting to an active peer.
+/// Under Campus Stealth (`relay_only`), always attach relay URLs (preferring local relays,
+/// falling back to `EU_RELAY_URL`) so direct IP dialing is suppressed.
+fn build_broadcast_peer_addr(
+    peer_id: iroh::EndpointId,
+    relay_only: bool,
+    local_relays: &[iroh::RelayUrl],
+) -> EndpointAddr {
+    let mut peer_addr = EndpointAddr::new(peer_id);
+    if relay_only {
+        if local_relays.is_empty() {
+            if let Ok(eu) = crate::p2p::relay::EU_RELAY_URL.parse::<iroh::RelayUrl>() {
+                peer_addr = peer_addr.with_relay_url(eu);
+            }
+        } else {
+            for r in local_relays {
+                peer_addr = peer_addr.with_relay_url(r.clone());
+            }
+        }
+    }
+    peer_addr
+}
+
 /// Broadcast a catalog mutation event to all actively connected swarm peers.
 pub async fn broadcast_catalog_event(endpoint: &Endpoint, alpn: &[u8], msg: SyncMessage) {
-    broadcast_catalog_event_inner(endpoint, None, None, None, alpn, msg).await;
+    // Dropping the returned JoinHandles detaches the spawned tasks so production callers remain non-blocking.
+    let _ = broadcast_catalog_event_inner(endpoint, None, None, None, alpn, msg).await;
 }
 
 /// Broadcast a catalog mutation event to peers of the workspace represented by `db`, deriving
@@ -3220,9 +3244,18 @@ pub async fn broadcast_catalog_event(endpoint: &Endpoint, alpn: &[u8], msg: Sync
 pub async fn broadcast_catalog_event_with_db(
     endpoint: &Endpoint,
     db: &Database,
-    _alpn_hint: &[u8],
+    alpn_hint: &[u8],
     msg: SyncMessage,
 ) {
+    let _ = broadcast_catalog_event_with_db_handles(endpoint, db, alpn_hint, msg).await;
+}
+
+async fn broadcast_catalog_event_with_db_handles(
+    endpoint: &Endpoint,
+    db: &Database,
+    _alpn_hint: &[u8],
+    msg: SyncMessage,
+) -> Vec<tokio::task::JoinHandle<bool>> {
     let start_gen = db.network_generation();
     let swarm_id = db.swarm_id();
     let secret = db.active_network_secret();
@@ -3233,9 +3266,43 @@ pub async fn broadcast_catalog_event_with_db(
         Some(derive_swarm_auth_key_async(secret).await)
     };
     if db.network_generation() != start_gen {
-        return;
+        return Vec::new();
     }
-    broadcast_catalog_event_inner(endpoint, auth_key, Some(start_gen), Some(swarm_id), &alpn, msg).await;
+    broadcast_catalog_event_inner(endpoint, auth_key, Some(start_gen), Some(swarm_id), &alpn, msg)
+        .await
+}
+
+#[cfg(test)]
+async fn broadcast_catalog_event_and_wait(
+    endpoint: &Endpoint,
+    alpn: &[u8],
+    msg: SyncMessage,
+) -> usize {
+    let handles = broadcast_catalog_event_inner(endpoint, None, None, None, alpn, msg).await;
+    let mut delivered = 0usize;
+    for handle in handles {
+        if matches!(handle.await, Ok(true)) {
+            delivered += 1;
+        }
+    }
+    delivered
+}
+
+#[cfg(test)]
+async fn broadcast_catalog_event_with_db_and_wait(
+    endpoint: &Endpoint,
+    db: &Database,
+    alpn_hint: &[u8],
+    msg: SyncMessage,
+) -> usize {
+    let handles = broadcast_catalog_event_with_db_handles(endpoint, db, alpn_hint, msg).await;
+    let mut delivered = 0usize;
+    for handle in handles {
+        if matches!(handle.await, Ok(true)) {
+            delivered += 1;
+        }
+    }
+    delivered
 }
 
 async fn broadcast_catalog_event_inner(
@@ -3245,10 +3312,10 @@ async fn broadcast_catalog_event_inner(
     swarm_id: Option<SwarmId>,
     alpn: &[u8],
     msg: SyncMessage,
-) {
+) -> Vec<tokio::task::JoinHandle<bool>> {
     let bytes = match serde_json::to_vec(&msg) {
         Ok(b) => b,
-        Err(_) => return,
+        Err(_) => return Vec::new(),
     };
 
     let alpn_vec = alpn.to_vec();
@@ -3265,24 +3332,14 @@ async fn broadcast_catalog_event_inner(
     let local_relays: Vec<iroh::RelayUrl> = local_addr.relay_urls().cloned().collect();
     let our_id = endpoint.id();
 
+    let mut handles = Vec::with_capacity(peers.len());
     for peer_id in peers {
-        let mut peer_addr = EndpointAddr::new(peer_id);
-        if relay_only {
-            if local_relays.is_empty() {
-                if let Ok(eu) = crate::p2p::relay::EU_RELAY_URL.parse::<iroh::RelayUrl>() {
-                    peer_addr = peer_addr.with_relay_url(eu);
-                }
-            } else {
-                for r in &local_relays {
-                    peer_addr = peer_addr.with_relay_url(r.clone());
-                }
-            }
-        }
+        let peer_addr = build_broadcast_peer_addr(peer_id, relay_only, &local_relays);
         let ep = endpoint.clone();
         let payload = bytes.clone();
         let proto = alpn_vec.clone();
         let key_opt = auth_key;
-        tokio::spawn(async move {
+        handles.push(tokio::spawn(async move {
             let task_timeout = std::time::Duration::from_secs(10);
             let res = tokio::time::timeout(task_timeout, async move {
                 if let Ok(conn) = ep.connect(peer_addr, &proto).await {
@@ -3345,6 +3402,7 @@ async fn broadcast_catalog_event_inner(
                         let _ = send.write_all(&payload).await;
                         crate::p2p::bandwidth::record_global_upload(len);
                         let _ = send.finish();
+                        let _ = send.stopped().await;
                     }
                     true
                 } else {
@@ -3352,15 +3410,18 @@ async fn broadcast_catalog_event_inner(
                 }
             })
             .await;
-            if !matches!(res, Ok(true)) {
+            let delivered = matches!(res, Ok(true));
+            if !delivered {
                 if let Some(sid) = swarm_id {
                     unregister_active_peer_for_swarm(peer_id, sid);
                 } else {
                     unregister_active_peer(peer_id);
                 }
             }
-        });
+            delivered
+        }));
     }
+    handles
 }
 
 #[cfg(test)]
@@ -5923,5 +5984,314 @@ mod tests {
         assert!(is_authenticated_swarm_peer_for_gen(peer, 7));
         assert!(!is_authenticated_swarm_peer_for_gen(peer, 8));
         clear_active_peers();
+    }
+
+    #[tokio::test]
+    async fn broadcast_catalog_event_delivers_open_swarm_file_added_over_loopback() {
+        use iroh::endpoint::presets;
+        use iroh::protocol::Router;
+
+        let _guard = global_sync_state_test_lock().lock().await;
+        clear_active_peers();
+        crate::p2p::network_profile::set_campus_stealth_flag(false);
+
+        let dir_sender = TempDir::new().unwrap();
+        let db_sender = Arc::new(Database::open(&dir_sender.path().join("sender.db")).unwrap());
+        db_sender
+            .set_setting("network_profile_override", "trusted")
+            .unwrap();
+
+        let dir_recv = TempDir::new().unwrap();
+        let db_recv = Arc::new(Database::open(&dir_recv.path().join("recv.db")).unwrap());
+        db_recv
+            .set_setting("network_profile_override", "trusted")
+            .unwrap();
+
+        let ep_sender = Endpoint::builder(presets::N0)
+            .secret_key(SecretKey::generate())
+            .relay_mode(iroh::RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+        let ep_recv = Endpoint::builder(presets::N0)
+            .secret_key(SecretKey::generate())
+            .relay_mode(iroh::RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+
+        let alpn = get_sync_alpn(&db_recv);
+        let handler = CatalogSyncHandler::new(db_recv.clone(), None, ep_recv.id().to_string());
+        let router_recv = Router::builder(ep_recv.clone())
+            .accept(alpn.clone(), handler)
+            .spawn();
+
+        // Initial sync populates ep_sender's address knowledge and registers ep_recv as an active peer.
+        sync_catalog_with_peer(&ep_sender, &db_sender, None, ep_recv.addr())
+            .await
+            .unwrap();
+        assert!(get_active_peer_ids().contains(&ep_recv.id()));
+
+        let hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let record = BlobRecord {
+            hash: hash.to_string(),
+            name: Some("Lectures/Week1.pdf".to_string()),
+            size_bytes: 2048,
+            owner_node_id: Some(ep_sender.id().to_string()),
+            ..Default::default()
+        };
+
+        let delivered = broadcast_catalog_event_and_wait(
+            &ep_sender,
+            &alpn,
+            SyncMessage::FileAdded(record),
+        )
+        .await;
+        assert_eq!(delivered, 1);
+
+        // Wait briefly for the receiver's handler task to commit the FileAdded record.
+        let mut received = None;
+        for _ in 0..40 {
+            if let Ok(Some(blob)) = get_blob(&db_recv, hash) {
+                received = Some(blob);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let received = received.expect("receiver DB should contain broadcasted open-swarm file");
+        assert_eq!(received.name.as_deref(), Some("Lectures/Week1.pdf"));
+        assert_eq!(received.size_bytes, 2048);
+
+        let _ = router_recv.shutdown().await;
+        clear_active_peers();
+    }
+
+    #[tokio::test]
+    async fn broadcast_catalog_event_with_db_private_swarm_auth_succeeds_and_rejects_mismatch() {
+        use iroh::endpoint::presets;
+        use iroh::protocol::Router;
+
+        let _guard = global_sync_state_test_lock().lock().await;
+        clear_active_peers();
+        crate::p2p::network_profile::set_campus_stealth_flag(false);
+
+        let dir_sender = TempDir::new().unwrap();
+        let db_sender = Arc::new(Database::open(&dir_sender.path().join("sender.db")).unwrap());
+        db_sender
+            .set_setting("network_profile_override", "trusted")
+            .unwrap();
+        db_sender
+            .set_setting("network_secret", "private-course-alpha-2026")
+            .unwrap();
+
+        let dir_ok = TempDir::new().unwrap();
+        let db_ok = Arc::new(Database::open(&dir_ok.path().join("ok.db")).unwrap());
+        db_ok
+            .set_setting("network_profile_override", "trusted")
+            .unwrap();
+        db_ok
+            .set_setting("network_secret", "private-course-alpha-2026")
+            .unwrap();
+
+        let dir_wrong = TempDir::new().unwrap();
+        let db_wrong = Arc::new(Database::open(&dir_wrong.path().join("wrong.db")).unwrap());
+        db_wrong
+            .set_setting("network_profile_override", "trusted")
+            .unwrap();
+        db_wrong
+            .set_setting("network_secret", "private-course-beta-2026")
+            .unwrap();
+
+        let ep_sender = Endpoint::builder(presets::N0)
+            .secret_key(SecretKey::generate())
+            .relay_mode(iroh::RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+        let ep_ok = Endpoint::builder(presets::N0)
+            .secret_key(SecretKey::generate())
+            .relay_mode(iroh::RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+        let ep_wrong = Endpoint::builder(presets::N0)
+            .secret_key(SecretKey::generate())
+            .relay_mode(iroh::RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+
+        let router_ok = Router::builder(ep_ok.clone())
+            .accept(
+                PRIVATE_SYNC_ALPN,
+                CatalogSyncHandler::new(db_ok.clone(), None, ep_ok.id().to_string()),
+            )
+            .spawn();
+        let router_wrong = Router::builder(ep_wrong.clone())
+            .accept(
+                PRIVATE_SYNC_ALPN,
+                CatalogSyncHandler::new(db_wrong.clone(), None, ep_wrong.id().to_string()),
+            )
+            .spawn();
+
+        // Populate sender's address knowledge for both peers.
+        sync_catalog_with_peer(&ep_sender, &db_sender, None, ep_ok.addr())
+            .await
+            .unwrap();
+        // Establish transport-level address knowledge to ep_wrong (auth will fail on sync, which is expected).
+        let _ = sync_catalog_with_peer(&ep_sender, &db_sender, None, ep_wrong.addr()).await;
+
+        // Register both peers under sender's swarm & generation.
+        let sender_gen = db_sender.network_generation();
+        let sender_swarm = db_sender.swarm_id();
+        clear_active_peers();
+        register_active_peer_for_gen(ep_ok.id(), sender_gen, &db_sender);
+        register_active_peer_for_gen(ep_wrong.id(), sender_gen, &db_sender);
+
+        let hash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let record = BlobRecord {
+            hash: hash.to_string(),
+            name: Some("Private/ExamPrep.pdf".to_string()),
+            size_bytes: 4096,
+            owner_node_id: Some(ep_sender.id().to_string()),
+            ..Default::default()
+        };
+
+        let delivered = broadcast_catalog_event_with_db_and_wait(
+            &ep_sender,
+            &db_sender,
+            PRIVATE_SYNC_ALPN,
+            SyncMessage::FileAdded(record),
+        )
+        .await;
+        // Only the matching-passphrase peer succeeds; mismatched peer fails mutual auth.
+        assert_eq!(delivered, 1);
+
+        let mut ok_received = None;
+        for _ in 0..40 {
+            if let Ok(Some(blob)) = get_blob(&db_ok, hash) {
+                ok_received = Some(blob);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(
+            ok_received.is_some(),
+            "matching private-swarm peer should receive broadcasted file"
+        );
+        assert!(
+            get_blob(&db_wrong, hash).unwrap().is_none(),
+            "mismatched private-swarm peer must NOT receive broadcasted file"
+        );
+        assert!(
+            authenticated_swarm_peer_remaining_ttl_for_swarm(ep_ok.id(), sender_swarm, sender_gen)
+                .is_some(),
+            "matching peer should be recorded as authenticated for sender's swarm/gen"
+        );
+        let remaining_active = get_active_peer_ids_for_swarm(sender_swarm, sender_gen);
+        assert!(remaining_active.contains(&ep_ok.id()));
+        assert!(
+            !remaining_active.contains(&ep_wrong.id()),
+            "mismatched peer must be evicted from active peers on auth failure"
+        );
+
+        let _ = router_ok.shutdown().await;
+        let _ = router_wrong.shutdown().await;
+        clear_active_peers();
+    }
+
+    #[tokio::test]
+    async fn broadcast_catalog_event_evicts_unreachable_peers() {
+        use iroh::endpoint::presets;
+
+        let _guard = global_sync_state_test_lock().lock().await;
+        clear_active_peers();
+        crate::p2p::network_profile::set_campus_stealth_flag(false);
+
+        let dir = TempDir::new().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("sender.db")).unwrap());
+        db.set_setting("network_profile_override", "trusted")
+            .unwrap();
+
+        let ep_sender = Endpoint::builder(presets::N0)
+            .secret_key(SecretKey::generate())
+            .relay_mode(iroh::RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+
+        // 1. Open broadcast evicts unreachable peer via unregister_active_peer
+        let ghost_open = SecretKey::generate().public();
+        register_active_peer(ghost_open);
+        assert!(get_active_peer_ids().contains(&ghost_open));
+
+        let delivered_open = broadcast_catalog_event_and_wait(
+            &ep_sender,
+            DEFAULT_SYNC_ALPN,
+            SyncMessage::NodeAnnounce {
+                node_id: ep_sender.id().to_string(),
+                app_version: "0.0.0-test".to_string(),
+            },
+        )
+        .await;
+        assert_eq!(delivered_open, 0);
+        assert!(
+            !get_active_peer_ids().contains(&ghost_open),
+            "unreachable peer must be evicted after open broadcast failure"
+        );
+
+        // 2. DB-scoped broadcast evicts unreachable peer via unregister_active_peer_for_swarm
+        let ghost_scoped = SecretKey::generate().public();
+        let gen = db.network_generation();
+        let swarm = db.swarm_id();
+        register_active_peer_for_gen(ghost_scoped, gen, &db);
+        assert!(get_active_peer_ids_for_swarm(swarm, gen).contains(&ghost_scoped));
+
+        let delivered_scoped = broadcast_catalog_event_with_db_and_wait(
+            &ep_sender,
+            &db,
+            DEFAULT_SYNC_ALPN,
+            SyncMessage::NodeAnnounce {
+                node_id: ep_sender.id().to_string(),
+                app_version: "0.0.0-test".to_string(),
+            },
+        )
+        .await;
+        assert_eq!(delivered_scoped, 0);
+        assert!(
+            !get_active_peer_ids_for_swarm(swarm, gen).contains(&ghost_scoped),
+            "unreachable peer must be evicted after swarm-scoped broadcast failure"
+        );
+
+        clear_active_peers();
+    }
+
+    #[test]
+    fn broadcast_peer_addr_respects_campus_stealth_relay_only_mode() {
+        let peer_id = SecretKey::generate().public();
+        let custom_relay: iroh::RelayUrl = "https://relay.example.org/".parse().unwrap();
+        let eu_relay: iroh::RelayUrl = crate::p2p::relay::EU_RELAY_URL.parse().unwrap();
+
+        // Non-stealth mode: bare EndpointAddr with no forced relay URLs.
+        let normal_addr =
+            build_broadcast_peer_addr(peer_id, false, std::slice::from_ref(&custom_relay));
+        assert_eq!(normal_addr.id, peer_id);
+        assert_eq!(normal_addr.relay_urls().count(), 0);
+        assert_eq!(normal_addr.ip_addrs().count(), 0);
+
+        // Campus Stealth with no local relays: falls back to EU_RELAY_URL, zero direct IPs.
+        let stealth_fallback = build_broadcast_peer_addr(peer_id, true, &[]);
+        assert_eq!(stealth_fallback.id, peer_id);
+        assert_eq!(stealth_fallback.ip_addrs().count(), 0);
+        let fallback_relays: Vec<_> = stealth_fallback.relay_urls().cloned().collect();
+        assert_eq!(fallback_relays, vec![eu_relay]);
+
+        // Campus Stealth with local relays: attaches local relays, zero direct IPs.
+        let stealth_local =
+            build_broadcast_peer_addr(peer_id, true, std::slice::from_ref(&custom_relay));
+        assert_eq!(stealth_local.id, peer_id);
+        assert_eq!(stealth_local.ip_addrs().count(), 0);
+        let local_relays: Vec<_> = stealth_local.relay_urls().cloned().collect();
+        assert_eq!(local_relays, vec![custom_relay]);
     }
 }
