@@ -18,6 +18,23 @@ use crate::storage::db::Database;
 
 pub const TWO_YEARS_SECS: i64 = 63_072_000;
 pub const FIVE_YEARS_SECS: i64 = 157_766_400;
+/// Retention window for remote (non-local-origin) deletion tombstones (90 days).
+pub const REMOTE_TOMBSTONE_TTL_SECS: i64 = 90 * 86_400;
+
+/// Prune expired remote deletion tombstones older than [`REMOTE_TOMBSTONE_TTL_SECS`],
+/// strictly preserving all local-origin tombstones (`is_local_origin = 1`).
+pub fn prune_expired_remote_tombstones(db: &Database, now: i64) -> Result<usize> {
+    let cutoff = now.saturating_sub(REMOTE_TOMBSTONE_TTL_SECS);
+    let conn = db.lock();
+    let deleted = conn.execute(
+        "DELETE FROM deleted_blobs WHERE is_local_origin = 0 AND deleted_at < ?1",
+        rusqlite::params![cutoff],
+    )?;
+    if deleted > 0 {
+        tracing::info!(deleted, cutoff, "Pruned expired remote deletion tombstones");
+    }
+    Ok(deleted)
+}
 
 /// Run a single lifecycle pruning pass.
 /// Returns the list of purged blob hashes.
@@ -123,6 +140,9 @@ pub async fn run_lifecycle_pruning_pass(
             }
         }
     }
+
+    // Step C: Prune expired remote deletion tombstones while preserving local-origin tombstones
+    let _ = prune_expired_remote_tombstones(db, now)?;
 
     Ok(purged)
 }
@@ -362,6 +382,70 @@ mod tests {
         assert!(!dead_obao.exists(), "Purged blob .obao4 file must be deleted");
         assert!(!dead_sizes.exists(), "Purged blob .sizes4 file must be deleted");
         assert!(alive_data.exists(), "Surviving blob .data file must remain intact");
+    }
+
+    #[tokio::test]
+    async fn test_pruning_expires_old_remote_tombstones_and_preserves_local_origin() {
+        use crate::storage::blob_tracker::{
+            is_blob_tombstoned, record_deletion_tombstone, record_deletion_tombstone_local,
+            DeletionTombstone,
+        };
+
+        let (_dir, db) = make_test_db();
+        let now = current_unix_secs();
+        let expired_ts = now - REMOTE_TOMBSTONE_TTL_SECS - 3600;
+        let fresh_ts = now - 3600;
+
+        let remote_key = iroh::SecretKey::generate();
+        let remote_id = remote_key.public().to_string();
+        let local_key = iroh::SecretKey::generate();
+        let local_id = local_key.public().to_string();
+
+        let expired_remote_hash = iroh_blobs::Hash::new(b"expired-remote-tombstone").to_hex().to_string();
+        let fresh_remote_hash = iroh_blobs::Hash::new(b"fresh-remote-tombstone").to_hex().to_string();
+        let expired_local_hash = iroh_blobs::Hash::new(b"expired-local-tombstone").to_hex().to_string();
+
+        upsert_blob(&db, &expired_remote_hash, Some("old_remote.pdf"), 128, false, Some(&remote_id)).unwrap();
+        upsert_blob(&db, &fresh_remote_hash, Some("new_remote.pdf"), 128, false, Some(&remote_id)).unwrap();
+        upsert_blob(&db, &expired_local_hash, Some("old_local.pdf"), 128, false, Some(&local_id)).unwrap();
+
+        let t_expired_remote = DeletionTombstone::create_signed(
+            expired_remote_hash.clone(),
+            remote_id.clone(),
+            expired_ts,
+            &remote_key,
+        );
+        let t_fresh_remote = DeletionTombstone::create_signed(
+            fresh_remote_hash.clone(),
+            remote_id.clone(),
+            fresh_ts,
+            &remote_key,
+        );
+        let t_expired_local = DeletionTombstone::create_signed(
+            expired_local_hash.clone(),
+            local_id.clone(),
+            expired_ts,
+            &local_key,
+        );
+
+        assert!(record_deletion_tombstone(&db, &t_expired_remote).unwrap());
+        assert!(record_deletion_tombstone(&db, &t_fresh_remote).unwrap());
+        assert!(record_deletion_tombstone_local(&db, &t_expired_local).unwrap());
+
+        run_lifecycle_pruning_pass(&db, None).await.unwrap();
+
+        assert!(
+            !is_blob_tombstoned(&db, &expired_remote_hash).unwrap(),
+            "Expired remote tombstone must be pruned after REMOTE_TOMBSTONE_TTL_SECS"
+        );
+        assert!(
+            is_blob_tombstoned(&db, &fresh_remote_hash).unwrap(),
+            "Recent remote tombstone must be retained"
+        );
+        assert!(
+            is_blob_tombstoned(&db, &expired_local_hash).unwrap(),
+            "Expired local-origin tombstone must never be pruned"
+        );
     }
 }
 

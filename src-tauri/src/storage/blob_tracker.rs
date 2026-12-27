@@ -29,6 +29,12 @@ pub const MAX_UNCACHED_PER_SENDER: i64 = 500;
 /// Maximum total uncached (catalog-only) rows permitted globally across all owners.
 pub const MAX_UNCACHED_TOTAL: i64 = 5000;
 
+/// Maximum remote deletion tombstones permitted per canonical owner node ID.
+pub const MAX_REMOTE_TOMBSTONES_PER_OWNER: i64 = 200;
+
+/// Maximum total remote (non-local-origin) deletion tombstones permitted globally.
+pub const MAX_REMOTE_TOMBSTONES_TOTAL: i64 = 5000;
+
 /// Parse and canonicalize a remote node ID as a valid `iroh::PublicKey`.
 /// Returns `None` if missing, empty, or not a valid `iroh::PublicKey`.
 pub(crate) fn canonicalize_valid_public_key(raw: Option<&str>) -> Option<String> {
@@ -176,27 +182,6 @@ pub fn is_blob_tombstoned(db: &Database, hash: &str) -> Result<bool> {
         .optional()?
         .unwrap_or(false);
     Ok(exists)
-}
-
-/// Retrieve all recorded deletion tombstones.
-pub fn list_all_tombstones(db: &Database) -> Result<Vec<DeletionTombstone>> {
-    let conn = db.lock();
-    let mut stmt = conn.prepare(
-        "SELECT hash, owner_node_id, deleted_at, signature FROM deleted_blobs ORDER BY deleted_at DESC",
-    )?;
-    let rows = stmt.query_map([], |r| {
-        Ok(DeletionTombstone {
-            hash: r.get(0)?,
-            owner_node_id: r.get(1)?,
-            deleted_at: r.get(2)?,
-            signature: r.get(3)?,
-        })
-    })?;
-    let mut tombstones = Vec::new();
-    for row in rows {
-        tombstones.push(row?);
-    }
-    Ok(tombstones)
 }
 
 /// Retrieve at most `limit` deletion tombstones directly in SQL for catalog synchronization.
@@ -357,12 +342,19 @@ pub fn record_deletion_tombstone_ext(db: &Database, tombstone: &DeletionTombston
             );
             return Ok(false);
         }
-        let (owner_tombstone_count, existing_tombstone_owner): (i64, Option<String>) = {
+        let (owner_tombstone_count, remote_tombstone_count, existing_tombstone_owner): (i64, i64, Option<String>) = {
             let conn = db.lock();
             let count: i64 = conn
                 .query_row(
                     "SELECT COUNT(*) FROM deleted_blobs WHERE owner_node_id = ?1",
                     params![canon_owner],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let remote_total: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM deleted_blobs WHERE is_local_origin = 0",
+                    [],
                     |r| r.get(0),
                 )
                 .unwrap_or(0);
@@ -374,7 +366,7 @@ pub fn record_deletion_tombstone_ext(db: &Database, tombstone: &DeletionTombston
                 )
                 .optional()
                 .unwrap_or(None);
-            (count, existing_owner)
+            (count, remote_total, existing_owner)
         };
         if let Some(ref existing_owner) = existing_tombstone_owner {
             if !crate::storage::db::is_matching_node_id(existing_owner, &canon_owner) {
@@ -388,12 +380,21 @@ pub fn record_deletion_tombstone_ext(db: &Database, tombstone: &DeletionTombston
             }
             has_same_owner_tombstone = true;
         }
-        if existing_tombstone_owner.is_none() && owner_tombstone_count >= 200 {
-            tracing::warn!(
-                owner = %canon_owner,
-                "Rejected remote deletion tombstone: per-peer tombstone cap reached"
-            );
-            return Ok(false);
+        if existing_tombstone_owner.is_none() {
+            if remote_tombstone_count >= MAX_REMOTE_TOMBSTONES_TOTAL {
+                tracing::warn!(
+                    remote_tombstone_count,
+                    "Rejected remote deletion tombstone: global remote tombstone cap reached"
+                );
+                return Ok(false);
+            }
+            if owner_tombstone_count >= MAX_REMOTE_TOMBSTONES_PER_OWNER {
+                tracing::warn!(
+                    owner = %canon_owner,
+                    "Rejected remote deletion tombstone: per-peer tombstone cap reached"
+                );
+                return Ok(false);
+            }
         }
     }
 
@@ -446,19 +447,34 @@ pub fn record_deletion_tombstone_ext(db: &Database, tombstone: &DeletionTombston
     }
 
     // 3. Persist verified tombstone in SQLite (keep deleted_at and signature atomic;
-    // never let a remote tombstone overwrite another owner's tombstone or downgrade a newer signature).
+    // never let a remote tombstone overwrite another owner's tombstone, downgrade a newer signature,
+    // or clear local-origin protection).
     {
         let conn = db.lock();
         if is_local_origin {
             conn.execute(
-                "INSERT INTO deleted_blobs(hash, owner_node_id, deleted_at, signature)
-                 VALUES(?1, ?2, ?3, ?4)
+                "INSERT INTO deleted_blobs(hash, owner_node_id, deleted_at, signature, is_local_origin)
+                 VALUES(?1, ?2, ?3, ?4, 1)
                  ON CONFLICT(hash) DO UPDATE SET
-                     owner_node_id = excluded.owner_node_id,
-                     deleted_at    = excluded.deleted_at,
-                     signature     = excluded.signature
-                 WHERE excluded.deleted_at > deleted_blobs.deleted_at
-                    OR deleted_blobs.owner_node_id != excluded.owner_node_id",
+                     owner_node_id = CASE
+                         WHEN excluded.deleted_at > deleted_blobs.deleted_at
+                           OR deleted_blobs.owner_node_id != excluded.owner_node_id
+                         THEN excluded.owner_node_id
+                         ELSE deleted_blobs.owner_node_id
+                     END,
+                     deleted_at = CASE
+                         WHEN excluded.deleted_at > deleted_blobs.deleted_at
+                           OR deleted_blobs.owner_node_id != excluded.owner_node_id
+                         THEN excluded.deleted_at
+                         ELSE deleted_blobs.deleted_at
+                     END,
+                     signature = CASE
+                         WHEN excluded.deleted_at > deleted_blobs.deleted_at
+                           OR deleted_blobs.owner_node_id != excluded.owner_node_id
+                         THEN excluded.signature
+                         ELSE deleted_blobs.signature
+                     END,
+                     is_local_origin = 1",
                 params![
                     tombstone.hash,
                     canon_owner,
@@ -467,9 +483,51 @@ pub fn record_deletion_tombstone_ext(db: &Database, tombstone: &DeletionTombston
                 ],
             )?;
         } else {
+            // Re-verify global and per-peer caps inside the write lock for new hashes to
+            // prevent concurrent remote tombstone calls from overshooting the limits.
+            if !has_same_owner_tombstone {
+                let exists_now: bool = conn
+                    .query_row(
+                        "SELECT 1 FROM deleted_blobs WHERE hash = ?1 LIMIT 1",
+                        params![tombstone.hash],
+                        |_| Ok(true),
+                    )
+                    .optional()?
+                    .unwrap_or(false);
+                if !exists_now {
+                    let remote_total: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM deleted_blobs WHERE is_local_origin = 0",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(0);
+                    if remote_total >= MAX_REMOTE_TOMBSTONES_TOTAL {
+                        tracing::warn!(
+                            remote_tombstone_count = remote_total,
+                            "Rejected remote deletion tombstone: global remote tombstone cap reached"
+                        );
+                        return Ok(false);
+                    }
+                    let owner_count: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM deleted_blobs WHERE owner_node_id = ?1",
+                            params![canon_owner],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(0);
+                    if owner_count >= MAX_REMOTE_TOMBSTONES_PER_OWNER {
+                        tracing::warn!(
+                            owner = %canon_owner,
+                            "Rejected remote deletion tombstone: per-peer tombstone cap reached"
+                        );
+                        return Ok(false);
+                    }
+                }
+            }
             conn.execute(
-                "INSERT INTO deleted_blobs(hash, owner_node_id, deleted_at, signature)
-                 VALUES(?1, ?2, ?3, ?4)
+                "INSERT INTO deleted_blobs(hash, owner_node_id, deleted_at, signature, is_local_origin)
+                 VALUES(?1, ?2, ?3, ?4, 0)
                  ON CONFLICT(hash) DO UPDATE SET
                      deleted_at = excluded.deleted_at,
                      signature  = excluded.signature
@@ -1716,15 +1774,28 @@ pub fn ingest_remote_tombstones_batch(
                 }
             }
 
-            // Per-peer tombstone cap on canonical owner (AUDIT-28, TRACK-6)
+            // Global and per-peer tombstone caps on new remote hashes (AUDIT-28, TRACK-6)
             if existing_tombstone_owner.is_none() {
+                let remote_tombstone_count: i64 = tx
+                    .prepare_cached(
+                        "SELECT COUNT(*) FROM deleted_blobs WHERE is_local_origin = 0",
+                    )?
+                    .query_row([], |r| r.get(0))
+                    .unwrap_or(0);
+                if remote_tombstone_count >= MAX_REMOTE_TOMBSTONES_TOTAL {
+                    tracing::warn!(
+                        remote_tombstone_count,
+                        "Rejected remote deletion tombstone: global remote tombstone cap reached"
+                    );
+                    continue;
+                }
                 let owner_tombstone_count: i64 = tx
                     .prepare_cached(
                         "SELECT COUNT(*) FROM deleted_blobs WHERE owner_node_id = ?1",
                     )?
                     .query_row(params![canon_owner], |r| r.get(0))
                     .unwrap_or(0);
-                if owner_tombstone_count >= 200 {
+                if owner_tombstone_count >= MAX_REMOTE_TOMBSTONES_PER_OWNER {
                     tracing::warn!(
                         owner = %canon_owner,
                         "Rejected remote deletion tombstone: per-peer tombstone cap reached"
@@ -1783,10 +1854,11 @@ pub fn ingest_remote_tombstones_batch(
             }
 
             // Persist verified tombstone (keep deleted_at and signature atomic;
-            // never overwrite another owner's tombstone or downgrade a newer signature)
+            // never overwrite another owner's tombstone, downgrade a newer signature,
+            // or clear local-origin protection)
             tx.prepare_cached(
-                "INSERT INTO deleted_blobs(hash, owner_node_id, deleted_at, signature)
-                 VALUES(?1, ?2, ?3, ?4)
+                "INSERT INTO deleted_blobs(hash, owner_node_id, deleted_at, signature, is_local_origin)
+                 VALUES(?1, ?2, ?3, ?4, 0)
                  ON CONFLICT(hash) DO UPDATE SET
                      deleted_at = excluded.deleted_at,
                      signature  = excluded.signature
@@ -5712,5 +5784,206 @@ mod tests {
         assert!(folders.contains(&r"esc\dir/child".to_string()));
         assert!(folders.contains(&"escXdir/child".to_string()));
         assert!(get_blob(&db, h_bs).unwrap().is_some());
+    }
+
+    #[test]
+    fn tombstone_global_cap_blocks_ephemeral_key_flood_preserves_local_and_same_owner_refresh() {
+        let (_dir, db) = make_db();
+        let now = now_unix();
+
+        // 0. Verify idx_deleted_blobs_deleted_at index exists and is used by list_tombstones_limited
+        {
+            let conn = db.lock();
+            let plan: String = conn
+                .query_row(
+                    "EXPLAIN QUERY PLAN
+                     SELECT hash, owner_node_id, deleted_at, signature
+                     FROM deleted_blobs
+                     ORDER BY deleted_at DESC, hash ASC
+                     LIMIT 500",
+                    [],
+                    |r| r.get::<_, String>(3),
+                )
+                .unwrap();
+            assert!(
+                plan.contains("idx_deleted_blobs_deleted_at"),
+                "Expected list_tombstones_limited to use idx_deleted_blobs_deleted_at, got plan: {plan}"
+            );
+        }
+
+        // 1. Record a local-origin tombstone before the remote flood
+        let local_key = iroh::SecretKey::generate();
+        let local_id = local_key.public().to_string();
+        let local_hash_before = format!("a0{:062x}", 1);
+        upsert_blob(&db, &local_hash_before, Some("local_before.pdf"), 512, false, Some(&local_id))
+            .unwrap();
+        let local_t_before = DeletionTombstone::create_signed(
+            local_hash_before.clone(),
+            local_id.clone(),
+            now - 100,
+            &local_key,
+        );
+        assert!(record_deletion_tombstone_local(&db, &local_t_before).unwrap());
+
+        // 2. Flood MAX_REMOTE_TOMBSTONES_TOTAL remote tombstones by cycling ephemeral Ed25519 keys.
+        //    First 24 keys * 200 = 4800 via batch ingestion; 25th key * 200 = 200 via single-tombstone path.
+        let batch_keys = (MAX_REMOTE_TOMBSTONES_TOTAL / MAX_REMOTE_TOMBSTONES_PER_OWNER) as usize - 1;
+        let per_key = MAX_REMOTE_TOMBSTONES_PER_OWNER as usize;
+        let mut seq: usize = 0;
+
+        for _ in 0..batch_keys {
+            let eph_key = iroh::SecretKey::generate();
+            let eph_id = eph_key.public().to_string();
+            let mut records = Vec::with_capacity(per_key);
+            let mut tombstones = Vec::with_capacity(per_key);
+            for _ in 0..per_key {
+                seq += 1;
+                let h = format!("f{:063x}", seq);
+                records.push(BlobRecord {
+                    hash: h.clone(),
+                    name: Some(format!("flood_{seq}.pdf")),
+                    size_bytes: 128,
+                    owner_node_id: Some(eph_id.clone()),
+                    ..Default::default()
+                });
+                tombstones.push(DeletionTombstone::create_signed(
+                    h,
+                    eph_id.clone(),
+                    now - 50,
+                    &eph_key,
+                ));
+            }
+            ingest_remote_catalog_batch(&db, records, Some(&eph_id)).unwrap();
+            let accepted = ingest_remote_tombstones_batch(&db, tombstones).unwrap();
+            assert_eq!(accepted.len(), per_key);
+        }
+
+        // Fill the final 200 slots via upsert_remote_catalog_blob + record_deletion_tombstone
+        let last_key = iroh::SecretKey::generate();
+        let last_id = last_key.public().to_string();
+        let mut last_recorded_hash = String::new();
+        for _ in 0..per_key {
+            seq += 1;
+            let h = format!("f{:063x}", seq);
+            upsert_remote_catalog_blob(
+                &db,
+                &h,
+                Some(&format!("flood_{seq}.pdf")),
+                128,
+                Some(&last_id),
+                Some(&last_id),
+            )
+            .unwrap();
+            let t = DeletionTombstone::create_signed(h.clone(), last_id.clone(), now - 40, &last_key);
+            assert!(record_deletion_tombstone(&db, &t).unwrap());
+            last_recorded_hash = h;
+        }
+
+        let count_remote = || -> i64 {
+            let conn = db.lock();
+            conn.query_row(
+                "SELECT COUNT(*) FROM deleted_blobs WHERE is_local_origin = 0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(count_remote(), MAX_REMOTE_TOMBSTONES_TOTAL);
+
+        // 3. A brand-new ephemeral keypair must be rejected by both single and batch paths at the global cap.
+        let overflow_key = iroh::SecretKey::generate();
+        let overflow_id = overflow_key.public().to_string();
+        let overflow_single_hash = format!("f{:063x}", seq + 1);
+        upsert_remote_catalog_blob(
+            &db,
+            &overflow_single_hash,
+            Some("overflow_single.pdf"),
+            128,
+            Some(&overflow_id),
+            Some(&overflow_id),
+        )
+        .unwrap();
+        let overflow_single_t = DeletionTombstone::create_signed(
+            overflow_single_hash.clone(),
+            overflow_id.clone(),
+            now - 10,
+            &overflow_key,
+        );
+        assert!(
+            !record_deletion_tombstone(&db, &overflow_single_t).unwrap(),
+            "Single remote tombstone must be rejected once MAX_REMOTE_TOMBSTONES_TOTAL is reached"
+        );
+        assert!(!is_blob_tombstoned(&db, &overflow_single_hash).unwrap());
+
+        let overflow_batch_hash = format!("f{:063x}", seq + 2);
+        upsert_remote_catalog_blob(
+            &db,
+            &overflow_batch_hash,
+            Some("overflow_batch.pdf"),
+            128,
+            Some(&overflow_id),
+            Some(&overflow_id),
+        )
+        .unwrap();
+        let overflow_batch_t = DeletionTombstone::create_signed(
+            overflow_batch_hash.clone(),
+            overflow_id.clone(),
+            now - 10,
+            &overflow_key,
+        );
+        let overflow_accepted = ingest_remote_tombstones_batch(&db, vec![overflow_batch_t]).unwrap();
+        assert!(
+            overflow_accepted.is_empty(),
+            "Batch remote tombstone must be rejected once MAX_REMOTE_TOMBSTONES_TOTAL is reached"
+        );
+        assert!(!is_blob_tombstoned(&db, &overflow_batch_hash).unwrap());
+        assert_eq!(count_remote(), MAX_REMOTE_TOMBSTONES_TOTAL);
+
+        // 4. Same-owner timestamp refresh on an already-stored tombstone must still succeed at the cap.
+        let refresh_single = DeletionTombstone::create_signed(
+            last_recorded_hash.clone(),
+            last_id.clone(),
+            now - 20,
+            &last_key,
+        );
+        assert!(
+            record_deletion_tombstone(&db, &refresh_single).unwrap(),
+            "Same-owner refresh must bypass global remote tombstone cap"
+        );
+        assert_eq!(
+            get_tombstone(&db, &last_recorded_hash).unwrap().unwrap().deleted_at,
+            now - 20
+        );
+        let refresh_batch = DeletionTombstone::create_signed(
+            last_recorded_hash.clone(),
+            last_id.clone(),
+            now - 5,
+            &last_key,
+        );
+        let refreshed = ingest_remote_tombstones_batch(&db, vec![refresh_batch]).unwrap();
+        assert_eq!(refreshed, vec![last_recorded_hash.clone()]);
+        assert_eq!(
+            get_tombstone(&db, &last_recorded_hash).unwrap().unwrap().deleted_at,
+            now - 5
+        );
+        assert_eq!(count_remote(), MAX_REMOTE_TOMBSTONES_TOTAL);
+
+        // 5. Local-origin deletions must remain intact and continue to succeed even at the remote cap.
+        assert!(is_blob_tombstoned(&db, &local_hash_before).unwrap());
+        let local_hash_after = format!("a0{:062x}", 2);
+        upsert_blob(&db, &local_hash_after, Some("local_after.pdf"), 512, false, Some(&local_id))
+            .unwrap();
+        let local_t_after = DeletionTombstone::create_signed(
+            local_hash_after.clone(),
+            local_id.clone(),
+            now,
+            &local_key,
+        );
+        assert!(
+            record_deletion_tombstone_local(&db, &local_t_after).unwrap(),
+            "Local-origin deletion must succeed even when global remote tombstone cap is reached"
+        );
+        assert!(is_blob_tombstoned(&db, &local_hash_after).unwrap());
+        assert_eq!(count_remote(), MAX_REMOTE_TOMBSTONES_TOTAL);
     }
 }
