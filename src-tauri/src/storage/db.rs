@@ -4863,4 +4863,151 @@ mod tests {
         // Deleting the active workspace fails
         assert!(db.delete_network_database("").is_err());
     }
+
+    #[test]
+    fn clear_active_database_wipes_all_9_catalog_tables_and_orphans_preserving_settings_and_other_networks() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Database::open(&dir.path().join("p2pstud.db")).unwrap();
+        let blob_dir = db.resolve_blob_dir();
+        let data_dir = blob_dir.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let active_hash = format!("{:064x}", 0x1111u64);
+        let other_hash = format!("{:064x}", 0x2222u64);
+        let active_blob_path = data_dir.join(format!("{active_hash}.data"));
+        let other_blob_path = data_dir.join(format!("{other_hash}.data"));
+
+        // Seed a separate private network database with its own blob & disk file.
+        db.switch_network("other-private-workspace").unwrap();
+        {
+            let conn = db.lock();
+            conn.execute(
+                "INSERT INTO local_blobs (hash, size_bytes, last_accessed_at, is_pinned, name)
+                 VALUES (?1, 128, 1000, 0, 'other.pdf')",
+                params![&other_hash],
+            )
+            .unwrap();
+        }
+        std::fs::write(&other_blob_path, b"other-workspace-bytes").unwrap();
+
+        // Switch back to the default public workspace and populate all 9 catalog tables + custom settings.
+        db.switch_network("").unwrap();
+        db.set_setting("cache_limit_bytes", "987654321").unwrap();
+        db.set_setting("theme", "dark").unwrap();
+        std::fs::write(&active_blob_path, b"active-workspace-bytes").unwrap();
+
+        {
+            let conn = db.lock();
+            conn.execute(
+                "INSERT INTO local_blobs (hash, size_bytes, last_accessed_at, is_pinned, name)
+                 VALUES (?1, 256, 2000, 0, 'active.pdf')",
+                params![&active_hash],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO file_seeds (hash, peer_node_id, last_seen_at)
+                 VALUES (?1, 'peer_1', 2000)",
+                params![&active_hash],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO virtual_folders (path, created_at) VALUES ('CS101/Lectures', 2000)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO file_keep_votes (hash, voter_node_id, voted_at)
+                 VALUES (?1, 'voter_1', 2000)",
+                params![&active_hash],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO file_ratings (hash, voter_node_id, rating, voted_at)
+                 VALUES (?1, 'voter_1', 1, 2000)",
+                params![&active_hash],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO file_stars (hash, starred_at) VALUES (?1, 2000)",
+                params![&active_hash],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO quarantine_reports (hash, reporter_node_id, reported_at, reason)
+                 VALUES (?1, 'reporter_1', 2000, 'spam')",
+                params![&active_hash],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO transfer_resume_queue (hash, name, total_bytes, received_bytes, source_peer, created_at, updated_at)
+                 VALUES (?1, 'active.pdf', 256, 64, 'peer_1', 2000, 2000)",
+                params![&active_hash],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO deleted_blobs (hash, owner_node_id, deleted_at, signature)
+                 VALUES (?1, 'owner_1', 2000, 'sig_abc')",
+                params![&active_hash],
+            )
+            .unwrap();
+        }
+
+        // Execute clear_active_database on the public workspace.
+        db.clear_active_database().unwrap();
+
+        // All 9 catalog tables in the active DB must be empty.
+        let catalog_tables = [
+            "file_seeds",
+            "local_blobs",
+            "virtual_folders",
+            "file_keep_votes",
+            "file_ratings",
+            "file_stars",
+            "quarantine_reports",
+            "transfer_resume_queue",
+            "deleted_blobs",
+        ];
+        {
+            let conn = db.lock();
+            for table in catalog_tables {
+                let count: i64 = conn
+                    .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(count, 0, "expected table {table} to be cleared");
+            }
+        }
+
+        // Settings in the active DB must be preserved.
+        assert_eq!(
+            db.get_setting("cache_limit_bytes").unwrap().as_deref(),
+            Some("987654321")
+        );
+        assert_eq!(db.get_setting("theme").unwrap().as_deref(), Some("dark"));
+
+        // Active-only disk blob was purged, while the other workspace's disk blob survives.
+        assert!(
+            !active_blob_path.exists(),
+            "orphaned active workspace disk blob must be removed"
+        );
+        assert!(
+            other_blob_path.exists(),
+            "other workspace's disk blob must not be removed"
+        );
+
+        // Other workspace's SQLite database must be completely untouched.
+        db.switch_network("other-private-workspace").unwrap();
+        let other_count: i64 = {
+            let conn = db.lock();
+            conn.query_row(
+                "SELECT COUNT(*) FROM local_blobs WHERE hash = ?1",
+                params![&other_hash],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            other_count, 1,
+            "other network database records must remain intact"
+        );
+    }
 }
