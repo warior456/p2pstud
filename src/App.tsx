@@ -206,6 +206,8 @@ export default function App() {
   const [newFilterExts, setNewFilterExts] = useState('');
   const [pdfData, setPdfData] = useState<Uint8Array | null>(null);
   const [pdfLoading, setPdfLoading] = useState(false);
+  const [pdfFile, setPdfFile] = useState<FileEntry | null>(null);
+  const [pdfLoadError, setPdfLoadError] = useState<string | null>(null);
   const [markdownHash, setMarkdownHash] = useState<string | null>(null);
   const [markdownName, setMarkdownName] = useState<string>('');
   const [viewerRetryKey, setViewerRetryKey] = useState(0);
@@ -290,12 +292,16 @@ export default function App() {
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (document.querySelector('dialog[open]')) {
+          return;
+        }
         e.preventDefault();
+        e.stopImmediatePropagation();
         closeNavDrawer(true);
       }
     };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => window.removeEventListener('keydown', handleKeyDown, true);
   }, [isNavDrawerOpen, closeNavDrawer]);
 
   useEffect(() => {
@@ -575,7 +581,9 @@ export default function App() {
         setSelectedHash(null);
         setSelectedHashes([]);
         pdfLoadRequestIdRef.current += 1;
+        setPdfFile(null);
         setPdfData(null);
+        setPdfLoadError(null);
         setPdfLoading(false);
         setMarkdownHash(null);
         setMarkdownName('');
@@ -1972,6 +1980,8 @@ export default function App() {
       pdfLoadRequestIdRef.current += 1;
       setPdfData(null);
       setPdfLoading(false);
+      setPdfLoadError(null);
+      setPdfFile(null);
     }
     if (currentView !== 'markdown') {
       setMarkdownHash(null);
@@ -1994,6 +2004,8 @@ export default function App() {
     const lowerName = file.name.toLowerCase();
     if (lowerName.endsWith('.pdf')) {
       const requestId = ++pdfLoadRequestIdRef.current;
+      setPdfFile(file);
+      setPdfLoadError(null);
       setCurrentView('pdf');
       setPdfData(null);
       setPdfLoading(true);
@@ -2003,12 +2015,16 @@ export default function App() {
         if (bytes.length > 0) {
           setPdfData(bytes);
         } else {
-          enqueueToast(`"${file.name}" is empty or could not be read.`, { variant: 'warning' });
+          const message = `"${file.name}" is empty or could not be read.`;
+          setPdfLoadError(message);
+          enqueueToast(message, { variant: 'warning' });
         }
       } catch (err) {
         if (pdfLoadRequestIdRef.current !== requestId) return;
         console.error(err);
-        enqueueToast(`Could not open "${file.name}". It may not be cached and no peers are online.`, { variant: 'error' });
+        const message = `Could not open "${file.name}". It may not be cached and no peers are online.`;
+        setPdfLoadError(message);
+        enqueueToast(message, { variant: 'error' });
       } finally {
         if (pdfLoadRequestIdRef.current === requestId) {
           setPdfLoading(false);
@@ -2022,6 +2038,12 @@ export default function App() {
       enqueueToast(`Preview is not available for "${file.name}". Use Download to save it.`, { variant: 'info' });
     }
   }, [enqueueToast]);
+
+  const handleRetryPdfLoad = useCallback(() => {
+    if (pdfFile) {
+      void handleSelectFile(pdfFile);
+    }
+  }, [pdfFile, handleSelectFile]);
 
   const handlePreview = useCallback((hash: string) => {
     const f = filesByHashRef.current.get(hash);
@@ -2610,6 +2632,9 @@ export default function App() {
         <aside
           id="workspace-navigation-drawer"
           ref={navDrawerRef}
+          role={isNavDrawerOpen ? 'dialog' : undefined}
+          aria-modal={isNavDrawerOpen ? 'true' : undefined}
+          aria-label={isNavDrawerOpen ? 'Workspace navigation' : undefined}
           tabIndex={-1}
           className={`${
             isNavDrawerOpen
@@ -3092,7 +3117,20 @@ export default function App() {
               <Suspense fallback={<ViewerLoadingFallback label="Loading PDF viewer..." />}>
                 <LazyPdfViewer
                   data={pdfData}
+                  fileName={pdfFile?.name}
                   isLoading={pdfLoading}
+                  loadError={pdfLoadError}
+                  shortcutsDisabled={
+                    isNavDrawerOpen ||
+                    showQuitModal ||
+                    showAddFilterModal ||
+                    showOnboardingModal ||
+                    showZipModal ||
+                    Boolean(securityModalTarget)
+                  }
+                  onRetry={pdfFile ? handleRetryPdfLoad : undefined}
+                  onDownload={pdfFile ? () => void handleSaveAs(pdfFile.hash) : undefined}
+                  onOpenExternal={pdfFile ? () => void handleOpenExternal(pdfFile.hash) : undefined}
                   onClose={() => setCurrentView('explorer')}
                 />
               </Suspense>
