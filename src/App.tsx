@@ -309,12 +309,16 @@ export default function App() {
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (document.querySelector('dialog[open]')) {
+          return;
+        }
         e.preventDefault();
+        e.stopImmediatePropagation();
         closeNavDrawer(true);
       }
     };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => window.removeEventListener('keydown', handleKeyDown, true);
   }, [isNavDrawerOpen, closeNavDrawer]);
 
   useEffect(() => {
@@ -2418,6 +2422,9 @@ export default function App() {
         <aside
           id="workspace-navigation-drawer"
           ref={navDrawerRef}
+          role={isNavDrawerOpen ? 'dialog' : undefined}
+          aria-modal={isNavDrawerOpen ? 'true' : undefined}
+          aria-label={isNavDrawerOpen ? 'Workspace navigation' : undefined}
           tabIndex={-1}
           className={`${
             isNavDrawerOpen
@@ -2967,6 +2974,14 @@ export default function App() {
                   fileName={pdfFile?.name}
                   isLoading={pdfLoading}
                   loadError={pdfLoadError}
+                  shortcutsDisabled={
+                    isNavDrawerOpen ||
+                    showQuitModal ||
+                    showAddFilterModal ||
+                    showOnboardingModal ||
+                    showZipModal ||
+                    Boolean(securityModalTarget)
+                  }
                   onRetry={pdfFile ? handleRetryPdfLoad : undefined}
                   onDownload={pdfFile ? () => void handleSaveAs(pdfFile.hash) : undefined}
                   onOpenExternal={pdfFile ? () => void handleOpenExternal(pdfFile.hash) : undefined}

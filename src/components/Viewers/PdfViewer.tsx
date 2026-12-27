@@ -76,6 +76,7 @@ export interface PdfViewerProps {
   fileName?: string;
   isLoading?: boolean;
   loadError?: string | null;
+  shortcutsDisabled?: boolean;
   onRetry?: () => void;
   onDownload?: () => void;
   onOpenExternal?: () => void;
@@ -114,11 +115,17 @@ function isEditableTarget(target: EventTarget | null): boolean {
   );
 }
 
+function hasActiveModalOverlay(): boolean {
+  if (typeof document === 'undefined') return false;
+  return Boolean(document.querySelector('dialog[open], [aria-modal="true"]'));
+}
+
 export const PdfViewer: React.FC<PdfViewerProps> = ({
   data,
   fileName,
   isLoading = false,
   loadError = null,
+  shortcutsDisabled = false,
   onRetry,
   onDownload,
   onOpenExternal,
@@ -462,7 +469,11 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
 
   // Keyboard shortcuts for study navigation
   useEffect(() => {
+    if (shortcutsDisabled) return;
+
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      if (hasActiveModalOverlay()) return;
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       if (isEditableTarget(e.target)) return;
 
@@ -517,7 +528,15 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [handleNextPage, handlePrevPage, handleZoomIn, handleZoomOut, handleZoomReset, onClose]);
+  }, [
+    handleNextPage,
+    handlePrevPage,
+    handleZoomIn,
+    handleZoomOut,
+    handleZoomReset,
+    onClose,
+    shortcutsDisabled,
+  ]);
 
   const activeError = !loading ? loadError || error : null;
   const showSidebar = sidebarOpen && Boolean(pdfDoc) && !activeError && !loading;

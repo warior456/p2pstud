@@ -1,7 +1,10 @@
+import { useState } from 'react';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import * as pdfjsLib from 'pdfjs-dist';
 import { PdfViewer } from '../components/Viewers/PdfViewer';
+import { ModalDialog } from '../components/Modals/ModalDialog';
 
 vi.mock('pdfjs-dist', () => ({
   GlobalWorkerOptions: { workerSrc: '' },
@@ -589,5 +592,200 @@ describe('PdfViewer Component', () => {
     } finally {
       (globalThis as any).ResizeObserver = prevRO;
     }
+  });
+
+  it('suppresses Escape and study shortcuts while ModalDialog is open and restores them after closing', async () => {
+    const user = userEvent.setup();
+    const page = createMockPage(600, 800);
+    const mockDoc = {
+      numPages: 5,
+      getPage: vi.fn().mockResolvedValue(page),
+      getOutline: vi.fn().mockResolvedValue(null),
+    };
+    vi.mocked(pdfjsLib.getDocument).mockReturnValue({
+      promise: Promise.resolve(mockDoc),
+      destroy: vi.fn(),
+    } as any);
+
+    const pdfOnClose = vi.fn();
+    const modalOnClose = vi.fn();
+
+    function PdfWithModalHarness() {
+      const [modalOpen, setModalOpen] = useState(false);
+      return (
+        <div>
+          <button type="button" onClick={() => setModalOpen(true)}>
+            Open Confirm Modal
+          </button>
+          <PdfViewer
+            data={new Uint8Array([0x25, 0x50, 0x44, 0x46])}
+            fileName="Study_Notes.pdf"
+            onClose={pdfOnClose}
+          />
+          <ModalDialog
+            isOpen={modalOpen}
+            onClose={() => {
+              modalOnClose();
+              setModalOpen(false);
+            }}
+            titleId="pdf-overlay-modal-title"
+          >
+            <div>
+              <h2 id="pdf-overlay-modal-title">Confirm Action</h2>
+              <button type="button" onClick={() => setModalOpen(false)}>
+                Keep Reading
+              </button>
+            </div>
+          </ModalDialog>
+        </div>
+      );
+    }
+
+    render(<PdfWithModalHarness />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Page 1 of 5')).toBeInTheDocument();
+    });
+    expect(screen.getByText('120%')).toBeInTheDocument();
+    expect(screen.getByRole('complementary', { name: 'Document navigation' })).toBeInTheDocument();
+
+    // Open ModalDialog over PdfViewer
+    const trigger = screen.getByRole('button', { name: 'Open Confirm Modal' });
+    await user.click(trigger);
+    expect(screen.getByRole('dialog', { name: 'Confirm Action' })).toBeInTheDocument();
+
+    // Focus a button inside the modal and press PDF study shortcut keys
+    const keepReadingBtn = screen.getByRole('button', { name: 'Keep Reading' });
+    keepReadingBtn.focus();
+    await user.keyboard('{ArrowRight}{PageDown}+=-_0[[');
+
+    // Also verify window-targeted keydown events are ignored while dialog[open] exists
+    for (const key of ['ArrowRight', 'PageDown', '+', '=', '-', '_', '0', '[']) {
+      fireEvent.keyDown(window, { key });
+    }
+
+    expect(screen.getByText('Page 1 of 5')).toBeInTheDocument();
+    expect(screen.getByText('120%')).toBeInTheDocument();
+    expect(screen.getByRole('complementary', { name: 'Document navigation' })).toBeInTheDocument();
+    expect(pdfOnClose).not.toHaveBeenCalled();
+
+    // Pressing Escape dismisses ONLY the modal and keeps PdfViewer open
+    await user.keyboard('{Escape}');
+    expect(modalOnClose).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('dialog', { name: 'Confirm Action' })).not.toBeInTheDocument();
+    expect(pdfOnClose).not.toHaveBeenCalled();
+    expect(trigger).toHaveFocus();
+    expect(screen.getByText('Page 1 of 5')).toBeInTheDocument();
+    expect(screen.getByText('120%')).toBeInTheDocument();
+
+    // After closing the modal, study shortcuts and Escape work again on PdfViewer
+    fireEvent.keyDown(window, { key: 'ArrowRight' });
+    await waitFor(() => {
+      expect(screen.getByText('Page 2 of 5')).toBeInTheDocument();
+    });
+
+    fireEvent.keyDown(window, { key: '+' });
+    await waitFor(() => {
+      expect(screen.getByText('140%')).toBeInTheDocument();
+    });
+
+    fireEvent.keyDown(window, { key: '[' });
+    expect(screen.queryByRole('complementary', { name: 'Document navigation' })).not.toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(pdfOnClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('skips shortcuts when event.defaultPrevented is true, an [aria-modal="true"] overlay exists, or shortcutsDisabled is true', async () => {
+    const page = createMockPage(600, 800);
+    const mockDoc = {
+      numPages: 4,
+      getPage: vi.fn().mockResolvedValue(page),
+      getOutline: vi.fn().mockResolvedValue(null),
+    };
+    vi.mocked(pdfjsLib.getDocument).mockReturnValue({
+      promise: Promise.resolve(mockDoc),
+      destroy: vi.fn(),
+    } as any);
+
+    const onClose = vi.fn();
+    const pdfBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46]);
+    const { rerender } = render(
+      <PdfViewer
+        data={pdfBytes}
+        fileName="Guarded.pdf"
+        onClose={onClose}
+      />
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('Page 1 of 4')).toBeInTheDocument();
+    });
+    expect(screen.getByText('120%')).toBeInTheDocument();
+    expect(screen.getByRole('complementary', { name: 'Document navigation' })).toBeInTheDocument();
+
+    // 1. defaultPrevented events must be skipped
+    for (const key of ['Escape', 'ArrowRight', 'PageDown', '+', '-', '0', '[']) {
+      const preventedEvent = new KeyboardEvent('keydown', {
+        key,
+        bubbles: true,
+        cancelable: true,
+      });
+      preventedEvent.preventDefault();
+      window.dispatchEvent(preventedEvent);
+    }
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByText('Page 1 of 4')).toBeInTheDocument();
+    expect(screen.getByText('120%')).toBeInTheDocument();
+    expect(screen.getByRole('complementary', { name: 'Document navigation' })).toBeInTheDocument();
+
+    // 2. [aria-modal="true"] overlay (e.g. mobile navigation drawer) suppresses shortcuts
+    const drawerOverlay = document.createElement('aside');
+    drawerOverlay.setAttribute('aria-modal', 'true');
+    document.body.appendChild(drawerOverlay);
+    try {
+      for (const key of ['Escape', 'ArrowRight', 'PageDown', '+', '-', '0', '[']) {
+        fireEvent.keyDown(window, { key });
+      }
+      expect(onClose).not.toHaveBeenCalled();
+      expect(screen.getByText('Page 1 of 4')).toBeInTheDocument();
+      expect(screen.getByText('120%')).toBeInTheDocument();
+      expect(screen.getByRole('complementary', { name: 'Document navigation' })).toBeInTheDocument();
+    } finally {
+      drawerOverlay.remove();
+    }
+
+    // 3. shortcutsDisabled prop suspends shortcuts until re-enabled
+    rerender(
+      <PdfViewer
+        data={pdfBytes}
+        fileName="Guarded.pdf"
+        shortcutsDisabled={true}
+        onClose={onClose}
+      />
+    );
+    for (const key of ['Escape', 'ArrowRight', 'PageDown', '+', '-', '0', '[']) {
+      fireEvent.keyDown(window, { key });
+    }
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByText('Page 1 of 4')).toBeInTheDocument();
+    expect(screen.getByText('120%')).toBeInTheDocument();
+    expect(screen.getByRole('complementary', { name: 'Document navigation' })).toBeInTheDocument();
+
+    // Re-enabling restores shortcuts
+    rerender(
+      <PdfViewer
+        data={pdfBytes}
+        fileName="Guarded.pdf"
+        shortcutsDisabled={false}
+        onClose={onClose}
+      />
+    );
+    fireEvent.keyDown(window, { key: 'PageDown' });
+    await waitFor(() => {
+      expect(screen.getByText('Page 2 of 4')).toBeInTheDocument();
+    });
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 });
