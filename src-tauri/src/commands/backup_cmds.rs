@@ -2875,11 +2875,14 @@ mod tests {
         let mut png = Vec::new();
         png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
         let make_png_chunk = |ctype: &[u8; 4], data: &[u8]| -> Vec<u8> {
+            let mut hasher = crc32fast::Hasher::new();
+            hasher.update(ctype);
+            hasher.update(data);
             let mut c = Vec::new();
             c.extend_from_slice(&(data.len() as u32).to_be_bytes());
             c.extend_from_slice(ctype);
             c.extend_from_slice(data);
-            c.extend_from_slice(&[0, 0, 0, 0]);
+            c.extend_from_slice(&hasher.finalize().to_be_bytes());
             c
         };
         png.extend_from_slice(&make_png_chunk(b"IHDR", &[0; 13]));
