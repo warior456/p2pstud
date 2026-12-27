@@ -243,6 +243,15 @@ pub async fn connect_peer(
     relay_url: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    connect_peer_impl(&state, node_id, node_addr_or_ticket, relay_url).await
+}
+
+pub(crate) async fn connect_peer_impl(
+    state: &AppState,
+    node_id: Option<String>,
+    node_addr_or_ticket: Option<String>,
+    relay_url: Option<String>,
+) -> Result<(), String> {
     let raw_input = node_addr_or_ticket
         .or(node_id)
         .ok_or_else(|| "Peer address or ticket cannot be empty".to_string())?;
@@ -601,6 +610,40 @@ pub async fn get_sole_seed_files(
 /// Forcibly probe and sync the swarm catalog, verifying live peers and expiring offline peers.
 #[tauri::command]
 pub async fn refresh_swarm_catalog(state: State<'_, AppState>) -> Result<(), String> {
+    refresh_swarm_catalog_impl(
+        &state,
+        Some(|ep1, sk1, db1, st1| async move {
+            let client = match crate::p2p::rendezvous::build_rendezvous_http_client(
+                std::time::Duration::from_secs(6),
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!("Failed to initialize rendezvous HTTP client: {e}");
+                    return;
+                }
+            };
+            let _ =
+                crate::p2p::rendezvous::run_rendezvous_cycle(&client, &ep1, &sk1, &db1, &st1).await;
+        }),
+    )
+    .await
+}
+
+pub(crate) async fn refresh_swarm_catalog_impl<F, Fut>(
+    state: &AppState,
+    rendezvous_probe: Option<F>,
+) -> Result<(), String>
+where
+    F: FnOnce(
+            iroh::Endpoint,
+            iroh::SecretKey,
+            Arc<crate::storage::db::Database>,
+            iroh_blobs::store::fs::FsStore,
+        ) -> Fut
+        + Send
+        + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
     crate::p2p::network_profile::invalidate_ssid_cache();
 
     let Some(engine) = state.snapshot_engine().await else {
@@ -613,22 +656,15 @@ pub async fn refresh_swarm_catalog(state: State<'_, AppState>) -> Result<(), Str
     let db = state.db.clone();
 
     // 1. Trigger local LAN broadcast and HTTPS swarm discovery cycle in parallel
-    let ep1 = endpoint.clone();
-    let sk1 = secret_key.clone();
-    let db1 = db.clone();
-    let st1 = store.clone();
-    tokio::spawn(async move {
-        let client = match crate::p2p::rendezvous::build_rendezvous_http_client(
-            std::time::Duration::from_secs(6),
-        ) {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!("Failed to initialize rendezvous HTTP client: {e}");
-                return;
-            }
-        };
-        let _ = crate::p2p::rendezvous::run_rendezvous_cycle(&client, &ep1, &sk1, &db1, &st1).await;
-    });
+    if let Some(probe) = rendezvous_probe {
+        let ep1 = endpoint.clone();
+        let sk1 = secret_key.clone();
+        let db1 = db.clone();
+        let st1 = store.clone();
+        tokio::spawn(async move {
+            probe(ep1, sk1, db1, st1).await;
+        });
+    }
 
     // 2. Perform live verification of all known candidate peers
     verify_candidate_remote_seeds(&endpoint, &db, &our_node_id).await;
@@ -672,6 +708,22 @@ pub async fn refresh_swarm_catalog(state: State<'_, AppState>) -> Result<(), Str
 /// Forcibly trigger an immediate swarm reconnection cycle.
 #[tauri::command]
 pub async fn reconnect_swarm(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    reconnect_swarm_impl(
+        &state,
+        Some(|payload: serde_json::Value| {
+            let _ = app.emit("connection-status-changed", payload);
+        }),
+    )
+    .await
+}
+
+pub(crate) async fn reconnect_swarm_impl<F>(
+    state: &AppState,
+    on_status: Option<F>,
+) -> Result<(), String>
+where
+    F: FnOnce(serde_json::Value),
+{
     crate::p2p::network_profile::invalidate_ssid_cache();
 
     let Some(engine) = state.snapshot_engine().await else {
@@ -715,13 +767,12 @@ pub async fn reconnect_swarm(app: AppHandle, state: State<'_, AppState>) -> Resu
     }
 
     let peer_count = engine.peer_count_for_db(&state.db).await;
-    let _ = app.emit(
-        "connection-status-changed",
-        serde_json::json!({
+    if let Some(emit_status) = on_status {
+        emit_status(serde_json::json!({
             "online": true,
             "peer_count": peer_count,
-        }),
-    );
+        }));
+    }
 
     Ok(())
 }
@@ -779,7 +830,9 @@ pub async fn get_rendezvous_topic(state: State<'_, AppState>) -> Result<String, 
         .get_setting("network_secret")
         .unwrap_or_default()
         .unwrap_or_default();
-    Ok(crate::p2p::rendezvous::derive_rendezvous_topic_async(secret).await)
+    crate::p2p::rendezvous::derive_rendezvous_topic_async(secret)
+        .await
+        .map_err(|e| sanitize_ipc_error("Derive rendezvous topic", e))
 }
 
 #[cfg(test)]
@@ -915,5 +968,425 @@ mod tests {
                 "should reject JSON EndpointAddr with relay={bad_relay}"
             );
         }
+    }
+
+    async fn start_loopback_state() -> (AppState, tempfile::TempDir) {
+        let (state, dir) = AppState::new_for_test().await;
+        state
+            .db
+            .set_setting("network_profile_override", "trusted")
+            .unwrap();
+        let store = state.snapshot_store().await.unwrap();
+        let engine = crate::p2p::engine::IrohEngine::start_for_test(
+            &state.data_dir,
+            state.db.clone(),
+            store,
+        )
+        .await
+        .unwrap();
+        *state.engine.write().await = Some(engine);
+        (state, dir)
+    }
+
+    #[tokio::test]
+    async fn connect_peer_impl_validates_state_and_syncs_loopback_catalog() {
+        let _sync_guard = crate::p2p::sync::global_sync_state_test_lock().lock().await;
+        crate::p2p::sync::clear_active_peers();
+
+        // 1. Empty address fails immediately.
+        let (stopped_state, _dir0) = AppState::new_for_test().await;
+        assert!(connect_peer_impl(&stopped_state, None, None, None)
+            .await
+            .is_err());
+
+        // 2. Valid peer address with unstarted engine returns clean error.
+        let dummy_id = iroh::SecretKey::generate().public().to_string();
+        let err = connect_peer_impl(&stopped_state, Some(dummy_id), None, None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("not yet started"));
+
+        // 3. Loopback connect syncs remote catalog and saves bootstrap_peer.
+        let (state_a, _dir_a) = start_loopback_state().await;
+        let (state_b, _dir_b) = start_loopback_state().await;
+
+        let engine_b = state_b.snapshot_engine().await.unwrap();
+        let hash_b = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        crate::storage::blob_tracker::upsert_blob(
+            &state_b.db,
+            hash_b,
+            Some("Shared/Syllabus.pdf"),
+            1024,
+            false,
+            Some(&engine_b.node_id().to_string()),
+        )
+        .unwrap();
+
+        let b_addr_json = serde_json::to_string(&engine_b.endpoint.addr()).unwrap();
+        connect_peer_impl(&state_a, None, Some(b_addr_json.clone()), None)
+            .await
+            .unwrap();
+
+        let synced = crate::storage::blob_tracker::get_blob(&state_a.db, hash_b)
+            .unwrap()
+            .expect("connect_peer_impl must sync remote peer's catalog");
+        assert_eq!(synced.name.as_deref(), Some("Shared/Syllabus.pdf"));
+        assert_eq!(
+            state_a
+                .db
+                .get_setting("bootstrap_peer")
+                .unwrap()
+                .as_deref(),
+            Some(b_addr_json.as_str())
+        );
+
+        crate::p2p::sync::clear_active_peers();
+    }
+
+    #[tokio::test]
+    async fn verify_single_peer_online_handles_reachable_unreachable_and_invalid_peers() {
+        let _sync_guard = crate::p2p::sync::global_sync_state_test_lock().lock().await;
+        crate::p2p::sync::clear_active_peers();
+
+        let (state_a, _dir_a) = start_loopback_state().await;
+        let (state_b, _dir_b) = start_loopback_state().await;
+        let engine_a = state_a.snapshot_engine().await.unwrap();
+        let engine_b = state_b.snapshot_engine().await.unwrap();
+        let peer_b_str = engine_b.node_id().to_string();
+
+        // Invalid EndpointId returns false immediately.
+        assert!(!verify_single_peer_online(&engine_a.endpoint, &state_a.db, "not-a-node-id").await);
+
+        // Connect once so engine_a knows engine_b's loopback address.
+        sync_catalog_with_peer(
+            &engine_a.endpoint,
+            &state_a.db,
+            Some(&engine_a.store),
+            engine_b.endpoint.addr(),
+        )
+        .await
+        .unwrap();
+
+        let hash = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+        {
+            let conn = state_a.db.lock();
+            conn.execute(
+                "INSERT INTO file_seeds(hash, peer_node_id, last_seen_at) VALUES (?1, ?2, 10)",
+                rusqlite::params![hash, &peer_b_str],
+            )
+            .unwrap();
+        }
+
+        // Reachable peer returns true, refreshes last_seen_at, and stays registered.
+        assert!(verify_single_peer_online(&engine_a.endpoint, &state_a.db, &peer_b_str).await);
+        let refreshed_seen: i64 = state_a
+            .db
+            .lock()
+            .query_row(
+                "SELECT last_seen_at FROM file_seeds WHERE hash = ?1 AND peer_node_id = ?2",
+                rusqlite::params![hash, &peer_b_str],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(refreshed_seen > 10);
+        assert!(crate::p2p::sync::get_active_peer_ids_for_swarm(
+            state_a.db.swarm_id(),
+            state_a.db.network_generation()
+        )
+        .contains(&engine_b.node_id()));
+
+        // Unreachable peer returns false, zeroes last_seen_at, and unregisters active peer.
+        let offline_id = iroh::SecretKey::generate().public();
+        let offline_str = offline_id.to_string();
+        crate::p2p::sync::register_active_peer_for_gen(
+            offline_id,
+            state_a.db.network_generation(),
+            &state_a.db,
+        );
+        {
+            let conn = state_a.db.lock();
+            conn.execute(
+                "INSERT INTO file_seeds(hash, peer_node_id, last_seen_at) VALUES (?1, ?2, ?3)",
+                rusqlite::params![hash, &offline_str, crate::storage::blob_tracker::now_unix()],
+            )
+            .unwrap();
+        }
+
+        assert!(!verify_single_peer_online(&engine_a.endpoint, &state_a.db, &offline_str).await);
+        let offline_seen: i64 = state_a
+            .db
+            .lock()
+            .query_row(
+                "SELECT last_seen_at FROM file_seeds WHERE hash = ?1 AND peer_node_id = ?2",
+                rusqlite::params![hash, &offline_str],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(offline_seen, 0);
+        assert!(!crate::p2p::sync::get_active_peer_ids_for_swarm(
+            state_a.db.swarm_id(),
+            state_a.db.network_generation()
+        )
+        .contains(&offline_id));
+
+        crate::p2p::sync::clear_active_peers();
+    }
+
+    #[tokio::test]
+    async fn verify_candidate_remote_seeds_enforces_64_peer_cap_and_updates_offline_seeds() {
+        let _sync_guard = crate::p2p::sync::global_sync_state_test_lock().lock().await;
+        crate::p2p::sync::clear_active_peers();
+
+        let (state_a, _dir_a) = start_loopback_state().await;
+        let (state_b, _dir_b) = start_loopback_state().await;
+        let engine_a = state_a.snapshot_engine().await.unwrap();
+        let engine_b = state_b.snapshot_engine().await.unwrap();
+        let our_id = engine_a.node_id().to_string();
+        let live_peer_id = engine_b.node_id().to_string();
+
+        // Populate address knowledge for the 1 live peer.
+        sync_catalog_with_peer(
+            &engine_a.endpoint,
+            &state_a.db,
+            Some(&engine_a.store),
+            engine_b.endpoint.addr(),
+        )
+        .await
+        .unwrap();
+
+        let now = crate::storage::blob_tracker::now_unix();
+        let hash = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
+        // Insert:
+        // - our own node_id (must never be zeroed)
+        // - 1 live peer with highest last_seen_at (inside top 64 -> stays > 0)
+        // - 63 unreachable peers with recent timestamps (inside top 64 -> zeroed to 0)
+        // - 6 older unreachable peers beyond the 64-peer cap (still within 10m window -> untouched > 0)
+        let mut top_offline = Vec::new();
+        let mut beyond_cap_offline = Vec::new();
+        {
+            let conn = state_a.db.lock();
+            conn.execute(
+                "INSERT INTO file_seeds(hash, peer_node_id, last_seen_at) VALUES (?1, ?2, ?3)",
+                rusqlite::params![hash, &our_id, now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO file_seeds(hash, peer_node_id, last_seen_at) VALUES (?1, ?2, ?3)",
+                rusqlite::params![hash, &live_peer_id, now - 1],
+            )
+            .unwrap();
+            for i in 0..63usize {
+                let pid = iroh::SecretKey::generate().public().to_string();
+                conn.execute(
+                    "INSERT INTO file_seeds(hash, peer_node_id, last_seen_at) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![hash, &pid, now - 2 - i as i64],
+                )
+                .unwrap();
+                top_offline.push(pid);
+            }
+            for i in 0..6usize {
+                let pid = iroh::SecretKey::generate().public().to_string();
+                conn.execute(
+                    "INSERT INTO file_seeds(hash, peer_node_id, last_seen_at) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![hash, &pid, now - 200 - i as i64],
+                )
+                .unwrap();
+                beyond_cap_offline.push(pid);
+            }
+        }
+
+        verify_candidate_remote_seeds(&engine_a.endpoint, &state_a.db, &our_id).await;
+
+        let conn = state_a.db.lock();
+        let get_seen = |pid: &str| -> i64 {
+            conn.query_row(
+                "SELECT last_seen_at FROM file_seeds WHERE hash = ?1 AND peer_node_id = ?2",
+                rusqlite::params![hash, pid],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+
+        assert_eq!(get_seen(&our_id), now, "own node seed must not be modified");
+        assert!(
+            get_seen(&live_peer_id) > 0,
+            "reachable peer within top 64 must remain online"
+        );
+        for pid in &top_offline {
+            assert_eq!(
+                get_seen(pid),
+                0,
+                "unreachable peer inside 64-peer cap must be marked last_seen_at = 0"
+            );
+        }
+        for pid in &beyond_cap_offline {
+            assert!(
+                get_seen(pid) > 0,
+                "peer beyond 64-peer cap must not be probed or zeroed"
+            );
+        }
+        drop(conn);
+
+        crate::p2p::sync::clear_active_peers();
+    }
+
+    #[tokio::test]
+    async fn refresh_swarm_catalog_impl_expires_offline_seeds_and_syncs_active_peers() {
+        let _sync_guard = crate::p2p::sync::global_sync_state_test_lock().lock().await;
+        crate::p2p::sync::clear_active_peers();
+
+        // 1. Engine not started returns error.
+        let (stopped, _dir0) = AppState::new_for_test().await;
+        let err = refresh_swarm_catalog_impl::<fn(_, _, _, _) -> std::future::Ready<()>, _>(
+            &stopped,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("not started"));
+
+        // 2. Loopback refresh invokes injected rendezvous probe, expires offline seed, and syncs new files.
+        let (state_a, _dir_a) = start_loopback_state().await;
+        let (state_b, _dir_b) = start_loopback_state().await;
+        let engine_a = state_a.snapshot_engine().await.unwrap();
+        let engine_b = state_b.snapshot_engine().await.unwrap();
+
+        // Initial connect establishes address knowledge and registers B as active peer.
+        sync_catalog_with_peer(
+            &engine_a.endpoint,
+            &state_a.db,
+            Some(&engine_a.store),
+            engine_b.endpoint.addr(),
+        )
+        .await
+        .unwrap();
+
+        // Add a new file on B after initial sync, plus a dead candidate seed on A.
+        let new_hash = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+        crate::storage::blob_tracker::upsert_blob(
+            &state_b.db,
+            new_hash,
+            Some("Updated/Notes.pdf"),
+            777,
+            false,
+            Some(&engine_b.node_id().to_string()),
+        )
+        .unwrap();
+
+        let dead_peer = iroh::SecretKey::generate().public().to_string();
+        {
+            let conn = state_a.db.lock();
+            conn.execute(
+                "INSERT INTO file_seeds(hash, peer_node_id, last_seen_at) VALUES (?1, ?2, ?3)",
+                rusqlite::params![new_hash, &dead_peer, crate::storage::blob_tracker::now_unix()],
+            )
+            .unwrap();
+        }
+
+        let probe_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let probe_flag = probe_called.clone();
+        refresh_swarm_catalog_impl(
+            &state_a,
+            Some(move |_ep, _sk, _db, _st| async move {
+                probe_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Allow spawned probe task to finish.
+        for _ in 0..20 {
+            if probe_called.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(probe_called.load(std::sync::atomic::Ordering::SeqCst));
+
+        // Dead peer expired to last_seen_at = 0.
+        let dead_seen: i64 = state_a
+            .db
+            .lock()
+            .query_row(
+                "SELECT last_seen_at FROM file_seeds WHERE hash = ?1 AND peer_node_id = ?2",
+                rusqlite::params![new_hash, &dead_peer],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(dead_seen, 0);
+
+        // New file from active peer B synced into A's DB.
+        let synced = crate::storage::blob_tracker::get_blob(&state_a.db, new_hash)
+            .unwrap()
+            .expect("refresh_swarm_catalog_impl should sync new files from active peers");
+        assert_eq!(synced.name.as_deref(), Some("Updated/Notes.pdf"));
+
+        crate::p2p::sync::clear_active_peers();
+    }
+
+    #[tokio::test]
+    async fn reconnect_swarm_impl_syncs_bootstrap_peer_and_emits_connection_status() {
+        let _sync_guard = crate::p2p::sync::global_sync_state_test_lock().lock().await;
+        crate::p2p::sync::clear_active_peers();
+
+        // 1. Engine not started returns error.
+        let (stopped, _dir0) = AppState::new_for_test().await;
+        let err = reconnect_swarm_impl::<fn(serde_json::Value)>(&stopped, None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("not started"));
+
+        // 2. Reconnect without bootstrap_peer emits online=true, peer_count=0.
+        let (state_a, _dir_a) = start_loopback_state().await;
+        let mut status_no_bootstrap = None;
+        reconnect_swarm_impl(&state_a, Some(|payload| status_no_bootstrap = Some(payload)))
+            .await
+            .unwrap();
+        let payload0 = status_no_bootstrap.expect("status callback must fire");
+        assert_eq!(payload0["online"], serde_json::json!(true));
+        assert_eq!(payload0["peer_count"], serde_json::json!(0));
+
+        // 3. Reconnect with bootstrap_peer syncs catalog and reports peer_count >= 1.
+        let (state_b, _dir_b) = start_loopback_state().await;
+        let engine_b = state_b.snapshot_engine().await.unwrap();
+        let hash_b = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef";
+        crate::storage::blob_tracker::upsert_blob(
+            &state_b.db,
+            hash_b,
+            Some("Bootstrap/Handout.pdf"),
+            512,
+            false,
+            Some(&engine_b.node_id().to_string()),
+        )
+        .unwrap();
+
+        let b_addr_json = serde_json::to_string(&engine_b.endpoint.addr()).unwrap();
+        state_a
+            .db
+            .set_setting("bootstrap_peer", &b_addr_json)
+            .unwrap();
+
+        let mut status_with_bootstrap = None;
+        reconnect_swarm_impl(
+            &state_a,
+            Some(|payload| status_with_bootstrap = Some(payload)),
+        )
+        .await
+        .unwrap();
+
+        let synced = crate::storage::blob_tracker::get_blob(&state_a.db, hash_b)
+            .unwrap()
+            .expect("reconnect_swarm_impl should sync catalog from bootstrap_peer");
+        assert_eq!(synced.name.as_deref(), Some("Bootstrap/Handout.pdf"));
+
+        let payload1 = status_with_bootstrap.expect("status callback must fire");
+        assert_eq!(payload1["online"], serde_json::json!(true));
+        assert!(
+            payload1["peer_count"].as_u64().unwrap_or(0) >= 1,
+            "expected peer_count >= 1 after bootstrap reconnect, got {payload1}"
+        );
+
+        crate::p2p::sync::clear_active_peers();
     }
 }
