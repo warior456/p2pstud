@@ -7,9 +7,10 @@ import { ProgressBar, StatusBanner } from './ui';
 interface ImportingBannerProps {
   progress: ImportProgress | null;
   onDismiss: () => void;
+  extraActions?: React.ReactNode;
 }
 
-export const ImportingBanner: React.FC<ImportingBannerProps> = ({ progress, onDismiss }) => {
+export const ImportingBanner: React.FC<ImportingBannerProps> = ({ progress, onDismiss, extraActions }) => {
   useEffect(() => {
     if (progress?.status === 'completed') {
       const timer = setTimeout(() => {
@@ -54,8 +55,8 @@ export const ImportingBanner: React.FC<ImportingBannerProps> = ({ progress, onDi
             <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
           ) : (
             <div className="relative shrink-0 flex items-center justify-center">
-              <PackageOpen className="w-4 h-4 text-indigo-600 animate-pulse motion-reduce:animate-none" />
-              <Loader2 className="w-4 h-4 text-indigo-400 absolute animate-spin motion-reduce:animate-none opacity-40" />
+              <PackageOpen className="w-4 h-4 text-indigo-600" aria-hidden="true" />
+              <Loader2 className="w-4 h-4 text-indigo-400 absolute animate-spin motion-reduce:animate-none opacity-40" aria-hidden="true" />
             </div>
           )}
 
@@ -127,6 +128,7 @@ export const ImportingBanner: React.FC<ImportingBannerProps> = ({ progress, onDi
 
         {/* Right: Actions */}
         <div className="flex items-center gap-2 shrink-0">
+          {extraActions}
           <button
             onClick={onDismiss}
             className={`p-1 rounded transition-colors cursor-pointer ${

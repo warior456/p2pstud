@@ -272,24 +272,26 @@ pub fn derive_swarm_master_key(secret: &str) -> [u8; 32] {
 
 /// Async-safe wrapper around `derive_swarm_master_key` that offloads private Argon2id
 /// derivation to Tokio's blocking thread pool so async worker threads never stall.
-pub async fn derive_swarm_master_key_async(secret: String) -> [u8; 32] {
+/// Fails closed on `JoinError` instead of falling back to open-swarm `""`.
+pub async fn derive_swarm_master_key_async(secret: String) -> anyhow::Result<[u8; 32]> {
     if secret.trim().is_empty() {
-        return derive_swarm_master_key("");
+        return Ok(derive_swarm_master_key(""));
     }
     tokio::task::spawn_blocking(move || derive_swarm_master_key(&secret))
         .await
-        .unwrap_or_else(|_| derive_swarm_master_key(""))
+        .map_err(|e| anyhow::anyhow!("Swarm master key derivation task failed: {e}"))
 }
 
 /// Async-safe wrapper around `derive_rendezvous_topic` that offloads private Argon2id derivation
 /// to Tokio's blocking thread pool.
-pub async fn derive_rendezvous_topic_async(swarm_secret: String) -> String {
+/// Fails closed on `JoinError` instead of falling back to open-swarm `""`.
+pub async fn derive_rendezvous_topic_async(swarm_secret: String) -> anyhow::Result<String> {
     if swarm_secret.trim().is_empty() {
-        return derive_rendezvous_topic("");
+        return Ok(derive_rendezvous_topic(""));
     }
     tokio::task::spawn_blocking(move || derive_rendezvous_topic(&swarm_secret))
         .await
-        .unwrap_or_else(|_| derive_rendezvous_topic(""))
+        .map_err(|e| anyhow::anyhow!("Rendezvous topic derivation task failed: {e}"))
 }
 
 /// Derive encryption and MAC keys from the swarm master key (VULN-01).
@@ -547,19 +549,6 @@ pub fn start_swarm_rendezvous(
                     .unwrap_or_default()
                     .as_secs();
 
-                let custom_url = db.get_setting("rendezvous_url").ok().flatten();
-                let servers: Vec<&str> = match custom_url.as_deref().map(str::trim) {
-                    Some(s) if !s.is_empty() => {
-                        if let Err(e) = crate::p2p::relay::validate_https_remote_url(s) {
-                            tracing::warn!("Ignoring unsafe custom rendezvous_url: {e}");
-                            DEFAULT_RENDEZVOUS_SERVERS.to_vec()
-                        } else {
-                            vec![s]
-                        }
-                    }
-                    _ => DEFAULT_RENDEZVOUS_SERVERS.to_vec(),
-                };
-
                 for (secret, ws_db) in due_workspaces {
                     let sid = ws_db.swarm_id();
                     let peer_count = get_active_peer_count(&ws_db, &our_node_id);
@@ -577,7 +566,6 @@ pub fn start_swarm_rendezvous(
                         &our_node_id,
                         &our_ticket,
                         now_unix,
-                        &servers,
                         &store,
                     )
                     .await;
@@ -804,6 +792,36 @@ pub const DEFAULT_RENDEZVOUS_SERVERS: &[&str] = &[
     "https://ntfy.sh",
 ];
 
+/// Resolve and validate candidate rendezvous server URLs for a specific workspace
+/// (AUDIT-45: enforce https:// & non-private host), falling back to `DEFAULT_RENDEZVOUS_SERVERS`.
+fn resolve_rendezvous_servers_for_workspace(ws_db: &Database) -> Vec<String> {
+    let custom_url = match ws_db.get_setting("rendezvous_url") {
+        Ok(val) => val,
+        Err(e) => {
+            tracing::warn!("Failed to read rendezvous_url setting for workspace: {e}");
+            None
+        }
+    };
+
+    match custom_url.as_deref().map(str::trim) {
+        Some(s) if !s.is_empty() => {
+            if let Err(e) = crate::p2p::relay::validate_https_remote_url(s) {
+                tracing::warn!("Ignoring unsafe custom rendezvous_url: {e}");
+                DEFAULT_RENDEZVOUS_SERVERS
+                    .iter()
+                    .map(|&server| server.to_string())
+                    .collect()
+            } else {
+                vec![s.to_string()]
+            }
+        }
+        _ => DEFAULT_RENDEZVOUS_SERVERS
+            .iter()
+            .map(|&server| server.to_string())
+            .collect(),
+    }
+}
+
 /// Execute a single rendezvous cycle: publish presence and dial discovered peers.
 pub async fn run_rendezvous_cycle(
     client: &reqwest::Client,
@@ -812,21 +830,7 @@ pub async fn run_rendezvous_cycle(
     db: &Arc<Database>,
     store: &iroh_blobs::store::fs::FsStore,
 ) -> Result<()> {
-    // 1. Determine candidate rendezvous server URLs (AUDIT-45: enforce https:// & non-private host)
-    let custom_server = db.get_setting("rendezvous_url").unwrap_or_default();
-    let servers: Vec<&str> = match custom_server.as_deref().map(str::trim) {
-        Some(s) if !s.is_empty() => {
-            if let Err(e) = crate::p2p::relay::validate_https_remote_url(s) {
-                tracing::warn!("Ignoring unsafe custom rendezvous_url: {e}");
-                DEFAULT_RENDEZVOUS_SERVERS.to_vec()
-            } else {
-                vec![s]
-            }
-        }
-        _ => DEFAULT_RENDEZVOUS_SERVERS.to_vec(),
-    };
-
-    // 2. Snapshot endpoint identity off async worker thread and iterate every enabled sync workspace
+    // 1. Snapshot endpoint identity off async worker thread and iterate every enabled sync workspace
     // isolating per-workspace errors so one failing workspace does not abort the rest (HIGH-4, LOW-1).
     let our_node_id = endpoint.id().to_string();
     let ep_addr = endpoint.clone();
@@ -855,7 +859,6 @@ pub async fn run_rendezvous_cycle(
             &our_node_id,
             &our_ticket,
             now,
-            &servers,
             store,
         )
         .await
@@ -886,9 +889,9 @@ async fn run_rendezvous_cycle_for_workspace(
     our_node_id: &str,
     our_ticket: &str,
     now: u64,
-    servers: &[&str],
     store: &iroh_blobs::store::fs::FsStore,
 ) -> Result<()> {
+    let servers = resolve_rendezvous_servers_for_workspace(ws_db);
     let secret_prep = secret.to_string();
     let node_id_prep = our_node_id.to_string();
     let ticket_prep = our_ticket.to_string();
@@ -911,7 +914,7 @@ async fn run_rendezvous_cycle_for_workspace(
     let mut seen_peers: HashSet<String> = HashSet::new();
     const MAX_DIALS_PER_CYCLE: usize = 6; // Rate limiter prevents dial storms (VULN-04)
 
-    for &base in servers {
+    for base in &servers {
         let base_url = base.trim().trim_end_matches('/');
         if base_url.is_empty() {
             continue;
@@ -1745,5 +1748,100 @@ mod tests {
         let name: reqwest::dns::Name = "localhost".parse().unwrap();
         let res = resolver.resolve(name).await;
         assert!(res.is_err(), "SafeDnsResolver must reject localhost resolving to loopback");
+    }
+
+    #[test]
+    fn test_resolve_rendezvous_servers_isolated_per_workspace() {
+        use tempfile::TempDir;
+
+        let dir_a = TempDir::new().unwrap();
+        let dir_b = TempDir::new().unwrap();
+        let dir_default = TempDir::new().unwrap();
+        let dir_blank = TempDir::new().unwrap();
+
+        let ws_custom_a = Database::open(dir_a.path()).unwrap();
+        let ws_custom_b = Database::open(dir_b.path()).unwrap();
+        let ws_default = Database::open(dir_default.path()).unwrap();
+        let ws_blank = Database::open(dir_blank.path()).unwrap();
+
+        ws_custom_a
+            .set_setting("rendezvous_url", "  https://ntfy-a.example.org/  ")
+            .unwrap();
+        ws_custom_b
+            .set_setting("rendezvous_url", "https://ntfy-b.example.org")
+            .unwrap();
+        ws_blank.set_setting("rendezvous_url", "   ").unwrap();
+
+        let expected_defaults: Vec<String> = DEFAULT_RENDEZVOUS_SERVERS
+            .iter()
+            .map(|&s| s.to_string())
+            .collect();
+
+        assert_eq!(
+            resolve_rendezvous_servers_for_workspace(&ws_custom_a),
+            vec!["https://ntfy-a.example.org/".to_string()]
+        );
+        assert_eq!(
+            resolve_rendezvous_servers_for_workspace(&ws_custom_b),
+            vec!["https://ntfy-b.example.org".to_string()]
+        );
+        assert_eq!(
+            resolve_rendezvous_servers_for_workspace(&ws_default),
+            expected_defaults
+        );
+        assert_eq!(
+            resolve_rendezvous_servers_for_workspace(&ws_blank),
+            expected_defaults
+        );
+    }
+
+    #[test]
+    fn test_resolve_rendezvous_servers_rejects_unsafe_urls_per_workspace() {
+        use tempfile::TempDir;
+
+        let dir_valid = TempDir::new().unwrap();
+        let dir_http = TempDir::new().unwrap();
+        let dir_loopback = TempDir::new().unwrap();
+        let dir_non_443 = TempDir::new().unwrap();
+
+        let ws_valid = Database::open(dir_valid.path()).unwrap();
+        let ws_http = Database::open(dir_http.path()).unwrap();
+        let ws_loopback = Database::open(dir_loopback.path()).unwrap();
+        let ws_non_443 = Database::open(dir_non_443.path()).unwrap();
+
+        ws_valid
+            .set_setting("rendezvous_url", "https://rendezvous.example.org")
+            .unwrap();
+        ws_http
+            .set_setting("rendezvous_url", "http://rendezvous.example.org")
+            .unwrap();
+        ws_loopback
+            .set_setting("rendezvous_url", "https://127.0.0.1/ntfy")
+            .unwrap();
+        ws_non_443
+            .set_setting("rendezvous_url", "https://rendezvous.example.org:8443")
+            .unwrap();
+
+        let expected_defaults: Vec<String> = DEFAULT_RENDEZVOUS_SERVERS
+            .iter()
+            .map(|&s| s.to_string())
+            .collect();
+
+        assert_eq!(
+            resolve_rendezvous_servers_for_workspace(&ws_valid),
+            vec!["https://rendezvous.example.org".to_string()]
+        );
+        assert_eq!(
+            resolve_rendezvous_servers_for_workspace(&ws_http),
+            expected_defaults
+        );
+        assert_eq!(
+            resolve_rendezvous_servers_for_workspace(&ws_loopback),
+            expected_defaults
+        );
+        assert_eq!(
+            resolve_rendezvous_servers_for_workspace(&ws_non_443),
+            expected_defaults
+        );
     }
 }

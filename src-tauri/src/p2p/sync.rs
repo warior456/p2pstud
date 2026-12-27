@@ -388,9 +388,10 @@ pub fn derive_swarm_auth_key(secret: &str) -> [u8; 32] {
 
 /// Async-safe wrapper around `derive_swarm_auth_key` that offloads Argon2id to Tokio's
 /// blocking thread pool so async worker threads are never starved (F-01).
-pub async fn derive_swarm_auth_key_async(secret: String) -> [u8; 32] {
-    let master = crate::p2p::rendezvous::derive_swarm_master_key_async(secret).await;
-    blake3::derive_key("p2pstud-swarm-auth-v3", &master)
+/// Fails closed if the blocking KDF task fails rather than falling back to open-swarm keys.
+pub async fn derive_swarm_auth_key_async(secret: String) -> Result<[u8; 32]> {
+    let master = crate::p2p::rendezvous::derive_swarm_master_key_async(secret).await?;
+    Ok(blake3::derive_key("p2pstud-swarm-auth-v3", &master))
 }
 
 /// Compute a keyed-BLAKE3 MAC using a precomputed Argon2id-derived `auth_key` (zero KDF cost per stream).
@@ -1953,50 +1954,94 @@ pub(crate) fn record_authenticated_swarm_peer_at(
 
 type PeerRateLimiterMap = std::collections::HashMap<iroh::EndpointId, (u32, std::time::Instant)>;
 
-fn peer_sync_rate_limiter() -> &'static std::sync::Mutex<PeerRateLimiterMap> {
-    static LIMITER: std::sync::OnceLock<std::sync::Mutex<PeerRateLimiterMap>> =
-        std::sync::OnceLock::new();
-    LIMITER.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+/// Per-peer fixed-window rate limiter with bounded memory and fail-closed mutex handling.
+#[derive(Debug)]
+pub(crate) struct PeerRateLimiter {
+    entries: std::sync::Mutex<PeerRateLimiterMap>,
+    max_per_window: u32,
+    window: std::time::Duration,
+    max_tracked_peers: usize,
 }
 
-fn check_peer_sync_rate_limit(peer_id: iroh::EndpointId) -> bool {
-    const MAX_STREAMS_PER_WINDOW: u32 = 40;
-    const WINDOW_DURATION: std::time::Duration = std::time::Duration::from_secs(10);
-    const MAX_TRACKED_PEERS: usize = 4096;
+impl PeerRateLimiter {
+    const DEFAULT_MAX_TRACKED_PEERS: usize = 4096;
 
-    // SECURITY (AUDIT-07): Fail closed on poisoned mutex rather than bypassing rate limit.
-    let mut lock = match peer_sync_rate_limiter().lock() {
-        Ok(guard) => guard,
-        Err(_) => return false,
-    };
-
-    let now = std::time::Instant::now();
-    // Periodically evict stale entries to bound memory usage under ephemeral-key floods.
-    if lock.len() >= 1024 {
-        lock.retain(|_, (_, ts)| now.duration_since(*ts) <= WINDOW_DURATION * 2);
-    }
-    if !lock.contains_key(&peer_id) && lock.len() >= MAX_TRACKED_PEERS {
-        // SECURITY (AUDIT-43): Evict oldest tracked entry (LRU) rather than globally locking out
-        // all new legitimate peers under ephemeral-key floods.
-        if let Some(oldest_key) = lock
-            .iter()
-            .min_by_key(|(_, (_, ts))| *ts)
-            .map(|(k, _)| *k)
-        {
-            lock.remove(&oldest_key);
+    pub(crate) fn new(max_per_window: u32, window: std::time::Duration) -> Self {
+        Self {
+            entries: std::sync::Mutex::new(std::collections::HashMap::new()),
+            max_per_window,
+            window,
+            max_tracked_peers: Self::DEFAULT_MAX_TRACKED_PEERS,
         }
     }
 
-    let entry = lock.entry(peer_id).or_insert((0, now));
-    if now.duration_since(entry.1) > WINDOW_DURATION {
-        *entry = (1, now);
-        true
-    } else if entry.0 < MAX_STREAMS_PER_WINDOW {
-        entry.0 += 1;
-        true
-    } else {
-        false
+    pub(crate) fn check(&self, peer_id: iroh::EndpointId) -> bool {
+        self.check_at(peer_id, std::time::Instant::now())
     }
+
+    pub(crate) fn check_at(&self, peer_id: iroh::EndpointId, now: std::time::Instant) -> bool {
+        // SECURITY (AUDIT-07): Fail closed on poisoned mutex rather than bypassing rate limit.
+        let mut lock = match self.entries.lock() {
+            Ok(guard) => guard,
+            Err(_) => return false,
+        };
+
+        // Periodically evict stale entries to bound memory usage under ephemeral-key floods.
+        if lock.len() >= 1024 {
+            lock.retain(|_, (_, ts)| now.duration_since(*ts) <= self.window * 2);
+        }
+        if !lock.contains_key(&peer_id) && lock.len() >= self.max_tracked_peers {
+            // Prune expired windows first before evicting active peers.
+            lock.retain(|_, (_, ts)| now.duration_since(*ts) <= self.window);
+            if lock.len() >= self.max_tracked_peers {
+                // SECURITY (AUDIT-43): Prefer evicting the oldest under-limit peer so single-request
+                // ephemeral floods cannot reset active rate-limit bans; fall back to oldest overall.
+                let evict_key = lock
+                    .iter()
+                    .filter(|(_, (count, _))| *count < self.max_per_window)
+                    .min_by_key(|(_, (_, ts))| *ts)
+                    .or_else(|| lock.iter().min_by_key(|(_, (_, ts))| *ts))
+                    .map(|(k, _)| *k);
+                if let Some(oldest_key) = evict_key {
+                    lock.remove(&oldest_key);
+                }
+            }
+        }
+
+        let entry = lock.entry(peer_id).or_insert((0, now));
+        if now.duration_since(entry.1) > self.window {
+            *entry = (1, now);
+            true
+        } else if entry.0 < self.max_per_window {
+            entry.0 += 1;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn peer_sync_rate_limiter() -> &'static PeerRateLimiter {
+    static LIMITER: std::sync::OnceLock<PeerRateLimiter> = std::sync::OnceLock::new();
+    LIMITER.get_or_init(|| PeerRateLimiter::new(40, std::time::Duration::from_secs(10)))
+}
+
+fn check_peer_sync_rate_limit(peer_id: iroh::EndpointId) -> bool {
+    peer_sync_rate_limiter().check(peer_id)
+}
+
+/// Dedicated per-peer rate limiter for multiplexed incoming `iroh_blobs` streams
+/// (`GetRequest`, `GetManyRequest`, `ObserveRequest`). Sized to allow normal multi-file
+/// download bursts during catalog sync while throttling abusive stream floods on a single
+/// long-lived QUIC connection.
+pub(crate) fn peer_blob_stream_rate_limiter() -> &'static Arc<PeerRateLimiter> {
+    static LIMITER: std::sync::OnceLock<Arc<PeerRateLimiter>> = std::sync::OnceLock::new();
+    LIMITER.get_or_init(|| Arc::new(PeerRateLimiter::new(120, std::time::Duration::from_secs(10))))
+}
+
+/// Rate limit incoming multiplexed blob streams per peer.
+pub fn check_peer_blob_stream_rate_limit(peer_id: iroh::EndpointId) -> bool {
+    peer_blob_stream_rate_limiter().check(peer_id)
 }
 
 fn register_active_peer_in_swarm_gen(
@@ -2553,7 +2598,7 @@ pub async fn perform_private_swarm_auth(
     if secret.trim().is_empty() {
         return Ok(());
     }
-    let auth_key = derive_swarm_auth_key_async(secret).await;
+    let auth_key = derive_swarm_auth_key_async(secret).await?;
     perform_private_swarm_auth_with_key(connection, &auth_key, our_node_id, peer_id, io_timeout)
         .await
 }
@@ -2575,7 +2620,10 @@ pub async fn ensure_private_swarm_auth(
         return;
     }
     let alpn = derive_sync_alpn(&secret);
-    let auth_key = derive_swarm_auth_key_async(secret).await;
+    let Ok(auth_key) = derive_swarm_auth_key_async(secret).await else {
+        tracing::warn!("Failed to derive private swarm auth key; aborting auth handshake");
+        return;
+    };
     if db.network_generation() != start_gen {
         return;
     }
@@ -2875,7 +2923,7 @@ pub async fn sync_catalog_with_peer(
     let is_private = !secret.trim().is_empty();
     let alpn = derive_sync_alpn(&secret);
     let auth_key = if is_private {
-        Some(derive_swarm_auth_key_async(secret).await)
+        Some(derive_swarm_auth_key_async(secret).await?)
     } else {
         None
     };
@@ -3263,7 +3311,13 @@ async fn broadcast_catalog_event_with_db_handles(
     let auth_key = if secret.trim().is_empty() {
         None
     } else {
-        Some(derive_swarm_auth_key_async(secret).await)
+        match derive_swarm_auth_key_async(secret).await {
+            Ok(key) => Some(key),
+            Err(e) => {
+                tracing::warn!(error = %e, "Failed to derive private swarm auth key; skipping broadcast");
+                return Vec::new();
+            }
+        }
     };
     if db.network_generation() != start_gen {
         return Vec::new();
@@ -3559,6 +3613,117 @@ mod tests {
 
         // Independent peer_b is not affected
         assert!(check_peer_sync_rate_limit(peer_b));
+    }
+
+    #[test]
+    fn test_peer_sync_rate_limiter_prunes_expired_entries_before_eviction_at_cap() {
+        let limiter = PeerRateLimiter::new(40, std::time::Duration::from_secs(10));
+        let base = std::time::Instant::now();
+        // `now` is 15s after `base`: older than window (10s) so the at-cap prune drops `expired`,
+        // yet newer than 2 * window (20s) so the periodic >= 1024 sweep does not remove it first.
+        let now = base + std::time::Duration::from_secs(15);
+
+        let expired = SecretKey::generate().public();
+        let active_under_limit = SecretKey::generate().public();
+        let active_throttled = SecretKey::generate().public();
+
+        {
+            let mut map = limiter.entries.lock().unwrap();
+            map.insert(expired, (1, base));
+            map.insert(active_under_limit, (1, now));
+            map.insert(active_throttled, (40, now));
+            for _ in 3..PeerRateLimiter::DEFAULT_MAX_TRACKED_PEERS {
+                map.insert(SecretKey::generate().public(), (1, now));
+            }
+            assert_eq!(map.len(), PeerRateLimiter::DEFAULT_MAX_TRACKED_PEERS);
+        }
+
+        let overflow = SecretKey::generate().public();
+        assert!(limiter.check_at(overflow, now));
+
+        let map = limiter.entries.lock().unwrap();
+        assert_eq!(map.len(), PeerRateLimiter::DEFAULT_MAX_TRACKED_PEERS);
+        assert!(
+            !map.contains_key(&expired),
+            "expired entry should be pruned at capacity before evicting active peers"
+        );
+        assert!(
+            map.contains_key(&active_under_limit),
+            "active under-limit peer should be preserved when expired entries can be pruned"
+        );
+        assert!(
+            map.contains_key(&active_throttled),
+            "active throttled peer should be preserved when expired entries can be pruned"
+        );
+    }
+
+    #[test]
+    fn test_peer_sync_rate_limiter_retains_throttled_peers_under_ephemeral_flood() {
+        let limiter = PeerRateLimiter::new(40, std::time::Duration::from_secs(10));
+        let t0 = std::time::Instant::now();
+        let throttled = SecretKey::generate().public();
+
+        for i in 0..40 {
+            assert!(
+                limiter.check_at(throttled, t0),
+                "Stream {i} should be allowed within burst limit"
+            );
+        }
+        assert!(
+            !limiter.check_at(throttled, t0),
+            "peer exceeding max streams per window must be throttled"
+        );
+
+        let flood_time = t0 + std::time::Duration::from_millis(1);
+        for i in 0..(PeerRateLimiter::DEFAULT_MAX_TRACKED_PEERS + 128) {
+            let ephemeral = SecretKey::generate().public();
+            assert!(
+                limiter.check_at(ephemeral, flood_time),
+                "unseen peer {i} must be admitted without global lockout"
+            );
+        }
+
+        assert_eq!(
+            limiter.entries.lock().unwrap().len(),
+            PeerRateLimiter::DEFAULT_MAX_TRACKED_PEERS
+        );
+        assert!(
+            !limiter.check_at(throttled, flood_time),
+            "throttled peer must remain rate-limited when under-limit ephemeral entries can be evicted"
+        );
+    }
+
+    #[test]
+    fn test_peer_sync_rate_limiter_evicts_oldest_when_all_entries_throttled() {
+        let limiter = PeerRateLimiter::new(40, std::time::Duration::from_secs(10));
+        let t0 = std::time::Instant::now();
+        let first = SecretKey::generate().public();
+        {
+            let mut map = limiter.entries.lock().unwrap();
+            map.insert(first, (40, t0));
+        }
+        assert!(!limiter.check_at(first, t0));
+
+        let t1 = t0 + std::time::Duration::from_millis(1);
+        {
+            let mut map = limiter.entries.lock().unwrap();
+            for _ in 1..PeerRateLimiter::DEFAULT_MAX_TRACKED_PEERS {
+                map.insert(SecretKey::generate().public(), (40, t1));
+            }
+        }
+
+        let t2 = t0 + std::time::Duration::from_millis(2);
+        let overflow = SecretKey::generate().public();
+        assert!(limiter.check_at(overflow, t2));
+        {
+            let map = limiter.entries.lock().unwrap();
+            assert_eq!(map.len(), PeerRateLimiter::DEFAULT_MAX_TRACKED_PEERS);
+            assert!(
+                !map.contains_key(&first),
+                "oldest throttled entry should be evicted when all tracked entries are throttled"
+            );
+        }
+        assert!(limiter.check_at(first, t2));
     }
 
     #[tokio::test]
@@ -6009,12 +6174,14 @@ mod tests {
 
         let ep_sender = Endpoint::builder(presets::N0)
             .secret_key(SecretKey::generate())
+            .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
             .relay_mode(iroh::RelayMode::Disabled)
             .bind()
             .await
             .unwrap();
         let ep_recv = Endpoint::builder(presets::N0)
             .secret_key(SecretKey::generate())
+            .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
             .relay_mode(iroh::RelayMode::Disabled)
             .bind()
             .await
@@ -6104,18 +6271,21 @@ mod tests {
 
         let ep_sender = Endpoint::builder(presets::N0)
             .secret_key(SecretKey::generate())
+            .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
             .relay_mode(iroh::RelayMode::Disabled)
             .bind()
             .await
             .unwrap();
         let ep_ok = Endpoint::builder(presets::N0)
             .secret_key(SecretKey::generate())
+            .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
             .relay_mode(iroh::RelayMode::Disabled)
             .bind()
             .await
             .unwrap();
         let ep_wrong = Endpoint::builder(presets::N0)
             .secret_key(SecretKey::generate())
+            .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
             .relay_mode(iroh::RelayMode::Disabled)
             .bind()
             .await
@@ -6215,6 +6385,7 @@ mod tests {
 
         let ep_sender = Endpoint::builder(presets::N0)
             .secret_key(SecretKey::generate())
+            .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
             .relay_mode(iroh::RelayMode::Disabled)
             .bind()
             .await
