@@ -838,6 +838,7 @@ mod tests {
 
     #[test]
     fn test_hotspot_heuristic_resolves_to_campus() {
+        let _sync_guard = crate::p2p::sync::global_sync_state_test_lock().blocking_lock();
         let (_dir, db) = make_test_db();
         let (prof1, _) = resolve_network_profile(&db, Some("Matteo's iPhone"));
         assert_eq!(prof1, NetworkProfile::Campus);
@@ -1068,6 +1069,7 @@ mod tests {
 
     #[test]
     fn test_campus_2_4_ssids_seeded_and_classified() {
+        let _sync_guard = crate::p2p::sync::global_sync_state_test_lock().blocking_lock();
         let (_dir, db) = make_test_db();
 
         for ssid in ["eduroam", "eduroam-2.4", "campusroam", "campusroam-2.4"] {
@@ -1093,6 +1095,7 @@ mod tests {
 
     #[test]
     fn test_auto_campus_heuristic_classification_case_variants_and_deleted_rows() {
+        let _sync_guard = crate::p2p::sync::global_sync_state_test_lock().blocking_lock();
         let (_dir, db) = make_test_db();
 
         // Case variants and other campus substrings are classified without explicit DB rows

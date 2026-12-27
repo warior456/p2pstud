@@ -43,6 +43,7 @@ export const BannerRail: React.FC<BannerRailProps> = ({ banners }) => {
   const [selectedId, setSelectedId] = useState<BannerId | null>(null);
   const [isMenuOpen, setIsMenuOpen] = useState(false);
   const switcherContainerRef = useRef<HTMLDivElement>(null);
+  const switcherButtonRef = useRef<HTMLButtonElement>(null);
 
   const sortedBanners = useMemo(
     () => [...banners].sort((a, b) => a.priority - b.priority),
@@ -74,7 +75,9 @@ export const BannerRail: React.FC<BannerRailProps> = ({ banners }) => {
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
+        event.preventDefault();
         setIsMenuOpen(false);
+        switcherButtonRef.current?.focus();
       }
     };
 
@@ -101,6 +104,7 @@ export const BannerRail: React.FC<BannerRailProps> = ({ banners }) => {
     hiddenCount > 0 ? (
       <div ref={switcherContainerRef} className="relative shrink-0">
         <button
+          ref={switcherButtonRef}
           type="button"
           aria-haspopup="menu"
           aria-expanded={isMenuOpen}
