@@ -608,6 +608,8 @@ pub struct BlobRecord {
     #[serde(default)]
     pub net_rating: i64,
     #[serde(default)]
+    pub user_rating: Option<i8>,
+    #[serde(default)]
     pub is_starred: bool,
     #[serde(default)]
     pub catalog_first_seen_at: Option<i64>,
@@ -637,6 +639,7 @@ impl Default for BlobRecord {
             upvotes: 0,
             downvotes: 0,
             net_rating: 0,
+            user_rating: None,
             is_starred: false,
             catalog_first_seen_at: Some(now),
             last_any_seed_seen_at: None,
@@ -2068,6 +2071,7 @@ fn row_to_blob_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<BlobRecord> {
         upvotes: 0,
         downvotes: 0,
         net_rating: 0,
+        user_rating: None,
         is_starred: false,
         catalog_first_seen_at: row.get::<_, Option<i64>>(10)?,
         last_any_seed_seen_at: row.get::<_, Option<i64>>(11)?,
@@ -2170,6 +2174,24 @@ fn hydrate_blob_records(
                 records[idx].upvotes = upvotes as usize;
                 records[idx].downvotes = downvotes as usize;
                 records[idx].net_rating = upvotes - downvotes;
+            }
+        }
+    }
+
+    // 4b. Batch-load current node's own rating per file
+    if let Some(my_id) = local_node_id {
+        let mut stmt = conn.prepare("SELECT hash, voter_node_id, rating FROM file_ratings")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let hash = row.get_ref(0)?.as_str()?;
+            if let Some(&idx) = index_by_hash.get(hash) {
+                let voter_node_id = row.get_ref(1)?.as_str()?;
+                if crate::storage::db::is_matching_node_id(voter_node_id, my_id) {
+                    let rating: i8 = row.get(2)?;
+                    if [-1, 0, 1].contains(&rating) {
+                        records[idx].user_rating = Some(rating);
+                    }
+                }
             }
         }
     }
@@ -6576,5 +6598,61 @@ mod tests {
             "expired reasons must be excluded from get_quarantine_info"
         );
         assert_eq!(info.reasons[0], "reason_00");
+    }
+
+    #[test]
+    fn list_all_blobs_hydrates_user_rating_for_local_node_and_clears_on_zero() {
+        let (_dir, db) = make_db();
+        let my_key = iroh::SecretKey::generate();
+        let my_id = my_key.public().to_string();
+        let other_key = iroh::SecretKey::generate();
+        let other_id = other_key.public().to_string();
+
+        let hash = "f111111111111111111111111111111111111111111111111111111111111111";
+        upsert_blob(&db, hash, Some("rated_notes.pdf"), 2048, false, Some(&my_id)).unwrap();
+
+        // Initially no user rating
+        let blobs = list_all_blobs_filtered_for_node(&db, true, Some(&my_id)).unwrap();
+        assert_eq!(blobs.len(), 1);
+        assert_eq!(blobs[0].user_rating, None);
+
+        // Other peer votes -1, local node votes +1
+        rate_file(&db, hash, &other_id, -1).unwrap();
+        rate_file(&db, hash, &my_id, 1).unwrap();
+        let blobs = list_all_blobs_filtered_for_node(&db, true, Some(&my_id)).unwrap();
+        assert_eq!(blobs[0].upvotes, 1);
+        assert_eq!(blobs[0].downvotes, 1);
+        assert_eq!(blobs[0].net_rating, 0);
+        assert_eq!(blobs[0].user_rating, Some(1));
+
+        // Local node switches to -1
+        rate_file(&db, hash, &my_id, -1).unwrap();
+        let blobs = list_all_blobs_filtered_for_node(&db, true, Some(&my_id)).unwrap();
+        assert_eq!(blobs[0].upvotes, 0);
+        assert_eq!(blobs[0].downvotes, 2);
+        assert_eq!(blobs[0].net_rating, -2);
+        assert_eq!(blobs[0].user_rating, Some(-1));
+
+        // Local node clears vote (0) -> row deleted, user_rating becomes None
+        rate_file(&db, hash, &my_id, 0).unwrap();
+        let blobs = list_all_blobs_filtered_for_node(&db, true, Some(&my_id)).unwrap();
+        assert_eq!(blobs[0].downvotes, 1);
+        assert_eq!(blobs[0].net_rating, -1);
+        assert_eq!(blobs[0].user_rating, None);
+    }
+
+    #[test]
+    fn blob_record_deserializes_without_user_rating_field() {
+        let legacy_json = r#"{
+            "hash": "a111111111111111111111111111111111111111111111111111111111111111",
+            "name": "legacy.pdf",
+            "size_bytes": 1024,
+            "last_accessed_at": 1700000000,
+            "is_pinned": false,
+            "owner_node_id": null
+        }"#;
+        let record: BlobRecord = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(record.hash, "a111111111111111111111111111111111111111111111111111111111111111");
+        assert_eq!(record.user_rating, None);
     }
 }

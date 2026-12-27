@@ -72,7 +72,7 @@ interface FileTreeProps {
   onUploadFiles?: (files: FileList | File[]) => void;
   onMove?: (hash: string) => void;
   onMoveToFolder?: (sourceHash: string, targetFolderName: string) => void;
-  onRate?: (hash: string, rating: 1 | -1) => void;
+  onRate?: (hash: string, rating: 1 | -1 | 0) => void;
   onToggleStar?: (hash: string) => void;
   onReportDangerous?: (hash: string, reason: string) => void;
   onExportFolderZip?: (folderVirtualPath: string) => void;
@@ -80,6 +80,7 @@ interface FileTreeProps {
   onInspectSecurity?: (file: FileEntry) => void;
   /** When false, Pending Community Deletion banner is rendered by BannerRail instead of inline. */
   showPendingDeletionBanner?: boolean;
+  onNotify?: (message: string, variant?: 'info' | 'success' | 'error') => void;
 }
 
 export const FileTree: React.FC<FileTreeProps> = React.memo(({
@@ -135,6 +136,7 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
   onBlockFile,
   onInspectSecurity,
   showPendingDeletionBanner = true,
+  onNotify,
 }) => {
   const [isDragging, setIsDragging] = useState(false);
   const [offlineOnly, setOfflineOnly] = useState(false);
@@ -634,6 +636,7 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
               onDeleteFolder={onDeleteFolder}
               onBlockFile={onBlockFile}
               onInspectSecurity={onInspectSecurity}
+              onNotify={onNotify}
             />
           ))}
         </div>

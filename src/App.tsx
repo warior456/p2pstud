@@ -86,6 +86,7 @@ interface BlobRecord {
   upvotes?: number;
   downvotes?: number;
   net_rating?: number;
+  user_rating?: number | null;
   is_starred?: boolean;
 }
 
@@ -229,6 +230,24 @@ export default function App() {
     isDismissed: isSoleSeedDismissed,
     dismiss: dismissSoleSeed,
   } = useSoleSeedFiles();
+  const [catalogError, setCatalogErrorState] = useState<string | null>(null);
+  const catalogErrorRef = useRef<string | null>(null);
+  const setCatalogError = useCallback((next: string | null) => {
+    if (catalogErrorRef.current !== next) {
+      catalogErrorRef.current = next;
+      setCatalogErrorState(next);
+    }
+  }, []);
+
+  const handleNotify = useCallback(
+    (message: string, variant: 'info' | 'success' | 'error' = 'info') => {
+      enqueueToast(message, {
+        variant,
+        durationMs: variant === 'error' ? 5000 : 3000,
+      });
+    },
+    [enqueueToast]
+  );
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const zipInputRef = useRef<HTMLInputElement>(null);
@@ -569,6 +588,7 @@ export default function App() {
         // Immediately clear stale workspace items, upload queue, modals, and open viewers so nothing flashes or leaks across workspaces
         filesRef.current = [];
         setFiles([]);
+        setCatalogError(null);
         isLoadingFilesRef.current = true;
         setIsLoadingFiles(true);
         customFoldersRef.current = [];
@@ -703,8 +723,10 @@ export default function App() {
           upvotes: r.upvotes ?? 0,
           downvotes: r.downvotes ?? 0,
           net_rating: r.net_rating ?? 0,
+          user_rating: r.user_rating === 1 || r.user_rating === -1 ? r.user_rating : 0,
           is_starred: r.is_starred ?? false,
         }));
+        setCatalogError(null);
         if (!areFileEntriesEqual(filesRef.current, mapped)) {
           filesRef.current = mapped;
           setFiles(mapped);
@@ -721,14 +743,16 @@ export default function App() {
         }
       }
     } catch (err) {
+      if (workspaceGenRef.current !== gen) return;
       console.warn('Failed to fetch workspace files:', err);
+      setCatalogError('Could not load workspace files. Check your connection or try refreshing again.');
     } finally {
       if (workspaceGenRef.current === gen && isLoadingFilesRef.current) {
         isLoadingFilesRef.current = false;
         setIsLoadingFiles(false);
       }
     }
-  }, []);
+  }, [setCatalogError]);
 
   const loadWorkspaceFolders = useCallback(async () => {
     const gen = workspaceGenRef.current;
@@ -2066,28 +2090,76 @@ export default function App() {
   }, [handleSelectFile]);
 
   const handlePin = useCallback(async (hash: string) => {
+    const gen = workspaceGenRef.current;
+    const previousEntry = filesByHashRef.current.get(hash);
+    const previousSyncState = previousEntry?.sync_state;
+    if (previousEntry) {
+      setFiles((prev) => {
+        const next = prev.map((f) => (f.hash === hash ? { ...f, sync_state: 'pinned' as const } : f));
+        filesRef.current = next;
+        return next;
+      });
+    }
     try {
       await invoke('pin_file', { hash });
-      setFiles((prev) =>
-        prev.map((f) => (f.hash === hash ? { ...f, sync_state: 'pinned' } : f))
-      );
+      if (workspaceGenRef.current !== gen) return;
       refetchStats();
+      enqueueToast(`Pinned "${previousEntry?.name ?? 'file'}" for offline access.`, {
+        variant: 'success',
+        durationMs: 3000,
+      });
     } catch (err) {
-      console.error(err);
+      console.error('Failed to pin file:', err);
+      if (workspaceGenRef.current !== gen) return;
+      if (previousSyncState !== undefined) {
+        setFiles((prev) => {
+          const next = prev.map((f) => (f.hash === hash ? { ...f, sync_state: previousSyncState } : f));
+          filesRef.current = next;
+          return next;
+        });
+      }
+      enqueueToast(
+        `Could not pin "${previousEntry?.name ?? 'file'}" for offline access. Please try again.`,
+        { variant: 'error', durationMs: 6000 }
+      );
     }
-  }, [refetchStats]);
+  }, [refetchStats, enqueueToast]);
 
   const handleUnpin = useCallback(async (hash: string) => {
+    const gen = workspaceGenRef.current;
+    const previousEntry = filesByHashRef.current.get(hash);
+    const previousSyncState = previousEntry?.sync_state;
+    if (previousEntry) {
+      setFiles((prev) => {
+        const next = prev.map((f) => (f.hash === hash ? { ...f, sync_state: 'cached' as const } : f));
+        filesRef.current = next;
+        return next;
+      });
+    }
     try {
       await invoke('unpin_file', { hash });
-      setFiles((prev) =>
-        prev.map((f) => (f.hash === hash ? { ...f, sync_state: 'cached' } : f))
-      );
+      if (workspaceGenRef.current !== gen) return;
       refetchStats();
+      enqueueToast(`Unpinned "${previousEntry?.name ?? 'file'}" from offline storage.`, {
+        variant: 'info',
+        durationMs: 3000,
+      });
     } catch (err) {
-      console.error(err);
+      console.error('Failed to unpin file:', err);
+      if (workspaceGenRef.current !== gen) return;
+      if (previousSyncState !== undefined) {
+        setFiles((prev) => {
+          const next = prev.map((f) => (f.hash === hash ? { ...f, sync_state: previousSyncState } : f));
+          filesRef.current = next;
+          return next;
+        });
+      }
+      enqueueToast(
+        `Could not unpin "${previousEntry?.name ?? 'file'}". Please try again.`,
+        { variant: 'error', durationMs: 6000 }
+      );
     }
-  }, [refetchStats]);
+  }, [refetchStats, enqueueToast]);
 
   const handleSaveAs = useCallback(async (hash: string) => {
     const file = filesByHashRef.current.get(hash);
@@ -2115,23 +2187,97 @@ export default function App() {
     }
   }, [enqueueToast]);
 
-  const handleRate = useCallback(async (hash: string, rating: 1 | -1) => {
+  const handleRate = useCallback(async (hash: string, rating: 1 | -1 | 0) => {
+    const gen = workspaceGenRef.current;
+    const previousEntry = filesByHashRef.current.get(hash);
+    const prevRatingSnapshot = previousEntry
+      ? {
+          user_rating: previousEntry.user_rating,
+          upvotes: previousEntry.upvotes,
+          downvotes: previousEntry.downvotes,
+          net_rating: previousEntry.net_rating,
+        }
+      : null;
+    if (previousEntry) {
+      const prevUserRating = previousEntry.user_rating ?? 0;
+      let nextUpvotes = previousEntry.upvotes ?? 0;
+      let nextDownvotes = previousEntry.downvotes ?? 0;
+      if (prevUserRating === 1) nextUpvotes = Math.max(0, nextUpvotes - 1);
+      else if (prevUserRating === -1) nextDownvotes = Math.max(0, nextDownvotes - 1);
+      if (rating === 1) nextUpvotes += 1;
+      else if (rating === -1) nextDownvotes += 1;
+      const nextNetRating = (previousEntry.net_rating ?? 0) + (rating - prevUserRating);
+
+      setFiles((prev) => {
+        const next = prev.map((f) =>
+          f.hash === hash
+            ? {
+                ...f,
+                user_rating: rating,
+                upvotes: nextUpvotes,
+                downvotes: nextDownvotes,
+                net_rating: nextNetRating,
+              }
+            : f
+        );
+        filesRef.current = next;
+        return next;
+      });
+    }
     try {
       await invoke('rate_file', { hash, rating });
+      if (workspaceGenRef.current !== gen) return;
       await loadWorkspaceFiles();
     } catch (err) {
       console.warn('Failed to rate file:', err);
+      if (workspaceGenRef.current !== gen) return;
+      if (prevRatingSnapshot) {
+        setFiles((prev) => {
+          const next = prev.map((f) => (f.hash === hash ? { ...f, ...prevRatingSnapshot } : f));
+          filesRef.current = next;
+          return next;
+        });
+      }
+      enqueueToast(
+        `Could not update rating for "${previousEntry?.name ?? 'file'}". Please try again.`,
+        { variant: 'error', durationMs: 6000 }
+      );
     }
-  }, [loadWorkspaceFiles]);
+  }, [loadWorkspaceFiles, enqueueToast]);
 
   const handleToggleStar = useCallback(async (hash: string) => {
+    const gen = workspaceGenRef.current;
+    const previousEntry = filesByHashRef.current.get(hash);
+    const previousStarred = previousEntry?.is_starred;
+    if (previousEntry) {
+      setFiles((prev) => {
+        const next = prev.map((f) =>
+          f.hash === hash ? { ...f, is_starred: !f.is_starred } : f
+        );
+        filesRef.current = next;
+        return next;
+      });
+    }
     try {
       await invoke('toggle_star', { hash });
+      if (workspaceGenRef.current !== gen) return;
       await loadWorkspaceFiles();
     } catch (err) {
       console.warn('Failed to toggle star:', err);
+      if (workspaceGenRef.current !== gen) return;
+      if (previousStarred !== undefined) {
+        setFiles((prev) => {
+          const next = prev.map((f) => (f.hash === hash ? { ...f, is_starred: previousStarred } : f));
+          filesRef.current = next;
+          return next;
+        });
+      }
+      enqueueToast(
+        `Could not update favorite status for "${previousEntry?.name ?? 'file'}". Please try again.`,
+        { variant: 'error', durationMs: 6000 }
+      );
     }
-  }, [loadWorkspaceFiles]);
+  }, [loadWorkspaceFiles, enqueueToast]);
 
   const handleReportDangerous = useCallback(async (hash: string, reason: string) => {
     try {
@@ -3092,6 +3238,24 @@ export default function App() {
                 onTriggerZipImport={handleTriggerZipImport}
                 onTriggerUpload={handleTriggerUpload}
               />
+              {catalogError && (
+                <StatusBanner
+                  urgency="assertive"
+                  className="bg-rose-50 border-b border-rose-200 text-rose-950 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+                >
+                  <div className="flex items-center gap-2 font-medium min-w-0">
+                    <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" aria-hidden="true" />
+                    <span>{catalogError}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void loadWorkspaceFiles()}
+                    className="px-3 py-1 rounded bg-rose-100 hover:bg-rose-200 text-rose-900 border border-rose-300 text-xs font-semibold transition cursor-pointer shrink-0"
+                  >
+                    Retry
+                  </button>
+                </StatusBanner>
+              )}
               {activeFilter && (
                 <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 bg-blue-50/80 border-b border-blue-200/80 text-xs">
                   <div className="flex flex-wrap items-center gap-2 min-w-0">
@@ -3159,6 +3323,7 @@ export default function App() {
                 onReportDangerous={handleReportDangerous}
                 onBlockFile={handleBlockFile}
                 onInspectSecurity={handleInspectSecurity}
+                onNotify={handleNotify}
                 showAllFavorites={showAllFavorites}
                 onToggleAllFavorites={handleToggleAllFavorites}
                 onFileUploaded={handleFileUploaded}
