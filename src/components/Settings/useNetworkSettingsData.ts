@@ -23,6 +23,7 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
   const { pollDynamic = true, hasActiveTransfer = false } = options;
   const hasActiveTransferRef = useRef<boolean>(hasActiveTransfer);
   hasActiveTransferRef.current = hasActiveTransfer;
+  const mountedRef = useRef<boolean>(true);
   const workspaceActionBusyRef = useRef<boolean>(false);
   const [workspaceGuardError, setWorkspaceGuardError] = useState<string | null>(null);
 
@@ -99,12 +100,14 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
   const fetchProfileAndRules = useCallback(async () => {
     try {
       const info = await invoke<NetworkProfileInfo>('get_network_profile');
+      if (!mountedRef.current) return;
       if (info) {
         setProfileInfo(info);
         overrideSetting.syncValue(info.override_active || 'auto');
       }
 
       const rules = await invoke<SsidRule[]>('list_ssid_rules');
+      if (!mountedRef.current) return;
       setSsidRules(rules || []);
     } catch (err) {
       console.warn('Failed to load profile and rules:', err);
@@ -114,6 +117,7 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
   const fetchDatabases = useCallback(async () => {
     try {
       const list = await invoke<NetworkDatabaseInfo[]>('list_network_databases');
+      if (!mountedRef.current) return;
       setDatabases(Array.isArray(list) ? list : []);
     } catch (err) {
       console.warn('Failed to list network databases:', err);
@@ -123,6 +127,7 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
   const loadSettingsOnce = useCallback(async () => {
     try {
       const settings = await invoke<AppSettings>('get_app_settings');
+      if (!mountedRef.current) return;
       if (settings?.relay_url) setRelayUrl(settings.relay_url);
       if (settings?.network_secret !== undefined) setNetworkSecret(settings.network_secret);
     } catch {
@@ -146,6 +151,7 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
       invoke<string>('get_node_id'),
       invoke<string>('get_rendezvous_topic'),
     ]);
+    if (!mountedRef.current) return;
 
     if (idResult.status === 'fulfilled' && idResult.value && nodeIdRef.current !== idResult.value) {
       nodeIdRef.current = idResult.value;
@@ -167,6 +173,7 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
       invoke<string>('get_node_addr'),
       invoke<PeerInfo[]>('list_peers'),
     ]);
+    if (!mountedRef.current) return;
 
     if (
       ticketResult.status === 'fulfilled' &&
@@ -214,6 +221,7 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
   };
 
   useEffect(() => {
+    mountedRef.current = true;
     let active = true;
     fetchProfileAndRules();
     loadSettingsOnce();
@@ -264,6 +272,7 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
 
     return () => {
       active = false;
+      mountedRef.current = false;
       if (unlistenReady) unlistenReady();
       if (unlistenSwitched) unlistenSwitched();
       if (unlistenSyncUpdated) unlistenSyncUpdated();

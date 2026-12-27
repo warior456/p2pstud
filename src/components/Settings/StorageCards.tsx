@@ -61,9 +61,17 @@ export const CacheAllocationCard: React.FC<StorageCardProps> = ({ stats, onStats
   });
 
   useEffect(() => {
+    let active = true;
     invoke<string | null>('get_setting', { key: 'auto_host_public_files' })
-      .then((val) => autoHostSetting.syncValue(val === 'true'))
+      .then((val) => {
+        if (active) {
+          autoHostSetting.syncValue(val === 'true');
+        }
+      })
       .catch((err) => console.warn('Could not read auto_host_public_files:', err));
+    return () => {
+      active = false;
+    };
   }, [autoHostSetting.syncValue]);
 
   const lastSyncedQuotaRef = useRef<number | null>(null);
@@ -268,11 +276,17 @@ export const CacheLocationCard: React.FC = () => {
   const [cacheDirFeedback, setCacheDirFeedback] = useState<{ msg: string; isError: boolean } | null>(null);
 
   useEffect(() => {
+    let active = true;
     invoke<string>('get_cache_directory')
       .then((dir) => {
-        setCustomCacheDirInput(dir || '');
+        if (active) {
+          setCustomCacheDirInput(dir || '');
+        }
       })
       .catch((err) => console.warn('Could not read cache directory:', err));
+    return () => {
+      active = false;
+    };
   }, []);
 
   const handlePickCacheDir = async () => {
@@ -468,9 +482,17 @@ export const BlockedContentCard: React.FC = () => {
   const [blockFeedback, setBlockFeedback] = useState<{ msg: string; isError: boolean } | null>(null);
 
   useEffect(() => {
+    let active = true;
     invoke<BlockedFileRecord[]>('list_blocked_files_detailed')
-      .then((items) => setBlockedFiles(Array.isArray(items) ? items : []))
+      .then((items) => {
+        if (active) {
+          setBlockedFiles(Array.isArray(items) ? items : []);
+        }
+      })
       .catch((err) => console.warn('Could not read blocked files:', err));
+    return () => {
+      active = false;
+    };
   }, []);
 
   const handleUnblockFile = async (hash: string) => {
@@ -557,9 +579,17 @@ export const SystemStartupCard: React.FC = () => {
   });
 
   useEffect(() => {
+    let active = true;
     invoke<boolean>('is_autostart_enabled')
-      .then((val) => autostart.syncValue(Boolean(val)))
+      .then((val) => {
+        if (active) {
+          autostart.syncValue(Boolean(val));
+        }
+      })
       .catch((err) => console.warn('Could not read autostart status:', err));
+    return () => {
+      active = false;
+    };
   }, [autostart.syncValue]);
 
   return (
