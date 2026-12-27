@@ -721,6 +721,23 @@ fn apply_migrations_to_conn(conn: &Connection) -> Result<()> {
                 conn.execute_batch(
                     "CREATE INDEX IF NOT EXISTS idx_virtual_folders_owner ON virtual_folders(owner_node_id);",
                 )?;
+            } else if migration_num == 27 {
+                let has_local_origin_col: bool = conn
+                    .prepare("PRAGMA table_info(deleted_blobs)")?
+                    .query_map([], |r| r.get::<_, String>(1))?
+                    .filter_map(|r| r.ok())
+                    .any(|col| col == "is_local_origin");
+                if !has_local_origin_col {
+                    conn.execute_batch(
+                        "ALTER TABLE deleted_blobs ADD COLUMN is_local_origin INTEGER NOT NULL DEFAULT 0;",
+                    )?;
+                }
+                conn.execute_batch(
+                    "CREATE INDEX IF NOT EXISTS idx_deleted_blobs_deleted_at \
+                         ON deleted_blobs(deleted_at DESC, hash ASC);\n\
+                     CREATE INDEX IF NOT EXISTS idx_deleted_blobs_local_origin_deleted_at \
+                         ON deleted_blobs(is_local_origin, deleted_at);",
+                )?;
             } else {
                 conn.execute_batch(sql)?;
             }
