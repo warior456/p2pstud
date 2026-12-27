@@ -2165,6 +2165,8 @@ impl Database {
         drop(active_target_guard);
         drop(owned_target_conn);
 
+        let _ = self.register_known_network(tgt_trimmed);
+
         Ok(TransferSummary {
             transferred_count,
             skipped_cloud_only_count,
@@ -4258,5 +4260,99 @@ mod tests {
             db.set_workspace_sync_enabled("cap-ws-overflow", true).is_err(),
             "enabling more than MAX_SYNC_WORKSPACES simultaneous workspaces must fail"
         );
+    }
+
+    #[test]
+    fn test_transfer_files_registers_new_target_in_known_networks_without_auto_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("p2pstud.db")).unwrap();
+
+        {
+            let conn = db.lock();
+            conn.execute(
+                "INSERT INTO local_blobs (hash, size_bytes, last_accessed_at, is_pinned, name, written_at)
+                 VALUES ('hash_seed_1', 2048, 1700000000, 1, 'notes.pdf', 1700000000)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO local_blobs (hash, size_bytes, last_accessed_at, is_pinned, name, written_at)
+                 VALUES ('hash_cloud_1', 4096, 1700000000, 0, 'remote.pdf', NULL)",
+                [],
+            )
+            .unwrap();
+        }
+
+        // Transfer to a brand-new passphrase with surrounding whitespace
+        let summary = db
+            .transfer_files_to_network("", "  brand-new-target-2026  ", "node_local")
+            .unwrap();
+        assert_eq!(summary.transferred_count, 1);
+        assert_eq!(summary.skipped_cloud_only_count, 1);
+        assert_eq!(summary.total_bytes_transferred, 2048);
+
+        // New trimmed passphrase must appear in list_network_databases with transferred count and opt-in sync disabled
+        let listed = db.list_network_databases().unwrap();
+        let target_info = listed
+            .iter()
+            .find(|d| d.network_secret == "brand-new-target-2026")
+            .expect("newly created transfer destination must be registered in list_network_databases");
+        assert_eq!(target_info.file_count, 1);
+        assert_eq!(target_info.seedable_file_count, 1);
+        assert!(!target_info.is_active);
+        assert!(
+            !target_info.sync_enabled,
+            "transfer target registration must preserve opt-in background sync default"
+        );
+
+        // Reopen from disk to confirm known_networks.json persisted the trimmed destination
+        drop(db);
+        let reopened = Database::open(&dir.path().join("p2pstud.db")).unwrap();
+        let reopened_list = reopened.list_network_databases().unwrap();
+        let persisted_info = reopened_list
+            .iter()
+            .find(|d| d.network_secret == "brand-new-target-2026")
+            .expect("transfer destination must persist in known_networks.json across restart");
+        assert_eq!(persisted_info.file_count, 1);
+        assert!(!persisted_info.sync_enabled);
+
+        // Failed transfer must not register invalid destination
+        let oversized = "z".repeat(MAX_NETWORK_SECRET_LEN + 1);
+        assert!(reopened
+            .transfer_files_to_network("", &oversized, "node_local")
+            .is_err());
+        let after_err = reopened.list_network_databases().unwrap();
+        assert!(after_err.iter().all(|d| d.network_secret != oversized));
+    }
+
+    #[test]
+    fn test_delete_non_syncing_and_syncing_workspaces_return_expected_generation_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("p2pstud.db")).unwrap();
+
+        db.switch_network("inactive-nosync-2026").unwrap();
+        db.switch_network("inactive-syncing-2026").unwrap();
+        db.switch_network("").unwrap();
+        db.set_workspace_sync_enabled("inactive-syncing-2026", true)
+            .unwrap();
+
+        // Deleting a non-syncing inactive workspace returns Ok(false) and removes it from registry
+        let bumped_nosync = db.delete_network_database("inactive-nosync-2026").unwrap();
+        assert!(!bumped_nosync);
+        let list_mid = db.list_network_databases().unwrap();
+        assert!(list_mid
+            .iter()
+            .all(|d| d.network_secret != "inactive-nosync-2026"));
+
+        // Deleting a syncing inactive workspace returns Ok(true) and removes it from registry
+        let bumped_sync = db.delete_network_database("inactive-syncing-2026").unwrap();
+        assert!(bumped_sync);
+        let list_after = db.list_network_databases().unwrap();
+        assert!(list_after
+            .iter()
+            .all(|d| d.network_secret != "inactive-syncing-2026"));
+
+        // Deleting the active workspace fails
+        assert!(db.delete_network_database("").is_err());
     }
 }
