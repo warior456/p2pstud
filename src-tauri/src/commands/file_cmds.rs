@@ -253,6 +253,10 @@ where
 /// Works 100% offline using the preloaded local store and SQLite metadata.
 #[tauri::command]
 pub async fn list_files(state: State<'_, AppState>) -> Result<Vec<BlobRecord>, String> {
+    list_files_impl(&state).await
+}
+
+async fn list_files_impl(state: &AppState) -> Result<Vec<BlobRecord>, String> {
     // Determine our node ID and clone the local store handle before the catalog loop
     // so neither engine nor store read locks are held across SQLite queries, async I/O, or disk scans.
     let engine_opt = state.snapshot_engine().await;
@@ -336,12 +340,20 @@ pub async fn list_files(state: State<'_, AppState>) -> Result<Vec<BlobRecord>, S
 /// Set a blob's pinned state (true = protect from eviction).
 #[tauri::command]
 pub async fn pin_file(hash: String, state: State<'_, AppState>) -> Result<(), String> {
+    pin_file_impl(hash, &state).await
+}
+
+async fn pin_file_impl(hash: String, state: &AppState) -> Result<(), String> {
     set_pinned(&state.db, &hash, true).map_err(|e| sanitize_ipc_error("Pin file", e))
 }
 
 /// Remove a blob's pinned protection.
 #[tauri::command]
 pub async fn unpin_file(hash: String, state: State<'_, AppState>) -> Result<(), String> {
+    unpin_file_impl(hash, &state).await
+}
+
+async fn unpin_file_impl(hash: String, state: &AppState) -> Result<(), String> {
     set_pinned(&state.db, &hash, false).map_err(|e| sanitize_ipc_error("Unpin file", e))
 }
 
@@ -353,12 +365,20 @@ pub async fn block_file(
     reason: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    block_file_impl(hash, reason, &state).await
+}
+
+async fn block_file_impl(
+    hash: String,
+    reason: Option<String>,
+    state: &AppState,
+) -> Result<(), String> {
     let hash = hash.to_ascii_lowercase();
     crate::storage::blob_tracker::block_blob(&state.db, &hash, reason.as_deref())
         .map_err(|e| sanitize_ipc_error("Block file", e))?;
 
     if !state.db.is_hash_referenced_in_other_workspaces(&hash) {
-        if let Some(store) = resolve_local_store(&state).await {
+        if let Some(store) = resolve_local_store(state).await {
             let _ = store.tags().delete(hash.as_bytes()).await;
         }
     }
@@ -371,6 +391,10 @@ pub async fn block_file(
 /// Unblock a previously blocked file hash.
 #[tauri::command]
 pub async fn unblock_file(hash: String, state: State<'_, AppState>) -> Result<(), String> {
+    unblock_file_impl(hash, &state).await
+}
+
+async fn unblock_file_impl(hash: String, state: &AppState) -> Result<(), String> {
     crate::storage::blob_tracker::unblock_blob(&state.db, &hash)
         .map_err(|e| sanitize_ipc_error("Unblock file", e))
 }
@@ -379,6 +403,12 @@ pub async fn unblock_file(hash: String, state: State<'_, AppState>) -> Result<()
 #[tauri::command]
 pub async fn list_blocked_files_detailed(
     state: State<'_, AppState>,
+) -> Result<Vec<crate::storage::blob_tracker::BlockedBlobRecord>, String> {
+    list_blocked_files_detailed_impl(&state).await
+}
+
+async fn list_blocked_files_detailed_impl(
+    state: &AppState,
 ) -> Result<Vec<crate::storage::blob_tracker::BlockedBlobRecord>, String> {
     crate::storage::blob_tracker::list_blocked_blobs_detailed(&state.db)
         .map_err(|e| sanitize_ipc_error("List blocked files", e))
@@ -729,6 +759,15 @@ pub async fn upload_file_bytes(
     data: Vec<u8>,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
+    upload_file_bytes_impl(Some(&app), name, data, &state).await
+}
+
+async fn upload_file_bytes_impl(
+    app: Option<&AppHandle>,
+    name: String,
+    data: Vec<u8>,
+    state: &AppState,
+) -> Result<String, String> {
     let clean_name = crate::storage::path_utils::sanitize_virtual_path(&name)
         .map_err(|e| format!("Invalid filename: {e}"))?;
 
@@ -737,8 +776,8 @@ pub async fn upload_file_bytes(
     let size_bytes = data.len() as u64;
 
     let (hash, owner_node_id, final_size) = upload_single_file(
-        Some(&app),
-        &state,
+        app,
+        state,
         &clean_name,
         size_bytes,
         false,
@@ -840,12 +879,19 @@ pub async fn vote_delete_file(
     hash: String,
     state: State<'_, AppState>,
 ) -> Result<usize, String> {
+    vote_delete_file_impl(hash, &state).await
+}
+
+async fn vote_delete_file_impl(
+    hash: String,
+    state: &AppState,
+) -> Result<usize, String> {
     let hash = hash.to_ascii_lowercase();
     let _blob = get_blob(&state.db, &hash)
         .map_err(|e| sanitize_ipc_error("Lookup file for delete vote", e))?
         .ok_or_else(|| format!("file '{hash}' not found in workspace"))?;
 
-    let (my_node_id, engine, _) = resolve_identity_context(&state).await?;
+    let (my_node_id, engine, _) = resolve_identity_context(state).await?;
 
     let votes = cast_delete_vote(&state.db, &hash, &my_node_id)
         .map_err(|e| sanitize_ipc_error("Record delete vote", e))?;
@@ -871,8 +917,15 @@ pub async fn unvote_delete_file(
     hash: String,
     state: State<'_, AppState>,
 ) -> Result<usize, String> {
+    unvote_delete_file_impl(hash, &state).await
+}
+
+async fn unvote_delete_file_impl(
+    hash: String,
+    state: &AppState,
+) -> Result<usize, String> {
     let hash = hash.to_ascii_lowercase();
-    let (my_node_id, engine, _) = resolve_identity_context(&state).await?;
+    let (my_node_id, engine, _) = resolve_identity_context(state).await?;
 
     let votes = remove_delete_vote(&state.db, &hash, &my_node_id)
         .map_err(|e| sanitize_ipc_error("Remove delete vote", e))?;
@@ -898,12 +951,19 @@ pub async fn vote_keep_file(
     hash: String,
     state: State<'_, AppState>,
 ) -> Result<usize, String> {
+    vote_keep_file_impl(hash, &state).await
+}
+
+async fn vote_keep_file_impl(
+    hash: String,
+    state: &AppState,
+) -> Result<usize, String> {
     let hash = hash.to_ascii_lowercase();
     let _blob = get_blob(&state.db, &hash)
         .map_err(|e| sanitize_ipc_error("Lookup file for keep vote", e))?
         .ok_or_else(|| format!("file '{hash}' not found in workspace"))?;
 
-    let (my_node_id, engine, _) = resolve_identity_context(&state).await?;
+    let (my_node_id, engine, _) = resolve_identity_context(state).await?;
 
     let votes = cast_keep_vote(&state.db, &hash, &my_node_id)
         .map_err(|e| sanitize_ipc_error("Record keep vote", e))?;
@@ -929,8 +989,15 @@ pub async fn unvote_keep_file(
     hash: String,
     state: State<'_, AppState>,
 ) -> Result<usize, String> {
+    unvote_keep_file_impl(hash, &state).await
+}
+
+async fn unvote_keep_file_impl(
+    hash: String,
+    state: &AppState,
+) -> Result<usize, String> {
     let hash = hash.to_ascii_lowercase();
-    let (my_node_id, engine, _) = resolve_identity_context(&state).await?;
+    let (my_node_id, engine, _) = resolve_identity_context(state).await?;
 
     let votes = remove_keep_vote(&state.db, &hash, &my_node_id)
         .map_err(|e| sanitize_ipc_error("Remove keep vote", e))?;
@@ -953,8 +1020,12 @@ pub async fn unvote_keep_file(
 /// PREVENTED if the local node is the only active seed in the swarm to avoid irrecoverable data loss.
 #[tauri::command]
 pub async fn evict_local_file(hash: String, state: State<'_, AppState>) -> Result<(), String> {
+    evict_local_file_impl(hash, &state).await
+}
+
+async fn evict_local_file_impl(hash: String, state: &AppState) -> Result<(), String> {
     let hash = hash.to_ascii_lowercase();
-    let (my_node_id, engine, _) = resolve_identity_context(&state).await?;
+    let (my_node_id, engine, _) = resolve_identity_context(state).await?;
 
     // User requirement: "don't allow removing from disc if you're the only active seed"
     let remote_seeds = get_seed_count(&state.db, &hash, Some(&my_node_id), false)
@@ -966,7 +1037,7 @@ pub async fn evict_local_file(hash: String, state: State<'_, AppState>) -> Resul
         );
     }
 
-    if let Some(store) = resolve_local_store(&state).await {
+    if let Some(store) = resolve_local_store(state).await {
         let db_check = state.db.clone();
         let h_check = hash.clone();
         let referenced_elsewhere = tokio::task::spawn_blocking(move || {
@@ -1001,6 +1072,14 @@ pub async fn move_file(
     new_path: String,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    move_file_impl(hash, new_path, &state).await
+}
+
+async fn move_file_impl(
+    hash: String,
+    new_path: String,
+    state: &AppState,
+) -> Result<(), String> {
     let hash = hash.to_ascii_lowercase();
     let clean_path = crate::storage::path_utils::sanitize_virtual_path(&new_path)
         .map_err(|e| format!("Invalid destination path: {e}"))?;
@@ -1009,7 +1088,7 @@ pub async fn move_file(
         .map_err(|e| sanitize_ipc_error("Lookup file to move", e))?
         .ok_or_else(|| format!("file '{hash}' not found in workspace"))?;
 
-    let (my_node_id, engine, _) = resolve_identity_context(&state).await?;
+    let (my_node_id, engine, _) = resolve_identity_context(state).await?;
 
     // SECURITY (TRACK-6): Only the file's owner can move or rename it (fail-closed on NULL owner).
     let is_owner = blob
@@ -2649,13 +2728,22 @@ pub async fn import_zip_bytes(
     target_folder: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<ZipImportSummary, String> {
+    import_zip_bytes_impl(Some(&app), data, target_folder, &state).await
+}
+
+async fn import_zip_bytes_impl(
+    app: Option<&AppHandle>,
+    data: Vec<u8>,
+    target_folder: Option<String>,
+    state: &AppState,
+) -> Result<ZipImportSummary, String> {
     let archive = tokio::task::spawn_blocking(move || {
         let cursor = std::io::Cursor::new(data);
         zip::ZipArchive::new(cursor).map_err(|e| format!("invalid zip archive: {e}"))
     })
     .await
     .map_err(|e| format!("ZIP open task failed: {e}"))??;
-    import_zip_archive_internal(archive, "Archive.zip", target_folder, &state, Some(&app)).await
+    import_zip_archive_internal(archive, "Archive.zip", target_folder, state, app).await
 }
 
 /// Import a local ZIP archive file directly from disk via streaming BufReader (supports multi-GB ZIPs).
@@ -2665,6 +2753,15 @@ pub async fn import_zip_file(
     file_path: String,
     target_folder: Option<String>,
     state: State<'_, AppState>,
+) -> Result<ZipImportSummary, String> {
+    import_zip_file_impl(Some(&app), file_path, target_folder, &state).await
+}
+
+async fn import_zip_file_impl(
+    app: Option<&AppHandle>,
+    file_path: String,
+    target_folder: Option<String>,
+    state: &AppState,
 ) -> Result<ZipImportSummary, String> {
     // SECURITY (AUDIT-09, F-10, F-07): Only allow importing ZIP files selected via native picker
     // and revoke paired single-use ReadUploadFile approval upon consumption.
@@ -2684,7 +2781,7 @@ pub async fn import_zip_file(
     })
     .await
     .map_err(|e| sanitize_ipc_error("Open ZIP archive", e))??;
-    import_zip_archive_internal(archive, &archive_name, target_folder, &state, Some(&app)).await
+    import_zip_archive_internal(archive, &archive_name, target_folder, state, app).await
 }
 
 /// Read up to `IMAGE_MAGIC_HEADER_LEN` bytes from `reader`, retrying on `ErrorKind::Interrupted`
@@ -2723,6 +2820,15 @@ pub async fn upload_file_path(
     target_name: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
+    upload_file_path_impl(Some(&app), file_path, target_name, &state).await
+}
+
+async fn upload_file_path_impl(
+    app: Option<&AppHandle>,
+    file_path: String,
+    target_name: Option<String>,
+    state: &AppState,
+) -> Result<String, String> {
     // SECURITY (AUDIT-09, F-10, F-07): Only allow uploading files selected via native picker
     // and revoke paired single-use ReadImportZip approval upon consumption.
     if !state.consume_approved_path_for(crate::ApprovalPurpose::ReadUploadFile, &file_path) {
@@ -2744,8 +2850,8 @@ pub async fn upload_file_path(
 
     let path_buf = path.to_path_buf();
     let (hash, _, _) = upload_single_file(
-        Some(&app),
-        &state,
+        app,
+        state,
         &clean_name,
         size_bytes,
         true,
@@ -2868,9 +2974,17 @@ pub async fn batch_move_files(
     target_folder: String,
     state: State<'_, AppState>,
 ) -> Result<Vec<String>, String> {
+    batch_move_files_impl(hashes, target_folder, &state).await
+}
+
+async fn batch_move_files_impl(
+    hashes: Vec<String>,
+    target_folder: String,
+    state: &AppState,
+) -> Result<Vec<String>, String> {
     let mut moved = Vec::new();
     let clean_target = target_folder.trim().trim_matches('/');
-    let (my_node_id, engine, _) = resolve_identity_context(&state).await?;
+    let (my_node_id, engine, _) = resolve_identity_context(state).await?;
 
     // Auto-create target folder if non-empty
     if !clean_target.is_empty() {
@@ -2931,6 +3045,14 @@ pub async fn rate_file(
     rating: i8,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    rate_file_impl(hash, rating, &state).await
+}
+
+async fn rate_file_impl(
+    hash: String,
+    rating: i8,
+    state: &AppState,
+) -> Result<(), String> {
     let hash = hash.to_ascii_lowercase();
     let engine = state
         .snapshot_engine()
@@ -2961,6 +3083,13 @@ pub async fn toggle_star(
     hash: String,
     state: State<'_, AppState>,
 ) -> Result<bool, String> {
+    toggle_star_impl(hash, &state).await
+}
+
+async fn toggle_star_impl(
+    hash: String,
+    state: &AppState,
+) -> Result<bool, String> {
     crate::storage::blob_tracker::toggle_star(&state.db, &hash)
         .map_err(|e| sanitize_ipc_error("Toggle file bookmark", e))
 }
@@ -2971,6 +3100,14 @@ pub async fn report_dangerous(
     hash: String,
     reason: Option<String>,
     state: State<'_, AppState>,
+) -> Result<crate::storage::blob_tracker::QuarantineStatus, String> {
+    report_dangerous_impl(hash, reason, &state).await
+}
+
+async fn report_dangerous_impl(
+    hash: String,
+    reason: Option<String>,
+    state: &AppState,
 ) -> Result<crate::storage::blob_tracker::QuarantineStatus, String> {
     let hash = hash.to_ascii_lowercase();
     let engine = state
@@ -3007,6 +3144,13 @@ pub async fn get_quarantine_info(
     hash: String,
     state: State<'_, AppState>,
 ) -> Result<crate::storage::blob_tracker::QuarantineInfo, String> {
+    get_quarantine_info_impl(hash, &state).await
+}
+
+async fn get_quarantine_info_impl(
+    hash: String,
+    state: &AppState,
+) -> Result<crate::storage::blob_tracker::QuarantineInfo, String> {
     crate::storage::blob_tracker::get_quarantine_info(&state.db, &hash)
         .map_err(|e| sanitize_ipc_error("Load quarantine details", e))
 }
@@ -3018,8 +3162,16 @@ pub async fn create_folder(
     virtual_path: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    create_folder_impl(folder_path, virtual_path, &state).await
+}
+
+async fn create_folder_impl(
+    folder_path: Option<String>,
+    virtual_path: Option<String>,
+    state: &AppState,
+) -> Result<(), String> {
     let path = folder_path.or(virtual_path).ok_or("Missing folder path parameter")?;
-    let (our_node_id, engine_opt, _) = resolve_identity_context(&state).await?;
+    let (our_node_id, engine_opt, _) = resolve_identity_context(state).await?;
     crate::storage::blob_tracker::create_virtual_folder_with_limits(
         &state.db,
         &path,
@@ -3046,6 +3198,12 @@ pub async fn create_folder(
 pub async fn list_folders(
     state: State<'_, AppState>,
 ) -> Result<Vec<String>, String> {
+    list_folders_impl(&state).await
+}
+
+async fn list_folders_impl(
+    state: &AppState,
+) -> Result<Vec<String>, String> {
     crate::storage::blob_tracker::list_virtual_folders(&state.db)
         .map_err(|e| sanitize_ipc_error("List folders", e))
 }
@@ -3059,12 +3217,21 @@ pub async fn delete_folder(
     recursive: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    delete_folder_impl(folder_path, virtual_path, recursive, &state).await
+}
+
+async fn delete_folder_impl(
+    folder_path: Option<String>,
+    virtual_path: Option<String>,
+    recursive: Option<bool>,
+    state: &AppState,
+) -> Result<(), String> {
     let path = folder_path.or(virtual_path).ok_or("Missing folder path parameter")?;
     let is_recursive = recursive.unwrap_or(true);
 
     if is_recursive {
         // Destructive local actions must work even while the engine is still starting.
-        let (our_node_id, engine_opt, secret_key) = resolve_identity_context(&state).await?;
+        let (our_node_id, engine_opt, secret_key) = resolve_identity_context(state).await?;
 
         let (deleted_hashes, tombstones) = crate::storage::blob_tracker::delete_virtual_folder_recursive(
             &state.db,
@@ -4342,11 +4509,14 @@ mod tests {
         let mut png = Vec::new();
         png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
         let make_png_chunk = |ctype: &[u8; 4], data: &[u8]| -> Vec<u8> {
+            let mut hasher = crc32fast::Hasher::new();
+            hasher.update(ctype);
+            hasher.update(data);
             let mut c = Vec::new();
             c.extend_from_slice(&(data.len() as u32).to_be_bytes());
             c.extend_from_slice(ctype);
             c.extend_from_slice(data);
-            c.extend_from_slice(&[0, 0, 0, 0]);
+            c.extend_from_slice(&hasher.finalize().to_be_bytes());
             c
         };
         png.extend_from_slice(&make_png_chunk(b"IHDR", &[0; 13]));
@@ -4908,3 +5078,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "file_cmds_tests.rs"]
+mod file_cmds_tests;

@@ -18,6 +18,7 @@ export interface FileEntry {
   upvotes?: number;
   downvotes?: number;
   net_rating?: number;
+  user_rating?: -1 | 0 | 1;
   is_starred?: boolean;
 }
 
@@ -164,6 +165,12 @@ export interface ExportPreflightInfo {
   locally_available: number;
   needs_download: number;
   total_size_bytes: number;
+}
+
+export interface BackupArchiveInfo {
+  has_database: boolean;
+  has_encrypted_identity: boolean;
+  has_legacy_identity: boolean;
 }
 
 export interface UpdateInfo {

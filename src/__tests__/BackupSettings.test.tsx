@@ -219,4 +219,195 @@ describe('BackupSettings workflows', () => {
     unmount();
     expect(harness.listenerCount('update-download-progress')).toBe(0);
   });
+
+  it('clearly indicates catalog-only export by default and omits identityPassphrase', async () => {
+    const user = userEvent.setup();
+    render(<BackupSettings />);
+
+    const includeIdentityToggle = screen.getByRole('checkbox', {
+      name: /Include encrypted identity key/i,
+    });
+    expect(includeIdentityToggle).not.toBeChecked();
+    expect(
+      screen.getByText(/Catalog-only backup: this archive will contain only/i)
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /Export Backup/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(
+          /Backup successfully saved to: \/backups\/export-1\.zip \(catalog only — identity key was not included\)\./i
+        )
+      ).toBeInTheDocument();
+    });
+
+    const exportCalls = harness.getCalls('export_app_backup');
+    expect(exportCalls).toHaveLength(1);
+    expect(exportCalls[0].args).toEqual({ destPath: '/backups/export-1.zip' });
+  });
+
+  it('validates passphrase length and confirmation before exporting encrypted identity key', async () => {
+    const user = userEvent.setup();
+    render(<BackupSettings />);
+
+    await user.click(
+      screen.getByRole('checkbox', { name: /Include encrypted identity key/i })
+    );
+
+    const passphraseInput = screen.getByLabelText(/Identity Backup Passphrase/i);
+    const confirmInput = screen.getByLabelText(/Confirm Passphrase/i);
+    const exportButton = screen.getByRole('button', { name: /Export Backup/i });
+
+    // Too short (< 12 chars)
+    await user.type(passphraseInput, 'short-pass');
+    await user.type(confirmInput, 'short-pass');
+    await user.click(exportButton);
+
+    expect(
+      screen.getByText(/Passphrase must be at least 12 characters long\./i)
+    ).toBeInTheDocument();
+    expect(harness.getCalls('pick_backup_save_dialog')).toHaveLength(0);
+    expect(harness.getCalls('export_app_backup')).toHaveLength(0);
+
+    // Mismatching confirmation
+    await user.clear(passphraseInput);
+    await user.clear(confirmInput);
+    await user.type(passphraseInput, 'correct-horse-battery');
+    await user.type(confirmInput, 'different-horse-battery');
+    await user.click(exportButton);
+
+    expect(screen.getByText(/Passphrases do not match\./i)).toBeInTheDocument();
+    expect(harness.getCalls('export_app_backup')).toHaveLength(0);
+
+    // Valid matching passphrase >= 12 chars -> exports with identityPassphrase and clears inputs
+    await user.clear(confirmInput);
+    await user.type(confirmInput, 'correct-horse-battery');
+    await user.click(exportButton);
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(
+          /Backup successfully saved to: \/backups\/export-1\.zip \(includes encrypted identity key\)\./i
+        )
+      ).toBeInTheDocument();
+    });
+
+    const exportCalls = harness.getCalls('export_app_backup');
+    expect(exportCalls).toHaveLength(1);
+    expect(exportCalls[0].args).toEqual({
+      destPath: '/backups/export-1.zip',
+      identityPassphrase: 'correct-horse-battery',
+    });
+    expect((passphraseInput as HTMLInputElement).value).toBe('');
+    expect((confirmInput as HTMLInputElement).value).toBe('');
+  });
+
+  it('prompts for passphrase only when selected restore archive contains iroh_secret.key.enc and supports retry or catalog-only fallback', async () => {
+    const user = userEvent.setup();
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
+
+    harness.state.backupArchiveInfoByPath['/backups/restore-1.zip'] = {
+      has_database: true,
+      has_encrypted_identity: true,
+      has_legacy_identity: false,
+    };
+
+    render(<BackupSettings />);
+
+    // No passphrase input before selecting an encrypted archive
+    expect(screen.queryByLabelText(/Backup Passphrase/i)).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /Select File\.\.\./i }));
+
+    await waitFor(() => {
+      expect(screen.getByLabelText(/Backup Passphrase/i)).toBeInTheDocument();
+    });
+    expect(harness.getCalls('inspect_app_backup')).toHaveLength(1);
+
+    const restoreButton = screen.getByRole('button', { name: /Restore Backup/i });
+
+    // Attempting restore without passphrase shows validation error without calling restore_app_backup
+    await user.click(restoreButton);
+    expect(
+      screen.getByText(
+        /Please enter the backup passphrase to decrypt the identity key, or select catalog-only restore\./i
+      )
+    ).toBeInTheDocument();
+    expect(harness.getCalls('restore_app_backup')).toHaveLength(0);
+
+    // Enter wrong passphrase -> backend rejects, path stays selected for retry
+    const passphraseInput = screen.getByLabelText(/Backup Passphrase/i);
+    await user.type(passphraseInput, 'wrong-passphrase-123');
+    harness.failNext(
+      'restore_app_backup',
+      'Failed to decrypt identity key: incorrect passphrase or corrupted backup.'
+    );
+    await user.click(restoreButton);
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Restore failed:.*incorrect passphrase/i)
+      ).toBeInTheDocument();
+    });
+    expect(confirmSpy).toHaveBeenCalledWith(
+      expect.stringContaining('catalog database and node identity key')
+    );
+
+    // Retry with correct passphrase -> succeeds
+    await user.clear(passphraseInput);
+    await user.type(passphraseInput, 'correct-horse-battery');
+    await user.click(restoreButton);
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Workspace restored successfully from \/backups\/restore-1\.zip/i)
+      ).toBeInTheDocument();
+    });
+
+    const restoreCalls = harness.getCalls('restore_app_backup');
+    expect(restoreCalls).toHaveLength(2);
+    expect(restoreCalls[1].args).toEqual({
+      filePath: '/backups/restore-1.zip',
+      identityPassphrase: 'correct-horse-battery',
+    });
+  });
+
+  it('allows catalog-only restore fallback when an encrypted archive is selected', async () => {
+    const user = userEvent.setup();
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
+
+    harness.state.backupArchiveInfoByPath['/backups/restore-1.zip'] = {
+      has_database: true,
+      has_encrypted_identity: true,
+      has_legacy_identity: false,
+    };
+
+    render(<BackupSettings />);
+
+    await user.click(screen.getByRole('button', { name: /Select File\.\.\./i }));
+    await waitFor(() => {
+      expect(screen.getByLabelText(/Backup Passphrase/i)).toBeInTheDocument();
+    });
+
+    await user.click(
+      screen.getByRole('checkbox', {
+        name: /Restore catalog only \(skip encrypted identity key\)/i,
+      })
+    );
+    expect(screen.queryByLabelText(/Backup Passphrase/i)).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /Restore Backup/i }));
+
+    await waitFor(() => {
+      expect(harness.getCalls('restore_app_backup')).toHaveLength(1);
+    });
+    expect(confirmSpy).toHaveBeenCalledWith(
+      expect.stringContaining('Your current node identity key will be kept')
+    );
+    expect(harness.getCalls('restore_app_backup')[0].args).toEqual({
+      filePath: '/backups/restore-1.zip',
+      skipIdentity: true,
+    });
+  });
 });
