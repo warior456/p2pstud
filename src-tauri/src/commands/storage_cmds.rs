@@ -1157,18 +1157,21 @@ pub async fn transfer_network_files(
     source_secret: String,
     target_secret: String,
     state: State<'_, AppState>,
+    app: AppHandle,
 ) -> Result<crate::storage::db::TransferSummary, String> {
     let our_node_id = match state.snapshot_engine().await {
         Some(e) => e.node_id().to_string(),
         None => "local_node".to_string(),
     };
     let db_transfer = state.db.clone();
-    tokio::task::spawn_blocking(move || {
+    let summary = tokio::task::spawn_blocking(move || {
         db_transfer.transfer_files_to_network(&source_secret, &target_secret, &our_node_id)
     })
     .await
     .map_err(|e| sanitize_ipc_error("Transfer network files", e))?
-    .map_err(|e| sanitize_ipc_error("Transfer network files", e))
+    .map_err(|e| sanitize_ipc_error("Transfer network files", e))?;
+    let _ = app.emit("workspace-sync-updated", ());
+    Ok(summary)
 }
 
 /// Enable or disable background P2P syncing for a specific workspace.
@@ -1269,8 +1272,8 @@ pub async fn delete_network_database(
             db_cleanup.remove_network_database_files(&secret);
         })
         .await;
-        let _ = app.emit("workspace-sync-updated", ());
     }
+    let _ = app.emit("workspace-sync-updated", ());
     Ok(())
 }
 
