@@ -686,6 +686,14 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX IF NOT EXISTS idx_virtual_folders_owner
         ON virtual_folders(owner_node_id);
     "#,
+    // Migration 0027 — Track local origin on deleted_blobs and index deleted_at for bounded sync & TTL pruning
+    r#"
+    ALTER TABLE deleted_blobs ADD COLUMN is_local_origin INTEGER NOT NULL DEFAULT 0;
+    CREATE INDEX IF NOT EXISTS idx_deleted_blobs_deleted_at
+        ON deleted_blobs(deleted_at DESC, hash ASC);
+    CREATE INDEX IF NOT EXISTS idx_deleted_blobs_local_origin_deleted_at
+        ON deleted_blobs(is_local_origin, deleted_at);
+    "#,
 ];
 
 fn apply_migrations_to_conn(conn: &Connection) -> Result<()> {
