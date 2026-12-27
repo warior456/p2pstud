@@ -2576,22 +2576,24 @@ pub fn get_quarantine_info(db: &Database, hash: &str) -> Result<QuarantineInfo> 
     })
 }
 
-/// Escape SQLite `LIKE` wildcards (`\`, `%`, `_`) for use with `ESCAPE '\'` (AUDIT-06).
-fn escape_sql_like(input: &str) -> String {
-    input
-        .replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_")
+/// Compute the case-sensitive SQLite `BINARY` range bounds `[lower, upper)` matching all
+/// child paths strictly under `clean_folder` (`"{clean_folder}/..."`).
+///
+/// Because `'/'` is ASCII `0x2F` and `'0'` is ASCII `0x30`, any UTF-8 string starting with
+/// `"{clean_folder}/"` satisfies `col >= "{clean_folder}/" AND col < "{clean_folder}0"`,
+/// avoiding case-insensitive `LIKE` matching and wildcard escaping while enabling index range scans.
+fn folder_child_range(clean_folder: &str) -> (String, String) {
+    (format!("{clean_folder}/"), format!("{clean_folder}0"))
 }
 
 /// Verify folder is empty before deletion.
 pub fn check_folder_empty(db: &Database, virtual_path: &str) -> Result<()> {
     let conn = db.lock();
     let clean = virtual_path.trim().trim_matches('/').replace('\\', "/");
-    let prefix = format!("{}/%", escape_sql_like(&clean));
+    let (prefix_start, prefix_end) = folder_child_range(&clean);
     let count: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM local_blobs WHERE name LIKE ?1 ESCAPE '\\'",
-        params![prefix],
+        "SELECT COUNT(*) FROM local_blobs WHERE name >= ?1 AND name < ?2",
+        params![prefix_start, prefix_end],
         |r| r.get(0),
     )?;
     if count > 0 {
@@ -2735,14 +2737,14 @@ pub fn delete_virtual_folder_for_owner(
     sender_peer_id: &str,
 ) -> Result<()> {
     let clean = crate::storage::path_utils::sanitize_virtual_path(virtual_path)?;
-    let subfolder_prefix = format!("{}/%", escape_sql_like(&clean));
+    let (prefix_start, prefix_end) = folder_child_range(&clean);
 
     let mut conn = db.lock();
     let tx = conn.transaction()?;
 
     let file_count: i64 = tx.query_row(
-        "SELECT COUNT(*) FROM local_blobs WHERE name = ?1 OR name LIKE ?2 ESCAPE '\\'",
-        params![clean, subfolder_prefix],
+        "SELECT COUNT(*) FROM local_blobs WHERE name = ?1 OR (name >= ?2 AND name < ?3)",
+        params![clean, prefix_start, prefix_end],
         |r| r.get(0),
     )?;
     if file_count > 0 {
@@ -2751,9 +2753,9 @@ pub fn delete_virtual_folder_for_owner(
 
     let matching_rows: Vec<(String, Option<String>)> = {
         let mut stmt = tx.prepare(
-            "SELECT path, owner_node_id FROM virtual_folders WHERE path = ?1 OR path LIKE ?2 ESCAPE '\\'",
+            "SELECT path, owner_node_id FROM virtual_folders WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
         )?;
-        let rows = stmt.query_map(params![clean, subfolder_prefix], |r| {
+        let rows = stmt.query_map(params![clean, prefix_start, prefix_end], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
         })?;
         let mut out = Vec::new();
@@ -2784,8 +2786,8 @@ pub fn delete_virtual_folder_for_owner(
     }
 
     tx.execute(
-        "DELETE FROM virtual_folders WHERE path = ?1 OR path LIKE ?2 ESCAPE '\\'",
-        params![clean, subfolder_prefix],
+        "DELETE FROM virtual_folders WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
+        params![clean, prefix_start, prefix_end],
     )?;
 
     tx.commit()?;
@@ -2796,10 +2798,10 @@ pub fn delete_virtual_folder_for_owner(
 pub fn delete_virtual_folder_cascade(db: &Database, virtual_path: &str) -> Result<()> {
     let clean = virtual_path.trim().trim_matches('/').replace('\\', "/");
     let conn = db.lock();
-    let subfolder_prefix = format!("{}/%", escape_sql_like(&clean));
+    let (prefix_start, prefix_end) = folder_child_range(&clean);
     conn.execute(
-        "DELETE FROM virtual_folders WHERE path = ?1 OR path LIKE ?2 ESCAPE '\\'",
-        params![clean, subfolder_prefix],
+        "DELETE FROM virtual_folders WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
+        params![clean, prefix_start, prefix_end],
     )?;
     Ok(())
 }
@@ -2814,7 +2816,7 @@ pub fn delete_virtual_folder_recursive(
 ) -> Result<(Vec<String>, Vec<DeletionTombstone>)> {
     let clean = virtual_path.trim().trim_matches('/').replace('\\', "/");
     let exact_match = clean.clone();
-    let subfolder_prefix = format!("{}/%", escape_sql_like(&clean));
+    let (prefix_start, prefix_end) = folder_child_range(&clean);
 
     let mut deleted_hashes = Vec::new();
     let mut tombstones = Vec::new();
@@ -2827,9 +2829,9 @@ pub fn delete_virtual_folder_recursive(
     {
         let conn = db.lock();
         let mut stmt = conn.prepare(
-            "SELECT hash, name, owner_node_id FROM local_blobs WHERE name = ?1 OR name LIKE ?2 ESCAPE '\\'",
+            "SELECT hash, name, owner_node_id FROM local_blobs WHERE name = ?1 OR (name >= ?2 AND name < ?3)",
         )?;
-        let rows = stmt.query_map(params![exact_match, subfolder_prefix], |r| {
+        let rows = stmt.query_map(params![exact_match, prefix_start, prefix_end], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, Option<String>>(1)?,
@@ -2886,18 +2888,18 @@ pub fn delete_virtual_folder_recursive(
         let _ = record_deletion_tombstone_local(db, t);
     }
 
-    // Now delete from local_blobs, file_seeds, and virtual_folders (AUDIT-26: include ESCAPE '\\')
+    // Now delete from local_blobs, file_seeds, and virtual_folders using case-sensitive BINARY range bounds
     let conn = db.lock();
     conn.execute(
-        "DELETE FROM local_blobs WHERE name = ?1 OR name LIKE ?2 ESCAPE '\\'",
-        params![exact_match, subfolder_prefix],
+        "DELETE FROM local_blobs WHERE name = ?1 OR (name >= ?2 AND name < ?3)",
+        params![exact_match, prefix_start, prefix_end],
     )?;
     for hash in &deleted_hashes {
         let _ = conn.execute("DELETE FROM file_seeds WHERE hash = ?1", params![hash]);
     }
     conn.execute(
-        "DELETE FROM virtual_folders WHERE path = ?1 OR path LIKE ?2 ESCAPE '\\'",
-        params![exact_match, subfolder_prefix],
+        "DELETE FROM virtual_folders WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
+        params![exact_match, prefix_start, prefix_end],
     )?;
 
     Ok((deleted_hashes, tombstones))
@@ -5543,5 +5545,172 @@ mod tests {
         assert_eq!(stored_local.deleted_at, now - 20);
         assert_eq!(stored_local.signature, local_override.signature);
         assert!(stored_local.verify());
+    }
+
+    #[test]
+    fn virtual_folder_binary_range_isolates_case_variants_across_all_helpers() {
+        let (_dir, db) = make_db();
+        let peer_a_sk = iroh::SecretKey::generate();
+        let peer_a = peer_a_sk.public().to_string();
+        let peer_b = iroh::SecretKey::generate().public().to_string();
+
+        assert_eq!(
+            folder_child_range("math"),
+            ("math/".to_string(), "math0".to_string())
+        );
+
+        // 1. check_folder_empty: empty `math` succeeds when `Math/file.pdf` exists.
+        let upper_hash = "f111111111111111111111111111111111111111111111111111111111111111";
+        upsert_blob(&db, upper_hash, Some("Math/file.pdf"), 128, false, Some(&peer_b)).unwrap();
+        assert!(check_folder_empty(&db, "math").is_ok());
+        assert!(check_folder_empty(&db, "Math").is_err());
+
+        // 2. delete_virtual_folder_for_owner:
+        //    Peer A deletes `math` while Peer B owns `Math/Sub` and `Math/file.pdf`.
+        create_virtual_folder_with_limits(&db, "math", Some(&peer_a), None, None).unwrap();
+        create_virtual_folder_with_limits(&db, "Math/Sub", Some(&peer_b), None, None).unwrap();
+        delete_virtual_folder_for_owner(&db, "math", &peer_a).unwrap();
+        let folders = list_virtual_folders(&db).unwrap();
+        assert!(!folders.contains(&"math".to_string()));
+        assert!(folders.contains(&"Math".to_string()));
+        assert!(folders.contains(&"Math/Sub".to_string()));
+        assert!(get_blob(&db, upper_hash).unwrap().is_some());
+
+        //    When Peer A owns both `math` and `Math/SameOwnerSub`, deleting `math` preserves `Math/SameOwnerSub`.
+        create_virtual_folder_with_limits(&db, "math", Some(&peer_a), None, None).unwrap();
+        create_virtual_folder_with_limits(&db, "Math/SameOwnerSub", Some(&peer_a), None, None)
+            .unwrap();
+        delete_virtual_folder_for_owner(&db, "math", &peer_a).unwrap();
+        let folders = list_virtual_folders(&db).unwrap();
+        assert!(!folders.contains(&"math".to_string()));
+        assert!(folders.contains(&"Math/SameOwnerSub".to_string()));
+
+        // 3. delete_virtual_folder_cascade:
+        //    Deletes `math` and `math/child`, preserves `Math`, `Math/child`, and boundary siblings (`math0`, `math-2`, `math_2`).
+        create_virtual_folder(&db, "math/child").unwrap();
+        create_virtual_folder(&db, "Math/child").unwrap();
+        create_virtual_folder(&db, "math0/child").unwrap();
+        create_virtual_folder(&db, "math-2/child").unwrap();
+        create_virtual_folder(&db, "math_2/child").unwrap();
+        delete_virtual_folder_cascade(&db, "math").unwrap();
+        let folders = list_virtual_folders(&db).unwrap();
+        assert!(!folders.contains(&"math".to_string()));
+        assert!(!folders.contains(&"math/child".to_string()));
+        assert!(folders.contains(&"Math".to_string()));
+        assert!(folders.contains(&"Math/child".to_string()));
+        assert!(folders.contains(&"math0".to_string()));
+        assert!(folders.contains(&"math0/child".to_string()));
+        assert!(folders.contains(&"math-2/child".to_string()));
+        assert!(folders.contains(&"math_2/child".to_string()));
+
+        // 4. delete_virtual_folder_recursive:
+        //    Deletes and tombstones only files under `math/`, preserves `Math/file.pdf` (owned by foreign peer B)
+        //    and does not fail on foreign files under `Math/`.
+        let lower_hash = "f222222222222222222222222222222222222222222222222222222222222222";
+        create_virtual_folder(&db, "math/sub").unwrap();
+        upsert_blob(&db, lower_hash, Some("math/sub/notes.pdf"), 256, false, Some(&peer_a))
+            .unwrap();
+
+        let (deleted_hashes, tombstones) =
+            delete_virtual_folder_recursive(&db, "math", Some(&peer_a), Some(&peer_a_sk)).unwrap();
+        assert_eq!(deleted_hashes, vec![lower_hash.to_string()]);
+        assert_eq!(tombstones.len(), 1);
+        assert_eq!(tombstones[0].hash, lower_hash);
+        assert!(get_blob(&db, lower_hash).unwrap().is_none());
+        assert!(is_blob_tombstoned(&db, lower_hash).unwrap());
+
+        assert!(get_blob(&db, upper_hash).unwrap().is_some());
+        assert!(!is_blob_tombstoned(&db, upper_hash).unwrap());
+        let folders = list_virtual_folders(&db).unwrap();
+        assert!(!folders.contains(&"math".to_string()));
+        assert!(!folders.contains(&"math/sub".to_string()));
+        assert!(folders.contains(&"Math".to_string()));
+        assert!(folders.contains(&"Math/child".to_string()));
+    }
+
+    #[test]
+    fn virtual_folder_binary_range_matches_literal_special_characters_without_wildcard_expansion() {
+        let (_dir, db) = make_db();
+        let peer_a_sk = iroh::SecretKey::generate();
+        let peer_a = peer_a_sk.public().to_string();
+
+        // Literal `%`, `_`, and `\` (backslash-bearing sibling row) must never expand as wildcards.
+        create_virtual_folder_with_limits(&db, "100%/sub", Some(&peer_a), None, None).unwrap();
+        create_virtual_folder_with_limits(&db, "1000/sub", Some(&peer_a), None, None).unwrap();
+        create_virtual_folder_with_limits(&db, "a_b/sub", Some(&peer_a), None, None).unwrap();
+        create_virtual_folder_with_limits(&db, "aXb/sub", Some(&peer_a), None, None).unwrap();
+        {
+            // Insert a legacy/raw row containing a literal backslash to verify `\` is matched literally.
+            let conn = db.lock();
+            let now = now_unix();
+            conn.execute(
+                "INSERT INTO virtual_folders (path, created_at, owner_node_id) VALUES (?1, ?2, ?3)",
+                params![r"esc\dir", now, &peer_a],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO virtual_folders (path, created_at, owner_node_id) VALUES (?1, ?2, ?3)",
+                params![r"esc\dir/child", now, &peer_a],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO virtual_folders (path, created_at, owner_node_id) VALUES (?1, ?2, ?3)",
+                params!["escXdir/child", now, &peer_a],
+            )
+            .unwrap();
+        }
+
+        let h_1000 = "e211111111111111111111111111111111111111111111111111111111111111";
+        let h_axb = "e222222222222222222222222222222222222222222222222222222222222222";
+        let h_a_b = "e233333333333333333333333333333333333333333333333333333333333333";
+        let h_bs = "e244444444444444444444444444444444444444444444444444444444444444";
+        upsert_blob(&db, h_1000, Some("1000/sub/file.pdf"), 64, false, Some(&peer_a)).unwrap();
+        upsert_blob(&db, h_axb, Some("aXb/sub/file.pdf"), 64, false, Some(&peer_a)).unwrap();
+        upsert_blob(&db, h_a_b, Some("a_b/sub/file.pdf"), 64, false, Some(&peer_a)).unwrap();
+        upsert_blob(&db, h_bs, Some(r"esc\dir/child/file.pdf"), 64, false, Some(&peer_a)).unwrap();
+
+        // `100%` is empty even though `1000/sub/file.pdf` exists.
+        assert!(check_folder_empty(&db, "100%").is_ok());
+        delete_virtual_folder_for_owner(&db, "100%", &peer_a).unwrap();
+        let folders = list_virtual_folders(&db).unwrap();
+        assert!(!folders.contains(&"100%".to_string()));
+        assert!(!folders.contains(&"100%/sub".to_string()));
+        assert!(folders.contains(&"1000/sub".to_string()));
+        assert!(get_blob(&db, h_1000).unwrap().is_some());
+
+        // Deleting `a_b` recursively deletes only `a_b/sub/file.pdf`, preserving `aXb/sub/file.pdf`.
+        assert!(check_folder_empty(&db, "a_b").is_err());
+        let (deleted_hashes, _) =
+            delete_virtual_folder_recursive(&db, "a_b", Some(&peer_a), Some(&peer_a_sk)).unwrap();
+        assert_eq!(deleted_hashes, vec![h_a_b.to_string()]);
+        assert!(get_blob(&db, h_a_b).unwrap().is_none());
+        assert!(get_blob(&db, h_axb).unwrap().is_some());
+        let folders = list_virtual_folders(&db).unwrap();
+        assert!(!folders.contains(&"a_b".to_string()));
+        assert!(!folders.contains(&"a_b/sub".to_string()));
+        assert!(folders.contains(&"aXb/sub".to_string()));
+
+        // Literal `\` range bounds match `esc\dir/child` and NOT `escXdir/child`.
+        let (bs_start, bs_end) = folder_child_range(r"esc\dir");
+        assert_eq!(bs_start, r"esc\dir/");
+        assert_eq!(bs_end, r"esc\dir0");
+        {
+            let conn = db.lock();
+            let matched: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM virtual_folders WHERE path >= ?1 AND path < ?2",
+                    params![bs_start, bs_end],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(matched, 1);
+        }
+        // Deleting `esc` must not touch `esc\dir` or `escXdir/child`.
+        delete_virtual_folder_cascade(&db, "esc").unwrap();
+        let folders = list_virtual_folders(&db).unwrap();
+        assert!(folders.contains(&r"esc\dir".to_string()));
+        assert!(folders.contains(&r"esc\dir/child".to_string()));
+        assert!(folders.contains(&"escXdir/child".to_string()));
+        assert!(get_blob(&db, h_bs).unwrap().is_some());
     }
 }
