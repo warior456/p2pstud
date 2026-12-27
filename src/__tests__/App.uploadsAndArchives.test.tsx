@@ -655,7 +655,7 @@ describe('App upload, drag-and-drop, and ZIP archive workflows', () => {
       errorSpy.mockRestore();
     });
 
-    it('renders uploading placeholder and keeps toolbar upload buttons visible when empty workspace has active uploads (F-15)', () => {
+    it('renders uploading placeholder without duplicating toolbar upload buttons when empty workspace has active uploads (F-15)', () => {
       render(
         <FileTree
           files={[]}
@@ -678,7 +678,8 @@ describe('App upload, drag-and-drop, and ZIP archive workflows', () => {
       );
 
       expect(screen.getByText(/Uploading 1 file\.\.\./i)).toBeInTheDocument();
-      expect(screen.getByRole('button', { name: /Upload File/i })).toBeInTheDocument();
+      expect(screen.queryByText(/Shared Workspace is Empty/i)).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: /Upload File/i })).not.toBeInTheDocument();
     });
   });
 });

@@ -1232,8 +1232,11 @@ pub async fn transfer_network_files(
     source_secret: String,
     target_secret: String,
     state: State<'_, AppState>,
+    app: AppHandle,
 ) -> Result<crate::storage::db::TransferSummary, String> {
-    transfer_network_files_impl(&state, source_secret, target_secret).await
+    let summary = transfer_network_files_impl(&state, source_secret, target_secret).await?;
+    let _ = app.emit("workspace-sync-updated", ());
+    Ok(summary)
 }
 
 pub(crate) async fn transfer_network_files_impl(
@@ -1246,12 +1249,13 @@ pub(crate) async fn transfer_network_files_impl(
         None => "local_node".to_string(),
     };
     let db_transfer = state.db.clone();
-    tokio::task::spawn_blocking(move || {
+    let summary = tokio::task::spawn_blocking(move || {
         db_transfer.transfer_files_to_network(&source_secret, &target_secret, &our_node_id)
     })
     .await
     .map_err(|e| sanitize_ipc_error("Transfer network files", e))?
-    .map_err(|e| sanitize_ipc_error("Transfer network files", e))
+    .map_err(|e| sanitize_ipc_error("Transfer network files", e))?;
+    Ok(summary)
 }
 
 /// Enable or disable background P2P syncing for a specific workspace.
@@ -1329,10 +1333,8 @@ pub async fn delete_network_database(
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<(), String> {
-    let generation_bumped = delete_network_database_impl(&state, secret).await?;
-    if generation_bumped {
-        let _ = app.emit("workspace-sync-updated", ());
-    }
+    let _ = delete_network_database_impl(&state, secret).await?;
+    let _ = app.emit("workspace-sync-updated", ());
     Ok(())
 }
 
