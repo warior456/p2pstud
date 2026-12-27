@@ -3,12 +3,9 @@ import {
   FolderGit2, 
   Settings, 
   RefreshCw,
-  Search,
-  Upload,
-  FileArchive,
   Wifi,
-  Sparkles,
   AlertTriangle,
+  Shield,
   X,
   Power,
   Plus,
@@ -39,19 +36,23 @@ import { useStorageStats } from './hooks/useStorageStats';
 import { usePeerStatus } from './hooks/usePeerStatus';
 import { useConnectionStatus } from './hooks/useConnectionStatus';
 import { useInterval } from './hooks/useInterval';
+import { useToastQueue } from './hooks/useToastQueue';
+import { useSoleSeedFiles } from './hooks/useSoleSeedFiles';
 import { areFileEntriesEqual, areShallowEqual, areStringArraysEqual } from './utils/equality';
 import { Breadcrumbs } from './components/Explorer/Breadcrumbs';
+import { ExplorerCommandToolbar, SearchScope } from './components/Explorer/ExplorerCommandToolbar';
 import { FileTree } from './components/Explorer/FileTree';
 import { isDangerousFile } from './components/Explorer/FileRow';
 import { ViewerErrorBoundary } from './components/Viewers/ViewerErrorBoundary';
 import { SettingsWorkbench } from './components/Settings/SettingsWorkbench';
 import type { SettingsSectionId } from './components/Settings/settingsRegistry';
-import { UploadQueueDrawer } from './components/Explorer/UploadQueueDrawer';
 import { TelemetryBar } from './components/Footer/TelemetryBar';
 import { readFileBytes } from './utils/readFileBytes';
 import { OfflineBanner } from './components/OfflineBanner';
 import { SoleSeedBanner } from './components/SoleSeedBanner';
-import { FormField, IconButton, ProgressBar, StatusBanner } from './components/ui';
+import { BannerRail, BannerRailItem } from './components/BannerRail';
+import { OverlayStack } from './components/OverlayStack';
+import { FormField, IconButton, StatusBanner } from './components/ui';
 import { ImportingBanner } from './components/ImportingBanner';
 import { OnboardingWizard } from './components/Onboarding/OnboardingWizard';
 import { ZipImportModal, ZipFileItem } from './components/Explorer/ZipImportModal';
@@ -85,6 +86,7 @@ interface BlobRecord {
   upvotes?: number;
   downvotes?: number;
   net_rating?: number;
+  user_rating?: number | null;
   is_starred?: boolean;
 }
 
@@ -171,9 +173,11 @@ export default function App() {
   const retryingIdsRef = useRef<Set<string>>(new Set());
   const pendingRetryDismissIdRef = useRef<string | null>(null);
   const zipActionInFlightRef = useRef<boolean>(false);
-  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [paths, setPaths] = useState<string[]>(['Default Network (Open Swarm)']);
   const [files, setFiles] = useState<FileEntry[]>([]);
+  const [isLoadingFiles, setIsLoadingFiles] = useState<boolean>(true);
+  const isLoadingFilesRef = useRef<boolean>(true);
+  isLoadingFilesRef.current = isLoadingFiles;
   const [customFolders, setCustomFolders] = useState<string[]>([]);
   const [uploadQueue, setUploadQueue] = useState<UploadItem[]>([]);
   const uploadQueueRef = useRef<UploadItem[]>([]);
@@ -188,6 +192,8 @@ export default function App() {
     setSettingsSectionNonce((n) => n + 1);
   }, []);
   const [searchQuery, setSearchQuery] = useState('');
+  const [searchScope, setSearchScope] = useState<SearchScope>('folder');
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const [showAllFavorites, setShowAllFavorites] = useState(false);
   const [activeFilterId, setActiveFilterId] = useState<string | null>(null);
   const [customQuickFilters, setCustomQuickFilters] = useState<QuickFilter[]>(() => {
@@ -204,43 +210,43 @@ export default function App() {
   const [newFilterExts, setNewFilterExts] = useState('');
   const [pdfData, setPdfData] = useState<Uint8Array | null>(null);
   const [pdfLoading, setPdfLoading] = useState(false);
+  const [pdfFile, setPdfFile] = useState<FileEntry | null>(null);
+  const [pdfLoadError, setPdfLoadError] = useState<string | null>(null);
   const [markdownHash, setMarkdownHash] = useState<string | null>(null);
   const [markdownName, setMarkdownName] = useState<string>('');
   const [viewerRetryKey, setViewerRetryKey] = useState(0);
   const pdfLoadRequestIdRef = useRef(0);
   const [networkProfile, setNetworkProfile] = useState<NetworkProfileInfo | null>(null);
-  const [toastMessage, setToastMessage] = useState<string | null>(null);
-
-  const showToast = useCallback((msg: string, durationMs = 5000) => {
-    if (toastTimerRef.current !== null) {
-      clearTimeout(toastTimerRef.current);
-      toastTimerRef.current = null;
-    }
-    setToastMessage(msg);
-    if (durationMs > 0) {
-      toastTimerRef.current = setTimeout(() => {
-        toastTimerRef.current = null;
-        setToastMessage(null);
-      }, durationMs);
+  const {
+    visibleToasts,
+    queuedCount: queuedToastCount,
+    enqueueToast,
+    dismissToast,
+    pauseToast,
+    resumeToast,
+  } = useToastQueue();
+  const {
+    soleSeedFiles,
+    isDismissed: isSoleSeedDismissed,
+    dismiss: dismissSoleSeed,
+  } = useSoleSeedFiles();
+  const [catalogError, setCatalogErrorState] = useState<string | null>(null);
+  const catalogErrorRef = useRef<string | null>(null);
+  const setCatalogError = useCallback((next: string | null) => {
+    if (catalogErrorRef.current !== next) {
+      catalogErrorRef.current = next;
+      setCatalogErrorState(next);
     }
   }, []);
 
-  const dismissToast = useCallback(() => {
-    if (toastTimerRef.current !== null) {
-      clearTimeout(toastTimerRef.current);
-      toastTimerRef.current = null;
-    }
-    setToastMessage(null);
-  }, []);
+  const handleNotify = useCallback(
+    (message: string, variant: 'info' | 'success' | 'error' = 'info') => {
+      enqueueToast(message, { variant });
+    },
+    [enqueueToast]
+  );
 
-  useEffect(() => {
-    return () => {
-      if (toastTimerRef.current !== null) {
-        clearTimeout(toastTimerRef.current);
-        toastTimerRef.current = null;
-      }
-    };
-  }, []);
+  const fileMutationSeqRef = useRef<Map<string, number>>(new Map());
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const zipInputRef = useRef<HTMLInputElement>(null);
@@ -287,6 +293,8 @@ export default function App() {
   }, [reduceMotion]);
 
   const closeNavDrawer = useCallback((restoreFocus = true) => {
+    setRenamingWorkspaceDb(null);
+    setRenameWorkspaceDraft('');
     setIsNavDrawerOpen((wasOpen) => {
       if (wasOpen && restoreFocus) {
         setTimeout(() => {
@@ -307,13 +315,17 @@ export default function App() {
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (document.querySelector('dialog[open]') || renamingWorkspaceDb !== null) {
+          return;
+        }
         e.preventDefault();
+        e.stopImmediatePropagation();
         closeNavDrawer(true);
       }
     };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isNavDrawerOpen, closeNavDrawer]);
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => window.removeEventListener('keydown', handleKeyDown, true);
+  }, [isNavDrawerOpen, closeNavDrawer, renamingWorkspaceDb]);
 
   useEffect(() => {
     if (typeof window.matchMedia !== 'function') return;
@@ -389,10 +401,11 @@ export default function App() {
 
     setCustomQuickFilters((prev) => [...prev, newFilter]);
     setActiveFilterId(newFilter.id);
+    setSearchScope('all');
     setNewFilterName('');
     setNewFilterExts('');
     setShowAddFilterModal(false);
-    showToast(`Added quick filter "${name}"`, 3000);
+    enqueueToast(`Added quick filter "${name}"`, { variant: 'success' });
   };
 
   const handleDeleteCustomFilter = (filterId: string, filterName: string, e: React.MouseEvent) => {
@@ -401,7 +414,7 @@ export default function App() {
     if (activeFilterId === filterId) {
       setActiveFilterId(null);
     }
-    showToast(`Removed filter "${filterName}"`, 3000);
+    enqueueToast(`Removed filter "${filterName}"`, { variant: 'info' });
   };
 
   // Listen for backend import progress events
@@ -555,13 +568,13 @@ export default function App() {
     trackUnlisten(
       listen<{ ssid: string }>('network-new-ssid', (e) => {
         refreshNetworkProfile();
-        showToast(`Connected to new network: ${e.payload.ssid}`, 5000);
+        enqueueToast(`Connected to new network: ${e.payload.ssid}`, { variant: 'info' });
       })
     );
 
     trackUnlisten(
       listen<{ hash: string }>('scarcity-replicated', () => {
-        showToast(`Defended rare file! Cached endangered sole-seed file.`, 5000);
+        enqueueToast(`Defended rare file! Cached endangered sole-seed file.`, { variant: 'success' });
         loadWorkspaceFiles();
         refetchStats();
       })
@@ -576,6 +589,9 @@ export default function App() {
         // Immediately clear stale workspace items, upload queue, modals, and open viewers so nothing flashes or leaks across workspaces
         filesRef.current = [];
         setFiles([]);
+        setCatalogError(null);
+        isLoadingFilesRef.current = true;
+        setIsLoadingFiles(true);
         customFoldersRef.current = [];
         setCustomFolders([]);
         uploadQueueRef.current = [];
@@ -587,12 +603,15 @@ export default function App() {
         setRenamingWorkspaceDb(null);
         setRenameWorkspaceDraft('');
         setSearchQuery('');
+        setSearchScope('folder');
         setActiveFilterId(null);
         setShowAllFavorites(false);
         setSelectedHash(null);
         setSelectedHashes([]);
         pdfLoadRequestIdRef.current += 1;
+        setPdfFile(null);
         setPdfData(null);
+        setPdfLoadError(null);
         setPdfLoading(false);
         setMarkdownHash(null);
         setMarkdownName('');
@@ -613,9 +632,9 @@ export default function App() {
 
         if (nextActive) {
           const modeLabel = nextActive.network_secret ? 'Private' : 'Public';
-          showToast(`Switched workspace to ${nextRootLabel} (${modeLabel})`, 4000);
+          enqueueToast(`Switched workspace to ${nextRootLabel} (${modeLabel})`, { variant: 'info' });
         } else {
-          showToast('Switched active workspace', 4000);
+          enqueueToast('Switched active workspace', { variant: 'info' });
         }
       })
     );
@@ -705,8 +724,10 @@ export default function App() {
           upvotes: r.upvotes ?? 0,
           downvotes: r.downvotes ?? 0,
           net_rating: r.net_rating ?? 0,
+          user_rating: r.user_rating === 1 || r.user_rating === -1 ? r.user_rating : 0,
           is_starred: r.is_starred ?? false,
         }));
+        setCatalogError(null);
         if (!areFileEntriesEqual(filesRef.current, mapped)) {
           filesRef.current = mapped;
           setFiles(mapped);
@@ -723,9 +744,16 @@ export default function App() {
         }
       }
     } catch (err) {
+      if (workspaceGenRef.current !== gen) return;
       console.warn('Failed to fetch workspace files:', err);
+      setCatalogError('Could not load workspace files. Check your connection or try refreshing again.');
+    } finally {
+      if (workspaceGenRef.current === gen && isLoadingFilesRef.current) {
+        isLoadingFilesRef.current = false;
+        setIsLoadingFiles(false);
+      }
     }
-  }, []);
+  }, [setCatalogError]);
 
   const loadWorkspaceFolders = useCallback(async () => {
     const gen = workspaceGenRef.current;
@@ -766,9 +794,9 @@ export default function App() {
 
     if (zipFiles.length > 0) {
       if (zipFiles.length > 1) {
-        showToast(
+        enqueueToast(
           `Only one ZIP archive can be processed at a time. Opening "${zipFiles[0].name}" (${zipFiles.length - 1} other archive(s) skipped).`,
-          6000
+          { variant: 'warning' }
         );
       }
       const zipFile = zipFiles[0];
@@ -821,7 +849,7 @@ export default function App() {
     if (workspaceGenRef.current !== gen) return;
     await loadWorkspaceFiles();
     refetchStats();
-  }, [currentPrefix, loadWorkspaceFiles, refetchStats, showToast]);
+  }, [currentPrefix, loadWorkspaceFiles, refetchStats, enqueueToast]);
 
   const handleTriggerUpload = useCallback(async () => {
     try {
@@ -847,9 +875,9 @@ export default function App() {
 
     if (zipFiles.length > 0) {
       if (zipFiles.length > 1) {
-        showToast(
+        enqueueToast(
           `Only one ZIP archive can be processed at a time. Opening "${zipFiles[0].name}" (${zipFiles.length - 1} other archive(s) skipped).`,
-          6000
+          { variant: 'warning' }
         );
       }
       const zipFile = zipFiles[0];
@@ -925,7 +953,7 @@ export default function App() {
     if (workspaceGenRef.current !== gen) return;
     await loadWorkspaceFiles();
     refetchStats();
-  }, [currentPrefix, loadWorkspaceFiles, refetchStats, showToast]);
+  }, [currentPrefix, loadWorkspaceFiles, refetchStats, enqueueToast]);
 
   const handleFileInputChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files.length > 0) {
@@ -1019,7 +1047,7 @@ export default function App() {
       if (summary.errors && summary.errors.length > 0) {
         msg += `\n\n${summary.errors.length} file(s) skipped:\n` + summary.errors.slice(0, 3).join('\n');
       }
-      showToast(msg, 7000);
+      enqueueToast(msg, { variant: summary.errors.length > 0 ? 'warning' : 'success' });
       setImportProgress({
         archive_name: target.name,
         current_entry: summary.files_imported,
@@ -1119,7 +1147,7 @@ export default function App() {
             : q
         )
       );
-      showToast(`Uploaded archive "${target.name}" as single file.`, 5000);
+      enqueueToast(`Uploaded archive "${target.name}" as single file.`, { variant: 'success' });
       await loadWorkspaceFiles();
       refetchStats();
     } catch (err) {
@@ -1196,64 +1224,102 @@ export default function App() {
       const unlistenExportProgress = await listen<{ done: number; total: number }>(
         'export-progress',
         (event) => {
-          showToast(
+          enqueueToast(
             `Exporting "${folderNameOrPath}" to ZIP archive... (${event.payload.done}/${event.payload.total})`,
-            0
+            { id: 'export-zip', variant: 'info', durationMs: null }
           );
         }
       );
       try {
-        showToast(`Exporting "${folderNameOrPath}" to ZIP archive...`, 0);
+        enqueueToast(`Exporting "${folderNameOrPath}" to ZIP archive...`, {
+          id: 'export-zip',
+          variant: 'info',
+          durationMs: null,
+        });
         await invoke('export_folder_zip', {
           virtualPath,
           destPath: savePath,
         });
-        showToast(`Successfully exported folder to:\n${savePath}`, 7000);
+        enqueueToast(`Successfully exported folder to:\n${savePath}`, {
+          id: 'export-zip',
+          variant: 'success',
+        });
       } finally {
         unlistenExportProgress();
       }
     } catch (err) {
       console.error('Failed to export folder ZIP:', err);
+      enqueueToast(`Folder export failed: ${err}`, {
+        id: 'export-zip',
+        variant: 'error',
+      });
       alert(`Folder export failed: ${err}`);
     }
-  }, [currentPrefix, showToast]);
+  }, [currentPrefix, enqueueToast]);
 
-  const handleClassifyNetwork = async (ssid: string, profile: 'campus' | 'trusted') => {
-    try {
-      await invoke('add_ssid_rule', { ssid, profile });
-      await refreshNetworkProfile();
-      showToast(`Network "${ssid}" classified as ${profile === 'campus' ? 'Campus Stealth' : 'Trusted'}.`, 5000);
-    } catch (err) {
-      alert(`Failed to save network rule: ${err}`);
-    }
-  };
+  const handleClassifyNetwork = useCallback(
+    async (ssid: string, profile: 'campus' | 'trusted') => {
+      try {
+        await invoke('add_ssid_rule', { ssid, profile });
+        await refreshNetworkProfile();
+        enqueueToast(
+          `Network "${ssid}" classified as ${profile === 'campus' ? 'Campus Stealth' : 'Trusted'}.`,
+          { variant: 'success' }
+        );
+      } catch (err) {
+        alert(`Failed to save network rule: ${err}`);
+      }
+    },
+    [refreshNetworkProfile, enqueueToast]
+  );
 
   const handleApplyUpdateOnRestart = async () => {
     try {
-      showToast('Downloading update package...', 0);
+      enqueueToast('Downloading update package...', {
+        id: 'app-update',
+        variant: 'info',
+        durationMs: null,
+      });
       await invoke('download_app_update');
       setIsUpdatePending(true);
       setAvailableUpdate(null);
       setDownloadProgress(null);
-      showToast('Update downloaded! It will install when you restart or update.', 6000);
+      enqueueToast('Update downloaded! It will install when you restart or update.', {
+        id: 'app-update',
+        variant: 'success',
+      });
     } catch (err) {
       setDownloadProgress(null);
-      showToast(`Failed to stage update: ${err}`, 6000);
+      enqueueToast(`Failed to stage update: ${err}`, {
+        id: 'app-update',
+        variant: 'error',
+      });
     }
   };
 
   const handleUpdateAndRestartNow = async () => {
     try {
       setIsUpdatingNow(true);
-      showToast('Downloading update package...', 0);
+      enqueueToast('Downloading update package...', {
+        id: 'app-update',
+        variant: 'info',
+        durationMs: null,
+      });
       await invoke('download_app_update');
-      showToast('Download verified! Applying update...', 0);
+      enqueueToast('Download verified! Applying update...', {
+        id: 'app-update',
+        variant: 'info',
+        durationMs: null,
+      });
       setIsUpdatePending(true);
       setDownloadProgress(null);
       await invoke('confirm_app_exit', { installUpdate: true });
     } catch (err) {
       setDownloadProgress(null);
-      showToast(`Failed to apply update: ${err}`, 6000);
+      enqueueToast(`Failed to apply update: ${err}`, {
+        id: 'app-update',
+        variant: 'error',
+      });
     } finally {
       setIsUpdatingNow(false);
     }
@@ -1342,9 +1408,9 @@ export default function App() {
       (f) => f.owner_node_id && !isSameNodeId(f.owner_node_id, nodeId)
     );
     if (foreignFiles.length > 0) {
-      showToast(
+      enqueueToast(
         `Cannot delete "${folderName}": it contains ${foreignFiles.length} file(s) uploaded by other peers. Only their owner can remove them.`,
-        8000
+        { variant: 'warning' }
       );
       return;
     }
@@ -1368,12 +1434,13 @@ export default function App() {
       await loadWorkspaceFolders();
       refetchStats();
     } catch (err) {
-      showToast(`Failed to delete folder: ${err}`, 8000);
+      enqueueToast(`Failed to delete folder: ${err}`, { variant: 'error' });
     }
-  }, [currentPrefix, nodeId, loadWorkspaceFiles, loadWorkspaceFolders, refetchStats, showToast]);
+  }, [currentPrefix, nodeId, loadWorkspaceFiles, loadWorkspaceFolders, refetchStats, enqueueToast]);
 
   const handleNavigateFolder = useCallback((folderName: string) => {
     setPaths((prev) => [...prev, folderName]);
+    setSearchScope('folder');
     setSelectedHash(null);
     setSelectedHashes([]);
   }, []);
@@ -1384,6 +1451,7 @@ export default function App() {
     } else {
       setPaths(breadcrumbPaths.slice(0, index + 1));
     }
+    setSearchScope('folder');
     setSelectedHash(null);
     setSelectedHashes([]);
     setCurrentView('explorer');
@@ -1401,9 +1469,9 @@ export default function App() {
         pendingZipFile !== null;
 
       if (hasActiveUpload) {
-        showToast(
+        enqueueToast(
           'Cannot switch workspaces while an upload or import is in progress. Please wait for it to finish.',
-          5000
+          { variant: 'warning' }
         );
         return;
       }
@@ -1417,7 +1485,7 @@ export default function App() {
         closeNavDrawer(true);
         await loadWorkspaces();
       } catch (err) {
-        showToast(`Failed to switch workspace: ${err}`, 6000);
+        enqueueToast(`Failed to switch workspace: ${err}`, { variant: 'error' });
       } finally {
         switchingWorkspaceRef.current = null;
         setSwitchingWorkspaceDb(null);
@@ -1431,7 +1499,7 @@ export default function App() {
       pendingZipFile,
       closeNavDrawer,
       loadWorkspaces,
-      showToast,
+      enqueueToast,
     ]
   );
 
@@ -1452,19 +1520,19 @@ export default function App() {
         } else {
           await loadWorkspaces();
         }
-        showToast(
+        enqueueToast(
           nextEnabled
             ? `Background sync enabled for ${safeLabel}`
             : `Background sync paused for ${safeLabel}`,
-          4000
+          { variant: 'info' }
         );
       } catch (err) {
-        showToast(`Failed to update workspace sync: ${err}`, 6000);
+        enqueueToast(`Failed to update workspace sync: ${err}`, { variant: 'error' });
       } finally {
         setTogglingSyncDb(null);
       }
     },
-    [togglingSyncDb, loadWorkspaces, showToast]
+    [togglingSyncDb, loadWorkspaces, enqueueToast]
   );
 
   const handleStartRenameWorkspace = useCallback((workspace: NetworkDatabaseInfo) => {
@@ -1496,21 +1564,22 @@ export default function App() {
         const trimmed = renameWorkspaceDraft.trim();
         setRenamingWorkspaceDb(null);
         setRenameWorkspaceDraft('');
-        showToast(
+        enqueueToast(
           trimmed ? `Renamed workspace to "${trimmed}"` : 'Reset workspace name to default',
-          4000
+          { variant: 'success' }
         );
       } catch (err) {
-        showToast(`Failed to rename workspace: ${err}`, 6000);
+        enqueueToast(`Failed to rename workspace: ${err}`, { variant: 'error' });
       } finally {
         setSavingWorkspaceRename(false);
       }
     },
-    [savingWorkspaceRename, renameWorkspaceDraft, loadWorkspaces, showToast]
+    [savingWorkspaceRename, renameWorkspaceDraft, loadWorkspaces, enqueueToast]
   );
 
   const handleNavigateUp = useCallback(() => {
     setPaths((prev) => (prev.length > 1 ? prev.slice(0, -1) : prev));
+    setSearchScope('folder');
     setSelectedHash(null);
     setSelectedHashes([]);
   }, []);
@@ -1529,9 +1598,9 @@ export default function App() {
 
     const currentDbFile = activeWorkspaceRef.current?.db_file;
     if (item.workspaceDbFile && item.workspaceDbFile !== currentDbFile) {
-      showToast(
+      enqueueToast(
         'Cannot retry upload from a different workspace. Switch back to the original workspace or re-upload the file here.',
-        6000
+        { variant: 'warning' }
       );
       return;
     }
@@ -1613,7 +1682,7 @@ export default function App() {
     } finally {
       retryingIdsRef.current.delete(id);
     }
-  }, [handleUploadSelectedFiles, loadWorkspaceFiles, refetchStats, showToast]);
+  }, [handleUploadSelectedFiles, loadWorkspaceFiles, refetchStats, enqueueToast]);
 
   const handleClearUploadQueue = () => {
     pendingRetryDismissIdRef.current = null;
@@ -1659,16 +1728,16 @@ export default function App() {
         hash,
         fileName: file.name,
       });
-      showToast(`Saved "${file.name}" to ${savedPath}`, 7000);
+      enqueueToast(`Saved "${file.name}" to ${savedPath}`, { variant: 'success' });
       refetchStats();
     } catch (err) {
       console.error('Download error:', err);
-      showToast(`Download failed for "${file.name}": ${err}`, 6000);
+      enqueueToast(`Download failed for "${file.name}": ${err}`, { variant: 'error' });
     } finally {
       downloadingHashesRef.current.delete(hash);
       await loadWorkspaceFiles();
     }
-  }, [refetchStats, loadWorkspaceFiles, showToast]);
+  }, [refetchStats, loadWorkspaceFiles, enqueueToast]);
 
   const handleBatchDelete = useCallback(async (hashes: string[]) => {
     if (!hashes || hashes.length === 0) return;
@@ -1697,14 +1766,17 @@ export default function App() {
 
     try {
       const deleted = await invoke<string[]>('batch_delete_files', { hashes });
-      showToast(`Processed deletion/votes for ${deleted.length} file(s).`, 5000);
+      enqueueToast(`Processed deletion/votes for ${deleted.length} file(s).`, {
+        id: 'batch-delete',
+        variant: 'success',
+      });
       setSelectedHashes([]);
       await loadWorkspaceFiles();
       refetchStats();
     } catch (err) {
       alert(`Batch delete error: ${err}`);
     }
-  }, [nodeId, loadWorkspaceFiles, refetchStats, showToast]);
+  }, [nodeId, loadWorkspaceFiles, refetchStats, enqueueToast]);
 
   const handleBatchMove = useCallback(async (hashes: string[]) => {
     if (!hashes || hashes.length === 0) return;
@@ -1741,14 +1813,14 @@ export default function App() {
         hashes,
         targetFolder: destination.trim(),
       });
-      showToast(`Moved ${moved.length} file(s) to "${destination.trim() || 'Root'}".`, 5000);
+      enqueueToast(`Moved ${moved.length} file(s) to "${destination.trim() || 'Root'}".`, { variant: 'success' });
       setSelectedHashes([]);
       await loadWorkspaceFiles();
       await loadWorkspaceFolders();
     } catch (err) {
       alert(`Batch move error: ${err}`);
     }
-  }, [currentPrefix, loadWorkspaceFiles, loadWorkspaceFolders, showToast]);
+  }, [currentPrefix, loadWorkspaceFiles, loadWorkspaceFolders, enqueueToast]);
 
   const handleBatchDownload = useCallback(async (hashes: string[]) => {
     if (!hashes || hashes.length === 0) return;
@@ -1766,9 +1838,9 @@ export default function App() {
     const safeCandidates = selectedFiles.filter((f) => !f.is_quarantined);
     if (safeCandidates.length === 0) {
       if (quarantined.length > 0) {
-        showToast(
+        enqueueToast(
           `Skipped ${quarantined.length} quarantined file(s) during batch download for safety.`,
-          5000
+          { variant: 'warning' }
         );
       }
       return;
@@ -1789,11 +1861,14 @@ export default function App() {
 
     const skipSuffix =
       quarantined.length > 0 ? ` (skipped ${quarantined.length} quarantined)` : '';
-    showToast(`Starting download of ${safeCandidates.length} file(s)${skipSuffix}...`, 0);
+    enqueueToast(`Starting download of ${safeCandidates.length} file(s)${skipSuffix}...`, {
+      id: 'batch-download',
+      variant: 'info',
+    });
     for (const file of safeCandidates) {
       await handleDownload(file.hash);
     }
-  }, [handleDownload, showToast]);
+  }, [handleDownload, enqueueToast]);
 
   const handleDelete = useCallback(async (hash: string) => {
     const file = filesByHashRef.current.get(hash);
@@ -1949,6 +2024,8 @@ export default function App() {
       pdfLoadRequestIdRef.current += 1;
       setPdfData(null);
       setPdfLoading(false);
+      setPdfLoadError(null);
+      setPdfFile(null);
     }
     if (currentView !== 'markdown') {
       setMarkdownHash(null);
@@ -1971,6 +2048,8 @@ export default function App() {
     const lowerName = file.name.toLowerCase();
     if (lowerName.endsWith('.pdf')) {
       const requestId = ++pdfLoadRequestIdRef.current;
+      setPdfFile(file);
+      setPdfLoadError(null);
       setCurrentView('pdf');
       setPdfData(null);
       setPdfLoading(true);
@@ -1980,12 +2059,16 @@ export default function App() {
         if (bytes.length > 0) {
           setPdfData(bytes);
         } else {
-          showToast(`"${file.name}" is empty or could not be read.`, 5000);
+          const message = `"${file.name}" is empty or could not be read.`;
+          setPdfLoadError(message);
+          enqueueToast(message, { variant: 'warning' });
         }
       } catch (err) {
         if (pdfLoadRequestIdRef.current !== requestId) return;
         console.error(err);
-        showToast(`Could not open "${file.name}". It may not be cached and no peers are online.`, 5000);
+        const message = `Could not open "${file.name}". It may not be cached and no peers are online.`;
+        setPdfLoadError(message);
+        enqueueToast(message, { variant: 'error' });
       } finally {
         if (pdfLoadRequestIdRef.current === requestId) {
           setPdfLoading(false);
@@ -1996,9 +2079,15 @@ export default function App() {
       setMarkdownName(file.name);
       setCurrentView('markdown');
     } else {
-      showToast(`Preview is not available for "${file.name}". Use Download to save it.`, 5000);
+      enqueueToast(`Preview is not available for "${file.name}". Use Download to save it.`, { variant: 'info' });
     }
-  }, [showToast]);
+  }, [enqueueToast]);
+
+  const handleRetryPdfLoad = useCallback(() => {
+    if (pdfFile) {
+      void handleSelectFile(pdfFile);
+    }
+  }, [pdfFile, handleSelectFile]);
 
   const handlePreview = useCallback((hash: string) => {
     const f = filesByHashRef.current.get(hash);
@@ -2006,28 +2095,82 @@ export default function App() {
   }, [handleSelectFile]);
 
   const handlePin = useCallback(async (hash: string) => {
+    const gen = workspaceGenRef.current;
+    const seqKey = `pin:${hash}`;
+    const seq = (fileMutationSeqRef.current.get(seqKey) ?? 0) + 1;
+    fileMutationSeqRef.current.set(seqKey, seq);
+    const previousEntry = filesByHashRef.current.get(hash);
+    const previousSyncState = previousEntry?.sync_state;
+    if (previousEntry) {
+      setFiles((prev) => {
+        const next = prev.map((f) => (f.hash === hash ? { ...f, sync_state: 'pinned' as const } : f));
+        filesRef.current = next;
+        return next;
+      });
+    }
     try {
       await invoke('pin_file', { hash });
-      setFiles((prev) =>
-        prev.map((f) => (f.hash === hash ? { ...f, sync_state: 'pinned' } : f))
-      );
+      if (workspaceGenRef.current !== gen) return;
       refetchStats();
+      enqueueToast(`Pinned "${previousEntry?.name ?? 'file'}" for offline access.`, {
+        id: 'file-pin-status',
+        variant: 'success',
+      });
     } catch (err) {
-      console.error(err);
+      console.error('Failed to pin file:', err);
+      if (workspaceGenRef.current !== gen) return;
+      if (previousSyncState !== undefined && fileMutationSeqRef.current.get(seqKey) === seq) {
+        setFiles((prev) => {
+          const next = prev.map((f) => (f.hash === hash ? { ...f, sync_state: previousSyncState } : f));
+          filesRef.current = next;
+          return next;
+        });
+      }
+      enqueueToast(
+        `Could not pin "${previousEntry?.name ?? 'file'}" for offline access. Please try again.`,
+        { variant: 'error' }
+      );
     }
-  }, [refetchStats]);
+  }, [refetchStats, enqueueToast]);
 
   const handleUnpin = useCallback(async (hash: string) => {
+    const gen = workspaceGenRef.current;
+    const seqKey = `pin:${hash}`;
+    const seq = (fileMutationSeqRef.current.get(seqKey) ?? 0) + 1;
+    fileMutationSeqRef.current.set(seqKey, seq);
+    const previousEntry = filesByHashRef.current.get(hash);
+    const previousSyncState = previousEntry?.sync_state;
+    if (previousEntry) {
+      setFiles((prev) => {
+        const next = prev.map((f) => (f.hash === hash ? { ...f, sync_state: 'cached' as const } : f));
+        filesRef.current = next;
+        return next;
+      });
+    }
     try {
       await invoke('unpin_file', { hash });
-      setFiles((prev) =>
-        prev.map((f) => (f.hash === hash ? { ...f, sync_state: 'cached' } : f))
-      );
+      if (workspaceGenRef.current !== gen) return;
       refetchStats();
+      enqueueToast(`Unpinned "${previousEntry?.name ?? 'file'}" from offline storage.`, {
+        id: 'file-pin-status',
+        variant: 'info',
+      });
     } catch (err) {
-      console.error(err);
+      console.error('Failed to unpin file:', err);
+      if (workspaceGenRef.current !== gen) return;
+      if (previousSyncState !== undefined && fileMutationSeqRef.current.get(seqKey) === seq) {
+        setFiles((prev) => {
+          const next = prev.map((f) => (f.hash === hash ? { ...f, sync_state: previousSyncState } : f));
+          filesRef.current = next;
+          return next;
+        });
+      }
+      enqueueToast(
+        `Could not unpin "${previousEntry?.name ?? 'file'}". Please try again.`,
+        { variant: 'error' }
+      );
     }
-  }, [refetchStats]);
+  }, [refetchStats, enqueueToast]);
 
   const handleSaveAs = useCallback(async (hash: string) => {
     const file = filesByHashRef.current.get(hash);
@@ -2038,40 +2181,120 @@ export default function App() {
       });
       if (!destPath) return;
       await invoke('export_file', { hash, destPath });
-      showToast(`Saved a copy to ${destPath}`, 7000);
+      enqueueToast(`Saved a copy to ${destPath}`, { variant: 'success' });
     } catch (err) {
-      showToast(`Could not save "${file.name}": ${err}`, 6000);
+      enqueueToast(`Could not save "${file.name}": ${err}`, { variant: 'error' });
     }
-  }, [showToast]);
+  }, [enqueueToast]);
 
   const handleOpenExternal = useCallback(async (hash: string) => {
     const file = filesByHashRef.current.get(hash);
     if (!file) return;
     try {
-      showToast(`Opening "${file.name}" in your system viewer...`, 4000);
+      enqueueToast(`Opening "${file.name}" in your system viewer...`, { variant: 'info' });
       await invoke<string>('open_file_with_default_app', { hash, fileName: file.name });
     } catch (err) {
-      showToast(`Could not open "${file.name}": ${err}`, 6000);
+      enqueueToast(`Could not open "${file.name}": ${err}`, { variant: 'error' });
     }
-  }, [showToast]);
+  }, [enqueueToast]);
 
-  const handleRate = useCallback(async (hash: string, rating: 1 | -1) => {
+  const handleRate = useCallback(async (hash: string, rating: 1 | -1 | 0) => {
+    const gen = workspaceGenRef.current;
+    const seqKey = `rate:${hash}`;
+    const seq = (fileMutationSeqRef.current.get(seqKey) ?? 0) + 1;
+    fileMutationSeqRef.current.set(seqKey, seq);
+    const previousEntry = filesByHashRef.current.get(hash);
+    const prevRatingSnapshot = previousEntry
+      ? {
+          user_rating: previousEntry.user_rating,
+          upvotes: previousEntry.upvotes,
+          downvotes: previousEntry.downvotes,
+          net_rating: previousEntry.net_rating,
+        }
+      : null;
+    if (previousEntry) {
+      const prevUserRating = previousEntry.user_rating ?? 0;
+      let nextUpvotes = previousEntry.upvotes ?? 0;
+      let nextDownvotes = previousEntry.downvotes ?? 0;
+      if (prevUserRating === 1) nextUpvotes = Math.max(0, nextUpvotes - 1);
+      else if (prevUserRating === -1) nextDownvotes = Math.max(0, nextDownvotes - 1);
+      if (rating === 1) nextUpvotes += 1;
+      else if (rating === -1) nextDownvotes += 1;
+      const nextNetRating = (previousEntry.net_rating ?? 0) + (rating - prevUserRating);
+
+      setFiles((prev) => {
+        const next = prev.map((f) =>
+          f.hash === hash
+            ? {
+                ...f,
+                user_rating: rating,
+                upvotes: nextUpvotes,
+                downvotes: nextDownvotes,
+                net_rating: nextNetRating,
+              }
+            : f
+        );
+        filesRef.current = next;
+        return next;
+      });
+    }
     try {
       await invoke('rate_file', { hash, rating });
+      if (workspaceGenRef.current !== gen) return;
       await loadWorkspaceFiles();
     } catch (err) {
       console.warn('Failed to rate file:', err);
+      if (workspaceGenRef.current !== gen) return;
+      if (prevRatingSnapshot && fileMutationSeqRef.current.get(seqKey) === seq) {
+        setFiles((prev) => {
+          const next = prev.map((f) => (f.hash === hash ? { ...f, ...prevRatingSnapshot } : f));
+          filesRef.current = next;
+          return next;
+        });
+      }
+      enqueueToast(
+        `Could not update rating for "${previousEntry?.name ?? 'file'}". Please try again.`,
+        { variant: 'error' }
+      );
     }
-  }, [loadWorkspaceFiles]);
+  }, [loadWorkspaceFiles, enqueueToast]);
 
   const handleToggleStar = useCallback(async (hash: string) => {
+    const gen = workspaceGenRef.current;
+    const seqKey = `star:${hash}`;
+    const seq = (fileMutationSeqRef.current.get(seqKey) ?? 0) + 1;
+    fileMutationSeqRef.current.set(seqKey, seq);
+    const previousEntry = filesByHashRef.current.get(hash);
+    const previousStarred = previousEntry?.is_starred;
+    if (previousEntry) {
+      setFiles((prev) => {
+        const next = prev.map((f) =>
+          f.hash === hash ? { ...f, is_starred: !f.is_starred } : f
+        );
+        filesRef.current = next;
+        return next;
+      });
+    }
     try {
       await invoke('toggle_star', { hash });
+      if (workspaceGenRef.current !== gen) return;
       await loadWorkspaceFiles();
     } catch (err) {
       console.warn('Failed to toggle star:', err);
+      if (workspaceGenRef.current !== gen) return;
+      if (previousStarred !== undefined && fileMutationSeqRef.current.get(seqKey) === seq) {
+        setFiles((prev) => {
+          const next = prev.map((f) => (f.hash === hash ? { ...f, is_starred: previousStarred } : f));
+          filesRef.current = next;
+          return next;
+        });
+      }
+      enqueueToast(
+        `Could not update favorite status for "${previousEntry?.name ?? 'file'}". Please try again.`,
+        { variant: 'error' }
+      );
     }
-  }, [loadWorkspaceFiles]);
+  }, [loadWorkspaceFiles, enqueueToast]);
 
   const handleReportDangerous = useCallback(async (hash: string, reason: string) => {
     try {
@@ -2102,8 +2325,53 @@ export default function App() {
     const next = !showAllFavorites;
     setShowAllFavorites(next);
     setSelectedHashes([]);
-    if (next) setPaths([activeWorkspaceName]);
-  }, [showAllFavorites, activeWorkspaceName]);
+    if (next) {
+      setSearchScope('all');
+      setPaths([activeWorkspaceName]);
+    } else if (!activeFilterId) {
+      setSearchScope('folder');
+    }
+  }, [showAllFavorites, activeWorkspaceName, activeFilterId]);
+
+  const handleSearchAllFolders = useCallback(() => {
+    setSearchScope('all');
+  }, []);
+
+  const handleClearSearchAndFilters = useCallback(() => {
+    setSearchQuery('');
+    setActiveFilterId(null);
+    setShowAllFavorites(false);
+    setSearchScope('folder');
+  }, []);
+
+  // Preserve keyboard access to explorer search via '/' or Ctrl/Cmd+K
+  useEffect(() => {
+    if (currentView !== 'explorer' || onboardingComplete === false || isNavDrawerOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || !searchInputRef.current) return;
+      if (document.querySelector('dialog[open], [aria-modal="true"]')) return;
+
+      const target = e.target as HTMLElement | null;
+      const isEditable =
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        target instanceof HTMLSelectElement ||
+        Boolean(target?.isContentEditable);
+
+      if ((e.key === 'k' || e.key === 'K') && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        searchInputRef.current.focus();
+        searchInputRef.current.select();
+      } else if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey && !isEditable) {
+        e.preventDefault();
+        searchInputRef.current.focus();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [currentView, onboardingComplete, isNavDrawerOpen]);
+
+  const hasActiveSearchOrFilter = Boolean(searchQuery.trim() || activeFilter);
 
   const handleFileUploaded = useCallback(() => {
     loadWorkspaceFiles();
@@ -2140,6 +2408,22 @@ export default function App() {
 
     if (activeFilter || searchQuery.trim()) {
       const q = searchQuery.trim().toLowerCase();
+      if (searchScope === 'folder' && currentPrefix !== '') {
+        return files
+          .filter((f) => {
+            if (!f.name.startsWith(currentPrefix)) return false;
+            const relName = f.name.slice(currentPrefix.length);
+            const passFilter = matchesFilter(relName);
+            const passSearch =
+              !q || relName.toLowerCase().includes(q) || f.hash.toLowerCase().includes(q);
+            return passFilter && passSearch;
+          })
+          .map((f) => ({
+            ...f,
+            name: f.name.slice(currentPrefix.length),
+          }))
+          .sort((a, b) => a.name.localeCompare(b.name));
+      }
       return files
         .filter((f) => {
           const passFilter = matchesFilter(f.name);
@@ -2211,7 +2495,210 @@ export default function App() {
     fileEntries.sort((a, b) => a.name.localeCompare(b.name));
 
     return [...folderEntries, ...fileEntries];
-  }, [files, customFolders, currentPrefix, searchQuery, showAllFavorites, activeFilter]);
+  }, [files, customFolders, currentPrefix, searchQuery, searchScope, showAllFavorites, activeFilter]);
+
+  const pendingDeletionFiles = useMemo(() => {
+    const nowSecs = Math.floor(Date.now() / 1000);
+    return currentDisplayFiles.filter(
+      (f) => !f.is_dir && f.deletion_scheduled_at && f.deletion_scheduled_at > nowSecs
+    );
+  }, [currentDisplayFiles]);
+
+  const handleShowSoleSeeds = useCallback(async () => {
+    try {
+      const soleSeeds = await invoke<SoleSeedFile[]>('get_sole_seed_files');
+      if (soleSeeds && soleSeeds.length > 0) {
+        setPaths([activeWorkspaceName]);
+        const hashes = soleSeeds.map((s) => s.hash);
+        setSelectedHashes(hashes);
+        enqueueToast(
+          `Highlighted ${soleSeeds.length} rare/sole-seeded file(s) across your workspace.`,
+          { variant: 'info' }
+        );
+      }
+    } catch (err) {
+      console.warn('Failed to display sole seeds:', err);
+    }
+  }, [activeWorkspaceName, enqueueToast]);
+
+  const activeBanners = useMemo<BannerRailItem[]>(() => {
+    const items: BannerRailItem[] = [];
+
+    // 1. Offline or Relay Unreachable (highest priority)
+    if (!isOnline) {
+      const isRelayIssue = disconnectReason === 'relay_unreachable';
+      items.push({
+        id: 'offline',
+        priority: 1,
+        label: isRelayIssue ? 'Relay Unreachable' : 'Offline Mode',
+        summary: isRelayIssue
+          ? 'Cannot reach relay server. Retry connection or check settings.'
+          : 'Viewing cached files only until network restores.',
+        pillTone: isRelayIssue ? 'rose' : 'amber',
+        render: (overflowSwitcher) => (
+          <OfflineBanner
+            isOnline={isOnline}
+            relayConnected={relayConnected}
+            disconnectReason={disconnectReason}
+            relayUrl={relayUrl}
+            onOpenSettings={() => openSettingsSection('network-peers')}
+            extraActions={overflowSwitcher}
+          />
+        ),
+      });
+    }
+
+    // 2. Pending Community Deletion (lifted from FileTree)
+    if (pendingDeletionFiles.length > 0) {
+      const count = pendingDeletionFiles.length;
+      items.push({
+        id: 'pending-deletion',
+        priority: 2,
+        label: 'Pending Community Deletion',
+        summary: `${count} ${count === 1 ? 'file' : 'files'} scheduled for deletion after 24h grace period.`,
+        pillTone: 'rose',
+        render: (overflowSwitcher) => (
+          <StatusBanner
+            urgency="assertive"
+            className="bg-red-50 border-b border-red-200 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-red-900 shadow-2xs"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" aria-hidden="true" />
+              <span>
+                <strong>Pending Community Deletion:</strong> {count}{' '}
+                {count === 1 ? 'file has' : 'files have'} reached the 86% delete consensus and will be permanently deleted after the 24h grace period. Review and click <strong>Defend</strong> to keep files you need!
+              </span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <div className="flex items-center gap-1 font-semibold text-red-700 bg-red-100/80 px-2 py-0.5 rounded border border-red-300 shrink-0">
+                <Shield className="w-3.5 h-3.5 text-red-600" aria-hidden="true" />
+                <span>Grace Period Active</span>
+              </div>
+              {overflowSwitcher}
+            </div>
+          </StatusBanner>
+        ),
+      });
+    }
+
+    // 3. Unrecognized Wi-Fi Prompt (R17.4)
+    if (networkProfile?.ssid && !networkProfile?.is_known_network && !dismissedNetworkPrompt) {
+      const ssid = networkProfile.ssid;
+      items.push({
+        id: 'unrecognized-network',
+        priority: 3,
+        label: 'New Wi-Fi Detected',
+        summary: `Classify "${ssid}" as Campus Stealth or Trusted.`,
+        pillTone: 'dark',
+        render: (overflowSwitcher) => (
+          <StatusBanner
+            urgency="polite"
+            className="bg-gradient-to-r from-blue-900 via-indigo-900 to-blue-950 text-white px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs border-b border-indigo-700/60 shadow-md animate-in fade-in"
+          >
+            <div className="flex items-center gap-2.5 min-w-0">
+              <Wifi className="w-4 h-4 text-cyan-400 shrink-0" aria-hidden="true" />
+              <span className="truncate">
+                New Wi-Fi detected: <strong className="text-white font-mono">{ssid}</strong>. How should P2PStud classify this network?
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => handleClassifyNetwork(ssid, 'campus')}
+                className="px-2.5 py-1 bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold rounded text-xs transition cursor-pointer shadow-2xs"
+                title="Limit background sync speeds to 512 KB/s and enable lecture stealth"
+              >
+                Campus Stealth
+              </button>
+              <button
+                type="button"
+                onClick={() => handleClassifyNetwork(ssid, 'trusted')}
+                className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-500 text-white font-semibold rounded text-xs transition cursor-pointer shadow-2xs"
+                title="Enable unrestricted high-speed sync for home or lab Wi-Fi"
+              >
+                Trusted Network
+              </button>
+              {overflowSwitcher}
+              <IconButton
+                label="Dismiss prompt for this session"
+                title
+                onClick={() => setDismissedNetworkPrompt(true)}
+                className="text-gray-400 hover:text-white text-xs rounded cursor-pointer"
+              >
+                ✕
+              </IconButton>
+            </div>
+          </StatusBanner>
+        ),
+      });
+    }
+
+    // 4. Sole-Seed Warning
+    if (!isSoleSeedDismissed && soleSeedFiles.length > 0) {
+      const count = soleSeedFiles.length;
+      items.push({
+        id: 'sole-seed',
+        priority: 4,
+        label: 'Sole-Seed Warning',
+        summary: `You are the only online copy of ${count} course ${count === 1 ? 'file' : 'files'}.`,
+        pillTone: 'amber',
+        render: (overflowSwitcher) => (
+          <SoleSeedBanner
+            soleSeedFiles={soleSeedFiles}
+            onDismiss={dismissSoleSeed}
+            onShowSoleSeeds={handleShowSoleSeeds}
+            extraActions={overflowSwitcher}
+          />
+        ),
+      });
+    }
+
+    // 5. ZIP Import Progress
+    if (importProgress) {
+      const tone =
+        importProgress.status === 'completed'
+          ? 'emerald'
+          : importProgress.status === 'error'
+          ? 'rose'
+          : 'indigo';
+      items.push({
+        id: 'importing',
+        priority: 5,
+        label:
+          importProgress.status === 'completed'
+            ? 'ZIP Import Complete'
+            : importProgress.status === 'error'
+            ? 'ZIP Import Failed'
+            : 'ZIP Import Progress',
+        summary: importProgress.archive_name,
+        pillTone: tone,
+        render: (overflowSwitcher) => (
+          <ImportingBanner
+            progress={importProgress}
+            onDismiss={() => setImportProgress(null)}
+            extraActions={overflowSwitcher}
+          />
+        ),
+      });
+    }
+
+    return items;
+  }, [
+    isOnline,
+    relayConnected,
+    disconnectReason,
+    relayUrl,
+    openSettingsSection,
+    pendingDeletionFiles,
+    networkProfile,
+    dismissedNetworkPrompt,
+    isSoleSeedDismissed,
+    soleSeedFiles,
+    dismissSoleSeed,
+    handleShowSoleSeeds,
+    handleClassifyNetwork,
+    importProgress,
+  ]);
 
   // If first launch and onboarding is not complete, show full wizard
   if (onboardingComplete === false) {
@@ -2271,7 +2758,7 @@ export default function App() {
               onClick={() => {
                 if (nodeId) {
                   navigator.clipboard.writeText(nodeId);
-                  showToast(`Copied Node ID to clipboard: ${nodeId.slice(0, 16)}...`, 4000);
+                  enqueueToast(`Copied Node ID to clipboard: ${nodeId.slice(0, 16)}...`, { variant: 'success' });
                 }
               }}
               className="text-[10px] font-mono text-fg-muted hover:text-blue-600 truncate max-w-[160px] sm:max-w-[200px] text-left cursor-pointer transition-colors block"
@@ -2282,45 +2769,8 @@ export default function App() {
           </div>
         </div>
 
-        {/* Search Bar */}
-        <FormField
-          label="Search workspace files and hashes"
-          visuallyHiddenLabel
-          className="order-3 w-full md:order-none md:flex-1 md:max-w-md md:mx-4 lg:mx-8"
-        >
-          {(controlProps) => (
-            <div className="relative">
-              <Search className="w-4 h-4 absolute left-3 top-2.5 text-fg-icon" aria-hidden="true" />
-              <input
-                {...controlProps}
-                type="text"
-                placeholder="Search workspace files & hashes..."
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                className="w-full pl-9 pr-4 py-1.5 bg-gray-100 hover:bg-gray-100/80 focus:bg-white border border-transparent focus:border-blue-500 rounded-lg text-xs transition-all"
-              />
-            </div>
-          )}
-        </FormField>
-
-        {/* Global Action Buttons */}
+        {/* Global Utility Action Icons */}
         <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
-          <button
-            onClick={handleTriggerZipImport}
-            disabled={importingZip}
-            className="px-2.5 sm:px-3 py-1.5 bg-white border border-gray-300 hover:bg-gray-50 text-gray-700 rounded-lg text-xs font-semibold flex items-center gap-1.5 shadow-2xs transition-colors disabled:opacity-50 cursor-pointer select-none"
-            title="Import and unpack a ZIP archive of course files directly into the active folder"
-          >
-            <FileArchive className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-            <span>{importingZip ? 'Importing ZIP...' : 'Import ZIP'}</span>
-          </button>
-          <button
-            onClick={handleTriggerUpload}
-            className="px-2.5 sm:px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer select-none"
-          >
-            <Upload className="w-3.5 h-3.5 shrink-0" />
-            <span>Upload File</span>
-          </button>
           <IconButton
             label="Refresh Swarm Catalog & Verify Online Seeds"
             title
@@ -2369,24 +2819,6 @@ export default function App() {
         </div>
       </header>
 
-      {/* Toast Notification */}
-      <StatusBanner
-        urgency="polite"
-        visible={Boolean(toastMessage)}
-        keepMounted
-        className="bg-blue-600 text-white text-xs px-4 py-2 font-medium flex flex-wrap items-center justify-between gap-2 shadow-md z-30 transition-all"
-      >
-        <span>{toastMessage}</span>
-        <IconButton
-          label="Dismiss notification"
-          title="Dismiss"
-          onClick={dismissToast}
-          className="ml-auto text-blue-200 hover:text-white select-none"
-        >
-          ✕
-        </IconButton>
-      </StatusBanner>
-
       {/* Main Body */}
       <div className="flex-1 flex flex-col md:flex-row md:overflow-hidden relative">
         {/* Narrow-viewport drawer backdrop */}
@@ -2394,7 +2826,7 @@ export default function App() {
           <div
             aria-hidden="true"
             onClick={() => closeNavDrawer(true)}
-            className="md:hidden fixed inset-0 bg-black/40 z-30"
+            className="md:hidden fixed inset-0 bg-black/40 z-[45]"
           />
         )}
 
@@ -2402,10 +2834,13 @@ export default function App() {
         <aside
           id="workspace-navigation-drawer"
           ref={navDrawerRef}
+          role={isNavDrawerOpen ? 'dialog' : undefined}
+          aria-modal={isNavDrawerOpen ? 'true' : undefined}
+          aria-label={isNavDrawerOpen ? 'Workspace navigation' : undefined}
           tabIndex={-1}
           className={`${
             isNavDrawerOpen
-              ? 'fixed inset-y-0 left-0 z-40 flex w-64 max-w-[85vw] shadow-xl'
+              ? 'fixed inset-y-0 left-0 z-50 flex w-64 max-w-[85vw] shadow-xl'
               : 'hidden'
           } md:static md:z-auto md:flex md:w-60 md:max-w-none md:shadow-none bg-gray-50 border-r border-gray-200 flex-col justify-between py-4 shrink-0 overflow-y-auto`}
         >
@@ -2696,7 +3131,13 @@ export default function App() {
                           aria-pressed={isActive}
                           onClick={() => {
                             setCurrentView('explorer');
-                            setActiveFilterId((prev) => (prev === filter.id ? null : filter.id));
+                            const nextFilterId = activeFilterId === filter.id ? null : filter.id;
+                            setActiveFilterId(nextFilterId);
+                            if (nextFilterId !== null) {
+                              setSearchScope('all');
+                            } else if (!showAllFavorites) {
+                              setSearchScope('folder');
+                            }
                             closeNavDrawer(true);
                           }}
                           className={`flex-1 flex items-center gap-2 px-3 py-1.5 text-xs rounded-lg transition-colors text-left truncate cursor-pointer select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-1 ${
@@ -2794,73 +3235,8 @@ export default function App() {
           tabIndex={-1}
           className="flex-1 flex flex-col bg-white min-w-0 md:overflow-hidden"
         >
-          {/* Top Banners */}
-          <SoleSeedBanner
-            onShowSoleSeeds={async () => {
-              try {
-                const soleSeeds = await invoke<SoleSeedFile[]>('get_sole_seed_files');
-                if (soleSeeds && soleSeeds.length > 0) {
-                  setPaths([activeWorkspaceName]);
-                  const hashes = soleSeeds.map((s) => s.hash);
-                  setSelectedHashes(hashes);
-                  showToast(`Highlighted ${soleSeeds.length} rare/sole-seeded file(s) across your workspace.`, 5000);
-                }
-              } catch (err) {
-                console.warn('Failed to display sole seeds:', err);
-              }
-            }}
-          />
-          <OfflineBanner
-            isOnline={isOnline}
-            relayConnected={relayConnected}
-            disconnectReason={disconnectReason}
-            relayUrl={relayUrl}
-            onOpenSettings={() => openSettingsSection('network-peers')}
-          />
-          <ImportingBanner progress={importProgress} onDismiss={() => setImportProgress(null)} />
-
-          {/* Unrecognized Network Prompt (R17.4) */}
-          <StatusBanner
-            urgency="polite"
-            visible={Boolean(networkProfile?.ssid && !networkProfile?.is_known_network && !dismissedNetworkPrompt)}
-            keepMounted
-            className="bg-gradient-to-r from-blue-900 via-indigo-900 to-blue-950 text-white px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs border-b border-indigo-700/60 shadow-md animate-in fade-in"
-          >
-            {networkProfile?.ssid && (
-              <>
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <Wifi className="w-4 h-4 text-cyan-400 shrink-0" />
-                  <span className="truncate">
-                    New Wi-Fi detected: <strong className="text-white font-mono">{networkProfile.ssid}</strong>. How should P2PStud classify this network?
-                  </span>
-                </div>
-                <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  <button
-                    onClick={() => handleClassifyNetwork(networkProfile.ssid!, 'campus')}
-                    className="px-2.5 py-1 bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold rounded text-xs transition cursor-pointer shadow-2xs"
-                    title="Limit background sync speeds to 512 KB/s and enable lecture stealth"
-                  >
-                    Campus Stealth
-                  </button>
-                  <button
-                    onClick={() => handleClassifyNetwork(networkProfile.ssid!, 'trusted')}
-                    className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-500 text-white font-semibold rounded text-xs transition cursor-pointer shadow-2xs"
-                    title="Enable unrestricted high-speed sync for home or lab Wi-Fi"
-                  >
-                    Trusted Network
-                  </button>
-                  <IconButton
-                    label="Dismiss prompt for this session"
-                    title
-                    onClick={() => setDismissedNetworkPrompt(true)}
-                    className="text-gray-400 hover:text-white text-xs rounded cursor-pointer"
-                  >
-                    ✕
-                  </IconButton>
-                </div>
-              </>
-            )}
-          </StatusBanner>
+          {/* Prioritized Single-Slot System Banner Rail */}
+          <BannerRail banners={activeBanners} />
 
           {currentView === 'explorer' && (
             <>
@@ -2868,7 +3244,44 @@ export default function App() {
                 paths={breadcrumbPaths}
                 onNavigate={handleNavigateBreadcrumbs}
                 workspaceMode={isPrivateWorkspace ? 'private' : 'public'}
+                isGlobalSearchScope={
+                  (searchScope === 'all' && hasActiveSearchOrFilter) || showAllFavorites
+                }
               />
+              <ExplorerCommandToolbar
+                searchQuery={searchQuery}
+                onSearchQueryChange={setSearchQuery}
+                searchScope={searchScope}
+                onSearchScopeChange={(nextScope) => {
+                  setSearchScope(nextScope);
+                  if (nextScope === 'folder' && showAllFavorites) {
+                    setShowAllFavorites(false);
+                  }
+                }}
+                searchInputRef={searchInputRef}
+                importingZip={importingZip}
+                onCreateFolder={handleCreateFolder}
+                onTriggerZipImport={handleTriggerZipImport}
+                onTriggerUpload={handleTriggerUpload}
+              />
+              {catalogError && (
+                <StatusBanner
+                  urgency="assertive"
+                  className="bg-rose-50 border-b border-rose-200 text-rose-950 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+                >
+                  <div className="flex items-center gap-2 font-medium min-w-0">
+                    <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" aria-hidden="true" />
+                    <span>{catalogError}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void loadWorkspaceFiles()}
+                    className="px-3 py-1 rounded bg-rose-100 hover:bg-rose-200 text-rose-900 border border-rose-300 text-xs font-semibold transition cursor-pointer shrink-0"
+                  >
+                    Retry
+                  </button>
+                </StatusBanner>
+              )}
               {activeFilter && (
                 <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 bg-blue-50/80 border-b border-blue-200/80 text-xs">
                   <div className="flex flex-wrap items-center gap-2 min-w-0">
@@ -2879,7 +3292,12 @@ export default function App() {
                     <span className="text-gray-500 text-[11px]">· {currentDisplayFiles.length} file(s) matched</span>
                   </div>
                   <button
-                    onClick={() => setActiveFilterId(null)}
+                    onClick={() => {
+                      setActiveFilterId(null);
+                      if (!showAllFavorites) {
+                        setSearchScope('folder');
+                      }
+                    }}
                     className="text-xs text-blue-700 hover:text-blue-950 font-semibold cursor-pointer hover:underline"
                   >
                     ✕ Clear Filter
@@ -2899,6 +3317,13 @@ export default function App() {
                 currentUserId={nodeId}
                 uploadQueue={uploadQueue}
                 isRoot={paths.length <= 1}
+                isLoading={isLoadingFiles}
+                hasLoadError={Boolean(catalogError)}
+                searchQuery={searchQuery}
+                searchScope={searchScope}
+                activeFilterName={activeFilter?.name ?? null}
+                onSearchAllFolders={handleSearchAllFolders}
+                onClearSearchAndFilters={handleClearSearchAndFilters}
                 currentFolderName={paths.length > 1 ? paths[paths.length - 1] : undefined}
                 workspaceName={activeWorkspace ? getSafeWorkspaceLabel(activeWorkspace) : undefined}
                 workspaceKey={activeWorkspace?.db_file}
@@ -2930,10 +3355,12 @@ export default function App() {
                 onReportDangerous={handleReportDangerous}
                 onBlockFile={handleBlockFile}
                 onInspectSecurity={handleInspectSecurity}
+                onNotify={handleNotify}
                 showAllFavorites={showAllFavorites}
                 onToggleAllFavorites={handleToggleAllFavorites}
                 onFileUploaded={handleFileUploaded}
                 onTriggerUpload={handleTriggerUpload}
+                showPendingDeletionBanner={false}
               />
             </>
           )}
@@ -2948,7 +3375,20 @@ export default function App() {
               <Suspense fallback={<ViewerLoadingFallback label="Loading PDF viewer..." />}>
                 <LazyPdfViewer
                   data={pdfData}
+                  fileName={pdfFile?.name}
                   isLoading={pdfLoading}
+                  loadError={pdfLoadError}
+                  shortcutsDisabled={
+                    isNavDrawerOpen ||
+                    showQuitModal ||
+                    showAddFilterModal ||
+                    showOnboardingModal ||
+                    showZipModal ||
+                    Boolean(securityModalTarget)
+                  }
+                  onRetry={pdfFile ? handleRetryPdfLoad : undefined}
+                  onDownload={pdfFile ? () => void handleSaveAs(pdfFile.hash) : undefined}
+                  onOpenExternal={pdfFile ? () => void handleOpenExternal(pdfFile.hash) : undefined}
                   onClose={() => setCurrentView('explorer')}
                 />
               </Suspense>
@@ -2999,15 +3439,26 @@ export default function App() {
             />
           )}
         </main>
-      </div>
 
-      {/* Floating Upload Queue Notification Drawer */}
-      <UploadQueueDrawer
-        queue={uploadQueue}
-        onDismiss={handleDismissUpload}
-        onRetry={handleRetryUpload}
-        onClearAll={handleClearUploadQueue}
-      />
+        {/* Shared Bottom-Right Overlay Stack (Toasts, Update Card, Upload Queue) */}
+        <OverlayStack
+          visibleToasts={visibleToasts}
+          queuedToastCount={queuedToastCount}
+          onDismissToast={dismissToast}
+          onPauseToast={pauseToast}
+          onResumeToast={resumeToast}
+          availableUpdate={availableUpdate}
+          downloadProgress={downloadProgress}
+          isUpdatingNow={isUpdatingNow}
+          onUpdateAndRestartNow={handleUpdateAndRestartNow}
+          onApplyUpdateOnRestart={handleApplyUpdateOnRestart}
+          onDismissUpdateToast={handleDismissUpdateToast}
+          uploadQueue={uploadQueue}
+          onDismissUpload={handleDismissUpload}
+          onRetryUpload={handleRetryUpload}
+          onClearUploadQueue={handleClearUploadQueue}
+        />
+      </div>
 
       {/* Persistent Bottom Status & Telemetry Bar */}
       <TelemetryBar 
@@ -3043,71 +3494,6 @@ export default function App() {
         onBlockFile={handleBlockFile}
         onReportDangerous={handleReportDangerous}
       />
-
-      {/* Non-intrusive Update Available Toast (R23.3) */}
-      <StatusBanner
-        urgency="polite"
-        atomic={false}
-        visible={Boolean(availableUpdate)}
-        keepMounted
-        className="fixed bottom-12 right-6 bg-slate-900 text-white p-4 rounded-xl shadow-2xl border border-slate-700 z-50 max-w-sm animate-in fade-in slide-in-from-bottom-4"
-      >
-        {availableUpdate && (
-          <div className="flex items-start gap-3">
-            <Sparkles className="w-5 h-5 text-blue-400 shrink-0 mt-0.5" />
-            <div className="flex-1 min-w-0">
-              <div className="font-semibold text-xs text-white">Update Available: v{availableUpdate.version}</div>
-              <p className="text-[11px] text-slate-300 mt-1 line-clamp-2">{availableUpdate.notes}</p>
-              {downloadProgress && (
-                <div className="mt-2.5 p-2 bg-slate-800/80 rounded-lg space-y-1">
-                  <div className="flex justify-between text-[10px] text-blue-300 font-mono">
-                    <span>Downloading: {(downloadProgress.downloaded_bytes / (1024 * 1024)).toFixed(1)} / {(downloadProgress.total_bytes / (1024 * 1024)).toFixed(1)} MB</span>
-                    <span>{downloadProgress.percentage.toFixed(0)}%</span>
-                  </div>
-                  <ProgressBar
-                    value={downloadProgress.percentage}
-                    label={`Update download progress for v${availableUpdate.version}`}
-                    className="w-full bg-slate-700 rounded-full h-1.5 overflow-hidden"
-                    indicatorClassName="bg-blue-400 h-1.5 rounded-full transition-all duration-150"
-                  />
-                </div>
-              )}
-              <div className="flex flex-wrap items-center gap-2 mt-3">
-                <button
-                  onClick={handleUpdateAndRestartNow}
-                  disabled={isUpdatingNow}
-                  className="px-3 py-1 bg-blue-600 hover:bg-blue-500 text-white rounded text-xs font-semibold cursor-pointer shadow-xs disabled:opacity-50 flex items-center gap-1.5"
-                >
-                  {isUpdatingNow && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
-                  <span>{isUpdatingNow ? 'Downloading & Restarting...' : 'Update & Restart Now'}</span>
-                </button>
-                <button
-                  onClick={handleApplyUpdateOnRestart}
-                  disabled={isUpdatingNow}
-                  className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-600 rounded text-xs font-medium cursor-pointer disabled:opacity-50"
-                >
-                  On Next Restart
-                </button>
-                <button
-                  onClick={handleDismissUpdateToast}
-                  disabled={isUpdatingNow}
-                  className="px-2 py-1 text-slate-400 hover:text-white text-xs cursor-pointer disabled:opacity-50"
-                >
-                  Later
-                </button>
-              </div>
-            </div>
-            <IconButton
-              label="Dismiss update notification"
-              title="Dismiss"
-              onClick={handleDismissUpdateToast}
-              className="text-slate-400 hover:text-white rounded cursor-pointer"
-            >
-              <X className="w-4 h-4" />
-            </IconButton>
-          </div>
-        )}
-      </StatusBanner>
 
       {/* Quit Intercept / Safe Shutdown Confirmation Modal (R16.2/3, R23.3) */}
       <ModalDialog

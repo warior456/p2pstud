@@ -40,28 +40,34 @@ if (typeof HTMLDialogElement !== 'undefined') {
   }
 
   // Mirror native browser behavior: pressing Escape dispatches a cancelable
-  // 'cancel' event on the topmost open modal <dialog>.
-  document.addEventListener('keydown', (event: KeyboardEvent) => {
-    if (event.key !== 'Escape' || event.defaultPrevented) {
-      return;
-    }
-    // Prune disconnected or closed dialogs
-    for (let i = openModalDialogs.length - 1; i >= 0; i -= 1) {
-      const candidate = openModalDialogs[i];
-      if (!candidate.isConnected || !candidate.hasAttribute('open')) {
-        openModalDialogs.splice(i, 1);
+  // 'cancel' event on the topmost open modal <dialog>. Listen in the capture
+  // phase so modal dialogs that stop keydown propagation from reaching window
+  // still receive native cancel events in jsdom.
+  document.addEventListener(
+    'keydown',
+    (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) {
+        return;
       }
-    }
-    const topDialog = openModalDialogs[openModalDialogs.length - 1];
-    if (!topDialog) {
-      return;
-    }
-    const cancelEvent = new Event('cancel', { cancelable: true });
-    topDialog.dispatchEvent(cancelEvent);
-    if (!cancelEvent.defaultPrevented) {
-      topDialog.close();
-    }
-  });
+      // Prune disconnected or closed dialogs
+      for (let i = openModalDialogs.length - 1; i >= 0; i -= 1) {
+        const candidate = openModalDialogs[i];
+        if (!candidate.isConnected || !candidate.hasAttribute('open')) {
+          openModalDialogs.splice(i, 1);
+        }
+      }
+      const topDialog = openModalDialogs[openModalDialogs.length - 1];
+      if (!topDialog) {
+        return;
+      }
+      const cancelEvent = new Event('cancel', { cancelable: true });
+      topDialog.dispatchEvent(cancelEvent);
+      if (!cancelEvent.defaultPrevented) {
+        topDialog.close();
+      }
+    },
+    true
+  );
 }
 
 

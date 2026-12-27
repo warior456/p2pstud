@@ -123,7 +123,12 @@ export const ModalDialog: React.FC<ModalDialogProps> = ({
     };
 
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Tab') return;
+      if (event.key !== 'Tab') {
+        // Prevent non-Tab keys (including Escape and viewer shortcuts) from bubbling
+        // out of the modal to background window keydown listeners.
+        event.stopPropagation();
+        return;
+      }
 
       const focusable = getFocusableElements(dialog);
       if (focusable.length === 0) {

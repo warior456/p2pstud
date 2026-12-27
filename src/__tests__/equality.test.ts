@@ -132,6 +132,7 @@ describe('equality utilities', () => {
       upvotes: { upvotes: 6 },
       downvotes: { downvotes: 2 },
       net_rating: { net_rating: 3 },
+      user_rating: { user_rating: 1 },
       is_starred: { is_starred: true },
     };
 

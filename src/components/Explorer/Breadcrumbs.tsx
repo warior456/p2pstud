@@ -6,15 +6,25 @@ interface BreadcrumbsProps {
   paths: string[];
   onNavigate: (index: number) => void;
   workspaceMode?: 'public' | 'private';
+  isGlobalSearchScope?: boolean;
 }
 
-export const Breadcrumbs: React.FC<BreadcrumbsProps> = ({ paths, onNavigate, workspaceMode }) => {
+export const Breadcrumbs: React.FC<BreadcrumbsProps> = ({
+  paths,
+  onNavigate,
+  workspaceMode,
+  isGlobalSearchScope = false,
+}) => {
   return (
     <nav
       aria-label="Breadcrumb"
       className="flex flex-wrap items-center gap-1 text-sm text-gray-600 bg-gray-50 px-4 py-2 border-b border-gray-200"
     >
-      <ol className="flex flex-wrap items-center gap-1">
+      <ol
+        className={`flex flex-wrap items-center gap-1 transition-opacity ${
+          isGlobalSearchScope ? 'opacity-50' : ''
+        }`}
+      >
         <li className="flex items-center">
           <IconButton
             label="Root workspace"
@@ -65,6 +75,15 @@ export const Breadcrumbs: React.FC<BreadcrumbsProps> = ({ paths, onNavigate, wor
           );
         })}
       </ol>
+      {isGlobalSearchScope && (
+        <span
+          data-testid="breadcrumbs-global-scope-pill"
+          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-blue-50 text-blue-700 border border-blue-200 ml-2 shrink-0"
+        >
+          <Globe className="w-3 h-3" aria-hidden="true" />
+          <span>All Folders</span>
+        </span>
+      )}
     </nav>
   );
 };
