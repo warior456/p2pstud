@@ -940,6 +940,20 @@ pub fn canonicalize_node_ids_in_conn(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Remove orphaned rows in `quarantine_reports` and `file_ratings` whose `hash`
+/// is no longer present in `local_blobs`.
+pub fn sweep_orphaned_blob_metadata_in_conn(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "DELETE FROM quarantine_reports WHERE hash NOT IN (SELECT hash FROM local_blobs)",
+        [],
+    )?;
+    conn.execute(
+        "DELETE FROM file_ratings WHERE hash NOT IN (SELECT hash FROM local_blobs)",
+        [],
+    )?;
+    Ok(())
+}
+
 /// Thread-safe SQLite database wrapper supporting multi-network isolation.
 #[derive(Debug)]
 pub struct Database {
@@ -1223,6 +1237,7 @@ impl Database {
 
         apply_migrations_to_conn(&conn)?;
         canonicalize_node_ids_in_conn(&conn)?;
+        sweep_orphaned_blob_metadata_in_conn(&conn)?;
 
         // Ensure settings.network_secret matches initial_secret on startup (MEDIUM-4)
         conn.execute(
@@ -1332,6 +1347,7 @@ impl Database {
         Self::restrict_existing_private_file(&target_db_file);
         apply_migrations_to_conn(&conn)?;
         canonicalize_node_ids_in_conn(&conn)?;
+        sweep_orphaned_blob_metadata_in_conn(&conn)?;
         conn.execute(
             "INSERT INTO settings(key, value) VALUES('network_secret', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -1661,6 +1677,7 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         apply_migrations_to_conn(&conn)?;
         canonicalize_node_ids_in_conn(&conn)?;
+        sweep_orphaned_blob_metadata_in_conn(&conn)?;
         Ok(())
     }
 
@@ -1800,6 +1817,7 @@ impl Database {
 
         apply_migrations_to_conn(&new_conn)?;
         canonicalize_node_ids_in_conn(&new_conn)?;
+        sweep_orphaned_blob_metadata_in_conn(&new_conn)?;
 
         // Ensure settings in target DB record its own network_secret
         new_conn.execute(
@@ -2046,6 +2064,7 @@ impl Database {
             Self::restrict_existing_private_file(&tgt_path);
             apply_migrations_to_conn(&c)?;
             canonicalize_node_ids_in_conn(&c)?;
+            sweep_orphaned_blob_metadata_in_conn(&c)?;
             Some(c)
         };
         let active_target_guard = if is_target_active {
@@ -4258,5 +4277,72 @@ mod tests {
             db.set_workspace_sync_enabled("cap-ws-overflow", true).is_err(),
             "enabling more than MAX_SYNC_WORKSPACES simultaneous workspaces must fail"
         );
+    }
+
+    #[test]
+    fn startup_sweeps_orphaned_quarantine_reports_and_file_ratings() {
+        let dir = tempfile::tempdir().unwrap();
+        let live_hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let orphan_hash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        {
+            let db = Database::open(dir.path()).unwrap();
+            let conn = db.lock();
+            conn.execute(
+                "INSERT INTO local_blobs(hash, size_bytes, last_accessed_at, is_pinned)
+                 VALUES(?1, 128, 1000, 0)",
+                params![live_hash],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO quarantine_reports(hash, reporter_node_id, reported_at, reason)
+                 VALUES(?1, 'rep_live', 1000, 'live'), (?2, 'rep_orphan', 1000, 'orphan')",
+                params![live_hash, orphan_hash],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO file_ratings(hash, voter_node_id, rating, voted_at)
+                 VALUES(?1, 'voter_live', 1, 1000), (?2, 'voter_orphan', -1, 1000)",
+                params![live_hash, orphan_hash],
+            )
+            .unwrap();
+        }
+
+        // Reopening the database must sweep orphaned metadata while keeping live rows intact
+        let reopened = Database::open(dir.path()).unwrap();
+        let conn = reopened.lock();
+        let live_q: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM quarantine_reports WHERE hash = ?1",
+                params![live_hash],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let orphan_q: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM quarantine_reports WHERE hash = ?1",
+                params![orphan_hash],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let live_r: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM file_ratings WHERE hash = ?1",
+                params![live_hash],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let orphan_r: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM file_ratings WHERE hash = ?1",
+                params![orphan_hash],
+                |r| r.get(0),
+            )
+            .unwrap();
+
+        assert_eq!(live_q, 1);
+        assert_eq!(orphan_q, 0);
+        assert_eq!(live_r, 1);
+        assert_eq!(orphan_r, 0);
     }
 }

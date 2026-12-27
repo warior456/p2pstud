@@ -29,6 +29,24 @@ pub const MAX_UNCACHED_PER_SENDER: i64 = 500;
 /// Maximum total uncached (catalog-only) rows permitted globally across all owners.
 pub const MAX_UNCACHED_TOTAL: i64 = 5000;
 
+/// Rolling time window (in seconds) during which quarantine reports remain active (1 hour).
+pub const QUARANTINE_REPORT_WINDOW_SECS: i64 = 3600;
+
+/// Maximum active quarantine reports stored per catalog hash.
+pub const MAX_QUARANTINE_REPORTS_PER_HASH: i64 = 128;
+
+/// Maximum active quarantine reports stored globally across all hashes.
+pub const MAX_QUARANTINE_REPORTS_GLOBAL: i64 = 4096;
+
+/// Maximum file rating rows stored per catalog hash.
+pub const MAX_FILE_RATINGS_PER_HASH: i64 = 256;
+
+/// Maximum file rating rows stored globally across all hashes.
+pub const MAX_FILE_RATINGS_GLOBAL: i64 = 10_000;
+
+/// Maximum distinct reasons returned by `get_quarantine_info`.
+pub const MAX_QUARANTINE_INFO_REASONS: i64 = 20;
+
 /// Parse and canonicalize a remote node ID as a valid `iroh::PublicKey`.
 /// Returns `None` if missing, empty, or not a valid `iroh::PublicKey`.
 pub(crate) fn canonicalize_valid_public_key(raw: Option<&str>) -> Option<String> {
@@ -1239,6 +1257,12 @@ fn delete_blob_tx(tx: &rusqlite::Transaction<'_>, hash: &str) -> Result<()> {
         .prepare_cached("DELETE FROM file_seeds WHERE hash = ?1")?
         .execute(params![hash]);
     let _ = tx
+        .prepare_cached("DELETE FROM quarantine_reports WHERE hash = ?1")?
+        .execute(params![hash]);
+    let _ = tx
+        .prepare_cached("DELETE FROM file_ratings WHERE hash = ?1")?
+        .execute(params![hash]);
+    let _ = tx
         .prepare_cached("DELETE FROM catalog_entry_senders WHERE hash = ?1")?
         .execute(params![hash]);
     tx.prepare_cached("DELETE FROM local_blobs WHERE hash = ?1")?
@@ -1895,13 +1919,17 @@ pub fn set_pinned(db: &Database, hash: &str, pinned: bool) -> Result<()> {
     Ok(())
 }
 
-/// Delete a blob record and all its associated delete votes, keep votes, and seed records.
+/// Delete a blob record and all its associated delete votes, keep votes, seed records,
+/// quarantine reports, and file ratings.
 pub fn delete_blob(db: &Database, hash: &str) -> Result<()> {
     let hash = hash.to_ascii_lowercase();
     let conn = db.lock();
     let _ = conn.execute("DELETE FROM file_delete_votes WHERE hash = ?1", params![hash]);
     let _ = conn.execute("DELETE FROM file_keep_votes WHERE hash = ?1", params![hash]);
     let _ = conn.execute("DELETE FROM file_seeds WHERE hash = ?1", params![hash]);
+    let _ = conn.execute("DELETE FROM quarantine_reports WHERE hash = ?1", params![hash]);
+    let _ = conn.execute("DELETE FROM file_ratings WHERE hash = ?1", params![hash]);
+    let _ = conn.execute("DELETE FROM catalog_entry_senders WHERE hash = ?1", params![hash]);
     conn.execute("DELETE FROM local_blobs WHERE hash = ?1", params![hash])?;
     Ok(())
 }
@@ -2305,7 +2333,43 @@ pub fn list_sync_catalog_entries(
 // ---------------------------------------------------------------------------
 
 /// Cast an upvote (+1), downvote (-1), or neutral (0) rating on a file.
+/// Enforces per-hash and global row caps on new rows; updates to existing voter rows
+/// and `rating == 0` withdrawals remain allowed at capacity.
 pub fn rate_file(db: &Database, hash: &str, voter_node_id: &str, rating: i8) -> Result<()> {
+    rate_file_with_limits(
+        db,
+        hash,
+        voter_node_id,
+        rating,
+        MAX_FILE_RATINGS_PER_HASH,
+        MAX_FILE_RATINGS_GLOBAL,
+        false,
+    )
+}
+
+/// Local-user variant of `rate_file` that evicts the oldest non-local row if remote
+/// entries have filled `file_ratings` to capacity, preserving local user ratings.
+pub fn rate_file_local(db: &Database, hash: &str, voter_node_id: &str, rating: i8) -> Result<()> {
+    rate_file_with_limits(
+        db,
+        hash,
+        voter_node_id,
+        rating,
+        MAX_FILE_RATINGS_PER_HASH,
+        MAX_FILE_RATINGS_GLOBAL,
+        true,
+    )
+}
+
+fn rate_file_with_limits(
+    db: &Database,
+    hash: &str,
+    voter_node_id: &str,
+    rating: i8,
+    max_per_hash: i64,
+    max_global: i64,
+    is_local: bool,
+) -> Result<()> {
     if ![-1, 0, 1].contains(&rating) {
         anyhow::bail!("Rating must be -1, 0, or 1");
     }
@@ -2313,22 +2377,99 @@ pub fn rate_file(db: &Database, hash: &str, voter_node_id: &str, rating: i8) -> 
     let canon_voter = canonical_governance_voter_id(voter_node_id, None);
     let now = now_unix();
     let conn = db.lock();
+    let tx = conn.unchecked_transaction()?;
+
     if rating == 0 {
-        conn.execute(
+        tx.execute(
             "DELETE FROM file_ratings WHERE hash = ?1 AND voter_node_id = ?2",
             params![hash, canon_voter],
         )?;
     } else {
-        conn.execute(
-            "INSERT INTO file_ratings(hash, voter_node_id, rating, voted_at)
-             VALUES(?1, ?2, ?3, ?4)
-             ON CONFLICT(hash, voter_node_id) DO UPDATE SET rating = excluded.rating, voted_at = excluded.voted_at",
-            params![hash, canon_voter, rating, now],
-        )?;
+        let already_exists: bool = tx
+            .query_row(
+                "SELECT 1 FROM file_ratings WHERE hash = ?1 AND voter_node_id = ?2",
+                params![hash, canon_voter],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+
+        if already_exists {
+            tx.execute(
+                "UPDATE file_ratings SET rating = ?3, voted_at = ?4
+                 WHERE hash = ?1 AND voter_node_id = ?2",
+                params![hash, canon_voter, rating, now],
+            )?;
+        } else {
+            let hash_count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM file_ratings WHERE hash = ?1",
+                params![hash],
+                |r| r.get(0),
+            )?;
+            let global_count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM file_ratings",
+                [],
+                |r| r.get(0),
+            )?;
+
+            if hash_count >= max_per_hash {
+                if !is_local {
+                    anyhow::bail!(
+                        "Per-file rating cap ({max_per_hash}) reached for hash {hash}"
+                    );
+                }
+                let to_evict = (hash_count - max_per_hash + 1).max(1);
+                let evicted = tx.execute(
+                    "DELETE FROM file_ratings WHERE rowid IN (
+                         SELECT rowid FROM file_ratings
+                         WHERE hash = ?1 AND voter_node_id != ?2
+                         ORDER BY voted_at ASC, rowid ASC
+                         LIMIT ?3
+                     )",
+                    params![hash, canon_voter, to_evict],
+                )? as i64;
+                if hash_count - evicted >= max_per_hash {
+                    anyhow::bail!(
+                        "Per-file rating cap ({max_per_hash}) reached for hash {hash}"
+                    );
+                }
+            }
+
+            let current_global: i64 = if hash_count >= max_per_hash {
+                tx.query_row("SELECT COUNT(*) FROM file_ratings", [], |r| r.get(0))?
+            } else {
+                global_count
+            };
+
+            if current_global >= max_global {
+                if !is_local {
+                    anyhow::bail!("Global file ratings cap ({max_global}) reached");
+                }
+                let to_evict = (current_global - max_global + 1).max(1);
+                let evicted = tx.execute(
+                    "DELETE FROM file_ratings WHERE rowid IN (
+                         SELECT rowid FROM file_ratings
+                         WHERE voter_node_id != ?1
+                         ORDER BY voted_at ASC, rowid ASC
+                         LIMIT ?2
+                     )",
+                    params![canon_voter, to_evict],
+                )? as i64;
+                if current_global - evicted >= max_global {
+                    anyhow::bail!("Global file ratings cap ({max_global}) reached");
+                }
+            }
+
+            tx.execute(
+                "INSERT INTO file_ratings(hash, voter_node_id, rating, voted_at)
+                 VALUES(?1, ?2, ?3, ?4)",
+                params![hash, canon_voter, rating, now],
+            )?;
+        }
     }
 
     // Check if quarantined file can be cleared by >= 80% clear votes
-    let is_quar: bool = conn
+    let is_quar: bool = tx
         .query_row(
             "SELECT is_quarantined FROM local_blobs WHERE hash = ?1",
             params![hash],
@@ -2337,7 +2478,7 @@ pub fn rate_file(db: &Database, hash: &str, voter_node_id: &str, rating: i8) -> 
         .unwrap_or(false);
 
     if is_quar {
-        let clear_votes: i64 = conn
+        let clear_votes: i64 = tx
             .query_row(
                 "SELECT COUNT(*) FROM file_ratings WHERE hash = ?1 AND rating = 1",
                 params![hash],
@@ -2345,22 +2486,23 @@ pub fn rate_file(db: &Database, hash: &str, voter_node_id: &str, rating: i8) -> 
             )
             .unwrap_or(0);
 
-        let report_votes: i64 = conn
+        let report_votes: i64 = tx
             .query_row(
-                "SELECT COUNT(*) FROM quarantine_reports WHERE hash = ?1",
-                params![hash],
+                "SELECT COUNT(*) FROM quarantine_reports WHERE hash = ?1 AND reported_at > (?2 - ?3)",
+                params![hash, now, QUARANTINE_REPORT_WINDOW_SECS],
                 |r| r.get(0),
             )
             .unwrap_or(0);
 
         let total = clear_votes + report_votes;
         if total > 0 && (clear_votes as f64 / total as f64) >= 0.80 {
-            let _ = conn.execute(
+            let _ = tx.execute(
                 "UPDATE local_blobs SET is_quarantined = 0, quarantine_expires_at = NULL WHERE hash = ?1",
                 params![hash],
             );
         }
     }
+    tx.commit()?;
     Ok(())
 }
 
@@ -2427,11 +2569,52 @@ pub fn is_starred(db: &Database, hash: &str) -> Result<bool> {
 }
 
 /// Report a file as dangerous. Triggers emergency quarantine if quorum of reports arrives in 1 hour.
+/// Prunes expired reports and enforces per-hash and global row caps on new reports while
+/// allowing existing reporters to refresh their report at capacity.
 pub fn report_dangerous(
     db: &Database,
     hash: &str,
     reporter_node_id: &str,
     reason: Option<&str>,
+) -> Result<QuarantineStatus> {
+    report_dangerous_with_limits(
+        db,
+        hash,
+        reporter_node_id,
+        reason,
+        MAX_QUARANTINE_REPORTS_PER_HASH,
+        MAX_QUARANTINE_REPORTS_GLOBAL,
+        false,
+    )
+}
+
+/// Local-user variant of `report_dangerous` that evicts the oldest non-local report if remote
+/// peers have filled `quarantine_reports` to capacity, preserving local user reports.
+pub fn report_dangerous_local(
+    db: &Database,
+    hash: &str,
+    reporter_node_id: &str,
+    reason: Option<&str>,
+) -> Result<QuarantineStatus> {
+    report_dangerous_with_limits(
+        db,
+        hash,
+        reporter_node_id,
+        reason,
+        MAX_QUARANTINE_REPORTS_PER_HASH,
+        MAX_QUARANTINE_REPORTS_GLOBAL,
+        true,
+    )
+}
+
+fn report_dangerous_with_limits(
+    db: &Database,
+    hash: &str,
+    reporter_node_id: &str,
+    reason: Option<&str>,
+    max_per_hash: i64,
+    max_global: i64,
+    is_local: bool,
 ) -> Result<QuarantineStatus> {
     const MAX_QUARANTINE_REASON_CHARS: usize = 256;
     let hash = hash.to_ascii_lowercase();
@@ -2451,20 +2634,109 @@ pub fn report_dangerous(
     });
     let now = now_unix();
     let conn = db.lock();
-    conn.execute(
-        "INSERT OR REPLACE INTO quarantine_reports(hash, reporter_node_id, reported_at, reason) VALUES(?1, ?2, ?3, ?4)",
-        params![hash, canon_reporter, now, sanitized_reason],
+    let tx = conn.unchecked_transaction()?;
+
+    // Prune expired quarantine reports before checking caps and inserting.
+    tx.execute(
+        "DELETE FROM quarantine_reports WHERE reported_at <= (?1 - ?2)",
+        params![now, QUARANTINE_REPORT_WINDOW_SECS],
     )?;
 
+    let already_exists: bool = tx
+        .query_row(
+            "SELECT 1 FROM quarantine_reports WHERE hash = ?1 AND reporter_node_id = ?2",
+            params![hash, canon_reporter],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+
+    if already_exists {
+        tx.execute(
+            "UPDATE quarantine_reports SET reported_at = ?3, reason = ?4
+             WHERE hash = ?1 AND reporter_node_id = ?2",
+            params![hash, canon_reporter, now, sanitized_reason],
+        )?;
+    } else {
+        let hash_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM quarantine_reports WHERE hash = ?1",
+            params![hash],
+            |r| r.get(0),
+        )?;
+        let global_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM quarantine_reports",
+            [],
+            |r| r.get(0),
+        )?;
+
+        if hash_count >= max_per_hash {
+            if !is_local {
+                tx.commit()?;
+                anyhow::bail!(
+                    "Per-file quarantine report cap ({max_per_hash}) reached for hash {hash}"
+                );
+            }
+            let to_evict = (hash_count - max_per_hash + 1).max(1);
+            let evicted = tx.execute(
+                "DELETE FROM quarantine_reports WHERE rowid IN (
+                     SELECT rowid FROM quarantine_reports
+                     WHERE hash = ?1 AND reporter_node_id != ?2
+                     ORDER BY reported_at ASC, rowid ASC
+                     LIMIT ?3
+                 )",
+                params![hash, canon_reporter, to_evict],
+            )? as i64;
+            if hash_count - evicted >= max_per_hash {
+                tx.commit()?;
+                anyhow::bail!(
+                    "Per-file quarantine report cap ({max_per_hash}) reached for hash {hash}"
+                );
+            }
+        }
+
+        let current_global: i64 = if hash_count >= max_per_hash {
+            tx.query_row("SELECT COUNT(*) FROM quarantine_reports", [], |r| r.get(0))?
+        } else {
+            global_count
+        };
+
+        if current_global >= max_global {
+            if !is_local {
+                tx.commit()?;
+                anyhow::bail!("Global quarantine reports cap ({max_global}) reached");
+            }
+            let to_evict = (current_global - max_global + 1).max(1);
+            let evicted = tx.execute(
+                "DELETE FROM quarantine_reports WHERE rowid IN (
+                     SELECT rowid FROM quarantine_reports
+                     WHERE reporter_node_id != ?1
+                     ORDER BY reported_at ASC, rowid ASC
+                     LIMIT ?2
+                 )",
+                params![canon_reporter, to_evict],
+            )? as i64;
+            if current_global - evicted >= max_global {
+                tx.commit()?;
+                anyhow::bail!("Global quarantine reports cap ({max_global}) reached");
+            }
+        }
+
+        tx.execute(
+            "INSERT INTO quarantine_reports(hash, reporter_node_id, reported_at, reason)
+             VALUES(?1, ?2, ?3, ?4)",
+            params![hash, canon_reporter, now, sanitized_reason],
+        )?;
+    }
+
     // Check distinct reports within the last 1 hour (3600 seconds)
-    let count: i64 = conn.query_row(
-        "SELECT COUNT(DISTINCT reporter_node_id) FROM quarantine_reports WHERE hash = ?1 AND reported_at > (?2 - 3600)",
-        params![hash, now],
+    let count: i64 = tx.query_row(
+        "SELECT COUNT(DISTINCT reporter_node_id) FROM quarantine_reports WHERE hash = ?1 AND reported_at > (?2 - ?3)",
+        params![hash, now, QUARANTINE_REPORT_WINDOW_SECS],
         |r| r.get(0),
     )?;
 
     // SECURITY (AUDIT-04): Locally pinned files are immune to remote quarantine lockout.
-    let is_pinned: bool = conn
+    let is_pinned: bool = tx
         .query_row(
             "SELECT is_pinned FROM local_blobs WHERE hash = ?1",
             params![hash],
@@ -2472,6 +2744,7 @@ pub fn report_dangerous(
         )
         .unwrap_or(false);
     if is_pinned {
+        tx.commit()?;
         return Ok(QuarantineStatus {
             is_quarantined: false,
             report_count: count as u32,
@@ -2479,7 +2752,7 @@ pub fn report_dangerous(
     }
 
     // Anti-Sybil Defense (VULN-03): Check existing community keep votes or stars
-    let keep_votes: i64 = conn
+    let keep_votes: i64 = tx
         .query_row(
             "SELECT COUNT(*) FROM file_keep_votes WHERE hash = ?1",
             params![hash],
@@ -2492,13 +2765,13 @@ pub fn report_dangerous(
 
     let is_quarantined = if count >= required_threshold {
         let expires_at = now + 604800; // 7 days
-        conn.execute(
+        tx.execute(
             "UPDATE local_blobs SET is_quarantined = 1, quarantine_expires_at = ?1 WHERE hash = ?2",
             params![expires_at, hash],
         )?;
         true
     } else {
-        conn.query_row(
+        tx.query_row(
             "SELECT is_quarantined FROM local_blobs WHERE hash = ?1",
             params![hash],
             |r| r.get::<_, Option<i64>>(0).map(|v| v.unwrap_or(0) != 0),
@@ -2506,6 +2779,7 @@ pub fn report_dangerous(
         .unwrap_or(false)
     };
 
+    tx.commit()?;
     Ok(QuarantineStatus {
         is_quarantined,
         report_count: count as u32,
@@ -2555,17 +2829,29 @@ pub struct QuarantineInfo {
     pub reasons: Vec<String>,
 }
 
-/// Retrieve comprehensive quarantine status and reported reasons.
+/// Retrieve comprehensive quarantine status and reported reasons (bounded and active within 1 hour).
 pub fn get_quarantine_info(db: &Database, hash: &str) -> Result<QuarantineInfo> {
     let hash = hash.to_ascii_lowercase();
+    let now = now_unix();
     let is_quar = is_quarantined(db, &hash)?;
     let count = get_quarantine_report_count(db, &hash)?;
     let conn = db.lock();
     let mut stmt = conn.prepare(
-        "SELECT DISTINCT reason FROM quarantine_reports WHERE hash = ?1 AND reason IS NOT NULL AND reason != ''",
+        "SELECT reason
+         FROM quarantine_reports
+         WHERE hash = ?1
+           AND reason IS NOT NULL
+           AND reason != ''
+           AND reported_at > (?2 - ?3)
+         GROUP BY reason
+         ORDER BY MAX(reported_at) DESC, reason ASC
+         LIMIT ?4",
     )?;
     let reasons: Vec<String> = stmt
-        .query_map(params![hash], |r| r.get::<_, String>(0))?
+        .query_map(
+            params![hash, now, QUARANTINE_REPORT_WINDOW_SECS, MAX_QUARANTINE_INFO_REASONS],
+            |r| r.get::<_, String>(0),
+        )?
         .filter_map(|r| r.ok())
         .collect();
 
@@ -5543,5 +5829,234 @@ mod tests {
         assert_eq!(stored_local.deleted_at, now - 20);
         assert_eq!(stored_local.signature, local_override.signature);
         assert!(stored_local.verify());
+    }
+
+    #[test]
+    fn rate_file_enforces_per_hash_and_global_caps_and_allows_updates_and_local_priority() {
+        let (_dir, db) = make_db();
+        let h1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let h2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        upsert_blob(&db, h1, Some("doc1.pdf"), 100, false, None).unwrap();
+        upsert_blob(&db, h2, Some("doc2.pdf"), 100, false, None).unwrap();
+
+        // Fill h1 up to per-hash cap = 2 (global cap = 3)
+        rate_file_with_limits(&db, h1, "peer_1", 1, 2, 3, false).unwrap();
+        rate_file_with_limits(&db, h1, "peer_2", -1, 2, 3, false).unwrap();
+
+        // 3rd distinct remote voter on h1 is rejected by per-hash cap
+        assert!(rate_file_with_limits(&db, h1, "peer_3", 1, 2, 3, false).is_err());
+
+        // Existing voter can update their rating even at per-hash cap
+        rate_file_with_limits(&db, h1, "peer_2", 1, 2, 3, false).unwrap();
+        assert_eq!(get_file_ratings(&db, h1).unwrap(), (2, 0, 2));
+
+        // Fill h2 with 1 voter -> global cap = 3 is now reached
+        rate_file_with_limits(&db, h2, "peer_4", 1, 2, 3, false).unwrap();
+        // New remote voter on h2 is rejected by global cap
+        assert!(rate_file_with_limits(&db, h2, "peer_5", 1, 2, 3, false).is_err());
+
+        // Local user can still rate h1 when at per-hash & global cap (evicts oldest non-local row)
+        rate_file_with_limits(&db, h1, "local_me", -1, 2, 3, true).unwrap();
+        let total_rows: i64 = db
+            .lock()
+            .query_row("SELECT COUNT(*) FROM file_ratings", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(total_rows, 3);
+        let h1_rows: i64 = db
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM file_ratings WHERE hash = ?1",
+                params![h1],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(h1_rows, 2);
+
+        // Withdrawal (rating == 0) is allowed even at cap and frees a slot
+        rate_file_with_limits(&db, h1, "local_me", 0, 2, 3, false).unwrap();
+        rate_file_with_limits(&db, h1, "peer_6", 1, 2, 3, false).unwrap();
+        assert_eq!(get_file_ratings(&db, h1).unwrap(), (2, 0, 2));
+    }
+
+    #[test]
+    fn report_dangerous_prunes_expired_and_enforces_caps_and_local_priority() {
+        let (_dir, db) = make_db();
+        let h1 = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        let h2 = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+        upsert_blob(&db, h1, Some("suspect1.pdf"), 100, false, None).unwrap();
+        upsert_blob(&db, h2, Some("suspect2.pdf"), 100, false, None).unwrap();
+
+        // Seed 2 expired reports (> 1 hour old) directly in SQLite
+        let expired_ts = now_unix() - QUARANTINE_REPORT_WINDOW_SECS - 10;
+        {
+            let conn = db.lock();
+            conn.execute(
+                "INSERT INTO quarantine_reports(hash, reporter_node_id, reported_at, reason)
+                 VALUES(?1, 'old_1', ?2, 'stale_1'), (?1, 'old_2', ?2, 'stale_2')",
+                params![h1, expired_ts],
+            )
+            .unwrap();
+        }
+
+        // Calling report_dangerous prunes expired rows before checking per-hash cap (cap = 2)
+        report_dangerous_with_limits(&db, h1, "rep_1", Some("spam"), 2, 3, false).unwrap();
+        report_dangerous_with_limits(&db, h1, "rep_2", Some("phishing"), 2, 3, false).unwrap();
+
+        let h1_count: i64 = db
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM quarantine_reports WHERE hash = ?1",
+                params![h1],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(h1_count, 2, "expired rows should have been pruned");
+
+        // 3rd distinct remote reporter on h1 is rejected by per-hash cap
+        assert!(
+            report_dangerous_with_limits(&db, h1, "rep_3", Some("extra"), 2, 3, false).is_err()
+        );
+
+        // Existing reporter can update their report even at cap
+        report_dangerous_with_limits(&db, h1, "rep_2", Some("updated_reason"), 2, 3, false)
+            .unwrap();
+
+        // Fill global cap = 3 via h2
+        report_dangerous_with_limits(&db, h2, "rep_4", Some("malware"), 2, 3, false).unwrap();
+        // New remote reporter on h2 is rejected by global cap
+        assert!(
+            report_dangerous_with_limits(&db, h2, "rep_5", Some("malware"), 2, 3, false).is_err()
+        );
+
+        // Local user report succeeds even at cap by evicting oldest non-local row
+        report_dangerous_with_limits(&db, h1, "local_me", Some("local_reason"), 2, 3, true)
+            .unwrap();
+        let total_rows: i64 = db
+            .lock()
+            .query_row("SELECT COUNT(*) FROM quarantine_reports", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(total_rows, 3);
+    }
+
+    #[test]
+    fn expired_quarantine_reports_do_not_block_rate_file_clearance() {
+        let (_dir, db) = make_db();
+        let hash = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        upsert_blob(&db, hash, Some("cleared.pdf"), 100, false, None).unwrap();
+
+        let expired_ts = now_unix() - QUARANTINE_REPORT_WINDOW_SECS - 30;
+        {
+            let conn = db.lock();
+            conn.execute(
+                "UPDATE local_blobs SET is_quarantined = 1, quarantine_expires_at = ?1 WHERE hash = ?2",
+                params![now_unix() + 86400, hash],
+            )
+            .unwrap();
+            for i in 0..5 {
+                conn.execute(
+                    "INSERT INTO quarantine_reports(hash, reporter_node_id, reported_at, reason)
+                     VALUES(?1, ?2, ?3, 'old report')",
+                    params![hash, format!("old_rep_{i}"), expired_ts],
+                )
+                .unwrap();
+            }
+        }
+
+        // With 0 active reports, a single upvote achieves 1 / (1 + 0) = 100% >= 80% and clears quarantine
+        rate_file(&db, hash, "clear_voter_1", 1).unwrap();
+        assert!(
+            !is_quarantined(&db, hash).unwrap(),
+            "expired quarantine reports must not block clearance"
+        );
+    }
+
+    #[test]
+    fn delete_blob_and_delete_blob_tx_cleanup_ratings_and_quarantine_reports() {
+        let (_dir, db) = make_db();
+        let h1 = "1111111111111111111111111111111111111111111111111111111111111112";
+        let h2 = "2222222222222222222222222222222222222222222222222222222222222223";
+        upsert_blob(&db, h1, Some("del1.pdf"), 100, false, None).unwrap();
+        upsert_blob(&db, h2, Some("del2.pdf"), 100, false, None).unwrap();
+
+        rate_file(&db, h1, "voter_a", 1).unwrap();
+        report_dangerous(&db, h1, "rep_a", Some("bad")).unwrap();
+        rate_file(&db, h2, "voter_b", -1).unwrap();
+        report_dangerous(&db, h2, "rep_b", Some("worse")).unwrap();
+
+        // 1. delete_blob removes associated ratings & quarantine reports for h1 only
+        delete_blob(&db, h1).unwrap();
+        {
+            let conn = db.lock();
+            let r1: i64 = conn
+                .query_row("SELECT COUNT(*) FROM file_ratings WHERE hash = ?1", params![h1], |r| r.get(0))
+                .unwrap();
+            let q1: i64 = conn
+                .query_row("SELECT COUNT(*) FROM quarantine_reports WHERE hash = ?1", params![h1], |r| r.get(0))
+                .unwrap();
+            let r2: i64 = conn
+                .query_row("SELECT COUNT(*) FROM file_ratings WHERE hash = ?1", params![h2], |r| r.get(0))
+                .unwrap();
+            let q2: i64 = conn
+                .query_row("SELECT COUNT(*) FROM quarantine_reports WHERE hash = ?1", params![h2], |r| r.get(0))
+                .unwrap();
+            assert_eq!(r1, 0);
+            assert_eq!(q1, 0);
+            assert_eq!(r2, 1);
+            assert_eq!(q2, 1);
+        }
+
+        // 2. delete_blob_tx removes associated ratings & quarantine reports for h2
+        {
+            let conn = db.lock();
+            let tx = conn.unchecked_transaction().unwrap();
+            delete_blob_tx(&tx, h2).unwrap();
+            tx.commit().unwrap();
+            let r2: i64 = conn
+                .query_row("SELECT COUNT(*) FROM file_ratings WHERE hash = ?1", params![h2], |r| r.get(0))
+                .unwrap();
+            let q2: i64 = conn
+                .query_row("SELECT COUNT(*) FROM quarantine_reports WHERE hash = ?1", params![h2], |r| r.get(0))
+                .unwrap();
+            assert_eq!(r2, 0);
+            assert_eq!(q2, 0);
+        }
+    }
+
+    #[test]
+    fn get_quarantine_info_filters_expired_and_bounds_reasons() {
+        let (_dir, db) = make_db();
+        let hash = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+        upsert_blob(&db, hash, Some("bounded.pdf"), 100, false, None).unwrap();
+
+        let now = now_unix();
+        let expired_ts = now - QUARANTINE_REPORT_WINDOW_SECS - 60;
+        {
+            let conn = db.lock();
+            conn.execute(
+                "INSERT INTO quarantine_reports(hash, reporter_node_id, reported_at, reason)
+                 VALUES(?1, 'expired_rep', ?2, 'expired_reason_should_not_appear')",
+                params![hash, expired_ts],
+            )
+            .unwrap();
+            for i in 0..(MAX_QUARANTINE_INFO_REASONS + 15) {
+                conn.execute(
+                    "INSERT INTO quarantine_reports(hash, reporter_node_id, reported_at, reason)
+                     VALUES(?1, ?2, ?3, ?4)",
+                    params![hash, format!("active_rep_{i}"), now - i, format!("reason_{i:02}")],
+                )
+                .unwrap();
+            }
+        }
+
+        let info = get_quarantine_info(&db, hash).unwrap();
+        assert_eq!(info.reasons.len(), MAX_QUARANTINE_INFO_REASONS as usize);
+        assert!(
+            !info
+                .reasons
+                .iter()
+                .any(|r| r == "expired_reason_should_not_appear"),
+            "expired reasons must be excluded from get_quarantine_info"
+        );
+        assert_eq!(info.reasons[0], "reason_00");
     }
 }
