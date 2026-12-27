@@ -9,6 +9,7 @@ interface OfflineBannerProps {
   disconnectReason?: 'no_internet' | 'relay_unreachable' | null;
   relayUrl?: string | null;
   onOpenSettings?: () => void;
+  extraActions?: React.ReactNode;
 }
 
 export function OfflineBanner({
@@ -16,6 +17,7 @@ export function OfflineBanner({
   disconnectReason,
   relayUrl,
   onOpenSettings,
+  extraActions,
 }: OfflineBannerProps) {
   const [reconnecting, setReconnecting] = useState(false);
 
@@ -91,6 +93,7 @@ export function OfflineBanner({
           />
           <span>{reconnecting ? 'Reconnecting...' : 'Retry Connection'}</span>
         </button>
+        {extraActions}
       </div>
     </StatusBanner>
   );

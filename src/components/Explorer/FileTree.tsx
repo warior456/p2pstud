@@ -71,6 +71,8 @@ interface FileTreeProps {
   onExportFolderZip?: (folderVirtualPath: string) => void;
   onBlockFile?: (hash: string) => void;
   onInspectSecurity?: (file: FileEntry) => void;
+  /** When false, Pending Community Deletion banner is rendered by BannerRail instead of inline. */
+  showPendingDeletionBanner?: boolean;
 }
 
 export const FileTree: React.FC<FileTreeProps> = React.memo(({
@@ -119,6 +121,7 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
   onExportFolderZip,
   onBlockFile,
   onInspectSecurity,
+  showPendingDeletionBanner = true,
 }) => {
   const [isDragging, setIsDragging] = useState(false);
   const [offlineOnly, setOfflineOnly] = useState(false);
@@ -304,13 +307,13 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
       }`}
     >
       {/* Pending Community Deletion Swarm Warning Banner */}
-      {pendingDeletionFiles.length > 0 && (
+      {showPendingDeletionBanner && pendingDeletionFiles.length > 0 && (
         <StatusBanner
           urgency="assertive"
           className="bg-red-50 border-b border-red-200 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-red-900 shadow-2xs"
         >
           <div className="flex items-center gap-2 min-w-0">
-            <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 animate-bounce motion-reduce:animate-none" />
+            <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" aria-hidden="true" />
             <span>
               <strong>Pending Community Deletion:</strong> {pendingDeletionFiles.length}{' '}
               {pendingDeletionFiles.length === 1 ? 'file has' : 'files have'} reached the 86% delete consensus and will be permanently deleted after the 24h grace period. Review and click <strong>Defend</strong> to keep files you need!
