@@ -144,9 +144,8 @@ describe('PdfViewer Component', () => {
     });
 
     // Navigate to page 2 — should cancel the first render task
-    const buttons = screen.getAllByRole('button');
-    const prevBtn = buttons[0];
-    const nextBtn = buttons[1];
+    const prevBtn = screen.getByRole('button', { name: 'Previous page' });
+    const nextBtn = screen.getByRole('button', { name: 'Next page' });
     expect(prevBtn).toBeDisabled();
     expect(nextBtn).not.toBeDisabled();
 
@@ -235,5 +234,360 @@ describe('PdfViewer Component', () => {
     expect(canvas.width * canvas.height).toBeLessThanOrEqual(16_000_000);
     expect(canvas.width).toBe(4000);
     expect(canvas.height).toBe(4000);
+  });
+
+  it('renders structured error recovery card with filename, reason, and action buttons while keeping sidebar collapsed', () => {
+    const onRetry = vi.fn();
+    const onDownload = vi.fn();
+    const onOpenExternal = vi.fn();
+    const onClose = vi.fn();
+
+    render(
+      <PdfViewer
+        data={null}
+        fileName="CS101_Week04_Distributed_Systems.pdf"
+        isLoading={false}
+        loadError='Could not open "CS101_Week04_Distributed_Systems.pdf". It may not be cached and no peers are online.'
+        onRetry={onRetry}
+        onDownload={onDownload}
+        onOpenExternal={onOpenExternal}
+        onClose={onClose}
+      />
+    );
+
+    const alert = screen.getByRole('alert');
+    expect(alert).toHaveTextContent('Could not open PDF');
+    expect(alert).toHaveTextContent('CS101_Week04_Distributed_Systems.pdf');
+    expect(alert).toHaveTextContent('It may not be cached and no peers are online.');
+    expect(screen.queryByRole('complementary', { name: 'Document navigation' })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(onRetry).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Download' }));
+    expect(onDownload).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open Externally' }));
+    expect(onOpenExternal).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Return to Explorer' }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('supports direct page-jump input, clamping, Escape revert, and keyboard shortcuts while ignoring form inputs', async () => {
+    const page = createMockPage(600, 800);
+    const mockDoc = {
+      numPages: 5,
+      getPage: vi.fn().mockResolvedValue(page),
+      getOutline: vi.fn().mockResolvedValue(null),
+    };
+    vi.mocked(pdfjsLib.getDocument).mockReturnValue({
+      promise: Promise.resolve(mockDoc),
+      destroy: vi.fn(),
+    } as any);
+
+    const onClose = vi.fn();
+    render(
+      <PdfViewer
+        data={new Uint8Array([0x25, 0x50, 0x44, 0x46])}
+        fileName="Lecture_Deck.pdf"
+        onClose={onClose}
+      />
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('Page 1 of 5')).toBeInTheDocument();
+    });
+
+    const pageInput = screen.getByRole('textbox', { name: 'Current page' }) as HTMLInputElement;
+    expect(pageInput.value).toBe('1');
+
+    // Direct jump to page 4
+    fireEvent.change(pageInput, { target: { value: '4' } });
+    fireEvent.keyDown(pageInput, { key: 'Enter' });
+    await waitFor(() => {
+      expect(screen.getByText('Page 4 of 5')).toBeInTheDocument();
+    });
+
+    // Keystrokes inside input must NOT trigger viewer shortcuts (e.g. Escape should not close viewer)
+    fireEvent.change(pageInput, { target: { value: '999' } });
+    fireEvent.keyDown(pageInput, { key: 'Escape' });
+    expect(onClose).not.toHaveBeenCalled();
+    expect(pageInput.value).toBe('4');
+
+    // Out-of-range clamps to totalPages
+    fireEvent.change(pageInput, { target: { value: '99' } });
+    fireEvent.blur(pageInput);
+    await waitFor(() => {
+      expect(screen.getByText('Page 5 of 5')).toBeInTheDocument();
+    });
+
+    // Keyboard shortcuts: ArrowLeft / PageUp / ArrowRight / PageDown
+    fireEvent.keyDown(window, { key: 'ArrowLeft' });
+    await waitFor(() => {
+      expect(screen.getByText('Page 4 of 5')).toBeInTheDocument();
+    });
+
+    fireEvent.keyDown(window, { key: 'PageUp' });
+    await waitFor(() => {
+      expect(screen.getByText('Page 3 of 5')).toBeInTheDocument();
+    });
+
+    fireEvent.keyDown(window, { key: 'ArrowRight' });
+    await waitFor(() => {
+      expect(screen.getByText('Page 4 of 5')).toBeInTheDocument();
+    });
+
+    fireEvent.keyDown(window, { key: 'PageDown' });
+    await waitFor(() => {
+      expect(screen.getByText('Page 5 of 5')).toBeInTheDocument();
+    });
+
+    // Zoom shortcuts: +, -, 0
+    fireEvent.keyDown(window, { key: '+' });
+    await waitFor(() => {
+      expect(screen.getByText('140%')).toBeInTheDocument();
+    });
+    fireEvent.keyDown(window, { key: '-' });
+    await waitFor(() => {
+      expect(screen.getByText('120%')).toBeInTheDocument();
+    });
+    fireEvent.keyDown(window, { key: '0' });
+    await waitFor(() => {
+      expect(screen.getByText('100%')).toBeInTheDocument();
+    });
+
+    // Sidebar toggle shortcut '['
+    expect(screen.getByRole('complementary', { name: 'Document navigation' })).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: '[' });
+    expect(screen.queryByRole('complementary', { name: 'Document navigation' })).not.toBeInTheDocument();
+    fireEvent.keyDown(window, { key: '[' });
+    expect(screen.getByRole('complementary', { name: 'Document navigation' })).toBeInTheDocument();
+
+    // Escape closes viewer when not in an input
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('closes sidebar by default on viewports narrower than 1024px and opens via toggle button', async () => {
+    const originalWidth = window.innerWidth;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 800 });
+
+    const page = createMockPage(600, 800);
+    const mockDoc = {
+      numPages: 2,
+      getPage: vi.fn().mockResolvedValue(page),
+      getOutline: vi.fn().mockResolvedValue(null),
+    };
+    vi.mocked(pdfjsLib.getDocument).mockReturnValue({
+      promise: Promise.resolve(mockDoc),
+      destroy: vi.fn(),
+    } as any);
+
+    render(<PdfViewer data={new Uint8Array([1, 2, 3])} />);
+    await waitFor(() => {
+      expect(screen.getByText('Page 1 of 2')).toBeInTheDocument();
+    });
+
+    expect(screen.queryByRole('complementary', { name: 'Document navigation' })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Show navigation sidebar' }));
+    expect(screen.getByRole('complementary', { name: 'Document navigation' })).toBeInTheDocument();
+
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: originalWidth });
+  });
+
+  it('lazily renders visible thumbnails below 180px wide, highlights active page, and supports outline navigation & empty state', async () => {
+    const toDataURLSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, 'toDataURL')
+      .mockReturnValue('data:image/png;base64,thumb');
+
+    const observerCallbacks: IntersectionObserverCallback[] = [];
+    const observedElements: Element[] = [];
+
+    class MockIntersectionObserver {
+      constructor(cb: IntersectionObserverCallback) {
+        observerCallbacks.push(cb);
+      }
+      observe(el: Element) {
+        observedElements.push(el);
+      }
+      unobserve() {}
+      disconnect() {}
+      takeRecords() {
+        return [];
+      }
+    }
+
+    const prevIO = globalThis.IntersectionObserver;
+    (globalThis as any).IntersectionObserver = MockIntersectionObserver;
+
+    try {
+      const renderedThumbWidths: number[] = [];
+      const page = {
+        getViewport: vi.fn(({ scale }: { scale: number }) => ({
+          width: 800 * scale,
+          height: 600 * scale,
+          scale,
+        })),
+        render: vi.fn(({ viewport }: { viewport: { width: number } }) => {
+          if (viewport.width < 200) {
+            renderedThumbWidths.push(viewport.width);
+          }
+          return { promise: Promise.resolve(), cancel: vi.fn() };
+        }),
+        getTextContent: vi.fn().mockResolvedValue({ items: [], styles: {} }),
+      };
+
+      const mockDoc = {
+        numPages: 3,
+        getPage: vi.fn().mockResolvedValue(page),
+        getOutline: vi.fn().mockResolvedValue([
+          { title: 'Chapter 1: Intro', dest: 'chap1', items: [] },
+          { title: 'Chapter 2: Consensus', dest: [{ num: 2, gen: 0 }], items: [] },
+        ]),
+        getDestination: vi.fn().mockResolvedValue([{ num: 1, gen: 0 }]),
+        getPageIndex: vi.fn().mockImplementation(async (ref: { num: number }) => ref.num),
+      };
+
+      vi.mocked(pdfjsLib.getDocument).mockReturnValue({
+        promise: Promise.resolve(mockDoc),
+        destroy: vi.fn(),
+      } as any);
+
+      render(<PdfViewer data={new Uint8Array([1, 2, 3])} fileName="Textbook.pdf" />);
+
+      await waitFor(() => {
+        expect(screen.getByText('Page 1 of 3')).toBeInTheDocument();
+      });
+
+      const thumb1 = screen.getByRole('button', { name: 'Page 1' });
+      const thumb2 = screen.getByRole('button', { name: 'Page 2' });
+      expect(thumb1).toHaveAttribute('aria-current', 'page');
+      expect(thumb2).not.toHaveAttribute('aria-current');
+
+      // Trigger intersection for thumbnail 2 only
+      observerCallbacks.forEach((cb) =>
+        cb(
+          [{ isIntersecting: true, target: thumb2 } as unknown as IntersectionObserverEntry],
+          {} as IntersectionObserver
+        )
+      );
+
+      await waitFor(() => {
+        expect(thumb2.querySelector('img')).toHaveAttribute('src', 'data:image/png;base64,thumb');
+      });
+
+      expect(renderedThumbWidths.length).toBeGreaterThan(0);
+      for (const w of renderedThumbWidths) {
+        expect(w).toBeLessThan(180);
+      }
+
+      // Clicking thumbnail 2 jumps to page 2
+      fireEvent.click(thumb2);
+      await waitFor(() => {
+        expect(screen.getByText('Page 2 of 3')).toBeInTheDocument();
+        expect(thumb2).toHaveAttribute('aria-current', 'page');
+      });
+
+      // Switch to Outline tab and click Chapter 2 bookmark (pageIndex 2 -> page 3)
+      fireEvent.click(screen.getByRole('tab', { name: 'Outline' }));
+      expect(await screen.findByRole('button', { name: 'Chapter 2: Consensus' })).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: 'Chapter 2: Consensus' }));
+
+      await waitFor(() => {
+        expect(screen.getByText('Page 3 of 3')).toBeInTheDocument();
+      });
+    } finally {
+      (globalThis as any).IntersectionObserver = prevIO;
+      toDataURLSpy.mockRestore();
+    }
+  });
+
+  it('shows a clean empty state in the Outline tab when a PDF has no bookmarks', async () => {
+    const page = createMockPage(600, 800);
+    const mockDoc = {
+      numPages: 2,
+      getPage: vi.fn().mockResolvedValue(page),
+      getOutline: vi.fn().mockResolvedValue(null),
+    };
+    vi.mocked(pdfjsLib.getDocument).mockReturnValue({
+      promise: Promise.resolve(mockDoc),
+      destroy: vi.fn(),
+    } as any);
+
+    render(<PdfViewer data={new Uint8Array([1, 2, 3])} />);
+    await waitFor(() => {
+      expect(screen.getByText('Page 1 of 2')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Outline' }));
+    expect(await screen.findByText('No document outline')).toBeInTheDocument();
+  });
+
+  it('recalculates scale on Fit Width and Fit Page via ResizeObserver', async () => {
+    const resizeCallbacks: ResizeObserverCallback[] = [];
+    class MockResizeObserver {
+      constructor(cb: ResizeObserverCallback) {
+        resizeCallbacks.push(cb);
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+
+    const prevRO = globalThis.ResizeObserver;
+    (globalThis as any).ResizeObserver = MockResizeObserver;
+
+    try {
+      const page = createMockPage(600, 800);
+      const mockDoc = {
+        numPages: 1,
+        getPage: vi.fn().mockResolvedValue(page),
+        getOutline: vi.fn().mockResolvedValue(null),
+      };
+      vi.mocked(pdfjsLib.getDocument).mockReturnValue({
+        promise: Promise.resolve(mockDoc),
+        destroy: vi.fn(),
+      } as any);
+
+      render(<PdfViewer data={new Uint8Array([1, 2, 3])} />);
+      await waitFor(() => {
+        expect(screen.getByText('120%')).toBeInTheDocument();
+      });
+
+      // Notify container size 948 x 648 -> available 900 x 600
+      resizeCallbacks.forEach((cb) =>
+        cb(
+          [{ contentRect: { width: 948, height: 648 } } as unknown as ResizeObserverEntry],
+          {} as ResizeObserver
+        )
+      );
+
+      // Fit Width: 900 / 600 = 1.5 -> 150%
+      fireEvent.click(screen.getByRole('button', { name: 'Fit Width' }));
+      await waitFor(() => {
+        expect(screen.getByText('150%')).toBeInTheDocument();
+      });
+
+      // Simulate sidebar collapse widening container to 1168 x 648 -> available 1120 -> 1120 / 600 = 1.87 -> 187%
+      resizeCallbacks.forEach((cb) =>
+        cb(
+          [{ contentRect: { width: 1168, height: 648 } } as unknown as ResizeObserverEntry],
+          {} as ResizeObserver
+        )
+      );
+      await waitFor(() => {
+        expect(screen.getByText('187%')).toBeInTheDocument();
+      });
+
+      // Fit Page: min(1120/600, 600/800) = 0.75 -> 75%
+      fireEvent.click(screen.getByRole('button', { name: 'Fit Page' }));
+      await waitFor(() => {
+        expect(screen.getByText('75%')).toBeInTheDocument();
+      });
+    } finally {
+      (globalThis as any).ResizeObserver = prevRO;
+    }
   });
 });

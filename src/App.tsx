@@ -204,6 +204,8 @@ export default function App() {
   const [newFilterExts, setNewFilterExts] = useState('');
   const [pdfData, setPdfData] = useState<Uint8Array | null>(null);
   const [pdfLoading, setPdfLoading] = useState(false);
+  const [pdfFile, setPdfFile] = useState<FileEntry | null>(null);
+  const [pdfLoadError, setPdfLoadError] = useState<string | null>(null);
   const [markdownHash, setMarkdownHash] = useState<string | null>(null);
   const [markdownName, setMarkdownName] = useState<string>('');
   const [viewerRetryKey, setViewerRetryKey] = useState(0);
@@ -1949,6 +1951,8 @@ export default function App() {
       pdfLoadRequestIdRef.current += 1;
       setPdfData(null);
       setPdfLoading(false);
+      setPdfLoadError(null);
+      setPdfFile(null);
     }
     if (currentView !== 'markdown') {
       setMarkdownHash(null);
@@ -1971,6 +1975,8 @@ export default function App() {
     const lowerName = file.name.toLowerCase();
     if (lowerName.endsWith('.pdf')) {
       const requestId = ++pdfLoadRequestIdRef.current;
+      setPdfFile(file);
+      setPdfLoadError(null);
       setCurrentView('pdf');
       setPdfData(null);
       setPdfLoading(true);
@@ -1980,12 +1986,16 @@ export default function App() {
         if (bytes.length > 0) {
           setPdfData(bytes);
         } else {
-          showToast(`"${file.name}" is empty or could not be read.`, 5000);
+          const message = `"${file.name}" is empty or could not be read.`;
+          setPdfLoadError(message);
+          showToast(message, 5000);
         }
       } catch (err) {
         if (pdfLoadRequestIdRef.current !== requestId) return;
         console.error(err);
-        showToast(`Could not open "${file.name}". It may not be cached and no peers are online.`, 5000);
+        const message = `Could not open "${file.name}". It may not be cached and no peers are online.`;
+        setPdfLoadError(message);
+        showToast(message, 5000);
       } finally {
         if (pdfLoadRequestIdRef.current === requestId) {
           setPdfLoading(false);
@@ -1999,6 +2009,12 @@ export default function App() {
       showToast(`Preview is not available for "${file.name}". Use Download to save it.`, 5000);
     }
   }, [showToast]);
+
+  const handleRetryPdfLoad = useCallback(() => {
+    if (pdfFile) {
+      void handleSelectFile(pdfFile);
+    }
+  }, [pdfFile, handleSelectFile]);
 
   const handlePreview = useCallback((hash: string) => {
     const f = filesByHashRef.current.get(hash);
@@ -2948,7 +2964,12 @@ export default function App() {
               <Suspense fallback={<ViewerLoadingFallback label="Loading PDF viewer..." />}>
                 <LazyPdfViewer
                   data={pdfData}
+                  fileName={pdfFile?.name}
                   isLoading={pdfLoading}
+                  loadError={pdfLoadError}
+                  onRetry={pdfFile ? handleRetryPdfLoad : undefined}
+                  onDownload={pdfFile ? () => void handleSaveAs(pdfFile.hash) : undefined}
+                  onOpenExternal={pdfFile ? () => void handleOpenExternal(pdfFile.hash) : undefined}
                   onClose={() => setCurrentView('explorer')}
                 />
               </Suspense>
