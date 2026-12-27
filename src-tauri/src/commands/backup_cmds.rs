@@ -61,6 +61,10 @@ impl Drop for ZeroizingBytes {
 struct ZeroizingKey([u8; 32]);
 
 impl ZeroizingKey {
+    fn new_output_buffer() -> Self {
+        Self(std::array::from_fn(|_| u8::default()))
+    }
+
     fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
@@ -85,7 +89,7 @@ fn derive_backup_identity_key(
         argon2::Version::V0x13,
         params,
     );
-    let mut derived = ZeroizingKey([0u8; 32]);
+    let mut derived = ZeroizingKey::new_output_buffer();
     kdf.hash_password_into(passphrase, salt, &mut derived.0)
         .map_err(|_| "Failed to derive encryption key from backup passphrase.".to_string())?;
     Ok(derived)
@@ -99,11 +103,9 @@ fn encrypt_identity_key_envelope(secret_key: &[u8], passphrase: &[u8]) -> Result
         return Err("Node identity key must be exactly 32 bytes.".to_string());
     }
 
-    let mut salt = [0u8; ENCRYPTED_KEY_SALT_LEN];
-    let mut nonce_bytes = [0u8; ENCRYPTED_KEY_NONCE_LEN];
     let mut rng = rand::rng();
-    rng.fill(&mut salt);
-    rng.fill(&mut nonce_bytes);
+    let salt: [u8; ENCRYPTED_KEY_SALT_LEN] = rng.random();
+    let nonce_bytes: [u8; ENCRYPTED_KEY_NONCE_LEN] = rng.random();
 
     let derived = derive_backup_identity_key(passphrase, &salt)?;
     let cipher = ChaCha20Poly1305::new_from_slice(derived.as_bytes())
@@ -153,13 +155,14 @@ fn decrypt_identity_key_envelope(
     let nonce_start = salt_start + ENCRYPTED_KEY_SALT_LEN;
     let ciphertext_start = nonce_start + ENCRYPTED_KEY_NONCE_LEN;
 
-    let mut salt = [0u8; ENCRYPTED_KEY_SALT_LEN];
-    salt.copy_from_slice(&envelope[salt_start..nonce_start]);
+    let salt: &[u8; ENCRYPTED_KEY_SALT_LEN] = envelope[salt_start..nonce_start]
+        .try_into()
+        .map_err(|_| "Corrupted encrypted identity key envelope in backup archive.".to_string())?;
     let nonce = Nonce::from_slice(&envelope[nonce_start..ciphertext_start]);
     let aad = &envelope[..ciphertext_start];
     let ciphertext = &envelope[ciphertext_start..];
 
-    let derived = derive_backup_identity_key(passphrase, &salt)?;
+    let derived = derive_backup_identity_key(passphrase, salt)?;
     let cipher = ChaCha20Poly1305::new_from_slice(derived.as_bytes())
         .map_err(|_| "Failed to initialize backup cipher.".to_string())?;
 
