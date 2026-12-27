@@ -31,16 +31,12 @@ pub type NodeAddr = EndpointAddr;
 /// Maximum number of hashes accepted in a single `GetManyRequest` to bound SQLite work.
 const MAX_GET_MANY_HASHES: usize = 256;
 
-/// Verify that a single requested blob hash is present in the currently active network's
-/// `local_blobs` catalog and is not actively quarantined, locally blocked, or tombstoned.
-/// Fails closed on any database error.
-fn is_hash_authorized_in_active_network(db: &Database, hash: &BlobHash) -> bool {
-    let hash_hex = hash.to_hex().to_string().to_ascii_lowercase();
-    matches!(
-        crate::storage::blob_tracker::is_blob_authorized_for_serving(db, &hash_hex),
-        Ok(true)
-    )
-}
+/// Maximum lifetime of an open-swarm `iroh_blobs` connection before recycling so idle or
+/// long-lived connections cannot hold concurrency permits indefinitely.
+const OPEN_SWARM_MAX_CONN_LIFETIME: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// Maximum number of tracked `connection_id -> EndpointId` entries in `build_authorized_blobs_protocol`.
+const MAX_TRACKED_BLOB_CONNECTIONS: usize = 1024;
 
 /// Per-workspace authorization scope used by `build_authorized_blobs_protocol`.
 #[derive(Clone)]
@@ -60,6 +56,7 @@ struct AuthorizedWorkspaceScope {
 ///   - The open swarm (if enabled for sync), AND
 ///   - Each enabled private workspace to which `remote_id` has cryptographically authenticated
 ///     in `expected_gen` within `SWARM_AUTH_TTL`.
+/// - Acquires `db.lock()` at most once per authorized workspace via batched SQLite lookup.
 async fn authorize_hashes_for_peer(
     primary_db: Arc<Database>,
     scopes: Arc<Vec<AuthorizedWorkspaceScope>>,
@@ -70,10 +67,11 @@ async fn authorize_hashes_for_peer(
     if hashes.is_empty() || hashes.len() > MAX_GET_MANY_HASHES {
         return Err(AbortReason::Permission);
     }
-    let unique_hashes: Vec<BlobHash> = hashes
+    let unique_hashes: Vec<String> = hashes
         .into_iter()
         .collect::<HashSet<_>>()
         .into_iter()
+        .map(|h| h.to_hex().to_string().to_ascii_lowercase())
         .collect();
     let allowed = tokio::task::spawn_blocking(move || {
         primary_db
@@ -93,11 +91,22 @@ async fn authorize_hashes_for_peer(
                 if authorized_dbs.is_empty() {
                     return false;
                 }
-                unique_hashes.iter().all(|hash| {
-                    authorized_dbs
-                        .iter()
-                        .any(|ws_db| is_hash_authorized_in_active_network(ws_db, hash))
-                })
+                let mut remaining = unique_hashes;
+                for ws_db in authorized_dbs {
+                    if remaining.is_empty() {
+                        break;
+                    }
+                    let Ok(authorized_in_ws) =
+                        crate::storage::blob_tracker::filter_authorized_blobs_for_serving(
+                            ws_db,
+                            &remaining,
+                        )
+                    else {
+                        continue;
+                    };
+                    remaining.retain(|h| !authorized_in_ws.contains(h));
+                }
+                remaining.is_empty()
             })
             .unwrap_or(false)
     })
@@ -148,6 +157,24 @@ fn build_authorized_blobs_protocol(
     scopes: Vec<AuthorizedWorkspaceScope>,
     expected_gen: u64,
 ) -> BlobsProtocol {
+    build_authorized_blobs_protocol_with_limits(
+        store,
+        primary_db,
+        scopes,
+        expected_gen,
+        blobs_auth_semaphore().clone(),
+        crate::p2p::sync::peer_blob_stream_rate_limiter().clone(),
+    )
+}
+
+fn build_authorized_blobs_protocol_with_limits(
+    store: &BlobStore,
+    primary_db: Arc<Database>,
+    scopes: Vec<AuthorizedWorkspaceScope>,
+    expected_gen: u64,
+    auth_semaphore: Arc<tokio::sync::Semaphore>,
+    stream_rate_limiter: Arc<crate::p2p::sync::PeerRateLimiter>,
+) -> BlobsProtocol {
     let mask = EventMask {
         connected: ConnectMode::Intercept,
         get: RequestMode::Intercept,
@@ -158,17 +185,48 @@ fn build_authorized_blobs_protocol(
     };
     let (events, mut rx) = EventSender::channel(128, mask);
     let scopes = Arc::new(scopes);
-    let conn_peers: Arc<std::sync::RwLock<HashMap<u64, EndpointId>>> =
+    let conn_peers: Arc<std::sync::RwLock<HashMap<u64, (EndpointId, std::time::Instant)>>> =
         Arc::new(std::sync::RwLock::new(HashMap::new()));
     tokio::spawn(async move {
+        let max_conn_entry_age = crate::p2p::sync::SWARM_AUTH_TTL.max(OPEN_SWARM_MAX_CONN_LIFETIME);
         while let Some(msg) = rx.recv().await {
             match msg {
                 ProviderMessage::ClientConnected(msg) => {
                     let decision = if let Some(ep_id) = msg.inner.endpoint_id {
-                        if let Ok(mut map) = conn_peers.write() {
-                            map.insert(msg.inner.connection_id, ep_id);
+                        match conn_peers.write() {
+                            Ok(mut map) => {
+                                let now = std::time::Instant::now();
+                                if !map.contains_key(&msg.inner.connection_id)
+                                    && map.len() >= MAX_TRACKED_BLOB_CONNECTIONS
+                                {
+                                    map.retain(|_, (_, ts)| {
+                                        now.saturating_duration_since(*ts) < max_conn_entry_age
+                                    });
+                                }
+                                if !map.contains_key(&msg.inner.connection_id)
+                                    && map.len() >= MAX_TRACKED_BLOB_CONNECTIONS
+                                {
+                                    // Evict the oldest tracked connection entry rather than
+                                    // globally locking out legitimate peers if any stale entry
+                                    // missed `ConnectionClosed`. Evicted IDs fail closed on
+                                    // subsequent requests (`unknown connection_id`).
+                                    if let Some(oldest_conn_id) = map
+                                        .iter()
+                                        .min_by_key(|(_, (_, ts))| *ts)
+                                        .map(|(cid, _)| *cid)
+                                    {
+                                        map.remove(&oldest_conn_id);
+                                    }
+                                    tracing::warn!(
+                                        remote = %ep_id,
+                                        "Blob connection peer map cap reached; evicted oldest entry"
+                                    );
+                                }
+                                map.insert(msg.inner.connection_id, (ep_id, now));
+                                Ok(())
+                            }
+                            Err(_) => Err(AbortReason::Permission),
                         }
-                        Ok(())
                     } else {
                         Err(AbortReason::Permission)
                     };
@@ -180,82 +238,125 @@ fn build_authorized_blobs_protocol(
                     }
                 }
                 ProviderMessage::GetRequestReceived(msg) => {
-                    let Ok(permit) = blobs_auth_semaphore().clone().try_acquire_owned() else {
-                        tracing::warn!("Global blob auth concurrency limit reached; rejecting GetRequest");
+                    let Some(remote_id) = conn_peers
+                        .read()
+                        .ok()
+                        .and_then(|map| map.get(&msg.inner.connection_id).map(|(id, _)| *id))
+                    else {
+                        tracing::warn!(
+                            connection_id = msg.inner.connection_id,
+                            "Rejected GetRequest for unknown connection_id"
+                        );
+                        let _ = msg.tx.send(Err(AbortReason::Permission)).await;
+                        continue;
+                    };
+                    if !stream_rate_limiter.check(remote_id) {
+                        tracing::warn!(
+                            remote = %remote_id,
+                            "Per-peer blob stream rate limit exceeded; rejecting GetRequest"
+                        );
+                        let _ = msg.tx.send(Err(AbortReason::Permission)).await;
+                        continue;
+                    }
+                    if !msg.inner.request.ranges.is_blob() {
+                        // Reject HashSeq child-traversal requests: p2pstud serves raw blobs
+                        // only, and HashSeq traversal could otherwise reference child hashes
+                        // belonging to an unauthorized swarm in the shared FsStore.
+                        tracing::warn!(
+                            hash = %msg.inner.request.hash,
+                            remote = %remote_id,
+                            "Rejected non-blob (HashSeq) GetRequest"
+                        );
+                        let _ = msg.tx.send(Err(AbortReason::Permission)).await;
+                        continue;
+                    }
+                    let Ok(permit) = auth_semaphore.clone().try_acquire_owned() else {
+                        tracing::warn!(
+                            remote = %remote_id,
+                            "Global blob auth concurrency limit reached; rejecting GetRequest"
+                        );
                         let _ = msg.tx.send(Err(AbortReason::Permission)).await;
                         continue;
                     };
                     let primary_db = primary_db.clone();
                     let scopes = scopes.clone();
-                    let remote_opt = conn_peers
-                        .read()
-                        .ok()
-                        .and_then(|map| map.get(&msg.inner.connection_id).copied());
                     tokio::spawn(async move {
                         let _permit = permit;
-                        let decision = if !msg.inner.request.ranges.is_blob() {
-                            // Reject HashSeq child-traversal requests: p2pstud serves raw blobs
-                            // only, and HashSeq traversal could otherwise reference child hashes
-                            // belonging to an unauthorized swarm in the shared FsStore.
+                        let res = authorize_hashes_for_peer(
+                            primary_db,
+                            scopes,
+                            remote_id,
+                            vec![msg.inner.request.hash],
+                            expected_gen,
+                        )
+                        .await;
+                        if res.is_err() {
                             tracing::warn!(
                                 hash = %msg.inner.request.hash,
-                                "Rejected non-blob (HashSeq) GetRequest"
+                                remote = %remote_id,
+                                "Rejected unauthorized blob GetRequest (absent from peer's authorized workspace catalogs, quarantined, blocked, or network switched)"
                             );
-                            Err(AbortReason::Permission)
-                        } else if let Some(remote_id) = remote_opt {
-                            let res = authorize_hashes_for_peer(
-                                primary_db,
-                                scopes,
-                                remote_id,
-                                vec![msg.inner.request.hash],
-                                expected_gen,
-                            )
-                            .await;
-                            if res.is_err() {
-                                tracing::warn!(
-                                    hash = %msg.inner.request.hash,
-                                    remote = %remote_id,
-                                    "Rejected unauthorized blob GetRequest (absent from peer's authorized workspace catalogs, quarantined, blocked, or network switched)"
-                                );
-                            }
-                            res
-                        } else {
-                            Err(AbortReason::Permission)
-                        };
-                        let _ = msg.tx.send(decision).await;
+                        }
+                        let _ = msg.tx.send(res).await;
                     });
                 }
                 ProviderMessage::GetManyRequestReceived(msg) => {
-                    let Ok(permit) = blobs_auth_semaphore().clone().try_acquire_owned() else {
-                        tracing::warn!("Global blob auth concurrency limit reached; rejecting GetManyRequest");
+                    let Some(remote_id) = conn_peers
+                        .read()
+                        .ok()
+                        .and_then(|map| map.get(&msg.inner.connection_id).map(|(id, _)| *id))
+                    else {
+                        tracing::warn!(
+                            connection_id = msg.inner.connection_id,
+                            "Rejected GetManyRequest for unknown connection_id"
+                        );
+                        let _ = msg.tx.send(Err(AbortReason::Permission)).await;
+                        continue;
+                    };
+                    if !stream_rate_limiter.check(remote_id) {
+                        tracing::warn!(
+                            remote = %remote_id,
+                            "Per-peer blob stream rate limit exceeded; rejecting GetManyRequest"
+                        );
+                        let _ = msg.tx.send(Err(AbortReason::Permission)).await;
+                        continue;
+                    }
+                    let req_hash_count = msg.inner.request.hashes.len();
+                    if req_hash_count == 0 || req_hash_count > MAX_GET_MANY_HASHES {
+                        tracing::warn!(
+                            count = req_hash_count,
+                            remote = %remote_id,
+                            "Rejected out-of-bounds GetManyRequest before auth permit acquisition"
+                        );
+                        let _ = msg.tx.send(Err(AbortReason::Permission)).await;
+                        continue;
+                    }
+                    let Ok(permit) = auth_semaphore.clone().try_acquire_owned() else {
+                        tracing::warn!(
+                            remote = %remote_id,
+                            "Global blob auth concurrency limit reached; rejecting GetManyRequest"
+                        );
                         let _ = msg.tx.send(Err(AbortReason::Permission)).await;
                         continue;
                     };
                     let primary_db = primary_db.clone();
                     let scopes = scopes.clone();
-                    let remote_opt = conn_peers
-                        .read()
-                        .ok()
-                        .and_then(|map| map.get(&msg.inner.connection_id).copied());
                     tokio::spawn(async move {
                         let _permit = permit;
                         let hashes = msg.inner.request.hashes.clone();
                         let count = hashes.len();
-                        let decision = if let Some(remote_id) = remote_opt {
-                            authorize_hashes_for_peer(
-                                primary_db,
-                                scopes,
-                                remote_id,
-                                hashes,
-                                expected_gen,
-                            )
-                            .await
-                        } else {
-                            Err(AbortReason::Permission)
-                        };
+                        let decision = authorize_hashes_for_peer(
+                            primary_db,
+                            scopes,
+                            remote_id,
+                            hashes,
+                            expected_gen,
+                        )
+                        .await;
                         if decision.is_err() {
                             tracing::warn!(
                                 count,
+                                remote = %remote_id,
                                 "Rejected unauthorized GetManyRequest (over cap, contains unauthorized/quarantined/blocked hash, or network switched)"
                             );
                         }
@@ -263,34 +364,50 @@ fn build_authorized_blobs_protocol(
                     });
                 }
                 ProviderMessage::ObserveRequestReceived(msg) => {
-                    let Ok(permit) = blobs_auth_semaphore().clone().try_acquire_owned() else {
-                        tracing::warn!("Global blob auth concurrency limit reached; rejecting ObserveRequest");
+                    let Some(remote_id) = conn_peers
+                        .read()
+                        .ok()
+                        .and_then(|map| map.get(&msg.inner.connection_id).map(|(id, _)| *id))
+                    else {
+                        tracing::warn!(
+                            connection_id = msg.inner.connection_id,
+                            "Rejected ObserveRequest for unknown connection_id"
+                        );
+                        let _ = msg.tx.send(Err(AbortReason::Permission)).await;
+                        continue;
+                    };
+                    if !stream_rate_limiter.check(remote_id) {
+                        tracing::warn!(
+                            remote = %remote_id,
+                            "Per-peer blob stream rate limit exceeded; rejecting ObserveRequest"
+                        );
+                        let _ = msg.tx.send(Err(AbortReason::Permission)).await;
+                        continue;
+                    }
+                    let Ok(permit) = auth_semaphore.clone().try_acquire_owned() else {
+                        tracing::warn!(
+                            remote = %remote_id,
+                            "Global blob auth concurrency limit reached; rejecting ObserveRequest"
+                        );
                         let _ = msg.tx.send(Err(AbortReason::Permission)).await;
                         continue;
                     };
                     let primary_db = primary_db.clone();
                     let scopes = scopes.clone();
-                    let remote_opt = conn_peers
-                        .read()
-                        .ok()
-                        .and_then(|map| map.get(&msg.inner.connection_id).copied());
                     tokio::spawn(async move {
                         let _permit = permit;
-                        let decision = if let Some(remote_id) = remote_opt {
-                            authorize_hashes_for_peer(
-                                primary_db,
-                                scopes,
-                                remote_id,
-                                vec![msg.inner.request.hash],
-                                expected_gen,
-                            )
-                            .await
-                        } else {
-                            Err(AbortReason::Permission)
-                        };
+                        let decision = authorize_hashes_for_peer(
+                            primary_db,
+                            scopes,
+                            remote_id,
+                            vec![msg.inner.request.hash],
+                            expected_gen,
+                        )
+                        .await;
                         if decision.is_err() {
                             tracing::warn!(
                                 hash = %msg.inner.request.hash,
+                                remote = %remote_id,
                                 "Rejected unauthorized ObserveRequest (absent from peer's authorized workspace catalogs, quarantined, blocked, or network switched)"
                             );
                         }
@@ -329,6 +446,8 @@ pub struct GuardedBlobsProtocol {
     private_swarm_ids: Vec<SwarmId>,
     battery_pause_override: Option<bool>,
     shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    conn_semaphore: Arc<tokio::sync::Semaphore>,
+    open_swarm_max_conn_lifetime: std::time::Duration,
 }
 
 impl GuardedBlobsProtocol {
@@ -348,6 +467,8 @@ impl GuardedBlobsProtocol {
             private_swarm_ids,
             battery_pause_override: None,
             shutdown_rx: None,
+            conn_semaphore: blobs_conn_semaphore().clone(),
+            open_swarm_max_conn_lifetime: OPEN_SWARM_MAX_CONN_LIFETIME,
         }
     }
 
@@ -366,6 +487,8 @@ impl GuardedBlobsProtocol {
             private_swarm_ids,
             battery_pause_override: None,
             shutdown_rx: None,
+            conn_semaphore: blobs_conn_semaphore().clone(),
+            open_swarm_max_conn_lifetime: OPEN_SWARM_MAX_CONN_LIFETIME,
         }
     }
 
@@ -376,6 +499,19 @@ impl GuardedBlobsProtocol {
 
     pub fn with_shutdown_rx(mut self, shutdown_rx: tokio::sync::watch::Receiver<bool>) -> Self {
         self.shutdown_rx = Some(shutdown_rx);
+        self
+    }
+
+    pub fn with_conn_semaphore(mut self, conn_semaphore: Arc<tokio::sync::Semaphore>) -> Self {
+        self.conn_semaphore = conn_semaphore;
+        self
+    }
+
+    pub fn with_open_swarm_max_conn_lifetime(
+        mut self,
+        max_lifetime: std::time::Duration,
+    ) -> Self {
+        self.open_swarm_max_conn_lifetime = max_lifetime;
         self
     }
 }
@@ -407,7 +543,7 @@ impl ProtocolHandler for GuardedBlobsProtocol {
                 return Ok(());
             }
             let remote_id = connection.remote_id();
-            let Ok(_conn_permit) = blobs_conn_semaphore().clone().try_acquire_owned() else {
+            let Ok(_conn_permit) = this.conn_semaphore.clone().try_acquire_owned() else {
                 tracing::warn!(remote = %remote_id, "Global incoming blob connection cap reached; rejecting connection");
                 connection.close(3u32.into(), b"busy");
                 return Ok(());
@@ -466,23 +602,37 @@ impl ProtocolHandler for GuardedBlobsProtocol {
                     std::future::pending::<()>().await;
                 }
             };
-            let ttl_fut = async move {
-                if let Some(ttl) = remaining_auth_ttl {
-                    tokio::time::sleep(ttl).await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
+            let (conn_ttl, is_auth_ttl) = match remaining_auth_ttl {
+                Some(ttl) => (ttl, true),
+                None => (this.open_swarm_max_conn_lifetime, false),
             };
+            let ttl_fut = tokio::time::sleep(conn_ttl);
 
+            let mut inner_fut = std::pin::pin!(this.inner.accept(connection));
             tokio::select! {
-                res = this.inner.accept(connection) => res,
+                res = &mut inner_fut => res,
                 _ = shutdown_fut => {
                     conn_for_close.close(4u32.into(), b"network_switched");
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(250),
+                        &mut inner_fut,
+                    )
+                    .await;
                     Ok(())
                 }
                 _ = ttl_fut => {
-                    tracing::info!(remote = %remote_id, "Closing private-swarm blob connection after auth TTL expiry");
-                    conn_for_close.close(5u32.into(), b"auth_expired");
+                    if is_auth_ttl {
+                        tracing::info!(remote = %remote_id, "Closing private-swarm blob connection after auth TTL expiry");
+                        conn_for_close.close(5u32.into(), b"auth_expired");
+                    } else {
+                        tracing::info!(remote = %remote_id, "Closing open-swarm blob connection after max lifetime");
+                        conn_for_close.close(5u32.into(), b"conn_lifetime_expired");
+                    }
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(250),
+                        &mut inner_fut,
+                    )
+                    .await;
                     Ok(())
                 }
             }
@@ -1367,6 +1517,328 @@ mod tests {
         );
 
         crate::p2p::sync::clear_active_peers();
+        Ok(())
+    }
+
+    async fn setup_open_blob_server_with_limits(
+        conn_semaphore: Arc<tokio::sync::Semaphore>,
+        open_swarm_max_conn_lifetime: Duration,
+        auth_semaphore: Arc<tokio::sync::Semaphore>,
+        stream_rate_limiter: Arc<crate::p2p::sync::PeerRateLimiter>,
+    ) -> Result<(TempDir, Endpoint, Router, BlobHash, &'static [u8])> {
+        let dir = TempDir::new()?;
+        let db = Arc::new(Database::open(&dir.path().join("p2pstud.db"))?);
+        db.set_setting("pause_on_battery", "false")?;
+        let store = BlobStore::load(&dir.path().join("blobs")).await?;
+
+        let payload: &'static [u8] = b"bounded-blob-test-payload";
+        let tag = store.blobs().add_bytes(payload.to_vec()).await?;
+        let hex = tag.hash.to_hex().to_string();
+        upsert_blob(&db, &hex, Some("notes.txt"), payload.len() as u64, true, None)?;
+
+        let expected_gen = db.network_generation();
+        let scopes = vec![AuthorizedWorkspaceScope {
+            db: db.clone(),
+            swarm_id: db.swarm_id(),
+            is_open: true,
+        }];
+        let blobs = build_authorized_blobs_protocol_with_limits(
+            &store,
+            db.clone(),
+            scopes,
+            expected_gen,
+            auth_semaphore,
+            stream_rate_limiter,
+        );
+        let guarded = GuardedBlobsProtocol::new_multi(blobs, db, expected_gen, true, Vec::new())
+            .with_battery_pause_override(false)
+            .with_conn_semaphore(conn_semaphore)
+            .with_open_swarm_max_conn_lifetime(open_swarm_max_conn_lifetime);
+
+        let server_ep = bind_minimal_loopback_endpoint(SecretKey::generate()).await?;
+        let router = Router::builder(server_ep.clone())
+            .accept(iroh_blobs::ALPN, guarded)
+            .spawn();
+        Ok((dir, server_ep, router, tag.hash, payload))
+    }
+
+    #[tokio::test]
+    async fn guarded_blobs_rejects_excess_concurrent_connections_and_recovers() -> Result<()> {
+        let conn_sem = Arc::new(tokio::sync::Semaphore::new(2));
+        let (_dir, server_ep, _router, hash, payload) = setup_open_blob_server_with_limits(
+            conn_sem.clone(),
+            Duration::from_secs(60),
+            Arc::new(tokio::sync::Semaphore::new(16)),
+            Arc::new(crate::p2p::sync::PeerRateLimiter::new(
+                64,
+                Duration::from_secs(10),
+            )),
+        )
+        .await?;
+        let server_addr = server_ep.addr();
+
+        let c1_ep = bind_minimal_loopback_endpoint(SecretKey::generate()).await?;
+        let c2_ep = bind_minimal_loopback_endpoint(SecretKey::generate()).await?;
+        let c3_ep = bind_minimal_loopback_endpoint(SecretKey::generate()).await?;
+
+        // Open 2 concurrent connections and keep them alive after verifying a fetch on each.
+        let conn1 = timeout(TEST_TIMEOUT, c1_ep.connect(server_addr.clone(), iroh_blobs::ALPN)).await??;
+        let bytes1 = timeout(
+            TEST_TIMEOUT,
+            iroh_blobs::get::request::get_blob(conn1.clone(), hash).bytes(),
+        )
+        .await??;
+        assert_eq!(&bytes1[..], payload);
+
+        let conn2 = timeout(TEST_TIMEOUT, c2_ep.connect(server_addr.clone(), iroh_blobs::ALPN)).await??;
+        let bytes2 = timeout(
+            TEST_TIMEOUT,
+            iroh_blobs::get::request::get_blob(conn2.clone(), hash).bytes(),
+        )
+        .await??;
+        assert_eq!(&bytes2[..], payload);
+
+        // Both permits are now occupied; a 3rd concurrent connection MUST be rejected.
+        assert_eq!(conn_sem.available_permits(), 0);
+        assert!(
+            try_fetch_blob(&c3_ep, server_addr.clone(), hash)
+                .await
+                .is_err(),
+            "3rd concurrent blob connection must be rejected when connection semaphore is exhausted"
+        );
+
+        // Close conn1 and wait for its permit to be released, then verify new connections succeed.
+        conn1.close(0u32.into(), b"done");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while conn_sem.available_permits() == 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            conn_sem.available_permits() >= 1,
+            "closing a connection must release its semaphore permit"
+        );
+
+        let recovered = try_fetch_blob(&c3_ep, server_addr, hash).await?;
+        assert_eq!(&recovered[..], payload);
+
+        conn2.close(0u32.into(), b"done");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn guarded_blobs_closes_open_swarm_connection_after_max_lifetime() -> Result<()> {
+        let (_dir, server_ep, _router, hash, payload) = setup_open_blob_server_with_limits(
+            Arc::new(tokio::sync::Semaphore::new(8)),
+            Duration::from_millis(200),
+            Arc::new(tokio::sync::Semaphore::new(16)),
+            Arc::new(crate::p2p::sync::PeerRateLimiter::new(
+                64,
+                Duration::from_secs(10),
+            )),
+        )
+        .await?;
+        let server_addr = server_ep.addr();
+        let client_ep = bind_minimal_loopback_endpoint(SecretKey::generate()).await?;
+
+        let conn = timeout(TEST_TIMEOUT, client_ep.connect(server_addr.clone(), iroh_blobs::ALPN)).await??;
+        let bytes = timeout(
+            TEST_TIMEOUT,
+            iroh_blobs::get::request::get_blob(conn.clone(), hash).bytes(),
+        )
+        .await??;
+        assert_eq!(&bytes[..], payload);
+
+        // Keep the open-swarm connection idle and verify the server closes it once the lifetime cap elapses.
+        let close_reason = timeout(Duration::from_secs(3), conn.closed())
+            .await
+            .expect("open-swarm connection must close after max lifetime");
+        let close_str = format!("{close_reason:?}");
+        assert!(
+            close_str.contains("conn_lifetime_expired") || close_str.contains("ApplicationClosed"),
+            "expected application close due to open-swarm lifetime expiry, got: {close_str}"
+        );
+
+        // A fresh connection afterwards should still succeed cleanly.
+        let fresh = try_fetch_blob(&client_ep, server_addr, hash).await?;
+        assert_eq!(&fresh[..], payload);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn authorized_blobs_enforces_per_stream_rate_limit_on_multiplexed_connection() -> Result<()> {
+        let (_dir, server_ep, _router, hash, payload) = setup_open_blob_server_with_limits(
+            Arc::new(tokio::sync::Semaphore::new(8)),
+            Duration::from_secs(60),
+            Arc::new(tokio::sync::Semaphore::new(16)),
+            Arc::new(crate::p2p::sync::PeerRateLimiter::new(
+                3,
+                Duration::from_secs(10),
+            )),
+        )
+        .await?;
+        let server_addr = server_ep.addr();
+
+        let peer_a = bind_minimal_loopback_endpoint(SecretKey::generate()).await?;
+        let peer_b = bind_minimal_loopback_endpoint(SecretKey::generate()).await?;
+
+        // Open ONE QUIC connection for peer_a and multiplex 4 blob streams over it.
+        let conn_a = timeout(TEST_TIMEOUT, peer_a.connect(server_addr.clone(), iroh_blobs::ALPN)).await??;
+        for idx in 0..3 {
+            let bytes = timeout(
+                TEST_TIMEOUT,
+                iroh_blobs::get::request::get_blob(conn_a.clone(), hash).bytes(),
+            )
+            .await??;
+            assert_eq!(&bytes[..], payload, "stream {idx} within budget must succeed");
+        }
+
+        // 4th multiplexed stream on the same connection MUST be rate-limited.
+        let fourth = timeout(
+            TEST_TIMEOUT,
+            iroh_blobs::get::request::get_blob(conn_a.clone(), hash).bytes(),
+        )
+        .await;
+        assert!(
+            matches!(fourth, Ok(Err(_))),
+            "4th multiplexed stream from same peer must be rejected by per-stream rate limiter"
+        );
+
+        // An independent peer MUST NOT be affected by peer_a's rate limit.
+        let peer_b_bytes = try_fetch_blob(&peer_b, server_addr, hash).await?;
+        assert_eq!(&peer_b_bytes[..], payload);
+
+        conn_a.close(0u32.into(), b"done");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn authorized_blobs_enforces_auth_semaphore_concurrency_cap() -> Result<()> {
+        let auth_sem = Arc::new(tokio::sync::Semaphore::new(1));
+        let (_dir, server_ep, _router, hash, payload) = setup_open_blob_server_with_limits(
+            Arc::new(tokio::sync::Semaphore::new(8)),
+            Duration::from_secs(60),
+            auth_sem.clone(),
+            Arc::new(crate::p2p::sync::PeerRateLimiter::new(
+                64,
+                Duration::from_secs(10),
+            )),
+        )
+        .await?;
+        let server_addr = server_ep.addr();
+        let client_ep = bind_minimal_loopback_endpoint(SecretKey::generate()).await?;
+
+        // Exhaust the authorization semaphore before sending requests.
+        let held_permit = auth_sem.clone().acquire_owned().await?;
+
+        assert!(
+            try_fetch_blob(&client_ep, server_addr.clone(), hash)
+                .await
+                .is_err(),
+            "GetRequest must be rejected immediately when auth semaphore is exhausted"
+        );
+        assert!(
+            try_fetch_many(&client_ep, server_addr.clone(), vec![hash])
+                .await
+                .is_err(),
+            "GetManyRequest must be rejected immediately when auth semaphore is exhausted"
+        );
+        assert!(
+            try_observe_blob(&client_ep, server_addr.clone(), hash)
+                .await
+                .is_err(),
+            "ObserveRequest must be rejected immediately when auth semaphore is exhausted"
+        );
+
+        // Releasing the permit restores normal authorization.
+        drop(held_permit);
+        let bytes = try_fetch_blob(&client_ep, server_addr.clone(), hash).await?;
+        assert_eq!(&bytes[..], payload);
+        try_fetch_many(&client_ep, server_addr, vec![hash]).await?;
+        Ok(())
+    }
+
+    #[test]
+    fn batched_blob_authorization_filters_active_quarantined_blocked_and_deleted() -> Result<()> {
+        let dir = TempDir::new()?;
+        let db = Database::open(&dir.path().join("p2pstud.db"))?;
+        let now = crate::storage::blob_tracker::now_unix();
+
+        let h_ok_1 = "1111111111111111111111111111111111111111111111111111111111111111";
+        let h_ok_2 = "2222222222222222222222222222222222222222222222222222222222222222";
+        let h_missing = "3333333333333333333333333333333333333333333333333333333333333333";
+        let h_quarantined_active = "4444444444444444444444444444444444444444444444444444444444444444";
+        let h_quarantined_expired = "5555555555555555555555555555555555555555555555555555555555555555";
+        let h_blocked = "6666666666666666666666666666666666666666666666666666666666666666";
+        let h_deleted = "7777777777777777777777777777777777777777777777777777777777777777";
+
+        for (idx, h) in [
+            h_ok_1,
+            h_ok_2,
+            h_quarantined_active,
+            h_quarantined_expired,
+            h_blocked,
+            h_deleted,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let name = format!("f_{idx}.txt");
+            upsert_blob(&db, h, Some(&name), 10, true, None)?;
+        }
+
+        {
+            let conn = db.lock();
+            conn.execute(
+                "UPDATE local_blobs SET is_quarantined = 1, quarantine_expires_at = ?1 WHERE hash = ?2",
+                rusqlite::params![now + 3600, h_quarantined_active],
+            )?;
+            conn.execute(
+                "UPDATE local_blobs SET is_quarantined = 1, quarantine_expires_at = ?1 WHERE hash = ?2",
+                rusqlite::params![now - 10, h_quarantined_expired],
+            )?;
+            conn.execute(
+                "INSERT INTO blocked_blobs(hash, blocked_at, reason) VALUES (?1, ?2, 'test')",
+                rusqlite::params![h_blocked, now],
+            )?;
+            conn.execute(
+                "INSERT INTO deleted_blobs(hash, owner_node_id, deleted_at, signature) VALUES (?1, 'test-owner', ?2, '')",
+                rusqlite::params![h_deleted, now],
+            )?;
+        }
+
+        // Empty input returns empty set.
+        assert!(
+            crate::storage::blob_tracker::filter_authorized_blobs_for_serving(&db, &[])?.is_empty()
+        );
+
+        // Single-hash fast path normalizes uppercase input.
+        let single = crate::storage::blob_tracker::filter_authorized_blobs_for_serving(
+            &db,
+            &[h_ok_1.to_ascii_uppercase()],
+        )?;
+        assert_eq!(single, HashSet::from([h_ok_1.to_string()]));
+
+        // Multi-hash batched query returns only authorized hashes.
+        let batch = crate::storage::blob_tracker::filter_authorized_blobs_for_serving(
+            &db,
+            &[
+                h_ok_1.to_ascii_uppercase(),
+                h_ok_2.to_string(),
+                h_missing.to_string(),
+                h_quarantined_active.to_string(),
+                h_quarantined_expired.to_string(),
+                h_blocked.to_string(),
+                h_deleted.to_string(),
+            ],
+        )?;
+        assert_eq!(
+            batch,
+            HashSet::from([
+                h_ok_1.to_string(),
+                h_ok_2.to_string(),
+                h_quarantined_expired.to_string(),
+            ])
+        );
         Ok(())
     }
 }
