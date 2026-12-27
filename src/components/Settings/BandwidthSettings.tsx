@@ -120,13 +120,18 @@ export const BandwidthControlsCard: React.FC = () => {
   });
 
   useEffect(() => {
+    let active = true;
     invoke<AppSettings>('get_app_settings')
       .then((settings) => {
+        if (!active) return;
         if (settings?.bandwidth_cap) bandwidthCap.syncValue(settings.bandwidth_cap);
         if (settings?.battery_mode) batteryMode.syncValue(settings.battery_mode);
         if (settings?.warn_metered !== undefined) warnMetered.syncValue(settings.warn_metered);
       })
       .catch((err) => console.warn('Failed to load bandwidth settings:', err));
+    return () => {
+      active = false;
+    };
   }, [bandwidthCap.syncValue, batteryMode.syncValue, warnMetered.syncValue]);
 
   const cardStatus = combineSaveStatuses([bandwidthCap, batteryMode, warnMetered]);

@@ -76,6 +76,7 @@ export interface PdfViewerProps {
   fileName?: string;
   isLoading?: boolean;
   loadError?: string | null;
+  shortcutsDisabled?: boolean;
   onRetry?: () => void;
   onDownload?: () => void;
   onOpenExternal?: () => void;
@@ -114,11 +115,17 @@ function isEditableTarget(target: EventTarget | null): boolean {
   );
 }
 
+function hasActiveModalOverlay(): boolean {
+  if (typeof document === 'undefined') return false;
+  return Boolean(document.querySelector('dialog[open], [aria-modal="true"]'));
+}
+
 export const PdfViewer: React.FC<PdfViewerProps> = ({
   data,
   fileName,
   isLoading = false,
   loadError = null,
+  shortcutsDisabled = false,
   onRetry,
   onDownload,
   onOpenExternal,
@@ -154,6 +161,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
   useEffect(() => {
     const clearStaleDocument = () => {
       setPdfDoc(null);
+      setPageNum(1);
       setTotalPages(0);
       setPageDimensions(null);
       setNaturalPageSize(null);
@@ -462,7 +470,11 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
 
   // Keyboard shortcuts for study navigation
   useEffect(() => {
+    if (shortcutsDisabled) return;
+
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      if (hasActiveModalOverlay()) return;
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       if (isEditableTarget(e.target)) return;
 
@@ -517,7 +529,15 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [handleNextPage, handlePrevPage, handleZoomIn, handleZoomOut, handleZoomReset, onClose]);
+  }, [
+    handleNextPage,
+    handlePrevPage,
+    handleZoomIn,
+    handleZoomOut,
+    handleZoomReset,
+    onClose,
+    shortcutsDisabled,
+  ]);
 
   const activeError = !loading ? loadError || error : null;
   const showSidebar = sidebarOpen && Boolean(pdfDoc) && !activeError && !loading;
@@ -541,10 +561,11 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
           <IconButton
             label={sidebarOpen ? 'Hide navigation sidebar' : 'Show navigation sidebar'}
             title
+            disabled={!pdfDoc || loading || Boolean(activeError)}
             aria-pressed={sidebarOpen}
             aria-expanded={showSidebar}
             onClick={() => setSidebarOpen((prev) => !prev)}
-            className={`p-1.5 rounded-lg transition-colors cursor-pointer ${
+            className={`p-1.5 rounded-lg transition-colors cursor-pointer disabled:opacity-40 ${
               showSidebar
                 ? 'bg-blue-50 text-status-info'
                 : 'text-fg-muted hover:bg-gray-100 hover:text-gray-900'
