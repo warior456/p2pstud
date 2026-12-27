@@ -233,7 +233,21 @@ describe('BannerRail and OverlayStack', () => {
     );
 
     const stack = screen.getByTestId('overlay-stack');
-    expect(stack).toHaveClass('absolute', 'bottom-4', 'flex', 'flex-col', 'gap-3');
+    expect(stack).toHaveClass(
+      'fixed',
+      'bottom-12',
+      'right-4',
+      'sm:right-6',
+      'md:absolute',
+      'md:bottom-4',
+      'z-40',
+      'flex',
+      'flex-col',
+      'gap-3',
+      'pointer-events-none'
+    );
+    expect(stack).not.toHaveClass('absolute');
+    expect(stack).not.toHaveClass('bottom-4');
 
     // All three surfaces are rendered inside the same vertical flex stack
     expect(within(stack).getByText('Copied share link for Lecture_04_Notes.pdf')).toBeInTheDocument();
