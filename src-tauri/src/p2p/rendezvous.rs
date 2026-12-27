@@ -1151,6 +1151,9 @@ mod tests {
     #[test]
     fn test_get_active_peer_count_includes_peer_versions() {
         use tempfile::TempDir;
+        let _sync_guard = crate::p2p::sync::global_sync_state_test_lock().blocking_lock();
+        crate::p2p::sync::clear_active_peers();
+
         let dir = TempDir::new().unwrap();
         let db = Database::open(&dir.path().join("test_count.db")).unwrap();
         let our_id = "our-node-id-123";
