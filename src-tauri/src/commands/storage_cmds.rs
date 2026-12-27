@@ -412,6 +412,13 @@ pub async fn set_auto_host_public_files(
     enabled: bool,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    set_auto_host_public_files_impl(&state, enabled).await
+}
+
+pub(crate) async fn set_auto_host_public_files_impl(
+    state: &AppState,
+    enabled: bool,
+) -> Result<(), String> {
     state
         .db
         .set_setting("auto_host_public_files", &enabled.to_string())
@@ -424,6 +431,10 @@ pub async fn set_bandwidth_cap(
     cap: String,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    set_bandwidth_cap_impl(&state, cap).await
+}
+
+pub(crate) async fn set_bandwidth_cap_impl(state: &AppState, cap: String) -> Result<(), String> {
     state
         .db
         .set_setting("bandwidth_cap", cap.trim())
@@ -445,6 +456,10 @@ fn normalize_battery_mode(raw: &str) -> Result<&'static str, String> {
 /// Set the three-way battery behaviour: `pause`, `eco`, or `normal`.
 #[tauri::command]
 pub async fn set_battery_mode(mode: String, state: State<'_, AppState>) -> Result<(), String> {
+    set_battery_mode_impl(&state, mode).await
+}
+
+pub(crate) async fn set_battery_mode_impl(state: &AppState, mode: String) -> Result<(), String> {
     let normalized = normalize_battery_mode(&mode)?;
     state
         .db
@@ -458,6 +473,10 @@ pub async fn set_warn_metered(
     warn: bool,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    set_warn_metered_impl(&state, warn).await
+}
+
+pub(crate) async fn set_warn_metered_impl(state: &AppState, warn: bool) -> Result<(), String> {
     state
         .db
         .set_setting("warn_metered", &warn.to_string())
@@ -522,6 +541,14 @@ pub async fn set_cache_limit(
     full_mirror: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    set_cache_limit_impl(&state, bytes, full_mirror).await
+}
+
+pub(crate) async fn set_cache_limit_impl(
+    state: &AppState,
+    bytes: Option<u64>,
+    full_mirror: Option<bool>,
+) -> Result<(), String> {
     if let Some(fm) = full_mirror {
         state
             .db
@@ -541,6 +568,10 @@ pub async fn set_cache_limit(
 /// Toggle full-mirror mode.
 #[tauri::command]
 pub async fn set_full_mirror(enabled: bool, state: State<'_, AppState>) -> Result<(), String> {
+    set_full_mirror_impl(&state, enabled).await
+}
+
+pub(crate) async fn set_full_mirror_impl(state: &AppState, enabled: bool) -> Result<(), String> {
     state
         .db
         .set_setting("full_mirror", &enabled.to_string())
@@ -553,6 +584,10 @@ pub async fn set_full_mirror(enabled: bool, state: State<'_, AppState>) -> Resul
 /// SECURITY (AUDIT-53): Protects sole-seed files so purging cache never destroys the only copy in the swarm.
 #[tauri::command]
 pub async fn purge_unpinned_cache(state: State<'_, AppState>) -> Result<u64, String> {
+    purge_unpinned_cache_impl(&state).await
+}
+
+pub(crate) async fn purge_unpinned_cache_impl(state: &AppState) -> Result<u64, String> {
     let unpinned = oldest_unpinned(&state.db, 10_000)
         .map_err(|e| sanitize_ipc_error("Query unpinned cache", e))?;
     let engine = state
@@ -670,6 +705,13 @@ const ALLOWED_READ_SETTINGS: &[&str] = &[
 /// Retrieve an allowlisted application setting by key.
 #[tauri::command]
 pub async fn get_setting(key: String, state: State<'_, AppState>) -> Result<Option<String>, String> {
+    get_setting_impl(&state, key).await
+}
+
+pub(crate) async fn get_setting_impl(
+    state: &AppState,
+    key: String,
+) -> Result<Option<String>, String> {
     if !ALLOWED_READ_SETTINGS.contains(&key.as_str()) {
         return Err(format!("Access denied: setting '{key}' is not readable via generic IPC"));
     }
@@ -982,6 +1024,13 @@ pub async fn set_cache_directory(
     path: String,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
+    set_cache_directory_impl(&state, path).await
+}
+
+pub(crate) async fn set_cache_directory_impl(
+    state: &AppState,
+    path: String,
+) -> Result<String, String> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
         state
@@ -1020,6 +1069,13 @@ pub async fn set_cache_directory(
 /// Set custom relay server URL (AUDIT-45: enforces https:// and rejects private/loopback hosts).
 #[tauri::command]
 pub async fn set_relay_url(relay_url: String, state: State<'_, AppState>) -> Result<(), String> {
+    set_relay_url_impl(&state, relay_url).await
+}
+
+pub(crate) async fn set_relay_url_impl(
+    state: &AppState,
+    relay_url: String,
+) -> Result<(), String> {
     let valid_relay = validate_relay_setting(&relay_url)?;
     state
         .db
@@ -1089,13 +1145,18 @@ pub async fn get_connection_status(state: State<'_, AppState>) -> Result<Connect
 /// Clear all file records from the currently active database.
 #[tauri::command]
 pub async fn clear_active_database(state: State<'_, AppState>, app: AppHandle) -> Result<(), String> {
+    clear_active_database_impl(&state).await?;
+    let _ = app.emit("network-database-switched", ());
+    Ok(())
+}
+
+pub(crate) async fn clear_active_database_impl(state: &AppState) -> Result<(), String> {
     let db = state.db.clone();
     tokio::task::spawn_blocking(move || db.clear_active_database())
         .await
         .map_err(|e| sanitize_ipc_error("Clear active database", e))?
         .map_err(|e| sanitize_ipc_error("Clear active database", e))?;
     state.disk_size_cache.mark_dirty();
-    let _ = app.emit("network-database-switched", ());
     Ok(())
 }
 
@@ -1113,6 +1174,12 @@ pub async fn hide_main_window(app: AppHandle) -> Result<(), String> {
 pub async fn list_network_databases(
     state: State<'_, AppState>,
 ) -> Result<Vec<crate::storage::db::NetworkDatabaseInfo>, String> {
+    list_network_databases_impl(&state).await
+}
+
+pub(crate) async fn list_network_databases_impl(
+    state: &AppState,
+) -> Result<Vec<crate::storage::db::NetworkDatabaseInfo>, String> {
     state
         .db
         .list_network_databases()
@@ -1125,6 +1192,16 @@ pub async fn switch_network_database(
     secret: String,
     state: State<'_, AppState>,
     app: AppHandle,
+) -> Result<(), String> {
+    switch_network_database_impl(&state, secret).await?;
+    // SECURITY (AUDIT-57, MEDIUM-3): Never emit plaintext network_secret in event payloads.
+    let _ = app.emit("network-database-switched", ());
+    Ok(())
+}
+
+pub(crate) async fn switch_network_database_impl(
+    state: &AppState,
+    secret: String,
 ) -> Result<(), String> {
     let trimmed = secret.trim().to_string();
     let is_private = !trimmed.is_empty();
@@ -1145,8 +1222,6 @@ pub async fn switch_network_database(
         }
     }
 
-    // SECURITY (AUDIT-57, MEDIUM-3): Never emit plaintext network_secret in event payloads.
-    let _ = app.emit("network-database-switched", ());
     tracing::info!(is_private, "Switched network database");
     Ok(())
 }
@@ -1157,6 +1232,14 @@ pub async fn transfer_network_files(
     source_secret: String,
     target_secret: String,
     state: State<'_, AppState>,
+) -> Result<crate::storage::db::TransferSummary, String> {
+    transfer_network_files_impl(&state, source_secret, target_secret).await
+}
+
+pub(crate) async fn transfer_network_files_impl(
+    state: &AppState,
+    source_secret: String,
+    target_secret: String,
 ) -> Result<crate::storage::db::TransferSummary, String> {
     let our_node_id = match state.snapshot_engine().await {
         Some(e) => e.node_id().to_string(),
@@ -1246,6 +1329,17 @@ pub async fn delete_network_database(
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<(), String> {
+    let generation_bumped = delete_network_database_impl(&state, secret).await?;
+    if generation_bumped {
+        let _ = app.emit("workspace-sync-updated", ());
+    }
+    Ok(())
+}
+
+pub(crate) async fn delete_network_database_impl(
+    state: &AppState,
+    secret: String,
+) -> Result<bool, String> {
     let db_del = state.db.clone();
     let secret_del = secret.clone();
     let generation_bumped =
@@ -1269,9 +1363,8 @@ pub async fn delete_network_database(
             db_cleanup.remove_network_database_files(&secret);
         })
         .await;
-        let _ = app.emit("workspace-sync-updated", ());
     }
-    Ok(())
+    Ok(generation_bumped)
 }
 
 #[cfg(test)]
@@ -1537,5 +1630,484 @@ mod tests {
                 .is_err(),
             "dangling ancestor symlink must be rejected"
         );
+    }
+
+    #[tokio::test]
+    async fn purge_unpinned_cache_errors_when_engine_not_started() {
+        let (state, _dir) = AppState::new_for_test().await;
+        let err = purge_unpinned_cache_impl(&state).await.unwrap_err();
+        assert!(
+            err.contains("Iroh engine not yet started"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn purge_unpinned_cache_preserves_pinned_and_sole_seed_and_deletes_multi_seed_and_orphans() {
+        let (state, dir) = AppState::new_for_test().await;
+        let blob_dir = state.db.resolve_blob_dir();
+        let store = state.snapshot_store().await.expect("test store");
+        let engine = crate::p2p::engine::IrohEngine::start_for_test(
+            dir.path(),
+            state.db.clone(),
+            store.clone(),
+        )
+        .await
+        .expect("start test engine");
+        let our_node_id = engine.node_id().to_string();
+        *state.engine.write().await = Some(engine);
+
+        let data_dir = blob_dir.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let seed_blob = |payload: &'static [u8], name: &'static str, is_pinned: bool| {
+            let store = store.clone();
+            let db = state.db.clone();
+            let data_dir = data_dir.clone();
+            async move {
+                let outcome = store.blobs().add_bytes(payload.to_vec()).await.unwrap();
+                let hash = outcome.hash.to_string();
+                let haf = outcome.hash_and_format();
+                store.tags().set(hash.as_bytes(), haf).await.unwrap();
+                store.tags().set(name.as_bytes(), haf).await.unwrap();
+                std::fs::write(data_dir.join(format!("{hash}.data")), payload).unwrap();
+                crate::storage::blob_tracker::upsert_blob(
+                    &db,
+                    &hash,
+                    Some(name),
+                    payload.len() as u64,
+                    is_pinned,
+                    None,
+                )
+                .unwrap();
+                hash
+            }
+        };
+
+        // 1. Pinned blob (multi-seed, must survive)
+        let pinned_hash = seed_blob(b"pinned-keep-me", "pinned.pdf", true).await;
+        crate::storage::blob_tracker::record_peer_seed(&state.db, &pinned_hash, "remote_peer_1")
+            .unwrap();
+
+        // 2. Unpinned sole-seed blob (only local node seeds it -> must survive AUDIT-53)
+        let sole_hash = seed_blob(b"sole-seed-keep-me", "sole.pdf", false).await;
+        crate::storage::blob_tracker::record_peer_seed(&state.db, &sole_hash, &our_node_id)
+            .unwrap();
+
+        // 3. Unpinned multi-seed blob (must be deleted from SQLite, iroh-blobs tags, and disk)
+        let evict_payload = b"unpinned-multi-seed-delete-me";
+        let evict_hash = seed_blob(evict_payload, "evict.pdf", false).await;
+        crate::storage::blob_tracker::record_peer_seed(&state.db, &evict_hash, "remote_peer_1")
+            .unwrap();
+
+        // 4. Orphaned physical .data file on disk (not in local_blobs -> must be cleaned up)
+        let orphan_hash = format!("{:064x}", 0xcafebabeu64);
+        let orphan_payload = b"orphaned-disk-blob-bytes";
+        let orphan_path = data_dir.join(format!("{orphan_hash}.data"));
+        std::fs::write(&orphan_path, orphan_payload).unwrap();
+
+        // Mark disk_size_cache clean before purging to verify mark_dirty() is invoked.
+        state.disk_size_cache.refresh_now(blob_dir.clone()).await;
+        assert!(!state.disk_size_cache.is_dirty());
+
+        let freed = purge_unpinned_cache_impl(&state).await.unwrap();
+        assert_eq!(
+            freed,
+            (evict_payload.len() + orphan_payload.len()) as u64,
+            "freed bytes should include multi-seed unpinned blob + orphaned disk file"
+        );
+        assert!(
+            state.disk_size_cache.is_dirty(),
+            "purge_unpinned_cache_impl must mark disk_size_cache dirty"
+        );
+
+        // Multi-seed unpinned blob removed from SQLite, iroh-blobs tags (hash + name), and disk.
+        assert!(crate::storage::blob_tracker::get_blob(&state.db, &evict_hash)
+            .unwrap()
+            .is_none());
+        assert!(store
+            .tags()
+            .get(evict_hash.as_bytes())
+            .await
+            .unwrap()
+            .is_none());
+        assert!(store
+            .tags()
+            .get(b"evict.pdf".as_slice())
+            .await
+            .unwrap()
+            .is_none());
+        assert!(!data_dir.join(format!("{evict_hash}.data")).exists());
+
+        // Orphaned disk file removed.
+        assert!(!orphan_path.exists());
+
+        // Pinned and sole-seed blobs survived in SQLite, tags, and disk.
+        for (h, name) in [(&pinned_hash, "pinned.pdf"), (&sole_hash, "sole.pdf")] {
+            assert!(
+                crate::storage::blob_tracker::get_blob(&state.db, h)
+                    .unwrap()
+                    .is_some(),
+                "{name} must survive purge"
+            );
+            assert!(
+                store.tags().get(h.as_bytes()).await.unwrap().is_some(),
+                "{name} hash tag must survive purge"
+            );
+            assert!(
+                data_dir.join(format!("{h}.data")).exists(),
+                "{name} disk file must survive purge"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn get_setting_allowlist_permits_8_keys_and_denies_sensitive_keys() {
+        let (state, _dir) = AppState::new_for_test().await;
+
+        // Seed all 8 allowlisted keys + sensitive keys directly in SQLite.
+        assert_eq!(ALLOWED_READ_SETTINGS.len(), 8);
+        for key in ALLOWED_READ_SETTINGS {
+            state
+                .db
+                .set_setting(key, &format!("val_{key}"))
+                .unwrap();
+        }
+        state.db.set_setting("network_secret", "top-secret").unwrap();
+        state
+            .db
+            .set_setting("update_installer_sig", "deadbeefsig")
+            .unwrap();
+        state
+            .db
+            .set_setting("custom_blob_dir", "/tmp/secret_blobs")
+            .unwrap();
+
+        // All 8 allowlisted keys succeed.
+        for key in ALLOWED_READ_SETTINGS {
+            let val = get_setting_impl(&state, (*key).to_string()).await.unwrap();
+            assert_eq!(
+                val.as_deref(),
+                Some(format!("val_{key}").as_str()),
+                "allowlisted key '{key}' should be readable"
+            );
+        }
+
+        // Sensitive and non-allowlisted keys are denied.
+        for denied in [
+            "network_secret",
+            "update_installer_sig",
+            "custom_blob_dir",
+            "relay_url",
+            "unknown_key",
+        ] {
+            let err = get_setting_impl(&state, denied.to_string())
+                .await
+                .unwrap_err();
+            assert!(
+                err.contains("Access denied"),
+                "expected access denied for '{denied}', got: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn set_cache_directory_requires_single_use_approval_and_supports_default_reset() {
+        let (state, _dir) = AppState::new_for_test().await;
+        let target_root = tempfile::tempdir().unwrap();
+        let custom_dir = target_root.path().join("approved_cache_dir");
+        let custom_dir_str = custom_dir.to_string_lossy().to_string();
+
+        // 1. Unapproved path is rejected.
+        let err = set_cache_directory_impl(&state, custom_dir_str.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("native folder picker"),
+            "expected folder picker error, got: {err}"
+        );
+        assert!(!custom_dir.exists());
+
+        // 2. Approved path succeeds once, creates directory, persists setting, and marks cache dirty.
+        state
+            .disk_size_cache
+            .refresh_now(state.db.resolve_blob_dir())
+            .await;
+        assert!(!state.disk_size_cache.is_dirty());
+        state.approve_path_for(crate::ApprovalPurpose::WriteCacheDir, &custom_dir_str);
+
+        let saved = set_cache_directory_impl(&state, custom_dir_str.clone())
+            .await
+            .unwrap();
+        assert_eq!(saved, custom_dir_str);
+        assert!(custom_dir.is_dir(), "approved cache directory must be created");
+        assert_eq!(
+            state.db.get_setting("custom_blob_dir").unwrap().as_deref(),
+            Some(custom_dir_str.as_str())
+        );
+        assert!(state.disk_size_cache.is_dirty());
+
+        // 3. Replaying the same path without a fresh picker approval fails (single-use consumption).
+        let replay_err = set_cache_directory_impl(&state, custom_dir_str.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            replay_err.contains("native folder picker"),
+            "replayed path must be rejected, got: {replay_err}"
+        );
+
+        // 4. Empty string resets custom_blob_dir to "" and returns "default", marking cache dirty.
+        state
+            .disk_size_cache
+            .refresh_now(state.db.resolve_blob_dir())
+            .await;
+        assert!(!state.disk_size_cache.is_dirty());
+        let reset = set_cache_directory_impl(&state, "   ".to_string())
+            .await
+            .unwrap();
+        assert_eq!(reset, "default");
+        assert_eq!(
+            state.db.get_setting("custom_blob_dir").unwrap().as_deref(),
+            Some("")
+        );
+        assert!(state.disk_size_cache.is_dirty());
+    }
+
+    #[tokio::test]
+    async fn clear_active_database_impl_clears_catalog_and_orphans_and_marks_cache_dirty() {
+        let (state, _dir) = AppState::new_for_test().await;
+        let blob_dir = state.db.resolve_blob_dir();
+        let data_dir = blob_dir.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let active_hash = format!("{:064x}", 0xaaaau64);
+        let other_hash = format!("{:064x}", 0xbbbbu64);
+        let active_file = data_dir.join(format!("{active_hash}.data"));
+        let other_file = data_dir.join(format!("{other_hash}.data"));
+
+        // Populate another private workspace first.
+        switch_network_database_impl(&state, "isolated-workspace".to_string())
+            .await
+            .unwrap();
+        crate::storage::blob_tracker::upsert_blob(
+            &state.db,
+            &other_hash,
+            Some("other.pdf"),
+            100,
+            false,
+            None,
+        )
+        .unwrap();
+        std::fs::write(&other_file, b"other-bytes").unwrap();
+
+        // Switch back to public workspace and populate catalog + settings + disk file.
+        switch_network_database_impl(&state, String::new())
+            .await
+            .unwrap();
+        state.db.set_setting("theme", "midnight").unwrap();
+        crate::storage::blob_tracker::upsert_blob(
+            &state.db,
+            &active_hash,
+            Some("active.pdf"),
+            200,
+            false,
+            None,
+        )
+        .unwrap();
+        std::fs::write(&active_file, b"active-bytes").unwrap();
+
+        state.disk_size_cache.refresh_now(blob_dir.clone()).await;
+        assert!(!state.disk_size_cache.is_dirty());
+
+        clear_active_database_impl(&state).await.unwrap();
+
+        assert!(
+            state.disk_size_cache.is_dirty(),
+            "clear_active_database_impl must mark disk_size_cache dirty"
+        );
+        assert!(crate::storage::blob_tracker::get_blob(&state.db, &active_hash)
+            .unwrap()
+            .is_none());
+        assert!(!active_file.exists());
+        assert_eq!(
+            state.db.get_setting("theme").unwrap().as_deref(),
+            Some("midnight")
+        );
+
+        // Isolated workspace and its disk blob remain intact.
+        assert!(other_file.exists());
+        switch_network_database_impl(&state, "isolated-workspace".to_string())
+            .await
+            .unwrap();
+        assert!(crate::storage::blob_tracker::get_blob(&state.db, &other_hash)
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn settings_impl_handlers_persist_and_validate_inputs() {
+        let (state, _dir) = AppState::new_for_test().await;
+
+        // set_cache_limit_impl (bytes only, full_mirror only, both)
+        set_cache_limit_impl(&state, Some(123_456), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            state.db.get_setting("cache_limit_bytes").unwrap().as_deref(),
+            Some("123456")
+        );
+        set_cache_limit_impl(&state, None, Some(true))
+            .await
+            .unwrap();
+        assert_eq!(
+            state.db.get_setting("full_mirror").unwrap().as_deref(),
+            Some("true")
+        );
+        set_cache_limit_impl(&state, Some(654_321), Some(false))
+            .await
+            .unwrap();
+        assert_eq!(
+            state.db.get_setting("cache_limit_bytes").unwrap().as_deref(),
+            Some("654321")
+        );
+        assert_eq!(
+            state.db.get_setting("full_mirror").unwrap().as_deref(),
+            Some("false")
+        );
+
+        // set_full_mirror_impl
+        set_full_mirror_impl(&state, true).await.unwrap();
+        assert_eq!(
+            state.db.get_setting("full_mirror").unwrap().as_deref(),
+            Some("true")
+        );
+
+        // set_battery_mode_impl + normalize_battery_mode
+        assert_eq!(normalize_battery_mode("  ECO  ").unwrap(), "eco");
+        assert_eq!(normalize_battery_mode("Pause").unwrap(), "pause");
+        assert_eq!(normalize_battery_mode("NORMAL").unwrap(), "normal");
+        assert!(normalize_battery_mode("turbo").is_err());
+
+        set_battery_mode_impl(&state, "  Eco ".to_string())
+            .await
+            .unwrap();
+        assert_eq!(
+            state.db.get_setting("battery_mode").unwrap().as_deref(),
+            Some("eco")
+        );
+        let bad_mode_err = set_battery_mode_impl(&state, "invalid_mode".to_string())
+            .await
+            .unwrap_err();
+        assert!(
+            bad_mode_err.contains("Unknown battery mode"),
+            "unexpected error: {bad_mode_err}"
+        );
+
+        // set_bandwidth_cap_impl
+        set_bandwidth_cap_impl(&state, "  2mb  ".to_string())
+            .await
+            .unwrap();
+        assert_eq!(
+            state.db.get_setting("bandwidth_cap").unwrap().as_deref(),
+            Some("2mb")
+        );
+
+        // set_warn_metered_impl
+        set_warn_metered_impl(&state, false).await.unwrap();
+        assert_eq!(
+            state.db.get_setting("warn_metered").unwrap().as_deref(),
+            Some("false")
+        );
+
+        // set_auto_host_public_files_impl
+        set_auto_host_public_files_impl(&state, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            state
+                .db
+                .get_setting("auto_host_public_files")
+                .unwrap()
+                .as_deref(),
+            Some("true")
+        );
+
+        // set_relay_url_impl (allowed keywords, valid https URL, and rejected invalid URLs)
+        for valid in ["", "default", "global", "eu", "https://relay.example.org/"] {
+            set_relay_url_impl(&state, valid.to_string()).await.unwrap();
+            assert_eq!(
+                state.db.get_setting("relay_url").unwrap().as_deref(),
+                Some(valid)
+            );
+        }
+        for invalid in [
+            "http://relay.example.org/",
+            "https://127.0.0.1/",
+            "https://localhost/",
+            "ftp://relay.example.org/",
+        ] {
+            let err = set_relay_url_impl(&state, invalid.to_string())
+                .await
+                .unwrap_err();
+            assert!(
+                err.contains("Invalid relay URL"),
+                "expected Invalid relay URL for '{invalid}', got: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn network_database_impl_handlers_list_switch_transfer_and_delete() {
+        let (state, _dir) = AppState::new_for_test().await;
+
+        // Switch to private workspace A and seed a transferable blob.
+        switch_network_database_impl(&state, "  ws-alpha  ".to_string())
+            .await
+            .unwrap();
+        assert_eq!(state.db.active_network_secret(), "ws-alpha");
+
+        let hash = format!("{:064x}", 0x123456u64);
+        crate::storage::blob_tracker::upsert_blob(
+            &state.db,
+            &hash,
+            Some("notes.pdf"),
+            512,
+            true,
+            None,
+        )
+        .unwrap();
+
+        // Transfer from ws-alpha to default public workspace ("").
+        let summary = transfer_network_files_impl(&state, "ws-alpha".to_string(), String::new())
+            .await
+            .unwrap();
+        assert_eq!(summary.transferred_count, 1);
+
+        // List network databases must include both "" and "ws-alpha".
+        let list = list_network_databases_impl(&state).await.unwrap();
+        assert!(list.iter().any(|n| n.network_secret.is_empty()));
+        assert!(list.iter().any(|n| n.network_secret == "ws-alpha"));
+
+        // Deleting the currently active workspace ("ws-alpha") must fail.
+        assert!(
+            delete_network_database_impl(&state, "ws-alpha".to_string())
+                .await
+                .is_err()
+        );
+
+        // Switch back to public workspace; verify transferred blob arrived.
+        switch_network_database_impl(&state, String::new())
+            .await
+            .unwrap();
+        assert!(crate::storage::blob_tracker::get_blob(&state.db, &hash)
+            .unwrap()
+            .is_some());
+
+        // Now deleting inactive "ws-alpha" succeeds.
+        delete_network_database_impl(&state, "ws-alpha".to_string())
+            .await
+            .unwrap();
+        let list_after = list_network_databases_impl(&state).await.unwrap();
+        assert!(!list_after.iter().any(|n| n.network_secret == "ws-alpha"));
     }
 }
