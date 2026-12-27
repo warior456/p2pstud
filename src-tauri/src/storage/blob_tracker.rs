@@ -1,7 +1,7 @@
 // src-tauri/src/storage/blob_tracker.rs
 // CRUD operations on the local_blobs SQLite table and file_delete_votes table.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
@@ -2159,6 +2159,79 @@ pub fn is_blob_authorized_for_serving(db: &Database, hash: &str) -> Result<bool>
         .query_row(params![hash, now], |_| Ok(true))
         .optional()?
         .unwrap_or(false);
+    Ok(authorized)
+}
+
+/// Batched authorization check for serving one or more blobs over `iroh_blobs` in a single
+/// SQLite mutex acquisition.
+///
+/// Returns the subset of normalized lowercase hashes from `hashes` that are present in
+/// `local_blobs`, NOT actively quarantined, NOT locally blocked in `blocked_blobs`, and
+/// NOT tombstoned in `deleted_blobs`.
+pub fn filter_authorized_blobs_for_serving(
+    db: &Database,
+    hashes: &[String],
+) -> Result<HashSet<String>> {
+    if hashes.is_empty() {
+        return Ok(HashSet::new());
+    }
+
+    let now = now_unix();
+    let conn = db.lock();
+    let mut authorized = HashSet::with_capacity(hashes.len().min(256));
+
+    if hashes.len() == 1 {
+        let normalized = hashes[0].to_ascii_lowercase();
+        let allowed: bool = conn
+            .prepare_cached(
+                "SELECT 1
+                 FROM local_blobs b
+                 WHERE b.hash = ?1
+                   AND NOT (b.is_quarantined = 1 AND (b.quarantine_expires_at IS NULL OR b.quarantine_expires_at > ?2))
+                   AND NOT EXISTS (SELECT 1 FROM blocked_blobs bl WHERE bl.hash = b.hash)
+                   AND NOT EXISTS (SELECT 1 FROM deleted_blobs db WHERE db.hash = b.hash)
+                 LIMIT 1",
+            )?
+            .query_row(params![&normalized, now], |_| Ok(true))
+            .optional()?
+            .unwrap_or(false);
+        if allowed {
+            authorized.insert(normalized);
+        }
+        return Ok(authorized);
+    }
+
+    // Chunk at 256 so placeholder counts always stay well below SQLite's bind parameter limit.
+    const CHUNK_SIZE: usize = 256;
+    for chunk in hashes.chunks(CHUNK_SIZE) {
+        let mut placeholders = String::with_capacity(chunk.len() * 4);
+        let mut sql_params: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 1);
+        sql_params.push(rusqlite::types::Value::Integer(now));
+        for (idx, h) in chunk.iter().enumerate() {
+            if idx > 0 {
+                placeholders.push_str(", ");
+            }
+            placeholders.push('?');
+            placeholders.push_str(&(idx + 2).to_string());
+            sql_params.push(rusqlite::types::Value::Text(h.to_ascii_lowercase()));
+        }
+        let sql = format!(
+            "SELECT b.hash
+             FROM local_blobs b
+             WHERE b.hash IN ({placeholders})
+               AND NOT (b.is_quarantined = 1 AND (b.quarantine_expires_at IS NULL OR b.quarantine_expires_at > ?1))
+               AND NOT EXISTS (SELECT 1 FROM blocked_blobs bl WHERE bl.hash = b.hash)
+               AND NOT EXISTS (SELECT 1 FROM deleted_blobs db WHERE db.hash = b.hash)"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(sql_params.iter()), |row| {
+            row.get::<_, String>(0)
+        })?;
+        for row in rows {
+            authorized.insert(row?.to_ascii_lowercase());
+        }
+    }
+
     Ok(authorized)
 }
 

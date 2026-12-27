@@ -1953,50 +1953,91 @@ pub(crate) fn record_authenticated_swarm_peer_at(
 
 type PeerRateLimiterMap = std::collections::HashMap<iroh::EndpointId, (u32, std::time::Instant)>;
 
-fn peer_sync_rate_limiter() -> &'static std::sync::Mutex<PeerRateLimiterMap> {
-    static LIMITER: std::sync::OnceLock<std::sync::Mutex<PeerRateLimiterMap>> =
-        std::sync::OnceLock::new();
-    LIMITER.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+/// Per-peer fixed-window rate limiter with bounded memory and fail-closed mutex handling.
+#[derive(Debug)]
+pub(crate) struct PeerRateLimiter {
+    entries: std::sync::Mutex<PeerRateLimiterMap>,
+    max_per_window: u32,
+    window: std::time::Duration,
+    max_tracked_peers: usize,
 }
 
-fn check_peer_sync_rate_limit(peer_id: iroh::EndpointId) -> bool {
-    const MAX_STREAMS_PER_WINDOW: u32 = 40;
-    const WINDOW_DURATION: std::time::Duration = std::time::Duration::from_secs(10);
-    const MAX_TRACKED_PEERS: usize = 4096;
+impl PeerRateLimiter {
+    const DEFAULT_MAX_TRACKED_PEERS: usize = 4096;
 
-    // SECURITY (AUDIT-07): Fail closed on poisoned mutex rather than bypassing rate limit.
-    let mut lock = match peer_sync_rate_limiter().lock() {
-        Ok(guard) => guard,
-        Err(_) => return false,
-    };
-
-    let now = std::time::Instant::now();
-    // Periodically evict stale entries to bound memory usage under ephemeral-key floods.
-    if lock.len() >= 1024 {
-        lock.retain(|_, (_, ts)| now.duration_since(*ts) <= WINDOW_DURATION * 2);
-    }
-    if !lock.contains_key(&peer_id) && lock.len() >= MAX_TRACKED_PEERS {
-        // SECURITY (AUDIT-43): Evict oldest tracked entry (LRU) rather than globally locking out
-        // all new legitimate peers under ephemeral-key floods.
-        if let Some(oldest_key) = lock
-            .iter()
-            .min_by_key(|(_, (_, ts))| *ts)
-            .map(|(k, _)| *k)
-        {
-            lock.remove(&oldest_key);
+    pub(crate) fn new(max_per_window: u32, window: std::time::Duration) -> Self {
+        Self {
+            entries: std::sync::Mutex::new(std::collections::HashMap::new()),
+            max_per_window,
+            window,
+            max_tracked_peers: Self::DEFAULT_MAX_TRACKED_PEERS,
         }
     }
 
-    let entry = lock.entry(peer_id).or_insert((0, now));
-    if now.duration_since(entry.1) > WINDOW_DURATION {
-        *entry = (1, now);
-        true
-    } else if entry.0 < MAX_STREAMS_PER_WINDOW {
-        entry.0 += 1;
-        true
-    } else {
-        false
+    pub(crate) fn check(&self, peer_id: iroh::EndpointId) -> bool {
+        // SECURITY (AUDIT-07): Fail closed on poisoned mutex rather than bypassing rate limit.
+        let mut lock = match self.entries.lock() {
+            Ok(guard) => guard,
+            Err(_) => return false,
+        };
+
+        let now = std::time::Instant::now();
+        // Periodically evict stale entries to bound memory usage under ephemeral-key floods.
+        if lock.len() >= 1024 {
+            lock.retain(|_, (_, ts)| now.duration_since(*ts) <= self.window * 2);
+        }
+        if !lock.contains_key(&peer_id) && lock.len() >= self.max_tracked_peers {
+            // Prune expired windows first before evicting active peers.
+            lock.retain(|_, (_, ts)| now.duration_since(*ts) <= self.window);
+            if lock.len() >= self.max_tracked_peers {
+                // SECURITY (AUDIT-43): Prefer evicting the oldest under-limit peer so single-request
+                // ephemeral floods cannot reset active rate-limit bans; fall back to oldest overall.
+                let evict_key = lock
+                    .iter()
+                    .filter(|(_, (count, _))| *count < self.max_per_window)
+                    .min_by_key(|(_, (_, ts))| *ts)
+                    .or_else(|| lock.iter().min_by_key(|(_, (_, ts))| *ts))
+                    .map(|(k, _)| *k);
+                if let Some(oldest_key) = evict_key {
+                    lock.remove(&oldest_key);
+                }
+            }
+        }
+
+        let entry = lock.entry(peer_id).or_insert((0, now));
+        if now.duration_since(entry.1) > self.window {
+            *entry = (1, now);
+            true
+        } else if entry.0 < self.max_per_window {
+            entry.0 += 1;
+            true
+        } else {
+            false
+        }
     }
+}
+
+fn peer_sync_rate_limiter() -> &'static PeerRateLimiter {
+    static LIMITER: std::sync::OnceLock<PeerRateLimiter> = std::sync::OnceLock::new();
+    LIMITER.get_or_init(|| PeerRateLimiter::new(40, std::time::Duration::from_secs(10)))
+}
+
+fn check_peer_sync_rate_limit(peer_id: iroh::EndpointId) -> bool {
+    peer_sync_rate_limiter().check(peer_id)
+}
+
+/// Dedicated per-peer rate limiter for multiplexed incoming `iroh_blobs` streams
+/// (`GetRequest`, `GetManyRequest`, `ObserveRequest`). Sized to allow normal multi-file
+/// download bursts during catalog sync while throttling abusive stream floods on a single
+/// long-lived QUIC connection.
+pub(crate) fn peer_blob_stream_rate_limiter() -> &'static Arc<PeerRateLimiter> {
+    static LIMITER: std::sync::OnceLock<Arc<PeerRateLimiter>> = std::sync::OnceLock::new();
+    LIMITER.get_or_init(|| Arc::new(PeerRateLimiter::new(120, std::time::Duration::from_secs(10))))
+}
+
+/// Rate limit incoming multiplexed blob streams per peer.
+pub fn check_peer_blob_stream_rate_limit(peer_id: iroh::EndpointId) -> bool {
+    peer_blob_stream_rate_limiter().check(peer_id)
 }
 
 fn register_active_peer_in_swarm_gen(
