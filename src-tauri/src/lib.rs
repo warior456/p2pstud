@@ -186,6 +186,25 @@ impl AppState {
         }
     }
 
+    /// Non-consuming check for whether `path` is currently approved for `purpose` within TTL.
+    /// Used by `inspect_app_backup` so inspecting a selected backup archive does not consume
+    /// the single-use approval required by `restore_app_backup`.
+    pub fn is_path_approved_for(&self, purpose: ApprovalPurpose, path: &str) -> bool {
+        let normalized = normalize_approval_path(path);
+        if normalized.is_empty() {
+            return false;
+        }
+        if let Ok(mut map) = self.approved_paths.lock() {
+            let now = std::time::Instant::now();
+            map.retain(|_, ts| now.saturating_duration_since(*ts) <= PATH_APPROVAL_TTL);
+            map.get(&(purpose, normalized))
+                .map(|ts| now.saturating_duration_since(*ts) <= PATH_APPROVAL_TTL)
+                .unwrap_or(false)
+        } else {
+            false
+        }
+    }
+
     /// Revoke any paired approval entry for `path` (e.g. when a `.zip` chosen via native picker
     /// is consumed by either `import_zip_file` or `upload_file_path`, keeping approvals single-use).
     pub fn revoke_approved_path_for(&self, purpose: ApprovalPurpose, path: &str) {
@@ -708,6 +727,7 @@ pub fn run() {
             commands::backup_cmds::export_app_backup,
             commands::backup_cmds::pick_backup_save_dialog,
             commands::backup_cmds::pick_backup_restore_dialog,
+            commands::backup_cmds::inspect_app_backup,
             commands::backup_cmds::restore_app_backup,
             commands::backup_cmds::export_folder_zip_preflight,
             commands::backup_cmds::pick_folder_export_save_dialog,
