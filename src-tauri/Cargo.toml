@@ -68,6 +68,8 @@ tracing-subscriber  = { version = "0.3", features = ["env-filter"] }
 
 # Utilities
 bytes          = "1"
+crc32fast      = "1"
+img-parts      = "0.4"
 rand           = "0.10"
 unicode-normalization = "0.1"
 tempfile       = "3"
