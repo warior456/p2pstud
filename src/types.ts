@@ -167,6 +167,12 @@ export interface ExportPreflightInfo {
   total_size_bytes: number;
 }
 
+export interface BackupArchiveInfo {
+  has_database: boolean;
+  has_encrypted_identity: boolean;
+  has_legacy_identity: boolean;
+}
+
 export interface UpdateInfo {
   current_version: string;
   version: string;

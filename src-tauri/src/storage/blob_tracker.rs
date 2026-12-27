@@ -1,7 +1,7 @@
 // src-tauri/src/storage/blob_tracker.rs
 // CRUD operations on the local_blobs SQLite table and file_delete_votes table.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
@@ -28,6 +28,30 @@ pub const MAX_UNCACHED_PER_SENDER: i64 = 500;
 
 /// Maximum total uncached (catalog-only) rows permitted globally across all owners.
 pub const MAX_UNCACHED_TOTAL: i64 = 5000;
+
+/// Maximum remote deletion tombstones permitted per canonical owner node ID.
+pub const MAX_REMOTE_TOMBSTONES_PER_OWNER: i64 = 200;
+
+/// Maximum total remote (non-local-origin) deletion tombstones permitted globally.
+pub const MAX_REMOTE_TOMBSTONES_TOTAL: i64 = 5000;
+
+/// Rolling time window (in seconds) during which quarantine reports remain active (1 hour).
+pub const QUARANTINE_REPORT_WINDOW_SECS: i64 = 3600;
+
+/// Maximum active quarantine reports stored per catalog hash.
+pub const MAX_QUARANTINE_REPORTS_PER_HASH: i64 = 128;
+
+/// Maximum active quarantine reports stored globally across all hashes.
+pub const MAX_QUARANTINE_REPORTS_GLOBAL: i64 = 4096;
+
+/// Maximum file rating rows stored per catalog hash.
+pub const MAX_FILE_RATINGS_PER_HASH: i64 = 256;
+
+/// Maximum file rating rows stored globally across all hashes.
+pub const MAX_FILE_RATINGS_GLOBAL: i64 = 10_000;
+
+/// Maximum distinct reasons returned by `get_quarantine_info`.
+pub const MAX_QUARANTINE_INFO_REASONS: i64 = 20;
 
 /// Parse and canonicalize a remote node ID as a valid `iroh::PublicKey`.
 /// Returns `None` if missing, empty, or not a valid `iroh::PublicKey`.
@@ -176,27 +200,6 @@ pub fn is_blob_tombstoned(db: &Database, hash: &str) -> Result<bool> {
         .optional()?
         .unwrap_or(false);
     Ok(exists)
-}
-
-/// Retrieve all recorded deletion tombstones.
-pub fn list_all_tombstones(db: &Database) -> Result<Vec<DeletionTombstone>> {
-    let conn = db.lock();
-    let mut stmt = conn.prepare(
-        "SELECT hash, owner_node_id, deleted_at, signature FROM deleted_blobs ORDER BY deleted_at DESC",
-    )?;
-    let rows = stmt.query_map([], |r| {
-        Ok(DeletionTombstone {
-            hash: r.get(0)?,
-            owner_node_id: r.get(1)?,
-            deleted_at: r.get(2)?,
-            signature: r.get(3)?,
-        })
-    })?;
-    let mut tombstones = Vec::new();
-    for row in rows {
-        tombstones.push(row?);
-    }
-    Ok(tombstones)
 }
 
 /// Retrieve at most `limit` deletion tombstones directly in SQL for catalog synchronization.
@@ -357,12 +360,19 @@ pub fn record_deletion_tombstone_ext(db: &Database, tombstone: &DeletionTombston
             );
             return Ok(false);
         }
-        let (owner_tombstone_count, existing_tombstone_owner): (i64, Option<String>) = {
+        let (owner_tombstone_count, remote_tombstone_count, existing_tombstone_owner): (i64, i64, Option<String>) = {
             let conn = db.lock();
             let count: i64 = conn
                 .query_row(
                     "SELECT COUNT(*) FROM deleted_blobs WHERE owner_node_id = ?1",
                     params![canon_owner],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let remote_total: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM deleted_blobs WHERE is_local_origin = 0",
+                    [],
                     |r| r.get(0),
                 )
                 .unwrap_or(0);
@@ -374,7 +384,7 @@ pub fn record_deletion_tombstone_ext(db: &Database, tombstone: &DeletionTombston
                 )
                 .optional()
                 .unwrap_or(None);
-            (count, existing_owner)
+            (count, remote_total, existing_owner)
         };
         if let Some(ref existing_owner) = existing_tombstone_owner {
             if !crate::storage::db::is_matching_node_id(existing_owner, &canon_owner) {
@@ -388,12 +398,21 @@ pub fn record_deletion_tombstone_ext(db: &Database, tombstone: &DeletionTombston
             }
             has_same_owner_tombstone = true;
         }
-        if existing_tombstone_owner.is_none() && owner_tombstone_count >= 200 {
-            tracing::warn!(
-                owner = %canon_owner,
-                "Rejected remote deletion tombstone: per-peer tombstone cap reached"
-            );
-            return Ok(false);
+        if existing_tombstone_owner.is_none() {
+            if remote_tombstone_count >= MAX_REMOTE_TOMBSTONES_TOTAL {
+                tracing::warn!(
+                    remote_tombstone_count,
+                    "Rejected remote deletion tombstone: global remote tombstone cap reached"
+                );
+                return Ok(false);
+            }
+            if owner_tombstone_count >= MAX_REMOTE_TOMBSTONES_PER_OWNER {
+                tracing::warn!(
+                    owner = %canon_owner,
+                    "Rejected remote deletion tombstone: per-peer tombstone cap reached"
+                );
+                return Ok(false);
+            }
         }
     }
 
@@ -446,19 +465,34 @@ pub fn record_deletion_tombstone_ext(db: &Database, tombstone: &DeletionTombston
     }
 
     // 3. Persist verified tombstone in SQLite (keep deleted_at and signature atomic;
-    // never let a remote tombstone overwrite another owner's tombstone or downgrade a newer signature).
+    // never let a remote tombstone overwrite another owner's tombstone, downgrade a newer signature,
+    // or clear local-origin protection).
     {
         let conn = db.lock();
         if is_local_origin {
             conn.execute(
-                "INSERT INTO deleted_blobs(hash, owner_node_id, deleted_at, signature)
-                 VALUES(?1, ?2, ?3, ?4)
+                "INSERT INTO deleted_blobs(hash, owner_node_id, deleted_at, signature, is_local_origin)
+                 VALUES(?1, ?2, ?3, ?4, 1)
                  ON CONFLICT(hash) DO UPDATE SET
-                     owner_node_id = excluded.owner_node_id,
-                     deleted_at    = excluded.deleted_at,
-                     signature     = excluded.signature
-                 WHERE excluded.deleted_at > deleted_blobs.deleted_at
-                    OR deleted_blobs.owner_node_id != excluded.owner_node_id",
+                     owner_node_id = CASE
+                         WHEN excluded.deleted_at > deleted_blobs.deleted_at
+                           OR deleted_blobs.owner_node_id != excluded.owner_node_id
+                         THEN excluded.owner_node_id
+                         ELSE deleted_blobs.owner_node_id
+                     END,
+                     deleted_at = CASE
+                         WHEN excluded.deleted_at > deleted_blobs.deleted_at
+                           OR deleted_blobs.owner_node_id != excluded.owner_node_id
+                         THEN excluded.deleted_at
+                         ELSE deleted_blobs.deleted_at
+                     END,
+                     signature = CASE
+                         WHEN excluded.deleted_at > deleted_blobs.deleted_at
+                           OR deleted_blobs.owner_node_id != excluded.owner_node_id
+                         THEN excluded.signature
+                         ELSE deleted_blobs.signature
+                     END,
+                     is_local_origin = 1",
                 params![
                     tombstone.hash,
                     canon_owner,
@@ -467,9 +501,51 @@ pub fn record_deletion_tombstone_ext(db: &Database, tombstone: &DeletionTombston
                 ],
             )?;
         } else {
+            // Re-verify global and per-peer caps inside the write lock for new hashes to
+            // prevent concurrent remote tombstone calls from overshooting the limits.
+            if !has_same_owner_tombstone {
+                let exists_now: bool = conn
+                    .query_row(
+                        "SELECT 1 FROM deleted_blobs WHERE hash = ?1 LIMIT 1",
+                        params![tombstone.hash],
+                        |_| Ok(true),
+                    )
+                    .optional()?
+                    .unwrap_or(false);
+                if !exists_now {
+                    let remote_total: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM deleted_blobs WHERE is_local_origin = 0",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(0);
+                    if remote_total >= MAX_REMOTE_TOMBSTONES_TOTAL {
+                        tracing::warn!(
+                            remote_tombstone_count = remote_total,
+                            "Rejected remote deletion tombstone: global remote tombstone cap reached"
+                        );
+                        return Ok(false);
+                    }
+                    let owner_count: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM deleted_blobs WHERE owner_node_id = ?1",
+                            params![canon_owner],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(0);
+                    if owner_count >= MAX_REMOTE_TOMBSTONES_PER_OWNER {
+                        tracing::warn!(
+                            owner = %canon_owner,
+                            "Rejected remote deletion tombstone: per-peer tombstone cap reached"
+                        );
+                        return Ok(false);
+                    }
+                }
+            }
             conn.execute(
-                "INSERT INTO deleted_blobs(hash, owner_node_id, deleted_at, signature)
-                 VALUES(?1, ?2, ?3, ?4)
+                "INSERT INTO deleted_blobs(hash, owner_node_id, deleted_at, signature, is_local_origin)
+                 VALUES(?1, ?2, ?3, ?4, 0)
                  ON CONFLICT(hash) DO UPDATE SET
                      deleted_at = excluded.deleted_at,
                      signature  = excluded.signature
@@ -1242,6 +1318,12 @@ fn delete_blob_tx(tx: &rusqlite::Transaction<'_>, hash: &str) -> Result<()> {
         .prepare_cached("DELETE FROM file_seeds WHERE hash = ?1")?
         .execute(params![hash]);
     let _ = tx
+        .prepare_cached("DELETE FROM quarantine_reports WHERE hash = ?1")?
+        .execute(params![hash]);
+    let _ = tx
+        .prepare_cached("DELETE FROM file_ratings WHERE hash = ?1")?
+        .execute(params![hash]);
+    let _ = tx
         .prepare_cached("DELETE FROM catalog_entry_senders WHERE hash = ?1")?
         .execute(params![hash]);
     tx.prepare_cached("DELETE FROM local_blobs WHERE hash = ?1")?
@@ -1719,15 +1801,28 @@ pub fn ingest_remote_tombstones_batch(
                 }
             }
 
-            // Per-peer tombstone cap on canonical owner (AUDIT-28, TRACK-6)
+            // Global and per-peer tombstone caps on new remote hashes (AUDIT-28, TRACK-6)
             if existing_tombstone_owner.is_none() {
+                let remote_tombstone_count: i64 = tx
+                    .prepare_cached(
+                        "SELECT COUNT(*) FROM deleted_blobs WHERE is_local_origin = 0",
+                    )?
+                    .query_row([], |r| r.get(0))
+                    .unwrap_or(0);
+                if remote_tombstone_count >= MAX_REMOTE_TOMBSTONES_TOTAL {
+                    tracing::warn!(
+                        remote_tombstone_count,
+                        "Rejected remote deletion tombstone: global remote tombstone cap reached"
+                    );
+                    continue;
+                }
                 let owner_tombstone_count: i64 = tx
                     .prepare_cached(
                         "SELECT COUNT(*) FROM deleted_blobs WHERE owner_node_id = ?1",
                     )?
                     .query_row(params![canon_owner], |r| r.get(0))
                     .unwrap_or(0);
-                if owner_tombstone_count >= 200 {
+                if owner_tombstone_count >= MAX_REMOTE_TOMBSTONES_PER_OWNER {
                     tracing::warn!(
                         owner = %canon_owner,
                         "Rejected remote deletion tombstone: per-peer tombstone cap reached"
@@ -1786,10 +1881,11 @@ pub fn ingest_remote_tombstones_batch(
             }
 
             // Persist verified tombstone (keep deleted_at and signature atomic;
-            // never overwrite another owner's tombstone or downgrade a newer signature)
+            // never overwrite another owner's tombstone, downgrade a newer signature,
+            // or clear local-origin protection)
             tx.prepare_cached(
-                "INSERT INTO deleted_blobs(hash, owner_node_id, deleted_at, signature)
-                 VALUES(?1, ?2, ?3, ?4)
+                "INSERT INTO deleted_blobs(hash, owner_node_id, deleted_at, signature, is_local_origin)
+                 VALUES(?1, ?2, ?3, ?4, 0)
                  ON CONFLICT(hash) DO UPDATE SET
                      deleted_at = excluded.deleted_at,
                      signature  = excluded.signature
@@ -1898,13 +1994,17 @@ pub fn set_pinned(db: &Database, hash: &str, pinned: bool) -> Result<()> {
     Ok(())
 }
 
-/// Delete a blob record and all its associated delete votes, keep votes, and seed records.
+/// Delete a blob record and all its associated delete votes, keep votes, seed records,
+/// quarantine reports, and file ratings.
 pub fn delete_blob(db: &Database, hash: &str) -> Result<()> {
     let hash = hash.to_ascii_lowercase();
     let conn = db.lock();
     let _ = conn.execute("DELETE FROM file_delete_votes WHERE hash = ?1", params![hash]);
     let _ = conn.execute("DELETE FROM file_keep_votes WHERE hash = ?1", params![hash]);
     let _ = conn.execute("DELETE FROM file_seeds WHERE hash = ?1", params![hash]);
+    let _ = conn.execute("DELETE FROM quarantine_reports WHERE hash = ?1", params![hash]);
+    let _ = conn.execute("DELETE FROM file_ratings WHERE hash = ?1", params![hash]);
+    let _ = conn.execute("DELETE FROM catalog_entry_senders WHERE hash = ?1", params![hash]);
     conn.execute("DELETE FROM local_blobs WHERE hash = ?1", params![hash])?;
     Ok(())
 }
@@ -2184,6 +2284,79 @@ pub fn is_blob_authorized_for_serving(db: &Database, hash: &str) -> Result<bool>
     Ok(authorized)
 }
 
+/// Batched authorization check for serving one or more blobs over `iroh_blobs` in a single
+/// SQLite mutex acquisition.
+///
+/// Returns the subset of normalized lowercase hashes from `hashes` that are present in
+/// `local_blobs`, NOT actively quarantined, NOT locally blocked in `blocked_blobs`, and
+/// NOT tombstoned in `deleted_blobs`.
+pub fn filter_authorized_blobs_for_serving(
+    db: &Database,
+    hashes: &[String],
+) -> Result<HashSet<String>> {
+    if hashes.is_empty() {
+        return Ok(HashSet::new());
+    }
+
+    let now = now_unix();
+    let conn = db.lock();
+    let mut authorized = HashSet::with_capacity(hashes.len().min(256));
+
+    if hashes.len() == 1 {
+        let normalized = hashes[0].to_ascii_lowercase();
+        let allowed: bool = conn
+            .prepare_cached(
+                "SELECT 1
+                 FROM local_blobs b
+                 WHERE b.hash = ?1
+                   AND NOT (b.is_quarantined = 1 AND (b.quarantine_expires_at IS NULL OR b.quarantine_expires_at > ?2))
+                   AND NOT EXISTS (SELECT 1 FROM blocked_blobs bl WHERE bl.hash = b.hash)
+                   AND NOT EXISTS (SELECT 1 FROM deleted_blobs db WHERE db.hash = b.hash)
+                 LIMIT 1",
+            )?
+            .query_row(params![&normalized, now], |_| Ok(true))
+            .optional()?
+            .unwrap_or(false);
+        if allowed {
+            authorized.insert(normalized);
+        }
+        return Ok(authorized);
+    }
+
+    // Chunk at 256 so placeholder counts always stay well below SQLite's bind parameter limit.
+    const CHUNK_SIZE: usize = 256;
+    for chunk in hashes.chunks(CHUNK_SIZE) {
+        let mut placeholders = String::with_capacity(chunk.len() * 4);
+        let mut sql_params: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 1);
+        sql_params.push(rusqlite::types::Value::Integer(now));
+        for (idx, h) in chunk.iter().enumerate() {
+            if idx > 0 {
+                placeholders.push_str(", ");
+            }
+            placeholders.push('?');
+            placeholders.push_str(&(idx + 2).to_string());
+            sql_params.push(rusqlite::types::Value::Text(h.to_ascii_lowercase()));
+        }
+        let sql = format!(
+            "SELECT b.hash
+             FROM local_blobs b
+             WHERE b.hash IN ({placeholders})
+               AND NOT (b.is_quarantined = 1 AND (b.quarantine_expires_at IS NULL OR b.quarantine_expires_at > ?1))
+               AND NOT EXISTS (SELECT 1 FROM blocked_blobs bl WHERE bl.hash = b.hash)
+               AND NOT EXISTS (SELECT 1 FROM deleted_blobs db WHERE db.hash = b.hash)"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(sql_params.iter()), |row| {
+            row.get::<_, String>(0)
+        })?;
+        for row in rows {
+            authorized.insert(row?.to_ascii_lowercase());
+        }
+    }
+
+    Ok(authorized)
+}
+
 /// Look up a single blob by hash.
 pub fn get_blob(db: &Database, hash: &str) -> Result<Option<BlobRecord>> {
     let hash = hash.to_ascii_lowercase();
@@ -2327,7 +2500,43 @@ pub fn list_sync_catalog_entries(
 // ---------------------------------------------------------------------------
 
 /// Cast an upvote (+1), downvote (-1), or neutral (0) rating on a file.
+/// Enforces per-hash and global row caps on new rows; updates to existing voter rows
+/// and `rating == 0` withdrawals remain allowed at capacity.
 pub fn rate_file(db: &Database, hash: &str, voter_node_id: &str, rating: i8) -> Result<()> {
+    rate_file_with_limits(
+        db,
+        hash,
+        voter_node_id,
+        rating,
+        MAX_FILE_RATINGS_PER_HASH,
+        MAX_FILE_RATINGS_GLOBAL,
+        false,
+    )
+}
+
+/// Local-user variant of `rate_file` that evicts the oldest non-local row if remote
+/// entries have filled `file_ratings` to capacity, preserving local user ratings.
+pub fn rate_file_local(db: &Database, hash: &str, voter_node_id: &str, rating: i8) -> Result<()> {
+    rate_file_with_limits(
+        db,
+        hash,
+        voter_node_id,
+        rating,
+        MAX_FILE_RATINGS_PER_HASH,
+        MAX_FILE_RATINGS_GLOBAL,
+        true,
+    )
+}
+
+fn rate_file_with_limits(
+    db: &Database,
+    hash: &str,
+    voter_node_id: &str,
+    rating: i8,
+    max_per_hash: i64,
+    max_global: i64,
+    is_local: bool,
+) -> Result<()> {
     if ![-1, 0, 1].contains(&rating) {
         anyhow::bail!("Rating must be -1, 0, or 1");
     }
@@ -2335,22 +2544,99 @@ pub fn rate_file(db: &Database, hash: &str, voter_node_id: &str, rating: i8) -> 
     let canon_voter = canonical_governance_voter_id(voter_node_id, None);
     let now = now_unix();
     let conn = db.lock();
+    let tx = conn.unchecked_transaction()?;
+
     if rating == 0 {
-        conn.execute(
+        tx.execute(
             "DELETE FROM file_ratings WHERE hash = ?1 AND voter_node_id = ?2",
             params![hash, canon_voter],
         )?;
     } else {
-        conn.execute(
-            "INSERT INTO file_ratings(hash, voter_node_id, rating, voted_at)
-             VALUES(?1, ?2, ?3, ?4)
-             ON CONFLICT(hash, voter_node_id) DO UPDATE SET rating = excluded.rating, voted_at = excluded.voted_at",
-            params![hash, canon_voter, rating, now],
-        )?;
+        let already_exists: bool = tx
+            .query_row(
+                "SELECT 1 FROM file_ratings WHERE hash = ?1 AND voter_node_id = ?2",
+                params![hash, canon_voter],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+
+        if already_exists {
+            tx.execute(
+                "UPDATE file_ratings SET rating = ?3, voted_at = ?4
+                 WHERE hash = ?1 AND voter_node_id = ?2",
+                params![hash, canon_voter, rating, now],
+            )?;
+        } else {
+            let hash_count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM file_ratings WHERE hash = ?1",
+                params![hash],
+                |r| r.get(0),
+            )?;
+            let global_count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM file_ratings",
+                [],
+                |r| r.get(0),
+            )?;
+
+            if hash_count >= max_per_hash {
+                if !is_local {
+                    anyhow::bail!(
+                        "Per-file rating cap ({max_per_hash}) reached for hash {hash}"
+                    );
+                }
+                let to_evict = (hash_count - max_per_hash + 1).max(1);
+                let evicted = tx.execute(
+                    "DELETE FROM file_ratings WHERE rowid IN (
+                         SELECT rowid FROM file_ratings
+                         WHERE hash = ?1 AND voter_node_id != ?2
+                         ORDER BY voted_at ASC, rowid ASC
+                         LIMIT ?3
+                     )",
+                    params![hash, canon_voter, to_evict],
+                )? as i64;
+                if hash_count - evicted >= max_per_hash {
+                    anyhow::bail!(
+                        "Per-file rating cap ({max_per_hash}) reached for hash {hash}"
+                    );
+                }
+            }
+
+            let current_global: i64 = if hash_count >= max_per_hash {
+                tx.query_row("SELECT COUNT(*) FROM file_ratings", [], |r| r.get(0))?
+            } else {
+                global_count
+            };
+
+            if current_global >= max_global {
+                if !is_local {
+                    anyhow::bail!("Global file ratings cap ({max_global}) reached");
+                }
+                let to_evict = (current_global - max_global + 1).max(1);
+                let evicted = tx.execute(
+                    "DELETE FROM file_ratings WHERE rowid IN (
+                         SELECT rowid FROM file_ratings
+                         WHERE voter_node_id != ?1
+                         ORDER BY voted_at ASC, rowid ASC
+                         LIMIT ?2
+                     )",
+                    params![canon_voter, to_evict],
+                )? as i64;
+                if current_global - evicted >= max_global {
+                    anyhow::bail!("Global file ratings cap ({max_global}) reached");
+                }
+            }
+
+            tx.execute(
+                "INSERT INTO file_ratings(hash, voter_node_id, rating, voted_at)
+                 VALUES(?1, ?2, ?3, ?4)",
+                params![hash, canon_voter, rating, now],
+            )?;
+        }
     }
 
     // Check if quarantined file can be cleared by >= 80% clear votes
-    let is_quar: bool = conn
+    let is_quar: bool = tx
         .query_row(
             "SELECT is_quarantined FROM local_blobs WHERE hash = ?1",
             params![hash],
@@ -2359,7 +2645,7 @@ pub fn rate_file(db: &Database, hash: &str, voter_node_id: &str, rating: i8) -> 
         .unwrap_or(false);
 
     if is_quar {
-        let clear_votes: i64 = conn
+        let clear_votes: i64 = tx
             .query_row(
                 "SELECT COUNT(*) FROM file_ratings WHERE hash = ?1 AND rating = 1",
                 params![hash],
@@ -2367,22 +2653,23 @@ pub fn rate_file(db: &Database, hash: &str, voter_node_id: &str, rating: i8) -> 
             )
             .unwrap_or(0);
 
-        let report_votes: i64 = conn
+        let report_votes: i64 = tx
             .query_row(
-                "SELECT COUNT(*) FROM quarantine_reports WHERE hash = ?1",
-                params![hash],
+                "SELECT COUNT(*) FROM quarantine_reports WHERE hash = ?1 AND reported_at > (?2 - ?3)",
+                params![hash, now, QUARANTINE_REPORT_WINDOW_SECS],
                 |r| r.get(0),
             )
             .unwrap_or(0);
 
         let total = clear_votes + report_votes;
         if total > 0 && (clear_votes as f64 / total as f64) >= 0.80 {
-            let _ = conn.execute(
+            let _ = tx.execute(
                 "UPDATE local_blobs SET is_quarantined = 0, quarantine_expires_at = NULL WHERE hash = ?1",
                 params![hash],
             );
         }
     }
+    tx.commit()?;
     Ok(())
 }
 
@@ -2449,11 +2736,52 @@ pub fn is_starred(db: &Database, hash: &str) -> Result<bool> {
 }
 
 /// Report a file as dangerous. Triggers emergency quarantine if quorum of reports arrives in 1 hour.
+/// Prunes expired reports and enforces per-hash and global row caps on new reports while
+/// allowing existing reporters to refresh their report at capacity.
 pub fn report_dangerous(
     db: &Database,
     hash: &str,
     reporter_node_id: &str,
     reason: Option<&str>,
+) -> Result<QuarantineStatus> {
+    report_dangerous_with_limits(
+        db,
+        hash,
+        reporter_node_id,
+        reason,
+        MAX_QUARANTINE_REPORTS_PER_HASH,
+        MAX_QUARANTINE_REPORTS_GLOBAL,
+        false,
+    )
+}
+
+/// Local-user variant of `report_dangerous` that evicts the oldest non-local report if remote
+/// peers have filled `quarantine_reports` to capacity, preserving local user reports.
+pub fn report_dangerous_local(
+    db: &Database,
+    hash: &str,
+    reporter_node_id: &str,
+    reason: Option<&str>,
+) -> Result<QuarantineStatus> {
+    report_dangerous_with_limits(
+        db,
+        hash,
+        reporter_node_id,
+        reason,
+        MAX_QUARANTINE_REPORTS_PER_HASH,
+        MAX_QUARANTINE_REPORTS_GLOBAL,
+        true,
+    )
+}
+
+fn report_dangerous_with_limits(
+    db: &Database,
+    hash: &str,
+    reporter_node_id: &str,
+    reason: Option<&str>,
+    max_per_hash: i64,
+    max_global: i64,
+    is_local: bool,
 ) -> Result<QuarantineStatus> {
     const MAX_QUARANTINE_REASON_CHARS: usize = 256;
     let hash = hash.to_ascii_lowercase();
@@ -2473,20 +2801,109 @@ pub fn report_dangerous(
     });
     let now = now_unix();
     let conn = db.lock();
-    conn.execute(
-        "INSERT OR REPLACE INTO quarantine_reports(hash, reporter_node_id, reported_at, reason) VALUES(?1, ?2, ?3, ?4)",
-        params![hash, canon_reporter, now, sanitized_reason],
+    let tx = conn.unchecked_transaction()?;
+
+    // Prune expired quarantine reports before checking caps and inserting.
+    tx.execute(
+        "DELETE FROM quarantine_reports WHERE reported_at <= (?1 - ?2)",
+        params![now, QUARANTINE_REPORT_WINDOW_SECS],
     )?;
 
+    let already_exists: bool = tx
+        .query_row(
+            "SELECT 1 FROM quarantine_reports WHERE hash = ?1 AND reporter_node_id = ?2",
+            params![hash, canon_reporter],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+
+    if already_exists {
+        tx.execute(
+            "UPDATE quarantine_reports SET reported_at = ?3, reason = ?4
+             WHERE hash = ?1 AND reporter_node_id = ?2",
+            params![hash, canon_reporter, now, sanitized_reason],
+        )?;
+    } else {
+        let hash_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM quarantine_reports WHERE hash = ?1",
+            params![hash],
+            |r| r.get(0),
+        )?;
+        let global_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM quarantine_reports",
+            [],
+            |r| r.get(0),
+        )?;
+
+        if hash_count >= max_per_hash {
+            if !is_local {
+                tx.commit()?;
+                anyhow::bail!(
+                    "Per-file quarantine report cap ({max_per_hash}) reached for hash {hash}"
+                );
+            }
+            let to_evict = (hash_count - max_per_hash + 1).max(1);
+            let evicted = tx.execute(
+                "DELETE FROM quarantine_reports WHERE rowid IN (
+                     SELECT rowid FROM quarantine_reports
+                     WHERE hash = ?1 AND reporter_node_id != ?2
+                     ORDER BY reported_at ASC, rowid ASC
+                     LIMIT ?3
+                 )",
+                params![hash, canon_reporter, to_evict],
+            )? as i64;
+            if hash_count - evicted >= max_per_hash {
+                tx.commit()?;
+                anyhow::bail!(
+                    "Per-file quarantine report cap ({max_per_hash}) reached for hash {hash}"
+                );
+            }
+        }
+
+        let current_global: i64 = if hash_count >= max_per_hash {
+            tx.query_row("SELECT COUNT(*) FROM quarantine_reports", [], |r| r.get(0))?
+        } else {
+            global_count
+        };
+
+        if current_global >= max_global {
+            if !is_local {
+                tx.commit()?;
+                anyhow::bail!("Global quarantine reports cap ({max_global}) reached");
+            }
+            let to_evict = (current_global - max_global + 1).max(1);
+            let evicted = tx.execute(
+                "DELETE FROM quarantine_reports WHERE rowid IN (
+                     SELECT rowid FROM quarantine_reports
+                     WHERE reporter_node_id != ?1
+                     ORDER BY reported_at ASC, rowid ASC
+                     LIMIT ?2
+                 )",
+                params![canon_reporter, to_evict],
+            )? as i64;
+            if current_global - evicted >= max_global {
+                tx.commit()?;
+                anyhow::bail!("Global quarantine reports cap ({max_global}) reached");
+            }
+        }
+
+        tx.execute(
+            "INSERT INTO quarantine_reports(hash, reporter_node_id, reported_at, reason)
+             VALUES(?1, ?2, ?3, ?4)",
+            params![hash, canon_reporter, now, sanitized_reason],
+        )?;
+    }
+
     // Check distinct reports within the last 1 hour (3600 seconds)
-    let count: i64 = conn.query_row(
-        "SELECT COUNT(DISTINCT reporter_node_id) FROM quarantine_reports WHERE hash = ?1 AND reported_at > (?2 - 3600)",
-        params![hash, now],
+    let count: i64 = tx.query_row(
+        "SELECT COUNT(DISTINCT reporter_node_id) FROM quarantine_reports WHERE hash = ?1 AND reported_at > (?2 - ?3)",
+        params![hash, now, QUARANTINE_REPORT_WINDOW_SECS],
         |r| r.get(0),
     )?;
 
     // SECURITY (AUDIT-04): Locally pinned files are immune to remote quarantine lockout.
-    let is_pinned: bool = conn
+    let is_pinned: bool = tx
         .query_row(
             "SELECT is_pinned FROM local_blobs WHERE hash = ?1",
             params![hash],
@@ -2494,6 +2911,7 @@ pub fn report_dangerous(
         )
         .unwrap_or(false);
     if is_pinned {
+        tx.commit()?;
         return Ok(QuarantineStatus {
             is_quarantined: false,
             report_count: count as u32,
@@ -2501,7 +2919,7 @@ pub fn report_dangerous(
     }
 
     // Anti-Sybil Defense (VULN-03): Check existing community keep votes or stars
-    let keep_votes: i64 = conn
+    let keep_votes: i64 = tx
         .query_row(
             "SELECT COUNT(*) FROM file_keep_votes WHERE hash = ?1",
             params![hash],
@@ -2514,13 +2932,13 @@ pub fn report_dangerous(
 
     let is_quarantined = if count >= required_threshold {
         let expires_at = now + 604800; // 7 days
-        conn.execute(
+        tx.execute(
             "UPDATE local_blobs SET is_quarantined = 1, quarantine_expires_at = ?1 WHERE hash = ?2",
             params![expires_at, hash],
         )?;
         true
     } else {
-        conn.query_row(
+        tx.query_row(
             "SELECT is_quarantined FROM local_blobs WHERE hash = ?1",
             params![hash],
             |r| r.get::<_, Option<i64>>(0).map(|v| v.unwrap_or(0) != 0),
@@ -2528,6 +2946,7 @@ pub fn report_dangerous(
         .unwrap_or(false)
     };
 
+    tx.commit()?;
     Ok(QuarantineStatus {
         is_quarantined,
         report_count: count as u32,
@@ -2577,17 +2996,29 @@ pub struct QuarantineInfo {
     pub reasons: Vec<String>,
 }
 
-/// Retrieve comprehensive quarantine status and reported reasons.
+/// Retrieve comprehensive quarantine status and reported reasons (bounded and active within 1 hour).
 pub fn get_quarantine_info(db: &Database, hash: &str) -> Result<QuarantineInfo> {
     let hash = hash.to_ascii_lowercase();
+    let now = now_unix();
     let is_quar = is_quarantined(db, &hash)?;
     let count = get_quarantine_report_count(db, &hash)?;
     let conn = db.lock();
     let mut stmt = conn.prepare(
-        "SELECT DISTINCT reason FROM quarantine_reports WHERE hash = ?1 AND reason IS NOT NULL AND reason != ''",
+        "SELECT reason
+         FROM quarantine_reports
+         WHERE hash = ?1
+           AND reason IS NOT NULL
+           AND reason != ''
+           AND reported_at > (?2 - ?3)
+         GROUP BY reason
+         ORDER BY MAX(reported_at) DESC, reason ASC
+         LIMIT ?4",
     )?;
     let reasons: Vec<String> = stmt
-        .query_map(params![hash], |r| r.get::<_, String>(0))?
+        .query_map(
+            params![hash, now, QUARANTINE_REPORT_WINDOW_SECS, MAX_QUARANTINE_INFO_REASONS],
+            |r| r.get::<_, String>(0),
+        )?
         .filter_map(|r| r.ok())
         .collect();
 
@@ -2598,22 +3029,24 @@ pub fn get_quarantine_info(db: &Database, hash: &str) -> Result<QuarantineInfo> 
     })
 }
 
-/// Escape SQLite `LIKE` wildcards (`\`, `%`, `_`) for use with `ESCAPE '\'` (AUDIT-06).
-fn escape_sql_like(input: &str) -> String {
-    input
-        .replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_")
+/// Compute the case-sensitive SQLite `BINARY` range bounds `[lower, upper)` matching all
+/// child paths strictly under `clean_folder` (`"{clean_folder}/..."`).
+///
+/// Because `'/'` is ASCII `0x2F` and `'0'` is ASCII `0x30`, any UTF-8 string starting with
+/// `"{clean_folder}/"` satisfies `col >= "{clean_folder}/" AND col < "{clean_folder}0"`,
+/// avoiding case-insensitive `LIKE` matching and wildcard escaping while enabling index range scans.
+fn folder_child_range(clean_folder: &str) -> (String, String) {
+    (format!("{clean_folder}/"), format!("{clean_folder}0"))
 }
 
 /// Verify folder is empty before deletion.
 pub fn check_folder_empty(db: &Database, virtual_path: &str) -> Result<()> {
     let conn = db.lock();
     let clean = virtual_path.trim().trim_matches('/').replace('\\', "/");
-    let prefix = format!("{}/%", escape_sql_like(&clean));
+    let (prefix_start, prefix_end) = folder_child_range(&clean);
     let count: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM local_blobs WHERE name LIKE ?1 ESCAPE '\\'",
-        params![prefix],
+        "SELECT COUNT(*) FROM local_blobs WHERE name >= ?1 AND name < ?2",
+        params![prefix_start, prefix_end],
         |r| r.get(0),
     )?;
     if count > 0 {
@@ -2757,14 +3190,14 @@ pub fn delete_virtual_folder_for_owner(
     sender_peer_id: &str,
 ) -> Result<()> {
     let clean = crate::storage::path_utils::sanitize_virtual_path(virtual_path)?;
-    let subfolder_prefix = format!("{}/%", escape_sql_like(&clean));
+    let (prefix_start, prefix_end) = folder_child_range(&clean);
 
     let mut conn = db.lock();
     let tx = conn.transaction()?;
 
     let file_count: i64 = tx.query_row(
-        "SELECT COUNT(*) FROM local_blobs WHERE name = ?1 OR name LIKE ?2 ESCAPE '\\'",
-        params![clean, subfolder_prefix],
+        "SELECT COUNT(*) FROM local_blobs WHERE name = ?1 OR (name >= ?2 AND name < ?3)",
+        params![clean, prefix_start, prefix_end],
         |r| r.get(0),
     )?;
     if file_count > 0 {
@@ -2773,9 +3206,9 @@ pub fn delete_virtual_folder_for_owner(
 
     let matching_rows: Vec<(String, Option<String>)> = {
         let mut stmt = tx.prepare(
-            "SELECT path, owner_node_id FROM virtual_folders WHERE path = ?1 OR path LIKE ?2 ESCAPE '\\'",
+            "SELECT path, owner_node_id FROM virtual_folders WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
         )?;
-        let rows = stmt.query_map(params![clean, subfolder_prefix], |r| {
+        let rows = stmt.query_map(params![clean, prefix_start, prefix_end], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
         })?;
         let mut out = Vec::new();
@@ -2806,8 +3239,8 @@ pub fn delete_virtual_folder_for_owner(
     }
 
     tx.execute(
-        "DELETE FROM virtual_folders WHERE path = ?1 OR path LIKE ?2 ESCAPE '\\'",
-        params![clean, subfolder_prefix],
+        "DELETE FROM virtual_folders WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
+        params![clean, prefix_start, prefix_end],
     )?;
 
     tx.commit()?;
@@ -2818,10 +3251,10 @@ pub fn delete_virtual_folder_for_owner(
 pub fn delete_virtual_folder_cascade(db: &Database, virtual_path: &str) -> Result<()> {
     let clean = virtual_path.trim().trim_matches('/').replace('\\', "/");
     let conn = db.lock();
-    let subfolder_prefix = format!("{}/%", escape_sql_like(&clean));
+    let (prefix_start, prefix_end) = folder_child_range(&clean);
     conn.execute(
-        "DELETE FROM virtual_folders WHERE path = ?1 OR path LIKE ?2 ESCAPE '\\'",
-        params![clean, subfolder_prefix],
+        "DELETE FROM virtual_folders WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
+        params![clean, prefix_start, prefix_end],
     )?;
     Ok(())
 }
@@ -2836,7 +3269,7 @@ pub fn delete_virtual_folder_recursive(
 ) -> Result<(Vec<String>, Vec<DeletionTombstone>)> {
     let clean = virtual_path.trim().trim_matches('/').replace('\\', "/");
     let exact_match = clean.clone();
-    let subfolder_prefix = format!("{}/%", escape_sql_like(&clean));
+    let (prefix_start, prefix_end) = folder_child_range(&clean);
 
     let mut deleted_hashes = Vec::new();
     let mut tombstones = Vec::new();
@@ -2849,9 +3282,9 @@ pub fn delete_virtual_folder_recursive(
     {
         let conn = db.lock();
         let mut stmt = conn.prepare(
-            "SELECT hash, name, owner_node_id FROM local_blobs WHERE name = ?1 OR name LIKE ?2 ESCAPE '\\'",
+            "SELECT hash, name, owner_node_id FROM local_blobs WHERE name = ?1 OR (name >= ?2 AND name < ?3)",
         )?;
-        let rows = stmt.query_map(params![exact_match, subfolder_prefix], |r| {
+        let rows = stmt.query_map(params![exact_match, prefix_start, prefix_end], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, Option<String>>(1)?,
@@ -2908,18 +3341,21 @@ pub fn delete_virtual_folder_recursive(
         let _ = record_deletion_tombstone_local(db, t);
     }
 
-    // Now delete from local_blobs, file_seeds, and virtual_folders (AUDIT-26: include ESCAPE '\\')
+    // Now delete from local_blobs, file_seeds, and virtual_folders using case-sensitive BINARY range bounds
     let conn = db.lock();
     conn.execute(
-        "DELETE FROM local_blobs WHERE name = ?1 OR name LIKE ?2 ESCAPE '\\'",
-        params![exact_match, subfolder_prefix],
+        "DELETE FROM local_blobs WHERE name = ?1 OR (name >= ?2 AND name < ?3)",
+        params![exact_match, prefix_start, prefix_end],
     )?;
     for hash in &deleted_hashes {
         let _ = conn.execute("DELETE FROM file_seeds WHERE hash = ?1", params![hash]);
+        let _ = conn.execute("DELETE FROM quarantine_reports WHERE hash = ?1", params![hash]);
+        let _ = conn.execute("DELETE FROM file_ratings WHERE hash = ?1", params![hash]);
+        let _ = conn.execute("DELETE FROM catalog_entry_senders WHERE hash = ?1", params![hash]);
     }
     conn.execute(
-        "DELETE FROM virtual_folders WHERE path = ?1 OR path LIKE ?2 ESCAPE '\\'",
-        params![exact_match, subfolder_prefix],
+        "DELETE FROM virtual_folders WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
+        params![exact_match, prefix_start, prefix_end],
     )?;
 
     Ok((deleted_hashes, tombstones))
@@ -5565,6 +6001,603 @@ mod tests {
         assert_eq!(stored_local.deleted_at, now - 20);
         assert_eq!(stored_local.signature, local_override.signature);
         assert!(stored_local.verify());
+    }
+
+    #[test]
+    fn virtual_folder_binary_range_isolates_case_variants_across_all_helpers() {
+        let (_dir, db) = make_db();
+        let peer_a_sk = iroh::SecretKey::generate();
+        let peer_a = peer_a_sk.public().to_string();
+        let peer_b = iroh::SecretKey::generate().public().to_string();
+
+        assert_eq!(
+            folder_child_range("math"),
+            ("math/".to_string(), "math0".to_string())
+        );
+
+        // 1. check_folder_empty: empty `math` succeeds when `Math/file.pdf` exists.
+        let upper_hash = "f111111111111111111111111111111111111111111111111111111111111111";
+        upsert_blob(&db, upper_hash, Some("Math/file.pdf"), 128, false, Some(&peer_b)).unwrap();
+        assert!(check_folder_empty(&db, "math").is_ok());
+        assert!(check_folder_empty(&db, "Math").is_err());
+
+        // 2. delete_virtual_folder_for_owner:
+        //    Peer A deletes `math` while Peer B owns `Math/Sub` and `Math/file.pdf`.
+        create_virtual_folder_with_limits(&db, "math", Some(&peer_a), None, None).unwrap();
+        create_virtual_folder_with_limits(&db, "Math/Sub", Some(&peer_b), None, None).unwrap();
+        delete_virtual_folder_for_owner(&db, "math", &peer_a).unwrap();
+        let folders = list_virtual_folders(&db).unwrap();
+        assert!(!folders.contains(&"math".to_string()));
+        assert!(folders.contains(&"Math".to_string()));
+        assert!(folders.contains(&"Math/Sub".to_string()));
+        assert!(get_blob(&db, upper_hash).unwrap().is_some());
+
+        //    When Peer A owns both `math` and `Math/SameOwnerSub`, deleting `math` preserves `Math/SameOwnerSub`.
+        create_virtual_folder_with_limits(&db, "math", Some(&peer_a), None, None).unwrap();
+        create_virtual_folder_with_limits(&db, "Math/SameOwnerSub", Some(&peer_a), None, None)
+            .unwrap();
+        delete_virtual_folder_for_owner(&db, "math", &peer_a).unwrap();
+        let folders = list_virtual_folders(&db).unwrap();
+        assert!(!folders.contains(&"math".to_string()));
+        assert!(folders.contains(&"Math/SameOwnerSub".to_string()));
+
+        // 3. delete_virtual_folder_cascade:
+        //    Deletes `math` and `math/child`, preserves `Math`, `Math/child`, and boundary siblings (`math0`, `math-2`, `math_2`).
+        create_virtual_folder(&db, "math/child").unwrap();
+        create_virtual_folder(&db, "Math/child").unwrap();
+        create_virtual_folder(&db, "math0/child").unwrap();
+        create_virtual_folder(&db, "math-2/child").unwrap();
+        create_virtual_folder(&db, "math_2/child").unwrap();
+        delete_virtual_folder_cascade(&db, "math").unwrap();
+        let folders = list_virtual_folders(&db).unwrap();
+        assert!(!folders.contains(&"math".to_string()));
+        assert!(!folders.contains(&"math/child".to_string()));
+        assert!(folders.contains(&"Math".to_string()));
+        assert!(folders.contains(&"Math/child".to_string()));
+        assert!(folders.contains(&"math0".to_string()));
+        assert!(folders.contains(&"math0/child".to_string()));
+        assert!(folders.contains(&"math-2/child".to_string()));
+        assert!(folders.contains(&"math_2/child".to_string()));
+
+        // 4. delete_virtual_folder_recursive:
+        //    Deletes and tombstones only files under `math/`, preserves `Math/file.pdf` (owned by foreign peer B)
+        //    and does not fail on foreign files under `Math/`.
+        let lower_hash = "f222222222222222222222222222222222222222222222222222222222222222";
+        create_virtual_folder(&db, "math/sub").unwrap();
+        upsert_blob(&db, lower_hash, Some("math/sub/notes.pdf"), 256, false, Some(&peer_a))
+            .unwrap();
+
+        let (deleted_hashes, tombstones) =
+            delete_virtual_folder_recursive(&db, "math", Some(&peer_a), Some(&peer_a_sk)).unwrap();
+        assert_eq!(deleted_hashes, vec![lower_hash.to_string()]);
+        assert_eq!(tombstones.len(), 1);
+        assert_eq!(tombstones[0].hash, lower_hash);
+        assert!(get_blob(&db, lower_hash).unwrap().is_none());
+        assert!(is_blob_tombstoned(&db, lower_hash).unwrap());
+
+        assert!(get_blob(&db, upper_hash).unwrap().is_some());
+        assert!(!is_blob_tombstoned(&db, upper_hash).unwrap());
+        let folders = list_virtual_folders(&db).unwrap();
+        assert!(!folders.contains(&"math".to_string()));
+        assert!(!folders.contains(&"math/sub".to_string()));
+        assert!(folders.contains(&"Math".to_string()));
+        assert!(folders.contains(&"Math/child".to_string()));
+    }
+
+    #[test]
+    fn virtual_folder_binary_range_matches_literal_special_characters_without_wildcard_expansion() {
+        let (_dir, db) = make_db();
+        let peer_a_sk = iroh::SecretKey::generate();
+        let peer_a = peer_a_sk.public().to_string();
+
+        // Literal `%`, `_`, and `\` (backslash-bearing sibling row) must never expand as wildcards.
+        create_virtual_folder_with_limits(&db, "100%/sub", Some(&peer_a), None, None).unwrap();
+        create_virtual_folder_with_limits(&db, "1000/sub", Some(&peer_a), None, None).unwrap();
+        create_virtual_folder_with_limits(&db, "a_b/sub", Some(&peer_a), None, None).unwrap();
+        create_virtual_folder_with_limits(&db, "aXb/sub", Some(&peer_a), None, None).unwrap();
+        {
+            // Insert a legacy/raw row containing a literal backslash to verify `\` is matched literally.
+            let conn = db.lock();
+            let now = now_unix();
+            conn.execute(
+                "INSERT INTO virtual_folders (path, created_at, owner_node_id) VALUES (?1, ?2, ?3)",
+                params![r"esc\dir", now, &peer_a],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO virtual_folders (path, created_at, owner_node_id) VALUES (?1, ?2, ?3)",
+                params![r"esc\dir/child", now, &peer_a],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO virtual_folders (path, created_at, owner_node_id) VALUES (?1, ?2, ?3)",
+                params!["escXdir/child", now, &peer_a],
+            )
+            .unwrap();
+        }
+
+        let h_1000 = "e211111111111111111111111111111111111111111111111111111111111111";
+        let h_axb = "e222222222222222222222222222222222222222222222222222222222222222";
+        let h_a_b = "e233333333333333333333333333333333333333333333333333333333333333";
+        let h_bs = "e244444444444444444444444444444444444444444444444444444444444444";
+        upsert_blob(&db, h_1000, Some("1000/sub/file.pdf"), 64, false, Some(&peer_a)).unwrap();
+        upsert_blob(&db, h_axb, Some("aXb/sub/file.pdf"), 64, false, Some(&peer_a)).unwrap();
+        upsert_blob(&db, h_a_b, Some("a_b/sub/file.pdf"), 64, false, Some(&peer_a)).unwrap();
+        upsert_blob(&db, h_bs, Some(r"esc\dir/child/file.pdf"), 64, false, Some(&peer_a)).unwrap();
+
+        // `100%` is empty even though `1000/sub/file.pdf` exists.
+        assert!(check_folder_empty(&db, "100%").is_ok());
+        delete_virtual_folder_for_owner(&db, "100%", &peer_a).unwrap();
+        let folders = list_virtual_folders(&db).unwrap();
+        assert!(!folders.contains(&"100%".to_string()));
+        assert!(!folders.contains(&"100%/sub".to_string()));
+        assert!(folders.contains(&"1000/sub".to_string()));
+        assert!(get_blob(&db, h_1000).unwrap().is_some());
+
+        // Deleting `a_b` recursively deletes only `a_b/sub/file.pdf`, preserving `aXb/sub/file.pdf`.
+        assert!(check_folder_empty(&db, "a_b").is_err());
+        let (deleted_hashes, _) =
+            delete_virtual_folder_recursive(&db, "a_b", Some(&peer_a), Some(&peer_a_sk)).unwrap();
+        assert_eq!(deleted_hashes, vec![h_a_b.to_string()]);
+        assert!(get_blob(&db, h_a_b).unwrap().is_none());
+        assert!(get_blob(&db, h_axb).unwrap().is_some());
+        let folders = list_virtual_folders(&db).unwrap();
+        assert!(!folders.contains(&"a_b".to_string()));
+        assert!(!folders.contains(&"a_b/sub".to_string()));
+        assert!(folders.contains(&"aXb/sub".to_string()));
+
+        // Literal `\` range bounds match `esc\dir/child` and NOT `escXdir/child`.
+        let (bs_start, bs_end) = folder_child_range(r"esc\dir");
+        assert_eq!(bs_start, r"esc\dir/");
+        assert_eq!(bs_end, r"esc\dir0");
+        {
+            let conn = db.lock();
+            let matched: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM virtual_folders WHERE path >= ?1 AND path < ?2",
+                    params![bs_start, bs_end],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(matched, 1);
+        }
+        // Deleting `esc` must not touch `esc\dir` or `escXdir/child`.
+        delete_virtual_folder_cascade(&db, "esc").unwrap();
+        let folders = list_virtual_folders(&db).unwrap();
+        assert!(folders.contains(&r"esc\dir".to_string()));
+        assert!(folders.contains(&r"esc\dir/child".to_string()));
+        assert!(folders.contains(&"escXdir/child".to_string()));
+        assert!(get_blob(&db, h_bs).unwrap().is_some());
+    }
+
+    #[test]
+    fn tombstone_global_cap_blocks_ephemeral_key_flood_preserves_local_and_same_owner_refresh() {
+        let (_dir, db) = make_db();
+        let now = now_unix();
+
+        // 0. Verify idx_deleted_blobs_deleted_at index exists and is used by list_tombstones_limited
+        {
+            let conn = db.lock();
+            let plan: String = conn
+                .query_row(
+                    "EXPLAIN QUERY PLAN
+                     SELECT hash, owner_node_id, deleted_at, signature
+                     FROM deleted_blobs
+                     ORDER BY deleted_at DESC, hash ASC
+                     LIMIT 500",
+                    [],
+                    |r| r.get::<_, String>(3),
+                )
+                .unwrap();
+            assert!(
+                plan.contains("idx_deleted_blobs_deleted_at"),
+                "Expected list_tombstones_limited to use idx_deleted_blobs_deleted_at, got plan: {plan}"
+            );
+        }
+
+        // 1. Record a local-origin tombstone before the remote flood
+        let local_key = iroh::SecretKey::generate();
+        let local_id = local_key.public().to_string();
+        let local_hash_before = format!("a0{:062x}", 1);
+        upsert_blob(&db, &local_hash_before, Some("local_before.pdf"), 512, false, Some(&local_id))
+            .unwrap();
+        let local_t_before = DeletionTombstone::create_signed(
+            local_hash_before.clone(),
+            local_id.clone(),
+            now - 100,
+            &local_key,
+        );
+        assert!(record_deletion_tombstone_local(&db, &local_t_before).unwrap());
+
+        // 2. Flood MAX_REMOTE_TOMBSTONES_TOTAL remote tombstones by cycling ephemeral Ed25519 keys.
+        //    First 24 keys * 200 = 4800 via batch ingestion; 25th key * 200 = 200 via single-tombstone path.
+        let batch_keys = (MAX_REMOTE_TOMBSTONES_TOTAL / MAX_REMOTE_TOMBSTONES_PER_OWNER) as usize - 1;
+        let per_key = MAX_REMOTE_TOMBSTONES_PER_OWNER as usize;
+        let mut seq: usize = 0;
+
+        for _ in 0..batch_keys {
+            let eph_key = iroh::SecretKey::generate();
+            let eph_id = eph_key.public().to_string();
+            let mut records = Vec::with_capacity(per_key);
+            let mut tombstones = Vec::with_capacity(per_key);
+            for _ in 0..per_key {
+                seq += 1;
+                let h = format!("f{:063x}", seq);
+                records.push(BlobRecord {
+                    hash: h.clone(),
+                    name: Some(format!("flood_{seq}.pdf")),
+                    size_bytes: 128,
+                    owner_node_id: Some(eph_id.clone()),
+                    ..Default::default()
+                });
+                tombstones.push(DeletionTombstone::create_signed(
+                    h,
+                    eph_id.clone(),
+                    now - 50,
+                    &eph_key,
+                ));
+            }
+            ingest_remote_catalog_batch(&db, records, Some(&eph_id)).unwrap();
+            let accepted = ingest_remote_tombstones_batch(&db, tombstones).unwrap();
+            assert_eq!(accepted.len(), per_key);
+        }
+
+        // Fill the final 200 slots via upsert_remote_catalog_blob + record_deletion_tombstone
+        let last_key = iroh::SecretKey::generate();
+        let last_id = last_key.public().to_string();
+        let mut last_recorded_hash = String::new();
+        for _ in 0..per_key {
+            seq += 1;
+            let h = format!("f{:063x}", seq);
+            upsert_remote_catalog_blob(
+                &db,
+                &h,
+                Some(&format!("flood_{seq}.pdf")),
+                128,
+                Some(&last_id),
+                Some(&last_id),
+            )
+            .unwrap();
+            let t = DeletionTombstone::create_signed(h.clone(), last_id.clone(), now - 40, &last_key);
+            assert!(record_deletion_tombstone(&db, &t).unwrap());
+            last_recorded_hash = h;
+        }
+
+        let count_remote = || -> i64 {
+            let conn = db.lock();
+            conn.query_row(
+                "SELECT COUNT(*) FROM deleted_blobs WHERE is_local_origin = 0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(count_remote(), MAX_REMOTE_TOMBSTONES_TOTAL);
+
+        // 3. A brand-new ephemeral keypair must be rejected by both single and batch paths at the global cap.
+        let overflow_key = iroh::SecretKey::generate();
+        let overflow_id = overflow_key.public().to_string();
+        let overflow_single_hash = format!("f{:063x}", seq + 1);
+        upsert_remote_catalog_blob(
+            &db,
+            &overflow_single_hash,
+            Some("overflow_single.pdf"),
+            128,
+            Some(&overflow_id),
+            Some(&overflow_id),
+        )
+        .unwrap();
+        let overflow_single_t = DeletionTombstone::create_signed(
+            overflow_single_hash.clone(),
+            overflow_id.clone(),
+            now - 10,
+            &overflow_key,
+        );
+        assert!(
+            !record_deletion_tombstone(&db, &overflow_single_t).unwrap(),
+            "Single remote tombstone must be rejected once MAX_REMOTE_TOMBSTONES_TOTAL is reached"
+        );
+        assert!(!is_blob_tombstoned(&db, &overflow_single_hash).unwrap());
+
+        let overflow_batch_hash = format!("f{:063x}", seq + 2);
+        upsert_remote_catalog_blob(
+            &db,
+            &overflow_batch_hash,
+            Some("overflow_batch.pdf"),
+            128,
+            Some(&overflow_id),
+            Some(&overflow_id),
+        )
+        .unwrap();
+        let overflow_batch_t = DeletionTombstone::create_signed(
+            overflow_batch_hash.clone(),
+            overflow_id.clone(),
+            now - 10,
+            &overflow_key,
+        );
+        let overflow_accepted = ingest_remote_tombstones_batch(&db, vec![overflow_batch_t]).unwrap();
+        assert!(
+            overflow_accepted.is_empty(),
+            "Batch remote tombstone must be rejected once MAX_REMOTE_TOMBSTONES_TOTAL is reached"
+        );
+        assert!(!is_blob_tombstoned(&db, &overflow_batch_hash).unwrap());
+        assert_eq!(count_remote(), MAX_REMOTE_TOMBSTONES_TOTAL);
+
+        // 4. Same-owner timestamp refresh on an already-stored tombstone must still succeed at the cap.
+        let refresh_single = DeletionTombstone::create_signed(
+            last_recorded_hash.clone(),
+            last_id.clone(),
+            now - 20,
+            &last_key,
+        );
+        assert!(
+            record_deletion_tombstone(&db, &refresh_single).unwrap(),
+            "Same-owner refresh must bypass global remote tombstone cap"
+        );
+        assert_eq!(
+            get_tombstone(&db, &last_recorded_hash).unwrap().unwrap().deleted_at,
+            now - 20
+        );
+        let refresh_batch = DeletionTombstone::create_signed(
+            last_recorded_hash.clone(),
+            last_id.clone(),
+            now - 5,
+            &last_key,
+        );
+        let refreshed = ingest_remote_tombstones_batch(&db, vec![refresh_batch]).unwrap();
+        assert_eq!(refreshed, vec![last_recorded_hash.clone()]);
+        assert_eq!(
+            get_tombstone(&db, &last_recorded_hash).unwrap().unwrap().deleted_at,
+            now - 5
+        );
+        assert_eq!(count_remote(), MAX_REMOTE_TOMBSTONES_TOTAL);
+
+        // 5. Local-origin deletions must remain intact and continue to succeed even at the remote cap.
+        assert!(is_blob_tombstoned(&db, &local_hash_before).unwrap());
+        let local_hash_after = format!("a0{:062x}", 2);
+        upsert_blob(&db, &local_hash_after, Some("local_after.pdf"), 512, false, Some(&local_id))
+            .unwrap();
+        let local_t_after = DeletionTombstone::create_signed(
+            local_hash_after.clone(),
+            local_id.clone(),
+            now,
+            &local_key,
+        );
+        assert!(
+            record_deletion_tombstone_local(&db, &local_t_after).unwrap(),
+            "Local-origin deletion must succeed even when global remote tombstone cap is reached"
+        );
+        assert!(is_blob_tombstoned(&db, &local_hash_after).unwrap());
+        assert_eq!(count_remote(), MAX_REMOTE_TOMBSTONES_TOTAL);
+    }
+
+    #[test]
+    fn rate_file_enforces_per_hash_and_global_caps_and_allows_updates_and_local_priority() {
+        let (_dir, db) = make_db();
+        let h1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let h2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        upsert_blob(&db, h1, Some("doc1.pdf"), 100, false, None).unwrap();
+        upsert_blob(&db, h2, Some("doc2.pdf"), 100, false, None).unwrap();
+
+        // Fill h1 up to per-hash cap = 2 (global cap = 3)
+        rate_file_with_limits(&db, h1, "peer_1", 1, 2, 3, false).unwrap();
+        rate_file_with_limits(&db, h1, "peer_2", -1, 2, 3, false).unwrap();
+
+        // 3rd distinct remote voter on h1 is rejected by per-hash cap
+        assert!(rate_file_with_limits(&db, h1, "peer_3", 1, 2, 3, false).is_err());
+
+        // Existing voter can update their rating even at per-hash cap
+        rate_file_with_limits(&db, h1, "peer_2", 1, 2, 3, false).unwrap();
+        assert_eq!(get_file_ratings(&db, h1).unwrap(), (2, 0, 2));
+
+        // Fill h2 with 1 voter -> global cap = 3 is now reached
+        rate_file_with_limits(&db, h2, "peer_4", 1, 2, 3, false).unwrap();
+        // New remote voter on h2 is rejected by global cap
+        assert!(rate_file_with_limits(&db, h2, "peer_5", 1, 2, 3, false).is_err());
+
+        // Local user can still rate h1 when at per-hash & global cap (evicts oldest non-local row)
+        rate_file_with_limits(&db, h1, "local_me", -1, 2, 3, true).unwrap();
+        let total_rows: i64 = db
+            .lock()
+            .query_row("SELECT COUNT(*) FROM file_ratings", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(total_rows, 3);
+        let h1_rows: i64 = db
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM file_ratings WHERE hash = ?1",
+                params![h1],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(h1_rows, 2);
+
+        // Withdrawal (rating == 0) is allowed even at cap and frees a slot
+        rate_file_with_limits(&db, h1, "local_me", 0, 2, 3, false).unwrap();
+        rate_file_with_limits(&db, h1, "peer_6", 1, 2, 3, false).unwrap();
+        assert_eq!(get_file_ratings(&db, h1).unwrap(), (2, 0, 2));
+    }
+
+    #[test]
+    fn report_dangerous_prunes_expired_and_enforces_caps_and_local_priority() {
+        let (_dir, db) = make_db();
+        let h1 = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        let h2 = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+        upsert_blob(&db, h1, Some("suspect1.pdf"), 100, false, None).unwrap();
+        upsert_blob(&db, h2, Some("suspect2.pdf"), 100, false, None).unwrap();
+
+        // Seed 2 expired reports (> 1 hour old) directly in SQLite
+        let expired_ts = now_unix() - QUARANTINE_REPORT_WINDOW_SECS - 10;
+        {
+            let conn = db.lock();
+            conn.execute(
+                "INSERT INTO quarantine_reports(hash, reporter_node_id, reported_at, reason)
+                 VALUES(?1, 'old_1', ?2, 'stale_1'), (?1, 'old_2', ?2, 'stale_2')",
+                params![h1, expired_ts],
+            )
+            .unwrap();
+        }
+
+        // Calling report_dangerous prunes expired rows before checking per-hash cap (cap = 2)
+        report_dangerous_with_limits(&db, h1, "rep_1", Some("spam"), 2, 3, false).unwrap();
+        report_dangerous_with_limits(&db, h1, "rep_2", Some("phishing"), 2, 3, false).unwrap();
+
+        let h1_count: i64 = db
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM quarantine_reports WHERE hash = ?1",
+                params![h1],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(h1_count, 2, "expired rows should have been pruned");
+
+        // 3rd distinct remote reporter on h1 is rejected by per-hash cap
+        assert!(
+            report_dangerous_with_limits(&db, h1, "rep_3", Some("extra"), 2, 3, false).is_err()
+        );
+
+        // Existing reporter can update their report even at cap
+        report_dangerous_with_limits(&db, h1, "rep_2", Some("updated_reason"), 2, 3, false)
+            .unwrap();
+
+        // Fill global cap = 3 via h2
+        report_dangerous_with_limits(&db, h2, "rep_4", Some("malware"), 2, 3, false).unwrap();
+        // New remote reporter on h2 is rejected by global cap
+        assert!(
+            report_dangerous_with_limits(&db, h2, "rep_5", Some("malware"), 2, 3, false).is_err()
+        );
+
+        // Local user report succeeds even at cap by evicting oldest non-local row
+        report_dangerous_with_limits(&db, h1, "local_me", Some("local_reason"), 2, 3, true)
+            .unwrap();
+        let total_rows: i64 = db
+            .lock()
+            .query_row("SELECT COUNT(*) FROM quarantine_reports", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(total_rows, 3);
+    }
+
+    #[test]
+    fn expired_quarantine_reports_do_not_block_rate_file_clearance() {
+        let (_dir, db) = make_db();
+        let hash = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        upsert_blob(&db, hash, Some("cleared.pdf"), 100, false, None).unwrap();
+
+        let expired_ts = now_unix() - QUARANTINE_REPORT_WINDOW_SECS - 30;
+        {
+            let conn = db.lock();
+            conn.execute(
+                "UPDATE local_blobs SET is_quarantined = 1, quarantine_expires_at = ?1 WHERE hash = ?2",
+                params![now_unix() + 86400, hash],
+            )
+            .unwrap();
+            for i in 0..5 {
+                conn.execute(
+                    "INSERT INTO quarantine_reports(hash, reporter_node_id, reported_at, reason)
+                     VALUES(?1, ?2, ?3, 'old report')",
+                    params![hash, format!("old_rep_{i}"), expired_ts],
+                )
+                .unwrap();
+            }
+        }
+
+        // With 0 active reports, a single upvote achieves 1 / (1 + 0) = 100% >= 80% and clears quarantine
+        rate_file(&db, hash, "clear_voter_1", 1).unwrap();
+        assert!(
+            !is_quarantined(&db, hash).unwrap(),
+            "expired quarantine reports must not block clearance"
+        );
+    }
+
+    #[test]
+    fn delete_blob_and_delete_blob_tx_cleanup_ratings_and_quarantine_reports() {
+        let (_dir, db) = make_db();
+        let h1 = "1111111111111111111111111111111111111111111111111111111111111112";
+        let h2 = "2222222222222222222222222222222222222222222222222222222222222223";
+        upsert_blob(&db, h1, Some("del1.pdf"), 100, false, None).unwrap();
+        upsert_blob(&db, h2, Some("del2.pdf"), 100, false, None).unwrap();
+
+        rate_file(&db, h1, "voter_a", 1).unwrap();
+        report_dangerous(&db, h1, "rep_a", Some("bad")).unwrap();
+        rate_file(&db, h2, "voter_b", -1).unwrap();
+        report_dangerous(&db, h2, "rep_b", Some("worse")).unwrap();
+
+        // 1. delete_blob removes associated ratings & quarantine reports for h1 only
+        delete_blob(&db, h1).unwrap();
+        {
+            let conn = db.lock();
+            let r1: i64 = conn
+                .query_row("SELECT COUNT(*) FROM file_ratings WHERE hash = ?1", params![h1], |r| r.get(0))
+                .unwrap();
+            let q1: i64 = conn
+                .query_row("SELECT COUNT(*) FROM quarantine_reports WHERE hash = ?1", params![h1], |r| r.get(0))
+                .unwrap();
+            let r2: i64 = conn
+                .query_row("SELECT COUNT(*) FROM file_ratings WHERE hash = ?1", params![h2], |r| r.get(0))
+                .unwrap();
+            let q2: i64 = conn
+                .query_row("SELECT COUNT(*) FROM quarantine_reports WHERE hash = ?1", params![h2], |r| r.get(0))
+                .unwrap();
+            assert_eq!(r1, 0);
+            assert_eq!(q1, 0);
+            assert_eq!(r2, 1);
+            assert_eq!(q2, 1);
+        }
+
+        // 2. delete_blob_tx removes associated ratings & quarantine reports for h2
+        {
+            let conn = db.lock();
+            let tx = conn.unchecked_transaction().unwrap();
+            delete_blob_tx(&tx, h2).unwrap();
+            tx.commit().unwrap();
+            let r2: i64 = conn
+                .query_row("SELECT COUNT(*) FROM file_ratings WHERE hash = ?1", params![h2], |r| r.get(0))
+                .unwrap();
+            let q2: i64 = conn
+                .query_row("SELECT COUNT(*) FROM quarantine_reports WHERE hash = ?1", params![h2], |r| r.get(0))
+                .unwrap();
+            assert_eq!(r2, 0);
+            assert_eq!(q2, 0);
+        }
+    }
+
+    #[test]
+    fn get_quarantine_info_filters_expired_and_bounds_reasons() {
+        let (_dir, db) = make_db();
+        let hash = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+        upsert_blob(&db, hash, Some("bounded.pdf"), 100, false, None).unwrap();
+
+        let now = now_unix();
+        let expired_ts = now - QUARANTINE_REPORT_WINDOW_SECS - 60;
+        {
+            let conn = db.lock();
+            conn.execute(
+                "INSERT INTO quarantine_reports(hash, reporter_node_id, reported_at, reason)
+                 VALUES(?1, 'expired_rep', ?2, 'expired_reason_should_not_appear')",
+                params![hash, expired_ts],
+            )
+            .unwrap();
+            for i in 0..(MAX_QUARANTINE_INFO_REASONS + 15) {
+                conn.execute(
+                    "INSERT INTO quarantine_reports(hash, reporter_node_id, reported_at, reason)
+                     VALUES(?1, ?2, ?3, ?4)",
+                    params![hash, format!("active_rep_{i}"), now - i, format!("reason_{i:02}")],
+                )
+                .unwrap();
+            }
+        }
+
+        let info = get_quarantine_info(&db, hash).unwrap();
+        assert_eq!(info.reasons.len(), MAX_QUARANTINE_INFO_REASONS as usize);
+        assert!(
+            !info
+                .reasons
+                .iter()
+                .any(|r| r == "expired_reason_should_not_appear"),
+            "expired reasons must be excluded from get_quarantine_info"
+        );
+        assert_eq!(info.reasons[0], "reason_00");
     }
 
     #[test]

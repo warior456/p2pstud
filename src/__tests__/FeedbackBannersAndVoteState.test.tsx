@@ -125,8 +125,10 @@ describe('Unified feedback banners, catalog retry, optimistic rollback, and pers
     });
 
     rejectUnpin(new Error('DB locked'));
-    const unpinAlert = await screen.findByRole('alert');
-    expect(unpinAlert).toHaveTextContent(/Could not unpin "pinned-notes\.pdf"/i);
+    await waitFor(() => {
+      const alerts = screen.getAllByRole('alert');
+      expect(alerts.some((el) => /Could not unpin "pinned-notes\.pdf"/i.test(el.textContent ?? ''))).toBe(true);
+    });
     await waitFor(() => {
       expect(screen.getByText('Pinned')).toBeInTheDocument();
     });

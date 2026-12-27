@@ -9,6 +9,7 @@ interface OfflineBannerProps {
   disconnectReason?: 'no_internet' | 'relay_unreachable' | null;
   relayUrl?: string | null;
   onOpenSettings?: () => void;
+  extraActions?: React.ReactNode;
 }
 
 export function OfflineBanner({
@@ -16,13 +17,19 @@ export function OfflineBanner({
   disconnectReason,
   relayUrl,
   onOpenSettings,
+  extraActions,
 }: OfflineBannerProps) {
   const [reconnecting, setReconnecting] = useState(false);
   const [retryError, setRetryError] = useState<string | null>(null);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
+  const isOnlineRef = useRef(isOnline);
+  const attemptIdRef = useRef(0);
 
   useEffect(() => {
+    isOnlineRef.current = isOnline;
     if (isOnline) {
+      attemptIdRef.current += 1;
       setRetryError(null);
       setReconnecting(false);
       if (reconnectTimerRef.current !== null) {
@@ -33,7 +40,10 @@ export function OfflineBanner({
   }, [isOnline]);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
+      attemptIdRef.current += 1;
       if (reconnectTimerRef.current !== null) {
         clearTimeout(reconnectTimerRef.current);
         reconnectTimerRef.current = null;
@@ -48,16 +58,25 @@ export function OfflineBanner({
       clearTimeout(reconnectTimerRef.current);
       reconnectTimerRef.current = null;
     }
+    const attemptId = ++attemptIdRef.current;
     setReconnecting(true);
     setRetryError(null);
     try {
       await invoke('reconnect_swarm');
+      if (!mountedRef.current || isOnlineRef.current || attemptIdRef.current !== attemptId) {
+        return;
+      }
       reconnectTimerRef.current = setTimeout(() => {
         reconnectTimerRef.current = null;
-        setReconnecting(false);
+        if (mountedRef.current && attemptIdRef.current === attemptId) {
+          setReconnecting(false);
+        }
       }, 1200);
     } catch (e) {
       console.warn('Reconnect failed:', e);
+      if (!mountedRef.current || isOnlineRef.current || attemptIdRef.current !== attemptId) {
+        return;
+      }
       setReconnecting(false);
       setRetryError('Reconnection failed. Check your network connection or relay settings and try again.');
     }
@@ -128,6 +147,7 @@ export function OfflineBanner({
           />
           <span>{reconnecting ? 'Reconnecting...' : 'Retry Connection'}</span>
         </button>
+        {extraActions}
       </div>
     </StatusBanner>
   );

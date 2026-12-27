@@ -113,9 +113,12 @@ export const FileRow: React.FC<FileRowProps> = React.memo(({
   const [copiedHash, setCopiedHash] = useState(false);
   const [copyError, setCopyError] = useState<string | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (copyTimerRef.current !== null) {
         clearTimeout(copyTimerRef.current);
         copyTimerRef.current = null;
@@ -181,15 +184,19 @@ export const FileRow: React.FC<FileRowProps> = React.memo(({
         throw new Error('Clipboard API unavailable');
       }
       await navigator.clipboard.writeText(file.hash);
+      if (!mountedRef.current) return;
       setCopyError(null);
       setCopiedHash(true);
       onNotify?.(`Copied hash for "${file.name}" to clipboard.`, 'success');
       copyTimerRef.current = setTimeout(() => {
         copyTimerRef.current = null;
-        setCopiedHash(false);
+        if (mountedRef.current) {
+          setCopiedHash(false);
+        }
       }, 2000);
     } catch (err) {
       console.warn('Failed to copy file hash:', err);
+      if (!mountedRef.current) return;
       setCopiedHash(false);
       const message = `Could not copy hash for "${file.name}" to clipboard.`;
       if (onNotify) {
@@ -198,7 +205,9 @@ export const FileRow: React.FC<FileRowProps> = React.memo(({
         setCopyError(message);
         copyTimerRef.current = setTimeout(() => {
           copyTimerRef.current = null;
-          setCopyError(null);
+          if (mountedRef.current) {
+            setCopyError(null);
+          }
         }, 5000);
       }
     }

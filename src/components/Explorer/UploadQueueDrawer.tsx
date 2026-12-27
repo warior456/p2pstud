@@ -10,6 +10,8 @@ interface UploadQueueDrawerProps {
   onDismiss: (id: string) => void;
   onRetry?: (id: string) => void;
   onClearAll: () => void;
+  /** When true, renders in normal flow inside OverlayStack instead of fixed bottom-right positioning. */
+  embedded?: boolean;
 }
 
 const getStageLabel = (item: UploadItem): string => {
@@ -30,6 +32,7 @@ export const UploadQueueDrawer: React.FC<UploadQueueDrawerProps> = ({
   onDismiss,
   onRetry,
   onClearAll,
+  embedded = false,
 }) => {
   const [isCollapsed, setIsCollapsed] = useState(false);
   const drawerBodyId = useId();
@@ -64,7 +67,11 @@ export const UploadQueueDrawer: React.FC<UploadQueueDrawerProps> = ({
     <StatusBanner
       urgency="polite"
       atomic={false}
-      className="fixed bottom-10 right-6 z-50 w-96 max-w-[calc(100vw-2rem)] bg-white rounded-xl shadow-2xl border border-gray-200 overflow-hidden transition-all duration-200 animate-in slide-in-from-bottom-4"
+      className={`${
+        embedded
+          ? 'w-full'
+          : 'fixed bottom-10 right-6 z-50 w-96 max-w-[calc(100vw-2rem)]'
+      } bg-white rounded-xl shadow-2xl border border-gray-200 overflow-hidden transition-all duration-200 animate-in slide-in-from-bottom-4`}
     >
       {/* Drawer Header */}
       <DisclosureHeader
