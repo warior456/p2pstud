@@ -1953,50 +1953,64 @@ pub(crate) fn record_authenticated_swarm_peer_at(
 
 type PeerRateLimiterMap = std::collections::HashMap<iroh::EndpointId, (u32, std::time::Instant)>;
 
+const PEER_SYNC_RATE_LIMIT_MAX_STREAMS: u32 = 40;
+const PEER_SYNC_RATE_LIMIT_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
+const PEER_SYNC_RATE_LIMIT_MAX_TRACKED_PEERS: usize = 4096;
+
 fn peer_sync_rate_limiter() -> &'static std::sync::Mutex<PeerRateLimiterMap> {
     static LIMITER: std::sync::OnceLock<std::sync::Mutex<PeerRateLimiterMap>> =
         std::sync::OnceLock::new();
     LIMITER.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-fn check_peer_sync_rate_limit(peer_id: iroh::EndpointId) -> bool {
-    const MAX_STREAMS_PER_WINDOW: u32 = 40;
-    const WINDOW_DURATION: std::time::Duration = std::time::Duration::from_secs(10);
-    const MAX_TRACKED_PEERS: usize = 4096;
+fn check_peer_sync_rate_limit_in_map(
+    entries: &mut PeerRateLimiterMap,
+    peer_id: iroh::EndpointId,
+    now: std::time::Instant,
+) -> bool {
+    // Periodically evict stale entries to bound memory usage under ephemeral-key floods.
+    if entries.len() >= 1024 {
+        entries.retain(|_, (_, ts)| now.duration_since(*ts) <= PEER_SYNC_RATE_LIMIT_WINDOW * 2);
+    }
+    if !entries.contains_key(&peer_id) && entries.len() >= PEER_SYNC_RATE_LIMIT_MAX_TRACKED_PEERS {
+        // Prune entries whose rate-limit window has already expired before evicting active peers.
+        entries.retain(|_, (_, ts)| now.duration_since(*ts) <= PEER_SYNC_RATE_LIMIT_WINDOW);
+        if entries.len() >= PEER_SYNC_RATE_LIMIT_MAX_TRACKED_PEERS {
+            // SECURITY (AUDIT-43): Prefer evicting the oldest under-limit peer so single-request
+            // ephemeral floods cannot reset active rate-limit bans; fall back to the oldest entry
+            // overall when all tracked peers are throttled.
+            let evict_key = entries
+                .iter()
+                .filter(|(_, (count, _))| *count < PEER_SYNC_RATE_LIMIT_MAX_STREAMS)
+                .min_by_key(|(_, (_, ts))| *ts)
+                .or_else(|| entries.iter().min_by_key(|(_, (_, ts))| *ts))
+                .map(|(k, _)| *k);
+            if let Some(key) = evict_key {
+                entries.remove(&key);
+            }
+        }
+    }
 
+    let entry = entries.entry(peer_id).or_insert((0, now));
+    if now.duration_since(entry.1) > PEER_SYNC_RATE_LIMIT_WINDOW {
+        *entry = (1, now);
+        true
+    } else if entry.0 < PEER_SYNC_RATE_LIMIT_MAX_STREAMS {
+        entry.0 += 1;
+        true
+    } else {
+        false
+    }
+}
+
+fn check_peer_sync_rate_limit(peer_id: iroh::EndpointId) -> bool {
     // SECURITY (AUDIT-07): Fail closed on poisoned mutex rather than bypassing rate limit.
     let mut lock = match peer_sync_rate_limiter().lock() {
         Ok(guard) => guard,
         Err(_) => return false,
     };
 
-    let now = std::time::Instant::now();
-    // Periodically evict stale entries to bound memory usage under ephemeral-key floods.
-    if lock.len() >= 1024 {
-        lock.retain(|_, (_, ts)| now.duration_since(*ts) <= WINDOW_DURATION * 2);
-    }
-    if !lock.contains_key(&peer_id) && lock.len() >= MAX_TRACKED_PEERS {
-        // SECURITY (AUDIT-43): Evict oldest tracked entry (LRU) rather than globally locking out
-        // all new legitimate peers under ephemeral-key floods.
-        if let Some(oldest_key) = lock
-            .iter()
-            .min_by_key(|(_, (_, ts))| *ts)
-            .map(|(k, _)| *k)
-        {
-            lock.remove(&oldest_key);
-        }
-    }
-
-    let entry = lock.entry(peer_id).or_insert((0, now));
-    if now.duration_since(entry.1) > WINDOW_DURATION {
-        *entry = (1, now);
-        true
-    } else if entry.0 < MAX_STREAMS_PER_WINDOW {
-        entry.0 += 1;
-        true
-    } else {
-        false
-    }
+    check_peer_sync_rate_limit_in_map(&mut lock, peer_id, std::time::Instant::now())
 }
 
 fn register_active_peer_in_swarm_gen(
@@ -3498,6 +3512,111 @@ mod tests {
 
         // Independent peer_b is not affected
         assert!(check_peer_sync_rate_limit(peer_b));
+    }
+
+    #[test]
+    fn test_peer_sync_rate_limiter_prunes_expired_entries_before_eviction_at_cap() {
+        let mut map = PeerRateLimiterMap::new();
+        let base = std::time::Instant::now();
+        // `now` is 15s after `base`: older than WINDOW (10s) so the at-cap prune drops `expired`,
+        // yet newer than 2 * WINDOW (20s) so the periodic >= 1024 sweep does not remove it first.
+        let now = base + std::time::Duration::from_secs(15);
+
+        let expired = SecretKey::generate().public();
+        let active_under_limit = SecretKey::generate().public();
+        let active_throttled = SecretKey::generate().public();
+
+        map.insert(expired, (1, base));
+        map.insert(active_under_limit, (1, now));
+        map.insert(active_throttled, (PEER_SYNC_RATE_LIMIT_MAX_STREAMS, now));
+        for _ in 3..PEER_SYNC_RATE_LIMIT_MAX_TRACKED_PEERS {
+            map.insert(SecretKey::generate().public(), (1, now));
+        }
+        assert_eq!(map.len(), PEER_SYNC_RATE_LIMIT_MAX_TRACKED_PEERS);
+
+        let overflow = SecretKey::generate().public();
+        assert!(check_peer_sync_rate_limit_in_map(&mut map, overflow, now));
+
+        assert_eq!(map.len(), PEER_SYNC_RATE_LIMIT_MAX_TRACKED_PEERS);
+        assert!(
+            !map.contains_key(&expired),
+            "expired entry should be pruned at capacity before evicting active peers"
+        );
+        assert!(
+            map.contains_key(&active_under_limit),
+            "active under-limit peer should be preserved when expired entries can be pruned"
+        );
+        assert!(
+            map.contains_key(&active_throttled),
+            "active throttled peer should be preserved when expired entries can be pruned"
+        );
+    }
+
+    #[test]
+    fn test_peer_sync_rate_limiter_retains_throttled_peers_under_ephemeral_flood() {
+        let mut map = PeerRateLimiterMap::new();
+        let t0 = std::time::Instant::now();
+        let throttled = SecretKey::generate().public();
+
+        for i in 0..PEER_SYNC_RATE_LIMIT_MAX_STREAMS {
+            assert!(
+                check_peer_sync_rate_limit_in_map(&mut map, throttled, t0),
+                "Stream {i} should be allowed within burst limit"
+            );
+        }
+        assert!(
+            !check_peer_sync_rate_limit_in_map(&mut map, throttled, t0),
+            "peer exceeding max streams per window must be throttled"
+        );
+
+        // Flood with more than MAX_TRACKED_PEERS unseen single-stream ephemeral peers at a strictly
+        // newer timestamp so naive global oldest-timestamp LRU would have evicted `throttled`.
+        let flood_time = t0 + std::time::Duration::from_millis(1);
+        for i in 0..(PEER_SYNC_RATE_LIMIT_MAX_TRACKED_PEERS + 128) {
+            let ephemeral = SecretKey::generate().public();
+            assert!(
+                check_peer_sync_rate_limit_in_map(&mut map, ephemeral, flood_time),
+                "unseen peer {i} must be admitted without global lockout"
+            );
+        }
+
+        assert_eq!(map.len(), PEER_SYNC_RATE_LIMIT_MAX_TRACKED_PEERS);
+        assert!(
+            !check_peer_sync_rate_limit_in_map(&mut map, throttled, flood_time),
+            "throttled peer must remain rate-limited when under-limit ephemeral entries can be evicted"
+        );
+    }
+
+    #[test]
+    fn test_peer_sync_rate_limiter_evicts_oldest_when_all_entries_throttled() {
+        let mut map = PeerRateLimiterMap::new();
+        let t0 = std::time::Instant::now();
+        let first = SecretKey::generate().public();
+        map.insert(first, (PEER_SYNC_RATE_LIMIT_MAX_STREAMS, t0));
+        assert!(!check_peer_sync_rate_limit_in_map(&mut map, first, t0));
+
+        // Fill remaining capacity with strictly newer throttled entries.
+        let t1 = t0 + std::time::Duration::from_millis(1);
+        for _ in 1..PEER_SYNC_RATE_LIMIT_MAX_TRACKED_PEERS {
+            map.insert(
+                SecretKey::generate().public(),
+                (PEER_SYNC_RATE_LIMIT_MAX_STREAMS, t1),
+            );
+        }
+        assert_eq!(map.len(), PEER_SYNC_RATE_LIMIT_MAX_TRACKED_PEERS);
+
+        // All 4,096 entries are throttled: a 4,097th unseen peer must be admitted via oldest-entry
+        // fallback while keeping the map bounded.
+        let t2 = t0 + std::time::Duration::from_millis(2);
+        let overflow = SecretKey::generate().public();
+        assert!(check_peer_sync_rate_limit_in_map(&mut map, overflow, t2));
+        assert_eq!(map.len(), PEER_SYNC_RATE_LIMIT_MAX_TRACKED_PEERS);
+        assert!(
+            !map.contains_key(&first),
+            "oldest throttled entry should be evicted when all tracked entries are throttled"
+        );
+        // Evicted peer can be re-admitted on a subsequent connection.
+        assert!(check_peer_sync_rate_limit_in_map(&mut map, first, t2));
     }
 
     #[tokio::test]
