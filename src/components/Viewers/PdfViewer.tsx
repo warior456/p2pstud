@@ -161,6 +161,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
   useEffect(() => {
     const clearStaleDocument = () => {
       setPdfDoc(null);
+      setPageNum(1);
       setTotalPages(0);
       setPageDimensions(null);
       setNaturalPageSize(null);
@@ -560,10 +561,11 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
           <IconButton
             label={sidebarOpen ? 'Hide navigation sidebar' : 'Show navigation sidebar'}
             title
+            disabled={!pdfDoc || loading || Boolean(activeError)}
             aria-pressed={sidebarOpen}
             aria-expanded={showSidebar}
             onClick={() => setSidebarOpen((prev) => !prev)}
-            className={`p-1.5 rounded-lg transition-colors cursor-pointer ${
+            className={`p-1.5 rounded-lg transition-colors cursor-pointer disabled:opacity-40 ${
               showSidebar
                 ? 'bg-blue-50 text-status-info'
                 : 'text-fg-muted hover:bg-gray-100 hover:text-gray-900'

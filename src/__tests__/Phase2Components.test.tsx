@@ -39,6 +39,53 @@ describe('Phase 2 Components Test Suite', () => {
 
       expect(invoke).toHaveBeenCalledWith('reconnect_swarm');
     });
+
+    it('stops spinner immediately and surfaces inline error when reconnect_swarm fails, then clears on retry or reconnect', async () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      vi.mocked(invoke).mockRejectedValueOnce(new Error('Relay unreachable'));
+      const { rerender } = render(<OfflineBanner isOnline={false} />);
+
+      const retryBtn = screen.getByRole('button', { name: /Retry Connection/i });
+      fireEvent.click(retryBtn);
+
+      await waitFor(() => {
+        expect(
+          screen.getByText(/Reconnection failed\. Check your network connection or relay settings/i)
+        ).toBeInTheDocument();
+      });
+      // Spinner stops immediately and button is re-enabled
+      expect(screen.getByRole('button', { name: /Retry Connection/i })).not.toBeDisabled();
+      expect(screen.getByRole('alert')).toHaveAttribute('aria-live', 'assertive');
+
+      // Coming back online clears the error so subsequent offline renders cleanly
+      rerender(<OfflineBanner isOnline={true} />);
+      rerender(<OfflineBanner isOnline={false} />);
+      expect(
+        screen.queryByText(/Reconnection failed\. Check your network connection or relay settings/i)
+      ).not.toBeInTheDocument();
+
+      // Failing again and retrying clears the previous error immediately
+      vi.mocked(invoke).mockRejectedValueOnce(new Error('Still offline'));
+      fireEvent.click(screen.getByRole('button', { name: /Retry Connection/i }));
+      await waitFor(() => {
+        expect(
+          screen.getByText(/Reconnection failed\. Check your network connection or relay settings/i)
+        ).toBeInTheDocument();
+      });
+
+      let resolveRetry!: () => void;
+      vi.mocked(invoke).mockImplementationOnce(
+        () => new Promise<void>((resolve) => { resolveRetry = resolve; })
+      );
+      fireEvent.click(screen.getByRole('button', { name: /Retry Connection/i }));
+      expect(
+        screen.queryByText(/Reconnection failed\. Check your network connection or relay settings/i)
+      ).not.toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /Reconnecting\.\.\./i })).toBeDisabled();
+      resolveRetry();
+
+      warnSpy.mockRestore();
+    });
   });
 
   describe('SoleSeedBanner', () => {

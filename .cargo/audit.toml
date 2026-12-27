@@ -5,8 +5,8 @@
 
 [advisories]
 ignore = [
-    # zbus 5.19.0 (via tauri-plugin-single-instance 2.5.5, which pins zbus ^5.9) —
-    # local D-Bus header DoS (GHSA-pw6x-mf6v-82h4, medium). Patched only in zbus >= 6.9.0;
-    # tracked for upstream tauri-plugin-single-instance adoption of zbus 6.x.
+    # zbus 5.19.0 (via tauri-plugin-single-instance 2.5.5, which requires zbus ^5.9) —
+    # GHSA-pw6x-mf6v-82h4 (medium, local D-Bus DoS). Patched only in zbus >= 6.9.0;
+    # waiting on an upstream tauri-plugin-single-instance release supporting zbus 6.
     "RUSTSEC-2026-0724",
 ]

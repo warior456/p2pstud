@@ -1,6 +1,6 @@
 [package]
 name = "p2pstud-tauri"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 rust-version = "1.89"
 default-run = "p2pstud"
@@ -36,7 +36,8 @@ zip = { version = "9.4.1", default-features = false, features = ["deflate"] }
 # P2P networking
 iroh           = "1.4"
 blake3         = "1"
-argon2         = "0.5"
+argon2         = "0.6"
+chacha20poly1305 = "0.10"
 iroh-blobs     = "0.104"
 iroh-relay     = { version = "1.4", features = ["server"] }
 iroh-tickets   = "1.0"
@@ -68,6 +69,7 @@ tracing-subscriber  = { version = "0.3", features = ["env-filter"] }
 
 # Utilities
 bytes          = "1"
+img-parts      = "0.4"
 rand           = "0.10"
 unicode-normalization = "0.1"
 tempfile       = "3"
@@ -78,6 +80,7 @@ clap = { version = "4", features = ["derive"] }
 rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
 
 [dev-dependencies]
+crc32fast   = "1"
 rusqlite    = { version = "0.41", features = ["trace"] }
 
 [features]

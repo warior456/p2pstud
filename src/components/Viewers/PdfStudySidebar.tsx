@@ -7,6 +7,8 @@ import { computeClampedPdfScale } from './PdfViewer';
 export type SidebarTabId = 'thumbnails' | 'outline';
 
 export const MAX_THUMBNAIL_WIDTH = 160;
+const MAX_OUTLINE_DEPTH = 16;
+const MAX_OUTLINE_ITEMS = 1000;
 
 interface OutlineEntry {
   id: string;
@@ -21,9 +23,18 @@ interface RawOutlineNode {
   items?: RawOutlineNode[];
 }
 
-function flattenOutline(nodes: RawOutlineNode[], depth = 0, prefix = 'outline'): OutlineEntry[] {
-  const result: OutlineEntry[] = [];
-  nodes.forEach((node, index) => {
+function flattenOutline(
+  nodes: RawOutlineNode[],
+  depth = 0,
+  prefix = 'outline',
+  result: OutlineEntry[] = []
+): OutlineEntry[] {
+  if (depth > MAX_OUTLINE_DEPTH || result.length >= MAX_OUTLINE_ITEMS) {
+    return result;
+  }
+  for (let index = 0; index < nodes.length; index++) {
+    if (result.length >= MAX_OUTLINE_ITEMS) break;
+    const node = nodes[index];
     const id = `${prefix}-${index}`;
     const title = (node.title ?? '').trim() || 'Untitled section';
     result.push({
@@ -32,10 +43,15 @@ function flattenOutline(nodes: RawOutlineNode[], depth = 0, prefix = 'outline'):
       dest: node.dest ?? null,
       depth: Math.min(depth, 5),
     });
-    if (Array.isArray(node.items) && node.items.length > 0) {
-      result.push(...flattenOutline(node.items, depth + 1, id));
+    if (
+      depth < MAX_OUTLINE_DEPTH &&
+      result.length < MAX_OUTLINE_ITEMS &&
+      Array.isArray(node.items) &&
+      node.items.length > 0
+    ) {
+      flattenOutline(node.items, depth + 1, id, result);
     }
-  });
+  }
   return result;
 }
 
@@ -68,11 +84,11 @@ export const PdfStudySidebar: React.FC<PdfStudySidebarProps> = ({
   const renderedPagesRef = useRef<Set<number>>(new Set());
   const queueRunningRef = useRef<boolean>(false);
   const activeRenderTaskRef = useRef<pdfjsLib.RenderTask | null>(null);
-  const cancelledRef = useRef<boolean>(false);
+  const sessionIdRef = useRef<number>(0);
   const offscreenCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const cancelThumbnailWork = useCallback(() => {
-    cancelledRef.current = true;
+    sessionIdRef.current += 1;
     queueRunningRef.current = false;
     if (activeRenderTaskRef.current) {
       activeRenderTaskRef.current.cancel();
@@ -81,7 +97,7 @@ export const PdfStudySidebar: React.FC<PdfStudySidebarProps> = ({
   }, []);
 
   const processThumbnailQueue = useCallback(async () => {
-    if (queueRunningRef.current || cancelledRef.current || activeTab !== 'thumbnails') {
+    if (queueRunningRef.current || activeTab !== 'thumbnails') {
       return;
     }
 
@@ -93,10 +109,11 @@ export const PdfStudySidebar: React.FC<PdfStudySidebarProps> = ({
       return;
     }
 
+    const sessionId = sessionIdRef.current;
     queueRunningRef.current = true;
     try {
       const page = await pdfDoc.getPage(nextPage);
-      if (cancelledRef.current) return;
+      if (sessionIdRef.current !== sessionId) return;
 
       const baseViewport = page.getViewport({ scale: 1 });
       if (!Number.isFinite(baseViewport.width) || baseViewport.width <= 0) {
@@ -141,9 +158,8 @@ export const PdfStudySidebar: React.FC<PdfStudySidebarProps> = ({
       activeRenderTaskRef.current = renderTask;
 
       await renderTask.promise;
+      if (sessionIdRef.current !== sessionId) return;
       activeRenderTaskRef.current = null;
-
-      if (cancelledRef.current) return;
 
       renderedPagesRef.current.add(nextPage);
       let dataUrl = '';
@@ -153,22 +169,26 @@ export const PdfStudySidebar: React.FC<PdfStudySidebarProps> = ({
         dataUrl = '';
       }
 
-      if (dataUrl && !cancelledRef.current) {
+      if (dataUrl && sessionIdRef.current === sessionId) {
         setThumbnails((prev) => (prev[nextPage] === dataUrl ? prev : { ...prev, [nextPage]: dataUrl }));
       }
     } catch (err: any) {
-      activeRenderTaskRef.current = null;
-      if (err?.name !== 'RenderingCancelledException' && err?.name !== 'AbortException') {
-        renderedPagesRef.current.add(nextPage);
+      if (sessionIdRef.current === sessionId) {
+        activeRenderTaskRef.current = null;
+        if (err?.name !== 'RenderingCancelledException' && err?.name !== 'AbortException') {
+          renderedPagesRef.current.add(nextPage);
+        }
       }
     } finally {
-      queueRunningRef.current = false;
-      if (!cancelledRef.current && activeTab === 'thumbnails') {
-        const hasMore = Array.from(visiblePagesRef.current).some(
-          (p) => !renderedPagesRef.current.has(p)
-        );
-        if (hasMore) {
-          void processThumbnailQueue();
+      if (sessionIdRef.current === sessionId) {
+        queueRunningRef.current = false;
+        if (activeTab === 'thumbnails') {
+          const hasMore = Array.from(visiblePagesRef.current).some(
+            (p) => !renderedPagesRef.current.has(p)
+          );
+          if (hasMore) {
+            void processThumbnailQueue();
+          }
         }
       }
     }
@@ -177,7 +197,6 @@ export const PdfStudySidebar: React.FC<PdfStudySidebarProps> = ({
   // Reset thumbnail cache when document changes
   useEffect(() => {
     cancelThumbnailWork();
-    cancelledRef.current = false;
     visiblePagesRef.current.clear();
     renderedPagesRef.current.clear();
     setThumbnails({});
@@ -193,8 +212,6 @@ export const PdfStudySidebar: React.FC<PdfStudySidebarProps> = ({
       cancelThumbnailWork();
       return;
     }
-
-    cancelledRef.current = false;
 
     if (typeof IntersectionObserver === 'undefined') {
       return () => {
