@@ -1,7 +1,7 @@
 // src-tauri/src/storage/db.rs
 // SQLite connection pool, schema migrations, and per-network database management.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -16,6 +16,25 @@ const ONBOARDING_COMPLETE_FILE: &str = "onboarding_complete.txt";
 const SYNC_WORKSPACES_FILE: &str = "sync_workspaces.json";
 const GLOBAL_NETWORK_PROFILE_FILE: &str = "network_profile.json";
 const WORKSPACE_NAMES_FILE: &str = "workspace_names.json";
+const UPDATER_STATE_FILE: &str = "updater_state.json";
+
+/// App-wide updater settings stored in `<data_dir>/updater_state.json` instead of per-workspace SQLite.
+const GLOBAL_UPDATER_KEYS: &[&str] = &[
+    "update_target_version",
+    "update_download_url",
+    "update_asset_name",
+    "update_asset_size",
+    "update_installer_path",
+    "update_installer_hash",
+    "update_installer_sig",
+    "update_installer_sha256",
+    "update_pending",
+    "update_dismissed_session",
+];
+
+fn is_global_updater_key(key: &str) -> bool {
+    GLOBAL_UPDATER_KEYS.contains(&key)
+}
 
 /// Hard upper bound on simultaneously sync-enabled workspaces (strictly <= MAX_CACHED_SWARM_KEYS = 16).
 pub const MAX_SYNC_WORKSPACES: usize = 8;
@@ -1006,6 +1025,9 @@ pub struct Database {
     /// User-assigned friendly names for private workspaces, keyed by opaque `hex(swarm_id)`
     /// (persisted to `workspace_names.json` with owner-only permissions; never stores secrets).
     workspace_names: Arc<RwLock<HashMap<String, String>>>,
+    /// App-global updater metadata (`GLOBAL_UPDATER_KEYS`) shared across the primary DB and
+    /// all background workspace handles, persisted atomically to `<data_dir>/updater_state.json`.
+    updater_state: Arc<RwLock<BTreeMap<String, String>>>,
 }
 
 impl Database {
@@ -1222,6 +1244,131 @@ impl Database {
         Ok(validated)
     }
 
+    /// Delete any legacy `update_*` rows from a workspace SQLite `settings` table.
+    fn delete_legacy_updater_rows_in_conn(conn: &Connection) {
+        for &key in GLOBAL_UPDATER_KEYS {
+            let _ = conn.execute("DELETE FROM settings WHERE key = ?1", params![key]);
+        }
+    }
+
+    /// Load app-global updater state from `<data_dir>/updater_state.json`, or on first launch
+    /// after upgrade (when the JSON file does not yet exist) migrate any legacy `update_*` rows
+    /// from the opened workspace database and remove them from SQLite.
+    fn load_or_migrate_updater_state(
+        data_dir: &Path,
+        conn: &Connection,
+    ) -> BTreeMap<String, String> {
+        let path = data_dir.join(UPDATER_STATE_FILE);
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if meta.file_type().is_symlink() {
+                tracing::warn!(
+                    "Refusing to follow symlink at global updater_state.json; falling back to empty updater state"
+                );
+                Self::delete_legacy_updater_rows_in_conn(conn);
+                return BTreeMap::new();
+            }
+            Self::restrict_existing_private_file(&path);
+            let loaded = match fs::read_to_string(&path) {
+                Ok(content) if content.trim().is_empty() => {
+                    tracing::warn!(
+                        "Global updater_state.json is empty; falling back to empty updater state"
+                    );
+                    BTreeMap::new()
+                }
+                Ok(content) => match serde_json::from_str::<BTreeMap<String, String>>(&content) {
+                    Ok(raw) => raw
+                        .into_iter()
+                        .filter(|(k, _)| is_global_updater_key(k))
+                        .collect(),
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "Global updater_state.json is corrupted; falling back to empty updater state"
+                        );
+                        BTreeMap::new()
+                    }
+                },
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "Failed to read global updater_state.json; falling back to empty updater state"
+                    );
+                    BTreeMap::new()
+                }
+            };
+            // Scrub any lingering legacy updater rows from SQLite without importing them.
+            Self::delete_legacy_updater_rows_in_conn(conn);
+            return loaded;
+        }
+
+        let mut migrated = BTreeMap::new();
+        for &key in GLOBAL_UPDATER_KEYS {
+            if let Ok(val) = conn.query_row::<String, _, _>(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            ) {
+                migrated.insert(key.to_string(), val);
+            }
+        }
+
+        if !migrated.is_empty() && !data_dir.as_os_str().is_empty() && data_dir.is_dir() {
+            match serde_json::to_string_pretty(&migrated)
+                .map_err(anyhow::Error::from)
+                .and_then(|json| Self::write_private_file(&path, json.as_bytes()))
+            {
+                Ok(()) => {
+                    Self::delete_legacy_updater_rows_in_conn(conn);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "Failed to persist migrated global updater_state.json"
+                    );
+                }
+            }
+        }
+
+        migrated
+    }
+
+    fn persist_updater_state(&self, state: &BTreeMap<String, String>) -> Result<()> {
+        if self.data_dir.as_os_str().is_empty() || !self.data_dir.is_dir() {
+            return Ok(());
+        }
+        let path = self.data_dir.join(UPDATER_STATE_FILE);
+        let json = serde_json::to_string_pretty(state)?;
+        Self::write_private_file(&path, json.as_bytes())
+    }
+
+    /// Atomically apply multiple global updater setting updates/deletions in a single
+    /// `<data_dir>/updater_state.json` write + rename.
+    pub fn update_global_updater_settings(&self, updates: &[(&str, Option<&str>)]) -> Result<()> {
+        for (key, _) in updates {
+            if !is_global_updater_key(key) {
+                anyhow::bail!("Key '{key}' is not a global updater setting");
+            }
+        }
+        let mut guard = self
+            .updater_state
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut next = guard.clone();
+        for (key, value) in updates {
+            match value {
+                Some(v) => {
+                    next.insert((*key).to_string(), (*v).to_string());
+                }
+                None => {
+                    next.remove(*key);
+                }
+            }
+        }
+        self.persist_updater_state(&next)?;
+        *guard = next;
+        Ok(())
+    }
+
     /// Open the SQLite database for the active or default network and run pending migrations.
     pub fn open(path: &Path) -> Result<Self> {
         let data_dir = if path.is_dir() {
@@ -1236,6 +1383,7 @@ impl Database {
         Self::restrict_existing_private_file(&data_dir.join("known_networks.json"));
         let sync_file = data_dir.join(SYNC_WORKSPACES_FILE);
         Self::restrict_existing_private_file(&sync_file);
+        Self::restrict_existing_private_file(&data_dir.join(UPDATER_STATE_FILE));
 
         // Determine active network secret from active_network.txt if present
         let initial_secret = if active_txt.exists() {
@@ -1275,6 +1423,9 @@ impl Database {
             &data_dir, &conn,
         )));
         let workspace_names = Arc::new(RwLock::new(Self::load_workspace_names(&data_dir)));
+        let updater_state = Arc::new(RwLock::new(Self::load_or_migrate_updater_state(
+            &data_dir, &conn,
+        )));
 
         // Load persisted multi-workspace background sync selection if present, pruning
         // nonexistent DB files and enforcing MAX_SYNC_WORKSPACES (HIGH-4, MEDIUM-4).
@@ -1299,6 +1450,7 @@ impl Database {
             sync_enabled_secrets: RwLock::new(HashSet::new()),
             shared_profile,
             workspace_names,
+            updater_state,
         };
 
         let mut initial_sync_set = HashSet::new();
@@ -1378,6 +1530,7 @@ impl Database {
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![&trimmed],
         )?;
+        Self::delete_legacy_updater_rows_in_conn(&conn);
         Ok(Arc::new(Database {
             network_switch_lock: Arc::clone(&self.network_switch_lock),
             conn: Mutex::new(conn),
@@ -1390,6 +1543,7 @@ impl Database {
             sync_enabled_secrets: RwLock::new(HashSet::new()),
             shared_profile: Arc::clone(&self.shared_profile),
             workspace_names: Arc::clone(&self.workspace_names),
+            updater_state: Arc::clone(&self.updater_state),
         }))
     }
 
@@ -1850,6 +2004,8 @@ impl Database {
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![&trimmed],
         )?;
+        // Remove any legacy updater rows in the target workspace DB without importing them.
+        Self::delete_legacy_updater_rows_in_conn(&new_conn);
 
         // Mirror global onboarding completion into the target DB for downgrade consistency
         if self
@@ -1911,6 +2067,7 @@ impl Database {
                         sync_enabled_secrets: RwLock::new(HashSet::new()),
                         shared_profile: Arc::clone(&self.shared_profile),
                         workspace_names: Arc::clone(&self.workspace_names),
+                        updater_state: Arc::clone(&self.updater_state),
                     }),
                 );
                 None
@@ -2341,6 +2498,14 @@ impl Database {
 
     /// Retrieve a settings value by key. Returns `Ok(None)` if not set.
     pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        if is_global_updater_key(key) {
+            return Ok(self
+                .updater_state
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(key)
+                .cloned());
+        }
         if key == ONBOARDING_COMPLETE_KEY {
             if let Some(global_val) = self.read_global_onboarding_complete() {
                 return Ok(Some(global_val));
@@ -2361,6 +2526,17 @@ impl Database {
 
     /// Upsert a settings value.
     pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        if is_global_updater_key(key) {
+            let mut guard = self
+                .updater_state
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut next = guard.clone();
+            next.insert(key.to_string(), value.to_string());
+            self.persist_updater_state(&next)?;
+            *guard = next;
+            return Ok(());
+        }
         let value_to_store = if key == ONBOARDING_COMPLETE_KEY {
             let trimmed = value.trim();
             self.write_global_onboarding_complete(trimmed)?;
@@ -2411,6 +2587,20 @@ impl Database {
 
     /// Delete a settings value by key.
     pub fn delete_setting(&self, key: &str) -> Result<()> {
+        if is_global_updater_key(key) {
+            let mut guard = self
+                .updater_state
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if !guard.contains_key(key) {
+                return Ok(());
+            }
+            let mut next = guard.clone();
+            next.remove(key);
+            self.persist_updater_state(&next)?;
+            *guard = next;
+            return Ok(());
+        }
         if key == ONBOARDING_COMPLETE_KEY {
             let path = self.onboarding_complete_path();
             if path.exists() {
@@ -4369,5 +4559,212 @@ mod tests {
         assert_eq!(orphan_q, 0);
         assert_eq!(live_r, 1);
         assert_eq!(orphan_r, 0);
+    }
+
+    #[test]
+    fn test_global_updater_state_persistence_permissions_and_batch_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("p2pstud.db");
+        let db = std::sync::Arc::new(Database::open(&db_path).unwrap());
+
+        let updater_file = dir.path().join(UPDATER_STATE_FILE);
+        assert!(
+            !updater_file.exists(),
+            "fresh database with no updater writes should not create updater_state.json yet"
+        );
+
+        // Write all 10 global updater keys via set_setting / update_global_updater_settings
+        db.set_setting("update_target_version", "9.9.9").unwrap();
+        db.set_setting(
+            "update_download_url",
+            "https://github.com/warior456/p2pstud/releases/download/v9.9.9/p2pstud_9.9.9.AppImage",
+        )
+        .unwrap();
+        db.set_setting("update_asset_name", "p2pstud_9.9.9.AppImage")
+            .unwrap();
+        db.set_setting("update_asset_size", "42000").unwrap();
+        db.update_global_updater_settings(&[
+            ("update_installer_path", Some("/tmp/updates/p2pstud_9.9.9.AppImage")),
+            ("update_installer_hash", Some("blake3-digest")),
+            ("update_installer_sig", Some("ed25519-sig")),
+            ("update_installer_sha256", Some("SHA256DIGEST")),
+            ("update_pending", Some("true")),
+            ("update_dismissed_session", Some("true")),
+        ])
+        .unwrap();
+
+        assert!(updater_file.exists(), "updater_state.json should be created");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&updater_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "updater_state.json must be owner-only (0600)");
+        }
+
+        // Verify none of the 10 keys were written to SQLite settings
+        {
+            let conn = db.lock();
+            for &key in GLOBAL_UPDATER_KEYS {
+                let count: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM settings WHERE key = ?1",
+                        params![key],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(count, 0, "global updater key {key} must not be stored in SQLite");
+            }
+        }
+
+        // Batch API must reject non-updater keys without mutating state
+        assert!(db
+            .update_global_updater_settings(&[
+                ("update_pending", Some("false")),
+                ("network_profile_override", Some("trusted")),
+            ])
+            .is_err());
+        assert_eq!(
+            db.get_setting("update_pending").unwrap().as_deref(),
+            Some("true")
+        );
+
+        // Share across workspace switch and background workspace handles
+        let private_ws = "updater-test-workspace-alpha";
+        db.switch_network(private_ws).unwrap();
+        assert_eq!(
+            db.get_setting("update_download_url").unwrap().as_deref(),
+            Some("https://github.com/warior456/p2pstud/releases/download/v9.9.9/p2pstud_9.9.9.AppImage")
+        );
+        db.set_workspace_sync_enabled("", true).unwrap();
+        let bg_handles = db.enabled_sync_workspaces();
+        let (_, public_bg) = bg_handles.iter().find(|(s, _)| s.is_empty()).unwrap();
+        assert_eq!(
+            public_bg.get_setting("update_pending").unwrap().as_deref(),
+            Some("true")
+        );
+
+        // Mutations on active DB immediately reflect on background handles and persist across restart
+        db.delete_setting("update_dismissed_session").unwrap();
+        assert!(public_bg
+            .get_setting("update_dismissed_session")
+            .unwrap()
+            .is_none());
+
+        drop(db);
+        let reopened = Database::open(&db_path).unwrap();
+        assert_eq!(
+            reopened.get_setting("update_target_version").unwrap().as_deref(),
+            Some("9.9.9")
+        );
+        assert_eq!(
+            reopened.get_setting("update_pending").unwrap().as_deref(),
+            Some("true")
+        );
+        assert!(reopened
+            .get_setting("update_dismissed_session")
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn test_global_updater_state_migration_and_corrupt_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("p2pstud.db");
+        let updater_file = dir.path().join(UPDATER_STATE_FILE);
+
+        // Seed legacy SQLite rows before updater_state.json exists
+        {
+            let db = Database::open(&db_path).unwrap();
+            let conn = db.lock();
+            for (k, v) in [
+                ("update_target_version", "2.0.0"),
+                ("update_pending", "true"),
+                ("update_installer_path", "/tmp/legacy-installer.AppImage"),
+            ] {
+                conn.execute(
+                    "INSERT INTO settings(key, value) VALUES(?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![k, v],
+                )
+                .unwrap();
+            }
+        }
+        assert!(!updater_file.exists());
+
+        // First launch after upgrade migrates legacy rows into updater_state.json and deletes them from SQLite
+        {
+            let db = Database::open(&db_path).unwrap();
+            assert!(updater_file.exists(), "migration should create updater_state.json");
+            assert_eq!(
+                db.get_setting("update_target_version").unwrap().as_deref(),
+                Some("2.0.0")
+            );
+            assert_eq!(
+                db.get_setting("update_pending").unwrap().as_deref(),
+                Some("true")
+            );
+            assert_eq!(
+                db.get_setting("update_installer_path").unwrap().as_deref(),
+                Some("/tmp/legacy-installer.AppImage")
+            );
+
+            let conn = db.lock();
+            for key in [
+                "update_target_version",
+                "update_pending",
+                "update_installer_path",
+            ] {
+                let count: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM settings WHERE key = ?1",
+                        params![key],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(count, 0, "migrated legacy key {key} must be deleted from SQLite");
+            }
+
+            // Inject a rogue SQLite row while updater_state.json already exists
+            conn.execute(
+                "INSERT INTO settings(key, value) VALUES('update_download_url', 'https://evil.example/x.exe')",
+                [],
+            )
+            .unwrap();
+        }
+
+        // Subsequent launch must NOT import the rogue SQLite row and must scrub it
+        {
+            let db = Database::open(&db_path).unwrap();
+            assert!(db.get_setting("update_download_url").unwrap().is_none());
+            assert_eq!(
+                db.get_setting("update_target_version").unwrap().as_deref(),
+                Some("2.0.0")
+            );
+            let conn = db.lock();
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM settings WHERE key = 'update_download_url'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 0);
+        }
+
+        // Empty file falls back gracefully to empty map without panicking
+        fs::write(&updater_file, "").unwrap();
+        {
+            let db = Database::open(&db_path).unwrap();
+            assert!(db.get_setting("update_target_version").unwrap().is_none());
+            assert!(db.get_setting("update_pending").unwrap().is_none());
+        }
+
+        // Corrupted JSON falls back gracefully to empty map without panicking
+        fs::write(&updater_file, "{corrupted json").unwrap();
+        {
+            let db = Database::open(&db_path).unwrap();
+            assert!(db.get_setting("update_target_version").unwrap().is_none());
+            assert!(db.get_setting("update_pending").unwrap().is_none());
+        }
     }
 }
