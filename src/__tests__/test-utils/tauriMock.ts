@@ -30,6 +30,7 @@ export interface MockBlobRecord {
   upvotes?: number;
   downvotes?: number;
   net_rating?: number;
+  user_rating?: -1 | 0 | 1;
   is_starred?: boolean;
 }
 

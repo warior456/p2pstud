@@ -367,10 +367,10 @@ mod tests {
         }
     }
 
-    // We can't run a real Iroh node in unit tests, so we test the SQLite
-    // side of eviction by using a mock that skips the iroh-blobs deletion.
-    // The full eviction (including blob store deletion) is covered by the
-    // integration test in tests/integration.rs.
+    // The sync tests below verify candidate selection and watermark math directly.
+    // Full end-to-end eviction (including iroh-blobs tag deletion, SQLite record
+    // removal, disk file deletion, and DiskSizeCache refresh) is covered by the
+    // async tests at the bottom of this module using `IrohEngine::start_for_test`.
 
     #[test]
     fn eviction_target_is_80_percent() {
@@ -656,5 +656,491 @@ mod tests {
         })
         .await
         .expect("concurrent engine_lock + db lock operations must not deadlock");
+    }
+
+    /// Seed a real blob into `FsStore` (with hash + name tags), write a physical
+    /// `.data` file under `blob_dir/data/`, insert into `local_blobs` with explicit
+    /// `written_at`/`last_accessed_at`, and record `remote_seeds` peer seeds.
+    #[allow(clippy::too_many_arguments)]
+    async fn seed_eviction_blob(
+        db: &Arc<Database>,
+        engine: &IrohEngine,
+        blob_dir: &std::path::Path,
+        payload: &[u8],
+        name: &str,
+        size_bytes: u64,
+        is_pinned: bool,
+        written_at: i64,
+        last_accessed_at: i64,
+        remote_seeds: usize,
+    ) -> String {
+        let outcome = engine
+            .store
+            .blobs()
+            .add_bytes(payload.to_vec())
+            .await
+            .expect("add_bytes to test FsStore");
+        let hash = outcome.hash.to_string();
+        let hash_and_fmt = outcome.hash_and_format();
+        engine
+            .store
+            .tags()
+            .set(hash.as_bytes(), hash_and_fmt)
+            .await
+            .expect("set hash tag");
+        engine
+            .store
+            .tags()
+            .set(name.as_bytes(), hash_and_fmt)
+            .await
+            .expect("set name tag");
+
+        let data_dir = blob_dir.join("data");
+        std::fs::create_dir_all(&data_dir).expect("create blob data dir");
+        std::fs::write(data_dir.join(format!("{hash}.data")), payload)
+            .expect("write physical .data file");
+
+        upsert_blob(db, &hash, Some(name), size_bytes, is_pinned, None).expect("upsert_blob");
+        {
+            let conn = db.lock();
+            conn.execute(
+                "UPDATE local_blobs SET written_at = ?1, last_accessed_at = ?2 WHERE hash = ?3",
+                rusqlite::params![written_at, last_accessed_at, &hash],
+            )
+            .expect("update blob timestamps");
+        }
+        for p in 1..=remote_seeds {
+            crate::storage::blob_tracker::record_peer_seed(db, &hash, &format!("remote_peer_{p}"))
+                .expect("record_peer_seed");
+        }
+        hash
+    }
+
+    #[tokio::test]
+    async fn eviction_pass_normal_evicts_above_90_to_80_preserving_pinned_and_sole_seed() {
+        let dir = TempDir::new().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("p2pstud.db")).unwrap());
+        let blob_dir = db.resolve_blob_dir();
+        let store = IrohEngine::load_store(&blob_dir).await.expect("load store");
+        let engine = IrohEngine::start_for_test(dir.path(), db.clone(), store)
+            .await
+            .expect("start test engine");
+        let cache = Arc::new(DiskSizeCache::new());
+
+        // Quota = 1000B -> high = 900B, low = 800B, emergency = 950B.
+        db.set_setting("cache_limit_bytes", "1000").unwrap();
+        db.set_setting("full_mirror", "false").unwrap();
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let old_ts = now - 100_000; // > 24h ago
+        let recent_ts = now - 60; // within 24h dwell guard
+
+        // Pinned blob (500B) — must never be evicted or count toward unpinned usage.
+        let pinned_hash = seed_eviction_blob(
+            &db,
+            &engine,
+            &blob_dir,
+            b"pinned-payload-data",
+            "pinned.pdf",
+            500,
+            true,
+            old_ts,
+            old_ts,
+            5,
+        )
+        .await;
+
+        // Four unpinned blobs of 235B each = 940B (> 900 high_mark, < 950 emergency_mark):
+        // 1. Sole-seed (0 remote seeds, old) — protected by sole-seed hard block
+        let sole_seed_hash = seed_eviction_blob(
+            &db,
+            &engine,
+            &blob_dir,
+            b"sole-seed-payload-data",
+            "sole_seed.pdf",
+            235,
+            false,
+            old_ts,
+            old_ts - 500,
+            0,
+        )
+        .await;
+        // 2. Old abundant (4 remote seeds, oldest LRU) — MUST be evicted first
+        let evict_target_hash = seed_eviction_blob(
+            &db,
+            &engine,
+            &blob_dir,
+            b"old-abundant-payload-data",
+            "old_abundant.pdf",
+            235,
+            false,
+            old_ts,
+            old_ts - 200,
+            4,
+        )
+        .await;
+        // 3. Old rare (1 remote seed) — survives because evicting #2 drops used to 705 <= 800
+        let old_rare_hash = seed_eviction_blob(
+            &db,
+            &engine,
+            &blob_dir,
+            b"old-rare-payload-data",
+            "old_rare.pdf",
+            235,
+            false,
+            old_ts,
+            old_ts - 100,
+            1,
+        )
+        .await;
+        // 4. Recent abundant (5 remote seeds, <24h) — protected by dwell guard in normal pass
+        let recent_hash = seed_eviction_blob(
+            &db,
+            &engine,
+            &blob_dir,
+            b"recent-abundant-payload-data",
+            "recent_abundant.pdf",
+            235,
+            false,
+            recent_ts,
+            recent_ts,
+            5,
+        )
+        .await;
+
+        assert_eq!(total_unpinned_bytes(&db).unwrap(), 940);
+
+        let deleted = run_eviction_pass_with_cache(&db, &engine, Some(&cache))
+            .await
+            .expect("normal eviction pass");
+        assert_eq!(deleted, 1, "should evict exactly 1 blob to drop from 940B to 705B <= 800B");
+        assert_eq!(total_unpinned_bytes(&db).unwrap(), 705);
+
+        let data_dir = blob_dir.join("data");
+        // Evicted blob is gone from SQLite, iroh-blobs tags (hash + name), and disk.
+        assert!(crate::storage::blob_tracker::get_blob(&db, &evict_target_hash)
+            .unwrap()
+            .is_none());
+        assert!(engine
+            .store
+            .tags()
+            .get(evict_target_hash.as_bytes())
+            .await
+            .unwrap()
+            .is_none());
+        assert!(engine
+            .store
+            .tags()
+            .get(b"old_abundant.pdf".as_slice())
+            .await
+            .unwrap()
+            .is_none());
+        assert!(!data_dir.join(format!("{evict_target_hash}.data")).exists());
+
+        // Pinned, sole-seed, old rare, and recent blobs all survive in SQLite, tags, and disk.
+        for (h, name) in [
+            (&pinned_hash, "pinned.pdf"),
+            (&sole_seed_hash, "sole_seed.pdf"),
+            (&old_rare_hash, "old_rare.pdf"),
+            (&recent_hash, "recent_abundant.pdf"),
+        ] {
+            assert!(
+                crate::storage::blob_tracker::get_blob(&db, h)
+                    .unwrap()
+                    .is_some(),
+                "expected {name} to remain in SQLite"
+            );
+            assert!(
+                engine.store.tags().get(h.as_bytes()).await.unwrap().is_some(),
+                "expected {name} hash tag to remain"
+            );
+            assert!(
+                data_dir.join(format!("{h}.data")).exists(),
+                "expected {name} disk file to remain"
+            );
+        }
+
+        // DiskSizeCache was refreshed post-eviction and reflects current disk size.
+        assert!(!cache.is_dirty(), "DiskSizeCache must be clean after eviction refresh");
+        let actual_disk_bytes = crate::storage::path_utils::calculate_dir_size(&blob_dir);
+        assert_eq!(cache.get_cached(), actual_disk_bytes);
+    }
+
+    #[tokio::test]
+    async fn eviction_pass_emergency_95_relaxes_dwell_guard_and_preserves_sole_seed() {
+        let dir = TempDir::new().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("p2pstud.db")).unwrap());
+        let blob_dir = db.resolve_blob_dir();
+        let store = IrohEngine::load_store(&blob_dir).await.expect("load store");
+        let engine = IrohEngine::start_for_test(dir.path(), db.clone(), store)
+            .await
+            .expect("start test engine");
+        let cache = Arc::new(DiskSizeCache::new());
+
+        // Quota = 1000B -> emergency = 950B, low = 800B.
+        db.set_setting("cache_limit_bytes", "1000").unwrap();
+        db.set_setting("full_mirror", "false").unwrap();
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let recent_ts = now - 60; // within 24h dwell guard
+
+        // Sole-seed recent blob (200B, 0 remote seeds) — must still survive emergency pass.
+        let sole_seed_hash = seed_eviction_blob(
+            &db,
+            &engine,
+            &blob_dir,
+            b"emergency-sole-seed",
+            "emergency_sole.pdf",
+            200,
+            false,
+            recent_ts,
+            recent_ts - 50,
+            0,
+        )
+        .await;
+
+        // Four recent multi-seed blobs (200B each) -> total unpinned = 1000B >= 950B emergency mark.
+        let recent_oldest_hash = seed_eviction_blob(
+            &db,
+            &engine,
+            &blob_dir,
+            b"emergency-recent-1",
+            "emergency_1.pdf",
+            200,
+            false,
+            recent_ts,
+            recent_ts - 40,
+            4,
+        )
+        .await;
+        let recent_second_hash = seed_eviction_blob(
+            &db,
+            &engine,
+            &blob_dir,
+            b"emergency-recent-2",
+            "emergency_2.pdf",
+            200,
+            false,
+            recent_ts,
+            recent_ts - 30,
+            4,
+        )
+        .await;
+        let recent_third_hash = seed_eviction_blob(
+            &db,
+            &engine,
+            &blob_dir,
+            b"emergency-recent-3",
+            "emergency_3.pdf",
+            200,
+            false,
+            recent_ts,
+            recent_ts - 20,
+            4,
+        )
+        .await;
+        let recent_fourth_hash = seed_eviction_blob(
+            &db,
+            &engine,
+            &blob_dir,
+            b"emergency-recent-4",
+            "emergency_4.pdf",
+            200,
+            false,
+            recent_ts,
+            recent_ts - 10,
+            4,
+        )
+        .await;
+
+        assert_eq!(total_unpinned_bytes(&db).unwrap(), 1000);
+
+        let deleted = run_eviction_pass_with_cache(&db, &engine, Some(&cache))
+            .await
+            .expect("emergency eviction pass");
+        assert_eq!(deleted, 1, "evicting one 200B blob drops 1000B to 800B <= low_mark");
+        assert_eq!(total_unpinned_bytes(&db).unwrap(), 800);
+
+        let data_dir = blob_dir.join("data");
+        // Oldest recent abundant blob evicted from SQLite, tags, and disk.
+        assert!(crate::storage::blob_tracker::get_blob(&db, &recent_oldest_hash)
+            .unwrap()
+            .is_none());
+        assert!(engine
+            .store
+            .tags()
+            .get(recent_oldest_hash.as_bytes())
+            .await
+            .unwrap()
+            .is_none());
+        assert!(engine
+            .store
+            .tags()
+            .get(b"emergency_1.pdf".as_slice())
+            .await
+            .unwrap()
+            .is_none());
+        assert!(!data_dir.join(format!("{recent_oldest_hash}.data")).exists());
+
+        // Sole-seed and remaining recent blobs survive.
+        for h in [
+            &sole_seed_hash,
+            &recent_second_hash,
+            &recent_third_hash,
+            &recent_fourth_hash,
+        ] {
+            assert!(crate::storage::blob_tracker::get_blob(&db, h).unwrap().is_some());
+            assert!(data_dir.join(format!("{h}.data")).exists());
+        }
+
+        assert!(!cache.is_dirty());
+        assert_eq!(
+            cache.get_cached(),
+            crate::storage::path_utils::calculate_dir_size(&blob_dir)
+        );
+    }
+
+    #[tokio::test]
+    async fn eviction_pass_cleans_invalid_hash_rows_and_orphaned_disk_blobs() {
+        let dir = TempDir::new().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("p2pstud.db")).unwrap());
+        let blob_dir = db.resolve_blob_dir();
+        let store = IrohEngine::load_store(&blob_dir).await.expect("load store");
+        let engine = IrohEngine::start_for_test(dir.path(), db.clone(), store)
+            .await
+            .expect("start test engine");
+        let cache = Arc::new(DiskSizeCache::new());
+
+        db.set_setting("cache_limit_bytes", "1000").unwrap();
+        db.set_setting("full_mirror", "false").unwrap();
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let old_ts = now - 100_000;
+
+        // Invalid BLAKE3 hash row in SQLite (must be removed without crashing).
+        let bad_hash = "not-a-valid-blake3-hash";
+        upsert_blob(&db, bad_hash, Some("corrupt.bin"), 400, false, None).unwrap();
+        {
+            let conn = db.lock();
+            conn.execute(
+                "UPDATE local_blobs SET written_at = ?1, last_accessed_at = ?2 WHERE hash = ?3",
+                rusqlite::params![old_ts, old_ts - 500, bad_hash],
+            )
+            .unwrap();
+        }
+        for p in 1..=5 {
+            crate::storage::blob_tracker::record_peer_seed(&db, bad_hash, &format!("p{p}"))
+                .unwrap();
+        }
+
+        // Valid eligible unpinned blob (600B) -> total unpinned = 1000B > 900B high_mark.
+        let valid_hash = seed_eviction_blob(
+            &db,
+            &engine,
+            &blob_dir,
+            b"valid-evictable-payload",
+            "valid.pdf",
+            600,
+            false,
+            old_ts,
+            old_ts - 100,
+            3,
+        )
+        .await;
+
+        // Orphaned physical .data file on disk (> 1000B so disk_bytes > high_mark triggers orphan cleanup).
+        let orphan_hash = format!("{:064x}", 0xdeadbeefu64);
+        let orphan_path = blob_dir.join("data").join(format!("{orphan_hash}.data"));
+        std::fs::write(&orphan_path, vec![0xABu8; 2048]).unwrap();
+        assert!(orphan_path.exists());
+
+        let deleted = run_eviction_pass_with_cache(&db, &engine, Some(&cache))
+            .await
+            .expect("eviction pass with invalid hash and orphan");
+        assert_eq!(deleted, 1, "only valid evicted blob increments deleted count");
+
+        // Invalid hash row was cleaned up from SQLite.
+        assert!(crate::storage::blob_tracker::get_blob(&db, bad_hash)
+            .unwrap()
+            .is_none());
+        // Valid blob was evicted from SQLite, tags, and disk.
+        assert!(crate::storage::blob_tracker::get_blob(&db, &valid_hash)
+            .unwrap()
+            .is_none());
+        assert!(!blob_dir
+            .join("data")
+            .join(format!("{valid_hash}.data"))
+            .exists());
+        // Orphaned disk file was pruned.
+        assert!(!orphan_path.exists(), "orphaned disk blob must be deleted");
+
+        assert!(!cache.is_dirty());
+        assert_eq!(
+            cache.get_cached(),
+            crate::storage::path_utils::calculate_dir_size(&blob_dir)
+        );
+    }
+
+    #[tokio::test]
+    async fn eviction_pass_full_mirror_skips_eviction_and_preserves_blobs() {
+        let dir = TempDir::new().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("p2pstud.db")).unwrap());
+        let blob_dir = db.resolve_blob_dir();
+        let store = IrohEngine::load_store(&blob_dir).await.expect("load store");
+        let engine = IrohEngine::start_for_test(dir.path(), db.clone(), store)
+            .await
+            .expect("start test engine");
+        let cache = Arc::new(DiskSizeCache::new());
+
+        db.set_setting("cache_limit_bytes", "100").unwrap();
+        db.set_setting("full_mirror", "true").unwrap();
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let old_ts = now - 100_000;
+
+        let blob_hash = seed_eviction_blob(
+            &db,
+            &engine,
+            &blob_dir,
+            b"full-mirror-payload",
+            "mirror.pdf",
+            500,
+            false,
+            old_ts,
+            old_ts,
+            5,
+        )
+        .await;
+
+        let deleted = run_eviction_pass_with_cache(&db, &engine, Some(&cache))
+            .await
+            .expect("full-mirror eviction pass");
+        assert_eq!(deleted, 0);
+        assert!(crate::storage::blob_tracker::get_blob(&db, &blob_hash)
+            .unwrap()
+            .is_some());
+        assert!(engine
+            .store
+            .tags()
+            .get(blob_hash.as_bytes())
+            .await
+            .unwrap()
+            .is_some());
+        assert!(blob_dir
+            .join("data")
+            .join(format!("{blob_hash}.data"))
+            .exists());
     }
 }
