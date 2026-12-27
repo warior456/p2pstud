@@ -54,6 +54,14 @@ export const SettingsWorkbench: React.FC<SettingsWorkbenchProps> = ({
 
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const sectionRefs = useRef<Partial<Record<SettingsSectionId, HTMLElement | null>>>({});
+  const pendingSectionRef = useRef<SettingsSectionId | null>(null);
+  const searchQueryRef = useRef<string>(searchQuery);
+  searchQueryRef.current = searchQuery;
+
+  const handleSearchQueryChange = useCallback((value: string) => {
+    pendingSectionRef.current = null;
+    setSearchQuery(value);
+  }, []);
 
   // Single shared network/workspaces state instance for both Network & Peers and Workspaces sections
   const networkData = useNetworkSettingsData({
@@ -100,6 +108,7 @@ export const SettingsWorkbench: React.FC<SettingsWorkbenchProps> = ({
   }, [visibleSections, activeSection]);
 
   const scrollToSection = useCallback((sectionId: SettingsSectionId) => {
+    pendingSectionRef.current = null;
     setActiveSection(sectionId);
     const el = sectionRefs.current[sectionId];
     if (el && typeof el.scrollIntoView === 'function') {
@@ -114,12 +123,31 @@ export const SettingsWorkbench: React.FC<SettingsWorkbenchProps> = ({
   // Respond to external section jump requests (e.g. TelemetryBar or OfflineBanner)
   useEffect(() => {
     if (targetSectionNonce > 0) {
-      setSearchQuery('');
-      scrollToSection(targetSection);
+      if (searchQueryRef.current === '' && sectionRefs.current[targetSection]) {
+        scrollToSection(targetSection);
+      } else {
+        pendingSectionRef.current = targetSection;
+        if (searchQueryRef.current !== '') {
+          setSearchQuery('');
+        }
+      }
     } else if (targetSection !== 'storage-cache') {
-      scrollToSection(targetSection);
+      if (searchQueryRef.current === '' && sectionRefs.current[targetSection]) {
+        scrollToSection(targetSection);
+      } else {
+        pendingSectionRef.current = targetSection;
+      }
     }
   }, [targetSection, targetSectionNonce, scrollToSection]);
+
+  // Flush any pending section jump once searchQuery clears and the target section mounts
+  useEffect(() => {
+    const pending = pendingSectionRef.current;
+    if (pending && searchQuery === '' && sectionRefs.current[pending]) {
+      pendingSectionRef.current = null;
+      scrollToSection(pending);
+    }
+  }, [visibleSections, searchQuery, scrollToSection]);
 
   // Scroll-spy synchronization
   useEffect(() => {
@@ -240,7 +268,7 @@ export const SettingsWorkbench: React.FC<SettingsWorkbenchProps> = ({
                 type="text"
                 aria-label="Search settings"
                 value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
+                onChange={(e) => handleSearchQueryChange(e.target.value)}
                 placeholder="Search settings..."
                 className="w-full pl-9 pr-8 py-2 text-xs bg-white border border-slate-200 rounded-lg text-slate-700 placeholder-slate-400 focus:border-blue-500 shadow-xs transition"
               />
@@ -248,7 +276,7 @@ export const SettingsWorkbench: React.FC<SettingsWorkbenchProps> = ({
                 <IconButton
                   label="Clear settings search"
                   title="Clear search"
-                  onClick={() => setSearchQuery('')}
+                  onClick={() => handleSearchQueryChange('')}
                   className="absolute right-1.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-600 rounded cursor-pointer"
                 >
                   <X className="w-3.5 h-3.5" />
@@ -300,7 +328,7 @@ export const SettingsWorkbench: React.FC<SettingsWorkbenchProps> = ({
                 </p>
                 <button
                   type="button"
-                  onClick={() => setSearchQuery('')}
+                  onClick={() => handleSearchQueryChange('')}
                   className="mt-4 inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-blue-600 bg-blue-50 border border-blue-200 rounded-lg hover:bg-blue-100 transition cursor-pointer"
                 >
                   Clear search

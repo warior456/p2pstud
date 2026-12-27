@@ -72,12 +72,17 @@ interface FileTreeProps {
   onUploadFiles?: (files: FileList | File[]) => void;
   onMove?: (hash: string) => void;
   onMoveToFolder?: (sourceHash: string, targetFolderName: string) => void;
-  onRate?: (hash: string, rating: 1 | -1) => void;
+  onRate?: (hash: string, rating: 1 | -1 | 0) => void;
   onToggleStar?: (hash: string) => void;
   onReportDangerous?: (hash: string, reason: string) => void;
   onExportFolderZip?: (folderVirtualPath: string) => void;
   onBlockFile?: (hash: string) => void;
   onInspectSecurity?: (file: FileEntry) => void;
+  /** When false, Pending Community Deletion banner is rendered by BannerRail instead of inline. */
+  showPendingDeletionBanner?: boolean;
+  /** When true, suppresses the empty workspace/folder placeholder while an error banner is shown. */
+  hasLoadError?: boolean;
+  onNotify?: (message: string, variant?: 'info' | 'success' | 'error') => void;
 }
 
 export const FileTree: React.FC<FileTreeProps> = React.memo(({
@@ -132,6 +137,9 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
   onExportFolderZip,
   onBlockFile,
   onInspectSecurity,
+  showPendingDeletionBanner = true,
+  hasLoadError = false,
+  onNotify,
 }) => {
   const [isDragging, setIsDragging] = useState(false);
   const [offlineOnly, setOfflineOnly] = useState(false);
@@ -331,13 +339,13 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
       }`}
     >
       {/* Pending Community Deletion Swarm Warning Banner */}
-      {pendingDeletionFiles.length > 0 && (
+      {showPendingDeletionBanner && pendingDeletionFiles.length > 0 && (
         <StatusBanner
           urgency="assertive"
           className="bg-red-50 border-b border-red-200 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-red-900 shadow-2xs"
         >
           <div className="flex items-center gap-2 min-w-0">
-            <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 animate-bounce motion-reduce:animate-none" />
+            <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" aria-hidden="true" />
             <span>
               <strong>Pending Community Deletion:</strong> {pendingDeletionFiles.length}{' '}
               {pendingDeletionFiles.length === 1 ? 'file has' : 'files have'} reached the 86% delete consensus and will be permanently deleted after the 24h grace period. Review and click <strong>Defend</strong> to keep files you need!
@@ -530,6 +538,8 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
               </button>
             </div>
           </div>
+        ) : hasLoadError ? (
+          <div className="flex-1" />
         ) : (
           <div className="flex flex-col items-center justify-center flex-1 text-center p-8">
             <div className="w-16 h-16 rounded-full bg-blue-50 flex items-center justify-center text-blue-500 mb-4 shadow-xs">
@@ -631,6 +641,7 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
               onDeleteFolder={onDeleteFolder}
               onBlockFile={onBlockFile}
               onInspectSecurity={onInspectSecurity}
+              onNotify={onNotify}
             />
           ))}
         </div>

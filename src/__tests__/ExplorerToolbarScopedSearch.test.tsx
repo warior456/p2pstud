@@ -51,7 +51,7 @@ describe('Explorer Command Toolbar, Folder-Scoped Search, Loading & Empty States
     setupTauriMock({
       files: COURSE_FILES,
       handlers: {
-        read_file_chunk: () => ({ data: Array.from(new TextEncoder().encode('# Graph Notes')), eof: true }),
+        read_file_bytes: () => new TextEncoder().encode('# Graph Notes').buffer,
       },
     });
     render(<App />);
