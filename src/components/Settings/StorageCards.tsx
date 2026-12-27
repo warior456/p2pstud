@@ -27,11 +27,13 @@ export interface StorageCardProps {
 export const CacheAllocationCard: React.FC<StorageCardProps> = ({ stats, onStatsUpdated }) => {
   const [actionFeedback, setActionFeedback] = useState<{ msg: string; isError: boolean } | null>(null);
   const sliderGbRef = useRef<number>(5);
+  const fullMirrorRef = useRef<boolean>(false);
 
   const sliderSetting = useAutoSaveSetting<number>({
     initialValue: 5,
     debounceMs: 300,
     onSave: async (newGb) => {
+      if (fullMirrorRef.current) return;
       const bytes = newGb * 1024 * 1024 * 1024;
       await invoke('set_cache_limit', { bytes, fullMirror: false });
       onStatsUpdated?.();
@@ -43,6 +45,8 @@ export const CacheAllocationCard: React.FC<StorageCardProps> = ({ stats, onStats
   const fullMirrorSetting = useAutoSaveSetting<boolean>({
     initialValue: false,
     onSave: async (nextMirror) => {
+      fullMirrorRef.current = nextMirror;
+      sliderSetting.cancelPending();
       await invoke('set_cache_limit', {
         bytes: nextMirror ? null : sliderGbRef.current * 1024 * 1024 * 1024,
         fullMirror: nextMirror,
@@ -51,6 +55,7 @@ export const CacheAllocationCard: React.FC<StorageCardProps> = ({ stats, onStats
     },
     formatError: (err) => `Failed to toggle full mirror: ${String(err)}`,
   });
+  fullMirrorRef.current = fullMirrorSetting.value;
 
   const autoHostSetting = useAutoSaveSetting<boolean>({
     initialValue: false,

@@ -401,4 +401,115 @@ describe('FileRow Component', () => {
       expect(trigger).toHaveFocus();
     });
   });
+
+  describe('Active Rating State & Clipboard Feedback', () => {
+    it('renders aria-pressed active states and sends rating 0 when clicking the active vote button', () => {
+      const onRate = vi.fn();
+      const upvotedFile: FileEntry = {
+        name: 'OrganicChem.pdf',
+        hash: 'chem123456',
+        size_bytes: 2048,
+        is_dir: false,
+        sync_state: 'cached',
+        net_rating: 3,
+        user_rating: 1,
+      };
+
+      const { rerender } = render(
+        <FileRow file={upvotedFile} {...dummyProps} onRate={onRate} />
+      );
+
+      const upBtn = screen.getByRole('button', { name: /Remove helpful rating for OrganicChem\.pdf/i });
+      const downBtn = screen.getByRole('button', { name: /Rate OrganicChem\.pdf low quality \(-1\)/i });
+      expect(upBtn).toHaveAttribute('aria-pressed', 'true');
+      expect(downBtn).toHaveAttribute('aria-pressed', 'false');
+
+      // Clicking active upvote clears vote (0)
+      fireEvent.click(upBtn);
+      expect(onRate).toHaveBeenCalledWith('chem123456', 0);
+
+      // Rerender with downvote active
+      rerender(
+        <FileRow
+          file={{ ...upvotedFile, user_rating: -1, net_rating: 1 }}
+          {...dummyProps}
+          onRate={onRate}
+        />
+      );
+      const activeDownBtn = screen.getByRole('button', { name: /Remove low quality rating for OrganicChem\.pdf/i });
+      const inactiveUpBtn = screen.getByRole('button', { name: /Rate OrganicChem\.pdf helpful \(\+1\)/i });
+      expect(activeDownBtn).toHaveAttribute('aria-pressed', 'true');
+      expect(inactiveUpBtn).toHaveAttribute('aria-pressed', 'false');
+
+      fireEvent.click(activeDownBtn);
+      expect(onRate).toHaveBeenCalledWith('chem123456', 0);
+    });
+
+    it('awaits clipboard write on Copy Hash, shows Copied confirmation, and notifies on success', async () => {
+      const writeText = vi.fn().mockResolvedValueOnce(undefined);
+      Object.defineProperty(navigator, 'clipboard', {
+        value: { writeText },
+        configurable: true,
+      });
+      const onNotify = vi.fn();
+      const file: FileEntry = {
+        name: 'ExamPrep.pdf',
+        hash: 'deadbeef12345678',
+        size_bytes: 1024,
+        is_dir: false,
+        sync_state: 'cached',
+      };
+
+      render(<FileRow file={file} {...dummyProps} onNotify={onNotify} />);
+
+      fireEvent.click(screen.getByRole('button', { name: /Actions for ExamPrep\.pdf/i }));
+      fireEvent.click(screen.getByRole('menuitem', { name: /Copy Hash/i }));
+
+      expect(writeText).toHaveBeenCalledWith('deadbeef12345678');
+      expect(await screen.findByText('Copied')).toBeInTheDocument();
+      expect(onNotify).toHaveBeenCalledWith(
+        'Copied hash for "ExamPrep.pdf" to clipboard.',
+        'success'
+      );
+    });
+
+    it('reports clipboard write failures via onNotify and falls back to an inline alert when onNotify is omitted', async () => {
+      const writeText = vi.fn().mockRejectedValue(new Error('Clipboard denied'));
+      Object.defineProperty(navigator, 'clipboard', {
+        value: { writeText },
+        configurable: true,
+      });
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const onNotify = vi.fn();
+      const file: FileEntry = {
+        name: 'ExamPrep.pdf',
+        hash: 'deadbeef12345678',
+        size_bytes: 1024,
+        is_dir: false,
+        sync_state: 'cached',
+      };
+
+      const { rerender } = render(<FileRow file={file} {...dummyProps} onNotify={onNotify} />);
+
+      fireEvent.click(screen.getByRole('button', { name: /Actions for ExamPrep\.pdf/i }));
+      fireEvent.click(screen.getByRole('menuitem', { name: /Copy Hash/i }));
+
+      await vi.waitFor(() => {
+        expect(onNotify).toHaveBeenCalledWith(
+          'Could not copy hash for "ExamPrep.pdf" to clipboard.',
+          'error'
+        );
+      });
+
+      // Without onNotify, renders an inline assertive alert
+      rerender(<FileRow file={file} {...dummyProps} />);
+      fireEvent.click(screen.getByRole('button', { name: /Actions for ExamPrep\.pdf/i }));
+      fireEvent.click(screen.getByRole('menuitem', { name: /Copy Hash/i }));
+
+      const alert = await screen.findByRole('alert');
+      expect(alert).toHaveTextContent('Could not copy hash for "ExamPrep.pdf" to clipboard.');
+
+      warnSpy.mockRestore();
+    });
+  });
 });

@@ -18,6 +18,7 @@ export interface UseAutoSaveSettingResult<T> {
   error: string | null;
   isSaving: boolean;
   resetFeedback: () => void;
+  cancelPending: () => void;
 }
 
 function defaultFormatError(err: unknown): string {
@@ -152,6 +153,13 @@ export function useAutoSaveSetting<T>({
     setError(null);
   }, []);
 
+  const cancelPending = useCallback(() => {
+    pendingDebouncedRef.current = null;
+    requestIdRef.current += 1;
+    clearTimers();
+    setStatus((prev) => (prev === 'saving' ? 'idle' : prev));
+  }, [clearTimers]);
+
   return {
     value,
     setValue,
@@ -160,5 +168,6 @@ export function useAutoSaveSetting<T>({
     error,
     isSaving: status === 'saving',
     resetFeedback,
+    cancelPending,
   };
 }
