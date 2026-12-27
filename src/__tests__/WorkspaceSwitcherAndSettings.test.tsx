@@ -959,4 +959,228 @@ describe('Live Sidebar Workspace Switcher & Unified Workspaces Settings', () => 
       ).toBeInTheDocument();
     });
   });
+
+  function bindAppWithHarness(options: Parameters<typeof createTauriIpcHarness>[0]) {
+    const harness = createTauriIpcHarness(options);
+    harness.bind(vi.mocked(invoke), vi.mocked(listen));
+    const baseImpl = vi.mocked(invoke).getMockImplementation();
+    vi.mocked(invoke).mockImplementation((async (cmd: string, args?: Record<string, unknown>) => {
+      switch (cmd) {
+        case 'list_files':
+          return [];
+        case 'list_folders':
+          return [];
+        case 'get_storage_stats':
+          return {
+            used_bytes: 0,
+            quota_bytes: 5_368_709_120,
+            pinned_bytes: 0,
+            peer_count: 0,
+            full_mirror: false,
+            upload_bytes_per_sec: 0,
+            download_bytes_per_sec: 0,
+          };
+        case 'get_connection_status':
+          return {
+            status: 'connected',
+            peer_count: 0,
+            relay_url: 'https://euc1-1.relay.n0.iroh.link/',
+          };
+        case 'get_sole_seed_files':
+          return [];
+        case 'is_autostart_enabled':
+          return false;
+        case 'get_cache_directory':
+          return '/tmp/p2pstud-cache';
+        case 'list_blocked_files_detailed':
+          return [];
+        case 'get_setting':
+          return args?.key === 'onboarding_complete' ? 'true' : null;
+        default:
+          return baseImpl ? baseImpl(cmd, args) : undefined;
+      }
+    }) as typeof invoke);
+    return harness;
+  }
+
+  it('removes a deleted non-syncing workspace from the live sidebar via workspace-sync-updated and skips emit on error', async () => {
+    const user = userEvent.setup();
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    Element.prototype.scrollIntoView = vi.fn();
+
+    const harness = bindAppWithHarness({
+      settings: { network_secret: '' },
+      databases: [
+        {
+          network_secret: '',
+          display_name: 'Default Network (Open Swarm)',
+          db_file: 'p2pstud.db',
+          file_count: 8,
+          seedable_file_count: 5,
+          is_active: true,
+          sync_enabled: true,
+        },
+        {
+          network_secret: 'lab-project-2026',
+          display_name: 'Private Workspace #lab26',
+          db_file: 'p2pstud_lab2026.db',
+          file_count: 5,
+          seedable_file_count: 3,
+          is_active: false,
+          sync_enabled: false,
+        },
+      ],
+    });
+
+    const syncEvents: number[] = [];
+    await harness.listen('workspace-sync-updated', (e) => syncEvents.push(e.id));
+
+    render(<App />);
+
+    const nav = await screen.findByRole('navigation', { name: 'Workspace navigation' });
+    await waitFor(() => {
+      expect(within(nav).getByText('Private Workspace #lab26')).toBeInTheDocument();
+    });
+
+    // Open Settings -> Workspaces
+    await user.click(screen.getByRole('button', { name: /Join or create workspace/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Application Settings')).toBeInTheDocument();
+    });
+
+    // First simulate a failing delete: workspace-sync-updated must NOT be emitted
+    harness.failNext('delete_network_database', 'Simulated delete failure');
+    const labCard = screen
+      .getAllByText('Private Workspace #lab26')
+      .map((el) => el.closest('.rounded-xl'))
+      .find(
+        (el): el is HTMLElement =>
+          el instanceof HTMLElement && Boolean(within(el).queryByRole('button', { name: /Delete/i }))
+      )!;
+    await user.click(within(labCard).getByRole('button', { name: /Delete/i }));
+
+    await waitFor(() => {
+      expect(alertSpy).toHaveBeenCalledWith(expect.stringMatching(/Failed to delete database/i));
+    });
+    expect(syncEvents).toHaveLength(0);
+
+    // Now delete succeeds: workspace-sync-updated fires and sidebar updates without refresh
+    await user.click(within(labCard).getByRole('button', { name: /Delete/i }));
+
+    await waitFor(() => {
+      expect(syncEvents).toHaveLength(1);
+    });
+
+    // Return to explorer and verify live sidebar removed the workspace immediately
+    await user.click(screen.getByRole('button', { name: /Back to Files/i }));
+    const navAfter = await screen.findByRole('navigation', { name: 'Workspace navigation' });
+    await waitFor(() => {
+      expect(within(navAfter).queryByText('Private Workspace #lab26')).not.toBeInTheDocument();
+    });
+    expect(within(navAfter).getByText('Default Network (Open Swarm)')).toBeInTheDocument();
+
+    confirmSpy.mockRestore();
+    alertSpy.mockRestore();
+  });
+
+  it('refreshes the live sidebar via workspace-sync-updated after transferring files to a new passphrase and an existing workspace', async () => {
+    const user = userEvent.setup();
+    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    Element.prototype.scrollIntoView = vi.fn();
+
+    const harness = bindAppWithHarness({
+      settings: { network_secret: '' },
+      databases: [
+        {
+          network_secret: '',
+          display_name: 'Default Network (Open Swarm)',
+          db_file: 'p2pstud.db',
+          file_count: 6,
+          seedable_file_count: 4,
+          is_active: true,
+          sync_enabled: true,
+        },
+        {
+          network_secret: 'existing-study-group',
+          display_name: 'Existing Study Group',
+          custom_name: 'Existing Study Group',
+          db_file: 'p2pstud_existing.db',
+          file_count: 2,
+          seedable_file_count: 2,
+          is_active: false,
+          sync_enabled: false,
+        },
+      ],
+    });
+
+    const syncEvents: number[] = [];
+    await harness.listen('workspace-sync-updated', (e) => syncEvents.push(e.id));
+
+    render(<App />);
+
+    const nav = await screen.findByRole('navigation', { name: 'Workspace navigation' });
+    await waitFor(() => {
+      expect(within(nav).getByText('Existing Study Group')).toBeInTheDocument();
+      expect(within(nav).getByText('2 files')).toBeInTheDocument();
+    });
+
+    // Open Settings -> Workspaces
+    await user.click(screen.getByRole('button', { name: /Join or create workspace/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Application Settings')).toBeInTheDocument();
+    });
+
+    // 1. Transfer to a brand-new manual passphrase
+    const openCard = screen
+      .getAllByText('Default Network (Open Swarm)')
+      .map((el) => el.closest('.rounded-xl'))
+      .find(
+        (el): el is HTMLElement =>
+          el instanceof HTMLElement &&
+          Boolean(within(el).queryByRole('button', { name: /Transfer Files\.\.\./i }))
+      )!;
+    await user.click(within(openCard).getByRole('button', { name: /Transfer Files\.\.\./i }));
+
+    const destSelect = screen.getByLabelText(/Destination Workspace/i) as HTMLSelectElement;
+    await user.selectOptions(destSelect, '__manual__');
+    const targetInput = screen.getByPlaceholderText(/Enter target network secret/i);
+    await user.type(targetInput, 'fresh-cohort-2027');
+
+    // First verify failed transfer does not emit workspace-sync-updated
+    harness.failNext('transfer_network_files', 'Simulated transfer failure');
+    await user.click(screen.getByRole('button', { name: /Execute Seedable File Transfer/i }));
+    await waitFor(() => {
+      expect(alertSpy).toHaveBeenCalledWith(expect.stringMatching(/Transfer failed/i));
+    });
+    expect(syncEvents).toHaveLength(0);
+
+    // Retry transfer to new passphrase -> succeeds and emits workspace-sync-updated
+    await user.click(screen.getByRole('button', { name: /Execute Seedable File Transfer/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Transfer Completed!/i)).toBeInTheDocument();
+      expect(syncEvents).toHaveLength(1);
+    });
+
+    // 2. Transfer to an existing workspace -> updates destination file count (2 + 4 = 6 files)
+    await user.click(within(openCard).getByRole('button', { name: /Transfer Files\.\.\./i }));
+    const destSelect2 = screen.getByLabelText(/Destination Workspace/i) as HTMLSelectElement;
+    await user.selectOptions(destSelect2, 'p2pstud_existing.db');
+    await user.click(screen.getByRole('button', { name: /Execute Seedable File Transfer/i }));
+    await waitFor(() => {
+      expect(syncEvents).toHaveLength(2);
+    });
+
+    // Return to explorer and confirm live sidebar shows both the newly registered passphrase and updated existing count
+    await user.click(screen.getByRole('button', { name: /Back to Files/i }));
+    const navAfter = await screen.findByRole('navigation', { name: 'Workspace navigation' });
+    await waitFor(() => {
+      expect(within(navAfter).getByText('Private Workspace (fresh-...)')).toBeInTheDocument();
+      expect(within(navAfter).getByText('4 files')).toBeInTheDocument();
+      const existingBtn = within(navAfter).getByRole('button', { name: /Existing Study Group/i });
+      expect(within(existingBtn).getByText('6 files')).toBeInTheDocument();
+    });
+
+    alertSpy.mockRestore();
+  });
 });

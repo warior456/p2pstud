@@ -18,6 +18,7 @@ export interface UseAutoSaveSettingResult<T> {
   error: string | null;
   isSaving: boolean;
   resetFeedback: () => void;
+  cancelPending: () => void;
 }
 
 function defaultFormatError(err: unknown): string {
@@ -45,6 +46,7 @@ export function useAutoSaveSetting<T>({
   const requestIdRef = useRef<number>(0);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const savedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingDebouncedRef = useRef<{ value: T } | null>(null);
   const mountedRef = useRef<boolean>(true);
 
   const clearTimers = useCallback(() => {
@@ -62,7 +64,18 @@ export function useAutoSaveSetting<T>({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      const pending = pendingDebouncedRef.current;
+      pendingDebouncedRef.current = null;
       clearTimers();
+      if (pending !== null) {
+        try {
+          void Promise.resolve(onSaveRef.current(pending.value)).catch(() => {
+            // Component is unmounted; avoid unhandled rejections or post-unmount state updates.
+          });
+        } catch {
+          // Component is unmounted; ignore synchronous errors.
+        }
+      }
     };
   }, [clearTimers]);
 
@@ -101,6 +114,7 @@ export function useAutoSaveSetting<T>({
         clearTimeout(debounceTimerRef.current);
         debounceTimerRef.current = null;
       }
+      pendingDebouncedRef.current = null;
       if (savedTimerRef.current !== null) {
         clearTimeout(savedTimerRef.current);
         savedTimerRef.current = null;
@@ -112,8 +126,10 @@ export function useAutoSaveSetting<T>({
       setError(null);
 
       if (debounceMs > 0) {
+        pendingDebouncedRef.current = { value: nextValue };
         debounceTimerRef.current = setTimeout(() => {
           debounceTimerRef.current = null;
+          pendingDebouncedRef.current = null;
           void executeSave(nextValue, reqId);
         }, debounceMs);
       } else {
@@ -137,6 +153,13 @@ export function useAutoSaveSetting<T>({
     setError(null);
   }, []);
 
+  const cancelPending = useCallback(() => {
+    pendingDebouncedRef.current = null;
+    requestIdRef.current += 1;
+    clearTimers();
+    setStatus((prev) => (prev === 'saving' ? 'idle' : prev));
+  }, [clearTimers]);
+
   return {
     value,
     setValue,
@@ -145,5 +168,6 @@ export function useAutoSaveSetting<T>({
     error,
     isSaving: status === 'saving',
     resetFeedback,
+    cancelPending,
   };
 }

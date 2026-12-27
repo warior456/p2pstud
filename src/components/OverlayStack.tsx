@@ -68,7 +68,7 @@ export const OverlayStack: React.FC<OverlayStackProps> = ({
   return (
     <div
       data-testid="overlay-stack"
-      className={`absolute bottom-4 right-4 sm:right-6 z-40 flex flex-col items-end gap-3 w-80 sm:w-96 max-w-[calc(100vw-2rem)] pointer-events-none ${
+      className={`fixed bottom-12 right-4 sm:right-6 md:absolute md:bottom-4 z-40 flex flex-col items-end gap-3 w-80 sm:w-96 max-w-[calc(100vw-2rem)] pointer-events-none ${
         hasVisibleContent ? '' : 'sr-only'
       }`}
     >

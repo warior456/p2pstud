@@ -9,11 +9,15 @@ export function useSoleSeedFiles(enabled = true) {
   const [soleSeedFiles, setSoleSeedFiles] = useState<SoleSeedFile[]>([]);
   const [isDismissed, setIsDismissed] = useState<boolean>(false);
   const soleSeedFilesRef = useRef<SoleSeedFile[]>([]);
+  const mountedRef = useRef<boolean>(true);
+  const requestIdRef = useRef<number>(0);
 
   const fetchSoleSeeds = useCallback(async () => {
     if (!enabled) return;
+    const reqId = ++requestIdRef.current;
     try {
       const files = await invoke<SoleSeedFile[]>('get_sole_seed_files');
+      if (!mountedRef.current || requestIdRef.current !== reqId) return;
       const next = files || [];
       if (!areArraysEqual(soleSeedFilesRef.current, next, areShallowEqual)) {
         soleSeedFilesRef.current = next;
@@ -25,12 +29,21 @@ export function useSoleSeedFiles(enabled = true) {
   }, [enabled]);
 
   useEffect(() => {
-    if (!enabled) return;
+    mountedRef.current = true;
+    if (!enabled) {
+      return () => {
+        mountedRef.current = false;
+      };
+    }
     fetchSoleSeeds();
 
     let active = true;
     let unlistenSwitched: (() => void) | undefined;
     listen('network-database-switched', () => {
+      if (!active) return;
+      requestIdRef.current += 1;
+      soleSeedFilesRef.current = [];
+      setSoleSeedFiles([]);
       setIsDismissed(false);
       fetchSoleSeeds();
     })
@@ -45,6 +58,8 @@ export function useSoleSeedFiles(enabled = true) {
 
     return () => {
       active = false;
+      mountedRef.current = false;
+      requestIdRef.current += 1;
       if (unlistenSwitched) unlistenSwitched();
     };
   }, [enabled, fetchSoleSeeds]);

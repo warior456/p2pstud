@@ -1,6 +1,7 @@
 import type { Mock } from 'vitest';
 import type {
   AppSettings,
+  BackupArchiveInfo,
   BatteryMode,
   DoctorReport,
   NetworkDatabaseInfo,
@@ -47,6 +48,7 @@ export interface TauriIpcState {
   defaultRestorePath: string | null;
   approvedSavePath: string | null;
   approvedRestorePath: string | null;
+  backupArchiveInfoByPath: Record<string, BackupArchiveInfo>;
   doctorReport: DoctorReport;
 }
 
@@ -66,6 +68,7 @@ export interface TauriIpcHarnessOptions {
   defaultSavePath?: string | null;
   restoreDialogQueue?: Array<string | null>;
   defaultRestorePath?: string | null;
+  backupArchiveInfoByPath?: Record<string, BackupArchiveInfo>;
   doctorReport?: DoctorReport;
 }
 
@@ -167,6 +170,9 @@ export function createTauriIpcHarness(options: TauriIpcHarnessOptions = {}): Tau
         : '/backups/p2pstud-restore.zip',
     approvedSavePath: null,
     approvedRestorePath: null,
+    backupArchiveInfoByPath: options.backupArchiveInfoByPath
+      ? clone(options.backupArchiveInfoByPath)
+      : {},
     doctorReport: options.doctorReport ?? {
       results: [
         { test: 'engine_local', ok: true, detail: 'Engine running' },
@@ -395,9 +401,16 @@ export function createTauriIpcHarness(options: TauriIpcHarnessOptions = {}): Tau
       }
 
       case 'delete_network_database': {
-        const secret = String(args.secret ?? '');
+        const secret = String(args.secret ?? '').trim();
+        const active = state.databases.find((db) => db.is_active);
+        if (active && active.network_secret === secret) {
+          throw new Error(
+            'Cannot delete the active network database. Switch to another network first.'
+          );
+        }
         backgroundSyncSecrets.delete(secret);
         state.databases = state.databases.filter((db) => db.network_secret !== secret);
+        emit('workspace-sync-updated', undefined);
         return undefined;
       }
 
@@ -411,8 +424,8 @@ export function createTauriIpcHarness(options: TauriIpcHarnessOptions = {}): Tau
       }
 
       case 'transfer_network_files': {
-        const sourceSecret = String(args.sourceSecret ?? '');
-        const targetSecret = String(args.targetSecret ?? '');
+        const sourceSecret = String(args.sourceSecret ?? '').trim();
+        const targetSecret = String(args.targetSecret ?? '').trim();
         if (sourceSecret === targetSecret) {
           throw new Error('Source and target network cannot be the same');
         }
@@ -427,10 +440,12 @@ export function createTauriIpcHarness(options: TauriIpcHarnessOptions = {}): Tau
           targetDb = {
             network_secret: targetSecret,
             display_name: makeDisplayName(targetSecret),
+            custom_name: null,
             db_file: makeDbFile(targetSecret),
             file_count: 0,
             seedable_file_count: 0,
             is_active: false,
+            sync_enabled: false,
           };
           state.databases.push(targetDb);
         }
@@ -442,6 +457,7 @@ export function createTauriIpcHarness(options: TauriIpcHarnessOptions = {}): Tau
           skipped_cloud_only_count: skippedCloudOnly,
           total_bytes_transferred: transferredCount * 4 * 1024 * 1024,
         };
+        emit('workspace-sync-updated', undefined);
         return summary;
       }
 
@@ -507,6 +523,20 @@ export function createTauriIpcHarness(options: TauriIpcHarnessOptions = {}): Tau
             : state.defaultRestorePath;
         state.approvedRestorePath = chosen;
         return chosen;
+      }
+
+      case 'inspect_app_backup': {
+        const filePath = String(args.filePath ?? '');
+        if (!filePath || state.approvedRestorePath !== filePath) {
+          throw new Error('Backup restore path must be approved via native open dialog');
+        }
+        return (
+          state.backupArchiveInfoByPath[filePath] ?? {
+            has_database: true,
+            has_encrypted_identity: false,
+            has_legacy_identity: false,
+          }
+        );
       }
 
       case 'restore_app_backup': {

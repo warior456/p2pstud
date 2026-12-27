@@ -3,9 +3,6 @@ import {
   FolderGit2, 
   Settings, 
   RefreshCw,
-  Search,
-  Upload,
-  FileArchive,
   Wifi,
   AlertTriangle,
   Shield,
@@ -43,6 +40,7 @@ import { useToastQueue } from './hooks/useToastQueue';
 import { useSoleSeedFiles } from './hooks/useSoleSeedFiles';
 import { areFileEntriesEqual, areShallowEqual, areStringArraysEqual } from './utils/equality';
 import { Breadcrumbs } from './components/Explorer/Breadcrumbs';
+import { ExplorerCommandToolbar, SearchScope } from './components/Explorer/ExplorerCommandToolbar';
 import { FileTree } from './components/Explorer/FileTree';
 import { isDangerousFile } from './components/Explorer/FileRow';
 import { ViewerErrorBoundary } from './components/Viewers/ViewerErrorBoundary';
@@ -88,6 +86,7 @@ interface BlobRecord {
   upvotes?: number;
   downvotes?: number;
   net_rating?: number;
+  user_rating?: number | null;
   is_starred?: boolean;
 }
 
@@ -176,6 +175,9 @@ export default function App() {
   const zipActionInFlightRef = useRef<boolean>(false);
   const [paths, setPaths] = useState<string[]>(['Default Network (Open Swarm)']);
   const [files, setFiles] = useState<FileEntry[]>([]);
+  const [isLoadingFiles, setIsLoadingFiles] = useState<boolean>(true);
+  const isLoadingFilesRef = useRef<boolean>(true);
+  isLoadingFilesRef.current = isLoadingFiles;
   const [customFolders, setCustomFolders] = useState<string[]>([]);
   const [uploadQueue, setUploadQueue] = useState<UploadItem[]>([]);
   const uploadQueueRef = useRef<UploadItem[]>([]);
@@ -190,6 +192,8 @@ export default function App() {
     setSettingsSectionNonce((n) => n + 1);
   }, []);
   const [searchQuery, setSearchQuery] = useState('');
+  const [searchScope, setSearchScope] = useState<SearchScope>('folder');
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const [showAllFavorites, setShowAllFavorites] = useState(false);
   const [activeFilterId, setActiveFilterId] = useState<string | null>(null);
   const [customQuickFilters, setCustomQuickFilters] = useState<QuickFilter[]>(() => {
@@ -206,6 +210,8 @@ export default function App() {
   const [newFilterExts, setNewFilterExts] = useState('');
   const [pdfData, setPdfData] = useState<Uint8Array | null>(null);
   const [pdfLoading, setPdfLoading] = useState(false);
+  const [pdfFile, setPdfFile] = useState<FileEntry | null>(null);
+  const [pdfLoadError, setPdfLoadError] = useState<string | null>(null);
   const [markdownHash, setMarkdownHash] = useState<string | null>(null);
   const [markdownName, setMarkdownName] = useState<string>('');
   const [viewerRetryKey, setViewerRetryKey] = useState(0);
@@ -224,6 +230,23 @@ export default function App() {
     isDismissed: isSoleSeedDismissed,
     dismiss: dismissSoleSeed,
   } = useSoleSeedFiles();
+  const [catalogError, setCatalogErrorState] = useState<string | null>(null);
+  const catalogErrorRef = useRef<string | null>(null);
+  const setCatalogError = useCallback((next: string | null) => {
+    if (catalogErrorRef.current !== next) {
+      catalogErrorRef.current = next;
+      setCatalogErrorState(next);
+    }
+  }, []);
+
+  const handleNotify = useCallback(
+    (message: string, variant: 'info' | 'success' | 'error' = 'info') => {
+      enqueueToast(message, { variant });
+    },
+    [enqueueToast]
+  );
+
+  const fileMutationSeqRef = useRef<Map<string, number>>(new Map());
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const zipInputRef = useRef<HTMLInputElement>(null);
@@ -270,6 +293,8 @@ export default function App() {
   }, [reduceMotion]);
 
   const closeNavDrawer = useCallback((restoreFocus = true) => {
+    setRenamingWorkspaceDb(null);
+    setRenameWorkspaceDraft('');
     setIsNavDrawerOpen((wasOpen) => {
       if (wasOpen && restoreFocus) {
         setTimeout(() => {
@@ -290,13 +315,17 @@ export default function App() {
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (document.querySelector('dialog[open]') || renamingWorkspaceDb !== null) {
+          return;
+        }
         e.preventDefault();
+        e.stopImmediatePropagation();
         closeNavDrawer(true);
       }
     };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isNavDrawerOpen, closeNavDrawer]);
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => window.removeEventListener('keydown', handleKeyDown, true);
+  }, [isNavDrawerOpen, closeNavDrawer, renamingWorkspaceDb]);
 
   useEffect(() => {
     if (typeof window.matchMedia !== 'function') return;
@@ -372,6 +401,7 @@ export default function App() {
 
     setCustomQuickFilters((prev) => [...prev, newFilter]);
     setActiveFilterId(newFilter.id);
+    setSearchScope('all');
     setNewFilterName('');
     setNewFilterExts('');
     setShowAddFilterModal(false);
@@ -559,6 +589,9 @@ export default function App() {
         // Immediately clear stale workspace items, upload queue, modals, and open viewers so nothing flashes or leaks across workspaces
         filesRef.current = [];
         setFiles([]);
+        setCatalogError(null);
+        isLoadingFilesRef.current = true;
+        setIsLoadingFiles(true);
         customFoldersRef.current = [];
         setCustomFolders([]);
         uploadQueueRef.current = [];
@@ -570,12 +603,15 @@ export default function App() {
         setRenamingWorkspaceDb(null);
         setRenameWorkspaceDraft('');
         setSearchQuery('');
+        setSearchScope('folder');
         setActiveFilterId(null);
         setShowAllFavorites(false);
         setSelectedHash(null);
         setSelectedHashes([]);
         pdfLoadRequestIdRef.current += 1;
+        setPdfFile(null);
         setPdfData(null);
+        setPdfLoadError(null);
         setPdfLoading(false);
         setMarkdownHash(null);
         setMarkdownName('');
@@ -688,8 +724,10 @@ export default function App() {
           upvotes: r.upvotes ?? 0,
           downvotes: r.downvotes ?? 0,
           net_rating: r.net_rating ?? 0,
+          user_rating: r.user_rating === 1 || r.user_rating === -1 ? r.user_rating : 0,
           is_starred: r.is_starred ?? false,
         }));
+        setCatalogError(null);
         if (!areFileEntriesEqual(filesRef.current, mapped)) {
           filesRef.current = mapped;
           setFiles(mapped);
@@ -706,9 +744,16 @@ export default function App() {
         }
       }
     } catch (err) {
+      if (workspaceGenRef.current !== gen) return;
       console.warn('Failed to fetch workspace files:', err);
+      setCatalogError('Could not load workspace files. Check your connection or try refreshing again.');
+    } finally {
+      if (workspaceGenRef.current === gen && isLoadingFilesRef.current) {
+        isLoadingFilesRef.current = false;
+        setIsLoadingFiles(false);
+      }
     }
-  }, []);
+  }, [setCatalogError]);
 
   const loadWorkspaceFolders = useCallback(async () => {
     const gen = workspaceGenRef.current;
@@ -1204,22 +1249,29 @@ export default function App() {
       }
     } catch (err) {
       console.error('Failed to export folder ZIP:', err);
+      enqueueToast(`Folder export failed: ${err}`, {
+        id: 'export-zip',
+        variant: 'error',
+      });
       alert(`Folder export failed: ${err}`);
     }
   }, [currentPrefix, enqueueToast]);
 
-  const handleClassifyNetwork = async (ssid: string, profile: 'campus' | 'trusted') => {
-    try {
-      await invoke('add_ssid_rule', { ssid, profile });
-      await refreshNetworkProfile();
-      enqueueToast(
-        `Network "${ssid}" classified as ${profile === 'campus' ? 'Campus Stealth' : 'Trusted'}.`,
-        { variant: 'success' }
-      );
-    } catch (err) {
-      alert(`Failed to save network rule: ${err}`);
-    }
-  };
+  const handleClassifyNetwork = useCallback(
+    async (ssid: string, profile: 'campus' | 'trusted') => {
+      try {
+        await invoke('add_ssid_rule', { ssid, profile });
+        await refreshNetworkProfile();
+        enqueueToast(
+          `Network "${ssid}" classified as ${profile === 'campus' ? 'Campus Stealth' : 'Trusted'}.`,
+          { variant: 'success' }
+        );
+      } catch (err) {
+        alert(`Failed to save network rule: ${err}`);
+      }
+    },
+    [refreshNetworkProfile, enqueueToast]
+  );
 
   const handleApplyUpdateOnRestart = async () => {
     try {
@@ -1388,6 +1440,7 @@ export default function App() {
 
   const handleNavigateFolder = useCallback((folderName: string) => {
     setPaths((prev) => [...prev, folderName]);
+    setSearchScope('folder');
     setSelectedHash(null);
     setSelectedHashes([]);
   }, []);
@@ -1398,6 +1451,7 @@ export default function App() {
     } else {
       setPaths(breadcrumbPaths.slice(0, index + 1));
     }
+    setSearchScope('folder');
     setSelectedHash(null);
     setSelectedHashes([]);
     setCurrentView('explorer');
@@ -1525,6 +1579,7 @@ export default function App() {
 
   const handleNavigateUp = useCallback(() => {
     setPaths((prev) => (prev.length > 1 ? prev.slice(0, -1) : prev));
+    setSearchScope('folder');
     setSelectedHash(null);
     setSelectedHashes([]);
   }, []);
@@ -1969,6 +2024,8 @@ export default function App() {
       pdfLoadRequestIdRef.current += 1;
       setPdfData(null);
       setPdfLoading(false);
+      setPdfLoadError(null);
+      setPdfFile(null);
     }
     if (currentView !== 'markdown') {
       setMarkdownHash(null);
@@ -1991,6 +2048,8 @@ export default function App() {
     const lowerName = file.name.toLowerCase();
     if (lowerName.endsWith('.pdf')) {
       const requestId = ++pdfLoadRequestIdRef.current;
+      setPdfFile(file);
+      setPdfLoadError(null);
       setCurrentView('pdf');
       setPdfData(null);
       setPdfLoading(true);
@@ -2000,12 +2059,16 @@ export default function App() {
         if (bytes.length > 0) {
           setPdfData(bytes);
         } else {
-          enqueueToast(`"${file.name}" is empty or could not be read.`, { variant: 'warning' });
+          const message = `"${file.name}" is empty or could not be read.`;
+          setPdfLoadError(message);
+          enqueueToast(message, { variant: 'warning' });
         }
       } catch (err) {
         if (pdfLoadRequestIdRef.current !== requestId) return;
         console.error(err);
-        enqueueToast(`Could not open "${file.name}". It may not be cached and no peers are online.`, { variant: 'error' });
+        const message = `Could not open "${file.name}". It may not be cached and no peers are online.`;
+        setPdfLoadError(message);
+        enqueueToast(message, { variant: 'error' });
       } finally {
         if (pdfLoadRequestIdRef.current === requestId) {
           setPdfLoading(false);
@@ -2020,34 +2083,94 @@ export default function App() {
     }
   }, [enqueueToast]);
 
+  const handleRetryPdfLoad = useCallback(() => {
+    if (pdfFile) {
+      void handleSelectFile(pdfFile);
+    }
+  }, [pdfFile, handleSelectFile]);
+
   const handlePreview = useCallback((hash: string) => {
     const f = filesByHashRef.current.get(hash);
     if (f) handleSelectFile(f);
   }, [handleSelectFile]);
 
   const handlePin = useCallback(async (hash: string) => {
+    const gen = workspaceGenRef.current;
+    const seqKey = `pin:${hash}`;
+    const seq = (fileMutationSeqRef.current.get(seqKey) ?? 0) + 1;
+    fileMutationSeqRef.current.set(seqKey, seq);
+    const previousEntry = filesByHashRef.current.get(hash);
+    const previousSyncState = previousEntry?.sync_state;
+    if (previousEntry) {
+      setFiles((prev) => {
+        const next = prev.map((f) => (f.hash === hash ? { ...f, sync_state: 'pinned' as const } : f));
+        filesRef.current = next;
+        return next;
+      });
+    }
     try {
       await invoke('pin_file', { hash });
-      setFiles((prev) =>
-        prev.map((f) => (f.hash === hash ? { ...f, sync_state: 'pinned' } : f))
-      );
+      if (workspaceGenRef.current !== gen) return;
       refetchStats();
+      enqueueToast(`Pinned "${previousEntry?.name ?? 'file'}" for offline access.`, {
+        id: 'file-pin-status',
+        variant: 'success',
+      });
     } catch (err) {
-      console.error(err);
+      console.error('Failed to pin file:', err);
+      if (workspaceGenRef.current !== gen) return;
+      if (previousSyncState !== undefined && fileMutationSeqRef.current.get(seqKey) === seq) {
+        setFiles((prev) => {
+          const next = prev.map((f) => (f.hash === hash ? { ...f, sync_state: previousSyncState } : f));
+          filesRef.current = next;
+          return next;
+        });
+      }
+      enqueueToast(
+        `Could not pin "${previousEntry?.name ?? 'file'}" for offline access. Please try again.`,
+        { variant: 'error' }
+      );
     }
-  }, [refetchStats]);
+  }, [refetchStats, enqueueToast]);
 
   const handleUnpin = useCallback(async (hash: string) => {
+    const gen = workspaceGenRef.current;
+    const seqKey = `pin:${hash}`;
+    const seq = (fileMutationSeqRef.current.get(seqKey) ?? 0) + 1;
+    fileMutationSeqRef.current.set(seqKey, seq);
+    const previousEntry = filesByHashRef.current.get(hash);
+    const previousSyncState = previousEntry?.sync_state;
+    if (previousEntry) {
+      setFiles((prev) => {
+        const next = prev.map((f) => (f.hash === hash ? { ...f, sync_state: 'cached' as const } : f));
+        filesRef.current = next;
+        return next;
+      });
+    }
     try {
       await invoke('unpin_file', { hash });
-      setFiles((prev) =>
-        prev.map((f) => (f.hash === hash ? { ...f, sync_state: 'cached' } : f))
-      );
+      if (workspaceGenRef.current !== gen) return;
       refetchStats();
+      enqueueToast(`Unpinned "${previousEntry?.name ?? 'file'}" from offline storage.`, {
+        id: 'file-pin-status',
+        variant: 'info',
+      });
     } catch (err) {
-      console.error(err);
+      console.error('Failed to unpin file:', err);
+      if (workspaceGenRef.current !== gen) return;
+      if (previousSyncState !== undefined && fileMutationSeqRef.current.get(seqKey) === seq) {
+        setFiles((prev) => {
+          const next = prev.map((f) => (f.hash === hash ? { ...f, sync_state: previousSyncState } : f));
+          filesRef.current = next;
+          return next;
+        });
+      }
+      enqueueToast(
+        `Could not unpin "${previousEntry?.name ?? 'file'}". Please try again.`,
+        { variant: 'error' }
+      );
     }
-  }, [refetchStats]);
+  }, [refetchStats, enqueueToast]);
 
   const handleSaveAs = useCallback(async (hash: string) => {
     const file = filesByHashRef.current.get(hash);
@@ -2075,23 +2198,103 @@ export default function App() {
     }
   }, [enqueueToast]);
 
-  const handleRate = useCallback(async (hash: string, rating: 1 | -1) => {
+  const handleRate = useCallback(async (hash: string, rating: 1 | -1 | 0) => {
+    const gen = workspaceGenRef.current;
+    const seqKey = `rate:${hash}`;
+    const seq = (fileMutationSeqRef.current.get(seqKey) ?? 0) + 1;
+    fileMutationSeqRef.current.set(seqKey, seq);
+    const previousEntry = filesByHashRef.current.get(hash);
+    const prevRatingSnapshot = previousEntry
+      ? {
+          user_rating: previousEntry.user_rating,
+          upvotes: previousEntry.upvotes,
+          downvotes: previousEntry.downvotes,
+          net_rating: previousEntry.net_rating,
+        }
+      : null;
+    if (previousEntry) {
+      const prevUserRating = previousEntry.user_rating ?? 0;
+      let nextUpvotes = previousEntry.upvotes ?? 0;
+      let nextDownvotes = previousEntry.downvotes ?? 0;
+      if (prevUserRating === 1) nextUpvotes = Math.max(0, nextUpvotes - 1);
+      else if (prevUserRating === -1) nextDownvotes = Math.max(0, nextDownvotes - 1);
+      if (rating === 1) nextUpvotes += 1;
+      else if (rating === -1) nextDownvotes += 1;
+      const nextNetRating = (previousEntry.net_rating ?? 0) + (rating - prevUserRating);
+
+      setFiles((prev) => {
+        const next = prev.map((f) =>
+          f.hash === hash
+            ? {
+                ...f,
+                user_rating: rating,
+                upvotes: nextUpvotes,
+                downvotes: nextDownvotes,
+                net_rating: nextNetRating,
+              }
+            : f
+        );
+        filesRef.current = next;
+        return next;
+      });
+    }
     try {
       await invoke('rate_file', { hash, rating });
+      if (workspaceGenRef.current !== gen) return;
       await loadWorkspaceFiles();
     } catch (err) {
       console.warn('Failed to rate file:', err);
+      if (workspaceGenRef.current !== gen) return;
+      if (prevRatingSnapshot && fileMutationSeqRef.current.get(seqKey) === seq) {
+        setFiles((prev) => {
+          const next = prev.map((f) => (f.hash === hash ? { ...f, ...prevRatingSnapshot } : f));
+          filesRef.current = next;
+          return next;
+        });
+      }
+      enqueueToast(
+        `Could not update rating for "${previousEntry?.name ?? 'file'}". Please try again.`,
+        { variant: 'error' }
+      );
     }
-  }, [loadWorkspaceFiles]);
+  }, [loadWorkspaceFiles, enqueueToast]);
 
   const handleToggleStar = useCallback(async (hash: string) => {
+    const gen = workspaceGenRef.current;
+    const seqKey = `star:${hash}`;
+    const seq = (fileMutationSeqRef.current.get(seqKey) ?? 0) + 1;
+    fileMutationSeqRef.current.set(seqKey, seq);
+    const previousEntry = filesByHashRef.current.get(hash);
+    const previousStarred = previousEntry?.is_starred;
+    if (previousEntry) {
+      setFiles((prev) => {
+        const next = prev.map((f) =>
+          f.hash === hash ? { ...f, is_starred: !f.is_starred } : f
+        );
+        filesRef.current = next;
+        return next;
+      });
+    }
     try {
       await invoke('toggle_star', { hash });
+      if (workspaceGenRef.current !== gen) return;
       await loadWorkspaceFiles();
     } catch (err) {
       console.warn('Failed to toggle star:', err);
+      if (workspaceGenRef.current !== gen) return;
+      if (previousStarred !== undefined && fileMutationSeqRef.current.get(seqKey) === seq) {
+        setFiles((prev) => {
+          const next = prev.map((f) => (f.hash === hash ? { ...f, is_starred: previousStarred } : f));
+          filesRef.current = next;
+          return next;
+        });
+      }
+      enqueueToast(
+        `Could not update favorite status for "${previousEntry?.name ?? 'file'}". Please try again.`,
+        { variant: 'error' }
+      );
     }
-  }, [loadWorkspaceFiles]);
+  }, [loadWorkspaceFiles, enqueueToast]);
 
   const handleReportDangerous = useCallback(async (hash: string, reason: string) => {
     try {
@@ -2122,8 +2325,53 @@ export default function App() {
     const next = !showAllFavorites;
     setShowAllFavorites(next);
     setSelectedHashes([]);
-    if (next) setPaths([activeWorkspaceName]);
-  }, [showAllFavorites, activeWorkspaceName]);
+    if (next) {
+      setSearchScope('all');
+      setPaths([activeWorkspaceName]);
+    } else if (!activeFilterId) {
+      setSearchScope('folder');
+    }
+  }, [showAllFavorites, activeWorkspaceName, activeFilterId]);
+
+  const handleSearchAllFolders = useCallback(() => {
+    setSearchScope('all');
+  }, []);
+
+  const handleClearSearchAndFilters = useCallback(() => {
+    setSearchQuery('');
+    setActiveFilterId(null);
+    setShowAllFavorites(false);
+    setSearchScope('folder');
+  }, []);
+
+  // Preserve keyboard access to explorer search via '/' or Ctrl/Cmd+K
+  useEffect(() => {
+    if (currentView !== 'explorer' || onboardingComplete === false || isNavDrawerOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || !searchInputRef.current) return;
+      if (document.querySelector('dialog[open], [aria-modal="true"]')) return;
+
+      const target = e.target as HTMLElement | null;
+      const isEditable =
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        target instanceof HTMLSelectElement ||
+        Boolean(target?.isContentEditable);
+
+      if ((e.key === 'k' || e.key === 'K') && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        searchInputRef.current.focus();
+        searchInputRef.current.select();
+      } else if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey && !isEditable) {
+        e.preventDefault();
+        searchInputRef.current.focus();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [currentView, onboardingComplete, isNavDrawerOpen]);
+
+  const hasActiveSearchOrFilter = Boolean(searchQuery.trim() || activeFilter);
 
   const handleFileUploaded = useCallback(() => {
     loadWorkspaceFiles();
@@ -2160,6 +2408,22 @@ export default function App() {
 
     if (activeFilter || searchQuery.trim()) {
       const q = searchQuery.trim().toLowerCase();
+      if (searchScope === 'folder' && currentPrefix !== '') {
+        return files
+          .filter((f) => {
+            if (!f.name.startsWith(currentPrefix)) return false;
+            const relName = f.name.slice(currentPrefix.length);
+            const passFilter = matchesFilter(relName);
+            const passSearch =
+              !q || relName.toLowerCase().includes(q) || f.hash.toLowerCase().includes(q);
+            return passFilter && passSearch;
+          })
+          .map((f) => ({
+            ...f,
+            name: f.name.slice(currentPrefix.length),
+          }))
+          .sort((a, b) => a.name.localeCompare(b.name));
+      }
       return files
         .filter((f) => {
           const passFilter = matchesFilter(f.name);
@@ -2231,7 +2495,7 @@ export default function App() {
     fileEntries.sort((a, b) => a.name.localeCompare(b.name));
 
     return [...folderEntries, ...fileEntries];
-  }, [files, customFolders, currentPrefix, searchQuery, showAllFavorites, activeFilter]);
+  }, [files, customFolders, currentPrefix, searchQuery, searchScope, showAllFavorites, activeFilter]);
 
   const pendingDeletionFiles = useMemo(() => {
     const nowSecs = Math.floor(Date.now() / 1000);
@@ -2432,6 +2696,7 @@ export default function App() {
     soleSeedFiles,
     dismissSoleSeed,
     handleShowSoleSeeds,
+    handleClassifyNetwork,
     importProgress,
   ]);
 
@@ -2504,45 +2769,8 @@ export default function App() {
           </div>
         </div>
 
-        {/* Search Bar */}
-        <FormField
-          label="Search workspace files and hashes"
-          visuallyHiddenLabel
-          className="order-3 w-full md:order-none md:flex-1 md:max-w-md md:mx-4 lg:mx-8"
-        >
-          {(controlProps) => (
-            <div className="relative">
-              <Search className="w-4 h-4 absolute left-3 top-2.5 text-fg-icon" aria-hidden="true" />
-              <input
-                {...controlProps}
-                type="text"
-                placeholder="Search workspace files & hashes..."
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                className="w-full pl-9 pr-4 py-1.5 bg-gray-100 hover:bg-gray-100/80 focus:bg-white border border-transparent focus:border-blue-500 rounded-lg text-xs transition-all"
-              />
-            </div>
-          )}
-        </FormField>
-
-        {/* Global Action Buttons */}
+        {/* Global Utility Action Icons */}
         <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
-          <button
-            onClick={handleTriggerZipImport}
-            disabled={importingZip}
-            className="px-2.5 sm:px-3 py-1.5 bg-white border border-gray-300 hover:bg-gray-50 text-gray-700 rounded-lg text-xs font-semibold flex items-center gap-1.5 shadow-2xs transition-colors disabled:opacity-50 cursor-pointer select-none"
-            title="Import and unpack a ZIP archive of course files directly into the active folder"
-          >
-            <FileArchive className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-            <span>{importingZip ? 'Importing ZIP...' : 'Import ZIP'}</span>
-          </button>
-          <button
-            onClick={handleTriggerUpload}
-            className="px-2.5 sm:px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer select-none"
-          >
-            <Upload className="w-3.5 h-3.5 shrink-0" />
-            <span>Upload File</span>
-          </button>
           <IconButton
             label="Refresh Swarm Catalog & Verify Online Seeds"
             title
@@ -2598,7 +2826,7 @@ export default function App() {
           <div
             aria-hidden="true"
             onClick={() => closeNavDrawer(true)}
-            className="md:hidden fixed inset-0 bg-black/40 z-30"
+            className="md:hidden fixed inset-0 bg-black/40 z-[45]"
           />
         )}
 
@@ -2606,10 +2834,13 @@ export default function App() {
         <aside
           id="workspace-navigation-drawer"
           ref={navDrawerRef}
+          role={isNavDrawerOpen ? 'dialog' : undefined}
+          aria-modal={isNavDrawerOpen ? 'true' : undefined}
+          aria-label={isNavDrawerOpen ? 'Workspace navigation' : undefined}
           tabIndex={-1}
           className={`${
             isNavDrawerOpen
-              ? 'fixed inset-y-0 left-0 z-40 flex w-64 max-w-[85vw] shadow-xl'
+              ? 'fixed inset-y-0 left-0 z-50 flex w-64 max-w-[85vw] shadow-xl'
               : 'hidden'
           } md:static md:z-auto md:flex md:w-60 md:max-w-none md:shadow-none bg-gray-50 border-r border-gray-200 flex-col justify-between py-4 shrink-0 overflow-y-auto`}
         >
@@ -2900,7 +3131,13 @@ export default function App() {
                           aria-pressed={isActive}
                           onClick={() => {
                             setCurrentView('explorer');
-                            setActiveFilterId((prev) => (prev === filter.id ? null : filter.id));
+                            const nextFilterId = activeFilterId === filter.id ? null : filter.id;
+                            setActiveFilterId(nextFilterId);
+                            if (nextFilterId !== null) {
+                              setSearchScope('all');
+                            } else if (!showAllFavorites) {
+                              setSearchScope('folder');
+                            }
                             closeNavDrawer(true);
                           }}
                           className={`flex-1 flex items-center gap-2 px-3 py-1.5 text-xs rounded-lg transition-colors text-left truncate cursor-pointer select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-1 ${
@@ -3007,7 +3244,44 @@ export default function App() {
                 paths={breadcrumbPaths}
                 onNavigate={handleNavigateBreadcrumbs}
                 workspaceMode={isPrivateWorkspace ? 'private' : 'public'}
+                isGlobalSearchScope={
+                  (searchScope === 'all' && hasActiveSearchOrFilter) || showAllFavorites
+                }
               />
+              <ExplorerCommandToolbar
+                searchQuery={searchQuery}
+                onSearchQueryChange={setSearchQuery}
+                searchScope={searchScope}
+                onSearchScopeChange={(nextScope) => {
+                  setSearchScope(nextScope);
+                  if (nextScope === 'folder' && showAllFavorites) {
+                    setShowAllFavorites(false);
+                  }
+                }}
+                searchInputRef={searchInputRef}
+                importingZip={importingZip}
+                onCreateFolder={handleCreateFolder}
+                onTriggerZipImport={handleTriggerZipImport}
+                onTriggerUpload={handleTriggerUpload}
+              />
+              {catalogError && (
+                <StatusBanner
+                  urgency="assertive"
+                  className="bg-rose-50 border-b border-rose-200 text-rose-950 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+                >
+                  <div className="flex items-center gap-2 font-medium min-w-0">
+                    <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" aria-hidden="true" />
+                    <span>{catalogError}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void loadWorkspaceFiles()}
+                    className="px-3 py-1 rounded bg-rose-100 hover:bg-rose-200 text-rose-900 border border-rose-300 text-xs font-semibold transition cursor-pointer shrink-0"
+                  >
+                    Retry
+                  </button>
+                </StatusBanner>
+              )}
               {activeFilter && (
                 <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 bg-blue-50/80 border-b border-blue-200/80 text-xs">
                   <div className="flex flex-wrap items-center gap-2 min-w-0">
@@ -3018,7 +3292,12 @@ export default function App() {
                     <span className="text-gray-500 text-[11px]">· {currentDisplayFiles.length} file(s) matched</span>
                   </div>
                   <button
-                    onClick={() => setActiveFilterId(null)}
+                    onClick={() => {
+                      setActiveFilterId(null);
+                      if (!showAllFavorites) {
+                        setSearchScope('folder');
+                      }
+                    }}
                     className="text-xs text-blue-700 hover:text-blue-950 font-semibold cursor-pointer hover:underline"
                   >
                     ✕ Clear Filter
@@ -3038,6 +3317,13 @@ export default function App() {
                 currentUserId={nodeId}
                 uploadQueue={uploadQueue}
                 isRoot={paths.length <= 1}
+                isLoading={isLoadingFiles}
+                hasLoadError={Boolean(catalogError)}
+                searchQuery={searchQuery}
+                searchScope={searchScope}
+                activeFilterName={activeFilter?.name ?? null}
+                onSearchAllFolders={handleSearchAllFolders}
+                onClearSearchAndFilters={handleClearSearchAndFilters}
                 currentFolderName={paths.length > 1 ? paths[paths.length - 1] : undefined}
                 workspaceName={activeWorkspace ? getSafeWorkspaceLabel(activeWorkspace) : undefined}
                 workspaceKey={activeWorkspace?.db_file}
@@ -3069,6 +3355,7 @@ export default function App() {
                 onReportDangerous={handleReportDangerous}
                 onBlockFile={handleBlockFile}
                 onInspectSecurity={handleInspectSecurity}
+                onNotify={handleNotify}
                 showAllFavorites={showAllFavorites}
                 onToggleAllFavorites={handleToggleAllFavorites}
                 onFileUploaded={handleFileUploaded}
@@ -3088,7 +3375,20 @@ export default function App() {
               <Suspense fallback={<ViewerLoadingFallback label="Loading PDF viewer..." />}>
                 <LazyPdfViewer
                   data={pdfData}
+                  fileName={pdfFile?.name}
                   isLoading={pdfLoading}
+                  loadError={pdfLoadError}
+                  shortcutsDisabled={
+                    isNavDrawerOpen ||
+                    showQuitModal ||
+                    showAddFilterModal ||
+                    showOnboardingModal ||
+                    showZipModal ||
+                    Boolean(securityModalTarget)
+                  }
+                  onRetry={pdfFile ? handleRetryPdfLoad : undefined}
+                  onDownload={pdfFile ? () => void handleSaveAs(pdfFile.hash) : undefined}
+                  onOpenExternal={pdfFile ? () => void handleOpenExternal(pdfFile.hash) : undefined}
                   onClose={() => setCurrentView('explorer')}
                 />
               </Suspense>
