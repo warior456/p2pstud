@@ -388,9 +388,10 @@ pub fn derive_swarm_auth_key(secret: &str) -> [u8; 32] {
 
 /// Async-safe wrapper around `derive_swarm_auth_key` that offloads Argon2id to Tokio's
 /// blocking thread pool so async worker threads are never starved (F-01).
-pub async fn derive_swarm_auth_key_async(secret: String) -> [u8; 32] {
-    let master = crate::p2p::rendezvous::derive_swarm_master_key_async(secret).await;
-    blake3::derive_key("p2pstud-swarm-auth-v3", &master)
+/// Fails closed if the blocking KDF task fails rather than falling back to open-swarm keys.
+pub async fn derive_swarm_auth_key_async(secret: String) -> Result<[u8; 32]> {
+    let master = crate::p2p::rendezvous::derive_swarm_master_key_async(secret).await?;
+    Ok(blake3::derive_key("p2pstud-swarm-auth-v3", &master))
 }
 
 /// Compute a keyed-BLAKE3 MAC using a precomputed Argon2id-derived `auth_key` (zero KDF cost per stream).
@@ -2597,7 +2598,7 @@ pub async fn perform_private_swarm_auth(
     if secret.trim().is_empty() {
         return Ok(());
     }
-    let auth_key = derive_swarm_auth_key_async(secret).await;
+    let auth_key = derive_swarm_auth_key_async(secret).await?;
     perform_private_swarm_auth_with_key(connection, &auth_key, our_node_id, peer_id, io_timeout)
         .await
 }
@@ -2619,7 +2620,10 @@ pub async fn ensure_private_swarm_auth(
         return;
     }
     let alpn = derive_sync_alpn(&secret);
-    let auth_key = derive_swarm_auth_key_async(secret).await;
+    let Ok(auth_key) = derive_swarm_auth_key_async(secret).await else {
+        tracing::warn!("Failed to derive private swarm auth key; aborting auth handshake");
+        return;
+    };
     if db.network_generation() != start_gen {
         return;
     }
@@ -2919,7 +2923,7 @@ pub async fn sync_catalog_with_peer(
     let is_private = !secret.trim().is_empty();
     let alpn = derive_sync_alpn(&secret);
     let auth_key = if is_private {
-        Some(derive_swarm_auth_key_async(secret).await)
+        Some(derive_swarm_auth_key_async(secret).await?)
     } else {
         None
     };
@@ -3307,7 +3311,13 @@ async fn broadcast_catalog_event_with_db_handles(
     let auth_key = if secret.trim().is_empty() {
         None
     } else {
-        Some(derive_swarm_auth_key_async(secret).await)
+        match derive_swarm_auth_key_async(secret).await {
+            Ok(key) => Some(key),
+            Err(e) => {
+                tracing::warn!(error = %e, "Failed to derive private swarm auth key; skipping broadcast");
+                return Vec::new();
+            }
+        }
     };
     if db.network_generation() != start_gen {
         return Vec::new();

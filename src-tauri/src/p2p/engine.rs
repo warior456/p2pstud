@@ -140,8 +140,14 @@ pub async fn prewarm_enabled_workspace_keys(
         let trimmed = secret.trim();
         if !trimmed.is_empty() {
             let sid = crate::storage::db::swarm_id_for_secret(trimmed);
-            let key = crate::p2p::sync::derive_swarm_auth_key_async(trimmed.to_string()).await;
-            keys.insert(sid, key);
+            match crate::p2p::sync::derive_swarm_auth_key_async(trimmed.to_string()).await {
+                Ok(key) => {
+                    keys.insert(sid, key);
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "Failed to prewarm private swarm auth key");
+                }
+            }
         }
     }
     keys

@@ -272,24 +272,26 @@ pub fn derive_swarm_master_key(secret: &str) -> [u8; 32] {
 
 /// Async-safe wrapper around `derive_swarm_master_key` that offloads private Argon2id
 /// derivation to Tokio's blocking thread pool so async worker threads never stall.
-pub async fn derive_swarm_master_key_async(secret: String) -> [u8; 32] {
+/// Fails closed on `JoinError` instead of falling back to open-swarm `""`.
+pub async fn derive_swarm_master_key_async(secret: String) -> anyhow::Result<[u8; 32]> {
     if secret.trim().is_empty() {
-        return derive_swarm_master_key("");
+        return Ok(derive_swarm_master_key(""));
     }
     tokio::task::spawn_blocking(move || derive_swarm_master_key(&secret))
         .await
-        .unwrap_or_else(|_| derive_swarm_master_key(""))
+        .map_err(|e| anyhow::anyhow!("Swarm master key derivation task failed: {e}"))
 }
 
 /// Async-safe wrapper around `derive_rendezvous_topic` that offloads private Argon2id derivation
 /// to Tokio's blocking thread pool.
-pub async fn derive_rendezvous_topic_async(swarm_secret: String) -> String {
+/// Fails closed on `JoinError` instead of falling back to open-swarm `""`.
+pub async fn derive_rendezvous_topic_async(swarm_secret: String) -> anyhow::Result<String> {
     if swarm_secret.trim().is_empty() {
-        return derive_rendezvous_topic("");
+        return Ok(derive_rendezvous_topic(""));
     }
     tokio::task::spawn_blocking(move || derive_rendezvous_topic(&swarm_secret))
         .await
-        .unwrap_or_else(|_| derive_rendezvous_topic(""))
+        .map_err(|e| anyhow::anyhow!("Rendezvous topic derivation task failed: {e}"))
 }
 
 /// Derive encryption and MAC keys from the swarm master key (VULN-01).
