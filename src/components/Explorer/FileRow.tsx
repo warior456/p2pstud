@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useCallback } from 'react';
+import React, { useState, useMemo, useCallback, useEffect, useRef } from 'react';
 import { 
   Folder, 
   FileText, 
@@ -10,6 +10,7 @@ import {
   Download,
   Eye,
   Copy,
+  Check,
   Trash2,
   HardDriveDownload,
   AlertTriangle,
@@ -29,7 +30,7 @@ import {
 import { FileEntry } from '../../types';
 import { isSameNodeId } from '../../utils/nodeId';
 import { formatBytes } from '../../utils/formatters';
-import { IconButton } from '../ui';
+import { IconButton, StatusBanner } from '../ui';
 import { ActionMenu, ActionMenuEntry } from '../ui/ActionMenu';
 import { InteractiveRow, InteractiveRowPrimaryButton } from '../ui/InteractiveRow';
 import { TargetCheckbox } from '../ui/TargetCheckbox';
@@ -54,13 +55,14 @@ interface FileRowProps {
   onEvictLocal?: (hash: string) => void;
   onMove?: (hash: string) => void;
   onMoveToFolder?: (sourceHash: string, targetFolderName: string) => void;
-  onRate?: (hash: string, rating: 1 | -1) => void;
+  onRate?: (hash: string, rating: 1 | -1 | 0) => void;
   onToggleStar?: (hash: string) => void;
   onReportDangerous?: (hash: string, reason: string) => void;
   onExportFolderZip?: (folderName: string) => void;
   onDeleteFolder?: (folderName: string) => void;
   onBlockFile?: (hash: string) => void;
   onInspectSecurity?: (file: FileEntry) => void;
+  onNotify?: (message: string, variant?: 'info' | 'success' | 'error') => void;
 }
 
 export const DANGEROUS_EXTENSIONS = [
@@ -104,9 +106,22 @@ export const FileRow: React.FC<FileRowProps> = React.memo(({
   onDeleteFolder,
   onBlockFile,
   onInspectSecurity,
+  onNotify,
 }) => {
   const [menuOpen, setMenuOpen] = useState(false);
   const [isDragTarget, setIsDragTarget] = useState(false);
+  const [copiedHash, setCopiedHash] = useState(false);
+  const [copyError, setCopyError] = useState<string | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const {
     isOwner,
@@ -155,9 +170,38 @@ export const FileRow: React.FC<FileRowProps> = React.memo(({
     onClick(file);
   }, [onClick, file]);
 
-  const copyHash = (e: React.MouseEvent) => {
+  const copyHash = async (e: React.MouseEvent) => {
     e.stopPropagation();
-    navigator.clipboard.writeText(file.hash);
+    if (copyTimerRef.current !== null) {
+      clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+    try {
+      if (!navigator.clipboard?.writeText) {
+        throw new Error('Clipboard API unavailable');
+      }
+      await navigator.clipboard.writeText(file.hash);
+      setCopyError(null);
+      setCopiedHash(true);
+      onNotify?.(`Copied hash for "${file.name}" to clipboard.`, 'success');
+      copyTimerRef.current = setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopiedHash(false);
+      }, 2000);
+    } catch (err) {
+      console.warn('Failed to copy file hash:', err);
+      setCopiedHash(false);
+      const message = `Could not copy hash for "${file.name}" to clipboard.`;
+      if (onNotify) {
+        onNotify(message, 'error');
+      } else {
+        setCopyError(message);
+        copyTimerRef.current = setTimeout(() => {
+          copyTimerRef.current = null;
+          setCopyError(null);
+        }, 5000);
+      }
+    }
   };
 
   const handleSafeAction = (action: () => void, isDangerousPrompt: string) => {
@@ -664,6 +708,25 @@ export const FileRow: React.FC<FileRowProps> = React.memo(({
                 <span className="font-mono text-fg-muted" title={`Blob hash: ${file.hash}`}>
                   #{file.hash.slice(0, 8)}...
                 </span>
+                {copiedHash && (
+                  <span
+                    role="status"
+                    aria-live="polite"
+                    className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 font-medium"
+                  >
+                    <Check className="w-2.5 h-2.5" aria-hidden="true" />
+                    Copied
+                  </span>
+                )}
+                {copyError && (
+                  <StatusBanner
+                    urgency="assertive"
+                    as="span"
+                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200 font-medium"
+                  >
+                    {copyError}
+                  </StatusBanner>
+                )}
               </>
             )}
           </div>
@@ -672,43 +735,66 @@ export const FileRow: React.FC<FileRowProps> = React.memo(({
 
       <div className="flex items-center gap-4">
         {/* Rating Controls (Thumbs up / down) */}
-        {!file.is_dir && onRate && (
-          <div className="flex items-center gap-1 bg-gray-100/70 rounded-md px-1 py-0.5 text-xs text-gray-600">
-            <IconButton
-              label={`Rate ${file.name} helpful (+1)`}
-              title="Helpful study material (+1)"
-              onClick={(e) => {
-                e.stopPropagation();
-                onRate(file.hash, 1);
-              }}
-              className="rounded hover:text-emerald-600 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
-            >
-              <ThumbsUp className="w-3 h-3" />
-            </IconButton>
-            <span
-              className={`font-mono text-[11px] font-semibold px-0.5 ${
-                (file.net_rating ?? 0) > 0
-                  ? 'text-emerald-600'
-                  : (file.net_rating ?? 0) < 0
-                  ? 'text-red-500'
-                  : 'text-gray-500'
-              }`}
-            >
-              {(file.net_rating ?? 0) > 0 ? `+${file.net_rating}` : file.net_rating ?? 0}
-            </span>
-            <IconButton
-              label={`Rate ${file.name} low quality (-1)`}
-              title="Low quality / inaccurate (-1)"
-              onClick={(e) => {
-                e.stopPropagation();
-                onRate(file.hash, -1);
-              }}
-              className="rounded hover:text-red-600 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
-            >
-              <ThumbsDown className="w-3 h-3" />
-            </IconButton>
-          </div>
-        )}
+        {!file.is_dir && onRate && (() => {
+          const userRating = file.user_rating ?? 0;
+          const isUpvoted = userRating === 1;
+          const isDownvoted = userRating === -1;
+          return (
+            <div className="flex items-center gap-1 bg-gray-100/70 rounded-md px-1 py-0.5 text-xs text-gray-600">
+              <IconButton
+                label={
+                  isUpvoted
+                    ? `Remove helpful rating for ${file.name}`
+                    : `Rate ${file.name} helpful (+1)`
+                }
+                title={isUpvoted ? 'Remove helpful rating' : 'Helpful study material (+1)'}
+                aria-pressed={isUpvoted}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onRate(file.hash, isUpvoted ? 0 : 1);
+                }}
+                className={`rounded transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
+                  isUpvoted
+                    ? 'bg-emerald-100 text-emerald-700 hover:bg-emerald-200'
+                    : 'hover:text-emerald-600'
+                }`}
+              >
+                <ThumbsUp className={`w-3 h-3 ${isUpvoted ? 'fill-current' : ''}`} />
+              </IconButton>
+              <span
+                className={`font-mono text-[11px] font-semibold px-0.5 ${
+                  (file.net_rating ?? 0) > 0
+                    ? 'text-emerald-600'
+                    : (file.net_rating ?? 0) < 0
+                    ? 'text-red-500'
+                    : 'text-gray-500'
+                }`}
+              >
+                {(file.net_rating ?? 0) > 0 ? `+${file.net_rating}` : file.net_rating ?? 0}
+              </span>
+              <IconButton
+                label={
+                  isDownvoted
+                    ? `Remove low quality rating for ${file.name}`
+                    : `Rate ${file.name} low quality (-1)`
+                }
+                title={isDownvoted ? 'Remove low quality rating' : 'Low quality / inaccurate (-1)'}
+                aria-pressed={isDownvoted}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onRate(file.hash, isDownvoted ? 0 : -1);
+                }}
+                className={`rounded transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
+                  isDownvoted
+                    ? 'bg-red-100 text-red-700 hover:bg-red-200'
+                    : 'hover:text-red-600'
+                }`}
+              >
+                <ThumbsDown className={`w-3 h-3 ${isDownvoted ? 'fill-current' : ''}`} />
+              </IconButton>
+            </div>
+          );
+        })()}
 
         <span className="text-xs text-fg-muted font-mono w-16 text-right">
           {formatBytes(file.size_bytes)}

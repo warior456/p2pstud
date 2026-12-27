@@ -65,6 +65,7 @@ export function areFileEntryEqual(a: FileEntry, b: FileEntry): boolean {
     a.upvotes === b.upvotes &&
     a.downvotes === b.downvotes &&
     a.net_rating === b.net_rating &&
+    a.user_rating === b.user_rating &&
     a.is_starred === b.is_starred &&
     areStringArraysEqual(a.delete_votes, b.delete_votes) &&
     areStringArraysEqual(a.keep_votes, b.keep_votes)
