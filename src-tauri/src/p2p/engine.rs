@@ -140,8 +140,14 @@ pub async fn prewarm_enabled_workspace_keys(
         let trimmed = secret.trim();
         if !trimmed.is_empty() {
             let sid = crate::storage::db::swarm_id_for_secret(trimmed);
-            let key = crate::p2p::sync::derive_swarm_auth_key_async(trimmed.to_string()).await;
-            keys.insert(sid, key);
+            match crate::p2p::sync::derive_swarm_auth_key_async(trimmed.to_string()).await {
+                Ok(key) => {
+                    keys.insert(sid, key);
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "Failed to prewarm private swarm auth key");
+                }
+            }
         }
     }
     keys
@@ -206,15 +212,24 @@ fn build_authorized_blobs_protocol_with_limits(
                                 if !map.contains_key(&msg.inner.connection_id)
                                     && map.len() >= MAX_TRACKED_BLOB_CONNECTIONS
                                 {
+                                    // Evict the oldest tracked connection entry rather than
+                                    // globally locking out legitimate peers if any stale entry
+                                    // missed `ConnectionClosed`. Evicted IDs fail closed on
+                                    // subsequent requests (`unknown connection_id`).
+                                    if let Some(oldest_conn_id) = map
+                                        .iter()
+                                        .min_by_key(|(_, (_, ts))| *ts)
+                                        .map(|(cid, _)| *cid)
+                                    {
+                                        map.remove(&oldest_conn_id);
+                                    }
                                     tracing::warn!(
                                         remote = %ep_id,
-                                        "Blob connection peer map cap reached; rejecting connection"
+                                        "Blob connection peer map cap reached; evicted oldest entry"
                                     );
-                                    Err(AbortReason::Permission)
-                                } else {
-                                    map.insert(msg.inner.connection_id, (ep_id, now));
-                                    Ok(())
                                 }
+                                map.insert(msg.inner.connection_id, (ep_id, now));
+                                Ok(())
                             }
                             Err(_) => Err(AbortReason::Permission),
                         }
@@ -308,6 +323,16 @@ fn build_authorized_blobs_protocol_with_limits(
                         tracing::warn!(
                             remote = %remote_id,
                             "Per-peer blob stream rate limit exceeded; rejecting GetManyRequest"
+                        );
+                        let _ = msg.tx.send(Err(AbortReason::Permission)).await;
+                        continue;
+                    }
+                    let req_hash_count = msg.inner.request.hashes.len();
+                    if req_hash_count == 0 || req_hash_count > MAX_GET_MANY_HASHES {
+                        tracing::warn!(
+                            count = req_hash_count,
+                            remote = %remote_id,
+                            "Rejected out-of-bounds GetManyRequest before auth permit acquisition"
                         );
                         let _ = msg.tx.send(Err(AbortReason::Permission)).await;
                         continue;
@@ -589,10 +614,16 @@ impl ProtocolHandler for GuardedBlobsProtocol {
             };
             let ttl_fut = tokio::time::sleep(conn_ttl);
 
+            let mut inner_fut = std::pin::pin!(this.inner.accept(connection));
             tokio::select! {
-                res = this.inner.accept(connection) => res,
+                res = &mut inner_fut => res,
                 _ = shutdown_fut => {
                     conn_for_close.close(4u32.into(), b"network_switched");
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(250),
+                        &mut inner_fut,
+                    )
+                    .await;
                     Ok(())
                 }
                 _ = ttl_fut => {
@@ -603,6 +634,11 @@ impl ProtocolHandler for GuardedBlobsProtocol {
                         tracing::info!(remote = %remote_id, "Closing open-swarm blob connection after max lifetime");
                         conn_for_close.close(5u32.into(), b"conn_lifetime_expired");
                     }
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(250),
+                        &mut inner_fut,
+                    )
+                    .await;
                     Ok(())
                 }
             }
