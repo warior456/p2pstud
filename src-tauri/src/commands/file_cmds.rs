@@ -2938,7 +2938,7 @@ pub async fn rate_file(
         .ok_or("Iroh engine not started")?;
     let my_id = engine.node_id().to_string();
 
-    crate::storage::blob_tracker::rate_file(&state.db, &hash, &my_id, rating)
+    crate::storage::blob_tracker::rate_file_local(&state.db, &hash, &my_id, rating)
         .map_err(|e| sanitize_ipc_error("Rate file", e))?;
 
     broadcast_catalog_event_with_db(
@@ -2979,7 +2979,7 @@ pub async fn report_dangerous(
         .ok_or("Iroh engine not started")?;
     let my_id = engine.node_id().to_string();
 
-    let status = crate::storage::blob_tracker::report_dangerous(
+    let status = crate::storage::blob_tracker::report_dangerous_local(
         &state.db,
         &hash,
         &my_id,
