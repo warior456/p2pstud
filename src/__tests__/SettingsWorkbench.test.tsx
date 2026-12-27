@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+﻿import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, within, act } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { createTauriIpcHarness, type TauriIpcHarness } from './helpers/tauriIpcHarness';
@@ -220,6 +220,10 @@ describe('SettingsWorkbench', () => {
       />
     );
 
+    await waitFor(() => {
+      expect(screen.getByDisplayValue('/tmp/p2pstud-cache')).toBeInTheDocument();
+    });
+
     const rail = screen.getByRole('navigation', { name: /Settings sections/i });
     const systemRailBtn = within(rail).getByRole('button', { name: /System & Backups/i });
     expect(systemRailBtn).not.toHaveAttribute('aria-current');
@@ -349,5 +353,143 @@ describe('SettingsWorkbench', () => {
       expect(scrollSpy).toHaveBeenCalledTimes(2);
     });
     expect(scrollObservations[1]).toEqual({ id: 'system-backups', mountedSectionCount: 5 });
+  });
+
+  it('gates 3-second list_peers polling to only when activeSection is network-peers', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+
+    render(
+      <SettingsWorkbench
+        stats={MOCK_STATS}
+        onBackToFiles={vi.fn()}
+        onRerunOnboarding={vi.fn()}
+        targetSection="storage-cache"
+      />
+    );
+
+    await waitFor(() => {
+      expect(harness.getCalls('list_peers').length).toBeGreaterThanOrEqual(1);
+    });
+
+    // While on storage-cache, advancing timers must NOT poll list_peers
+    const countOnStorage = harness.getCalls('list_peers').length;
+    await act(async () => {
+      vi.advanceTimersByTime(6500);
+      await Promise.resolve();
+    });
+    expect(harness.getCalls('list_peers').length).toBe(countOnStorage);
+
+    // Switch to network-peers -> polls every 3000ms
+    const rail = screen.getByRole('navigation', { name: /Settings sections/i });
+    fireEvent.click(within(rail).getByRole('button', { name: /Network & Peers/i }));
+
+    const countBeforePoll = harness.getCalls('list_peers').length;
+    await act(async () => {
+      vi.advanceTimersByTime(3000);
+      await Promise.resolve();
+    });
+    expect(harness.getCalls('list_peers').length).toBe(countBeforePoll + 1);
+
+    await act(async () => {
+      vi.advanceTimersByTime(3000);
+      await Promise.resolve();
+    });
+    expect(harness.getCalls('list_peers').length).toBe(countBeforePoll + 2);
+
+    // Switch back to storage-cache -> polling stops again
+    fireEvent.click(within(rail).getByRole('button', { name: /Storage & Cache/i }));
+    const countAfterLeaving = harness.getCalls('list_peers').length;
+
+    await act(async () => {
+      vi.advanceTimersByTime(6500);
+      await Promise.resolve();
+    });
+    expect(harness.getCalls('list_peers').length).toBe(countAfterLeaving);
+  });
+
+  it('flushes a pending debounced cache quota slider save when live search unmounts CacheAllocationCard', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+
+    render(
+      <SettingsWorkbench
+        stats={MOCK_STATS}
+        onBackToFiles={vi.fn()}
+        onRerunOnboarding={vi.fn()}
+      />
+    );
+
+    await waitFor(() => {
+      expect(screen.getByDisplayValue('/tmp/p2pstud-cache')).toBeInTheDocument();
+    });
+
+    const slider = screen.getByLabelText(/Cache Quota Limit/i) as HTMLInputElement;
+    fireEvent.change(slider, { target: { value: '20' } });
+
+    // Still within 300ms debounce window
+    expect(harness.getCalls('set_cache_limit')).toHaveLength(0);
+
+    // Filter settings so CacheAllocationCard immediately unmounts before 300ms
+    const searchInput = screen.getByLabelText(/Search settings/i);
+    fireEvent.change(searchInput, { target: { value: 'boot' } });
+
+    expect(screen.queryByLabelText(/Cache Quota Limit/i)).not.toBeInTheDocument();
+
+    // Unmount cleanup must flush the pending debounced save once
+    await waitFor(() => {
+      expect(harness.getCalls('set_cache_limit')).toHaveLength(1);
+    });
+    expect(harness.getCalls('set_cache_limit')[0].args).toEqual({
+      bytes: 20 * 1024 * 1024 * 1024,
+      fullMirror: false,
+    });
+
+    // Advancing past debounce window must NOT double-save
+    await act(async () => {
+      vi.advanceTimersByTime(500);
+      await Promise.resolve();
+    });
+    expect(harness.getCalls('set_cache_limit')).toHaveLength(1);
+  });
+
+  it('leaves zero active update-download-progress listeners when SoftwareUpdatesCard unmounts before listen() resolves', async () => {
+    let resolveUpdateListen!: () => void;
+    const baseListen = listenMock.getMockImplementation();
+
+    listenMock.mockImplementation((event: string, cb: (evt: unknown) => void) => {
+      if (event === 'update-download-progress') {
+        return new Promise<() => void>((resolve) => {
+          resolveUpdateListen = () => {
+            void harness.listen(event, cb).then(resolve);
+          };
+        });
+      }
+      return baseListen ? baseListen(event, cb) : harness.listen(event, cb);
+    });
+
+    render(
+      <SettingsWorkbench
+        stats={MOCK_STATS}
+        onBackToFiles={vi.fn()}
+        onRerunOnboarding={vi.fn()}
+      />
+    );
+
+    expect(screen.getByText('Software Updates')).toBeInTheDocument();
+    expect(harness.listenerCount('update-download-progress')).toBe(0);
+
+    // Unmount SoftwareUpdatesCard via search filter BEFORE listen() resolves
+    const searchInput = screen.getByLabelText(/Search settings/i);
+    fireEvent.change(searchInput, { target: { value: 'cache' } });
+
+    expect(screen.queryByText('Software Updates')).not.toBeInTheDocument();
+
+    // Now resolve the pending listen() promise -> unlisten must be called immediately
+    await act(async () => {
+      resolveUpdateListen();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(harness.listenerCount('update-download-progress')).toBe(0);
   });
 });
