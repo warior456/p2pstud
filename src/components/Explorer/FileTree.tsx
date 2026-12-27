@@ -14,7 +14,8 @@ import {
   FolderInput,
   Archive,
   X,
-  Loader2
+  Loader2,
+  Search
 } from 'lucide-react';
 import { FileEntry, UploadItem, isActiveUploadStage } from '../../types';
 import { isSameNodeId } from '../../utils/nodeId';
@@ -36,6 +37,12 @@ interface FileTreeProps {
   currentUserId?: string | null;
   uploadQueue?: UploadItem[];
   isRoot?: boolean;
+  isLoading?: boolean;
+  searchQuery?: string;
+  searchScope?: 'folder' | 'all';
+  activeFilterName?: string | null;
+  onSearchAllFolders?: () => void;
+  onClearSearchAndFilters?: () => void;
   currentFolderName?: string;
   workspaceName?: string;
   workspaceKey?: string;
@@ -87,6 +94,12 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
   currentUserId,
   uploadQueue = [],
   isRoot = true,
+  isLoading = false,
+  searchQuery = '',
+  searchScope = 'folder',
+  activeFilterName = null,
+  onSearchAllFolders,
+  onClearSearchAndFilters,
   currentFolderName,
   workspaceName,
   workspaceKey,
@@ -292,6 +305,20 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
     }
   };
 
+  const trimmedSearchQuery = searchQuery.trim();
+  const hasSearchQuery = trimmedSearchQuery.length > 0;
+  const hasExternalSearchOrFilter = Boolean(hasSearchQuery || activeFilterName);
+  const hasActiveSearchOrFilter = Boolean(
+    hasExternalSearchOrFilter || offlineOnly || favoritesActive
+  );
+  const isScopedToSubfolder = !isRoot && searchScope === 'folder';
+
+  const handleClearAllFilters = useCallback(() => {
+    setOfflineOnly(false);
+    setStarredOnly(false);
+    onClearSearchAndFilters?.();
+  }, [onClearSearchAndFilters]);
+
   const ownedSelectedCount = useMemo(() => {
     if (!currentUserId) return 0;
     return selectedFilesList.filter((f) => isSameNodeId(f.owner_node_id, currentUserId)).length;
@@ -353,7 +380,9 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
           )}
 
           <span className="text-fg-muted font-medium whitespace-nowrap">
-            {filteredFiles.length} {filteredFiles.length === 1 ? 'item' : 'items'}
+            {isLoading
+              ? 'Loading...'
+              : `${filteredFiles.length} ${filteredFiles.length === 1 ? 'item' : 'items'}`}
           </span>
 
           {/* Quick Filters */}
@@ -390,11 +419,14 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
           </div>
         </div>
 
-        {/* Action buttons: show when files exist or uploads are active to avoid duplicating empty-state buttons */}
-        {(filteredFiles.length > 0 || activeUploads.length > 0) && (
-          <div className="flex flex-wrap items-center gap-2">
-            {!isRoot && currentFolderName && onExportFolderZip && (
+        {/* Secondary folder export action */}
+        {(filteredFiles.length > 0 || activeUploads.length > 0) &&
+          !isRoot &&
+          currentFolderName &&
+          onExportFolderZip && (
+            <div className="flex flex-wrap items-center gap-2">
               <button
+                type="button"
                 onClick={() => onExportFolderZip(currentFolderName)}
                 className="flex items-center gap-1.5 px-2.5 py-1 text-gray-700 bg-white border border-gray-200 hover:bg-gray-100 rounded-md font-medium transition-colors shadow-2xs cursor-pointer text-xs"
                 title="Export this entire folder as a compressed ZIP archive"
@@ -402,82 +434,159 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
                 <Archive className="w-3.5 h-3.5 text-amber-600" />
                 <span>Export Folder as ZIP</span>
               </button>
-            )}
-            {onCreateFolder && (
-              <button
-                onClick={onCreateFolder}
-                className="flex items-center gap-1.5 px-2.5 py-1 text-gray-700 bg-white border border-gray-200 hover:bg-gray-100 rounded-md font-medium transition-colors shadow-2xs cursor-pointer"
-              >
-                <FolderPlus className="w-3.5 h-3.5 text-blue-600" />
-                <span>New Folder</span>
-              </button>
-            )}
-            {onTriggerUpload && (
-              <button
-                onClick={onTriggerUpload}
-                className="flex items-center gap-1.5 px-2.5 py-1 text-white bg-blue-600 hover:bg-blue-700 rounded-md font-semibold transition-colors shadow-2xs cursor-pointer"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Upload File</span>
-              </button>
-            )}
-          </div>
-        )}
+            </div>
+          )}
       </div>
 
-      {filteredFiles.length === 0 && activeUploads.length === 0 ? (
-        <div className="flex flex-col items-center justify-center flex-1 text-center p-8">
-          <div className="w-16 h-16 rounded-full bg-blue-50 flex items-center justify-center text-blue-500 mb-4 shadow-xs">
-            {offlineOnly || favoritesActive ? <Filter className="w-8 h-8" /> : <UploadCloud className="w-8 h-8" />}
-          </div>
-          <h3 className="text-base font-semibold text-gray-800 mb-1">
-            {offlineOnly
-              ? 'No offline files available'
-              : favoritesActive
-              ? 'No favorites yet'
-              : isRoot
-              ? `${workspaceName || 'Shared Workspace'} is Empty`
-              : 'This Folder is Empty'}
-          </h3>
-          <p className="text-xs text-fg-muted max-w-sm mb-4">
-            {offlineOnly
-              ? 'Download or pin files from the cloud swarm to make them available offline.'
-              : favoritesActive
-              ? 'Click the star icon on important study documents to collect them here from every folder.'
-              : isPrivateWorkspace
-              ? 'Drag and drop study files, notes, or PDFs here to share them privately with this cohort.'
-              : 'Drag and drop study files, notes, or PDFs here to share them directly across the peer swarm.'}
-          </p>
-          <div className="flex flex-wrap items-center justify-center gap-2">
-            {!isRoot && files.length === 0 && onDeleteFolder && currentFolderName && (
-              <button
-                onClick={() => onDeleteFolder(currentFolderName)}
-                className="px-3.5 py-2 bg-red-50 hover:bg-red-100 text-red-600 rounded-lg text-xs font-semibold flex items-center gap-2 transition-colors border border-red-200"
-              >
-                <Trash2 className="w-4 h-4 text-red-600" />
-                Delete This Empty Folder
-              </button>
-            )}
-            {onCreateFolder && (
-              <button
-                onClick={onCreateFolder}
-                className="px-3.5 py-2 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-lg text-xs font-semibold flex items-center gap-2 transition-colors"
-              >
-                <FolderPlus className="w-4 h-4 text-blue-600" />
-                Create Folder
-              </button>
-            )}
-            {onTriggerUpload && (
-              <button
-                onClick={onTriggerUpload}
-                className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-semibold flex items-center gap-2 shadow-xs transition-colors"
-              >
-                <Plus className="w-4 h-4" />
-                Upload File
-              </button>
-            )}
-          </div>
+      {isLoading && activeUploads.length === 0 ? (
+        <div
+          role="status"
+          aria-live="polite"
+          aria-label="Loading workspace files"
+          data-testid="file-tree-skeleton"
+          className="divide-y divide-gray-100 flex-1"
+        >
+          <span className="sr-only">Loading workspace files...</span>
+          {Array.from({ length: 5 }).map((_, idx) => (
+            <div
+              key={idx}
+              data-testid="file-tree-skeleton-row"
+              className="flex items-center justify-between px-4 py-3 animate-pulse motion-reduce:animate-none"
+            >
+              <div className="flex items-center gap-3 min-w-0 flex-1">
+                <div className="w-4 h-4 rounded bg-slate-200 shrink-0" />
+                <div className="w-8 h-8 rounded-lg bg-slate-200 shrink-0" />
+                <div className="space-y-1.5 min-w-0 flex-1 max-w-md">
+                  <div
+                    className="h-3.5 bg-slate-200 rounded"
+                    style={{ width: `${55 + ((idx * 13) % 35)}%` }}
+                  />
+                  <div className="h-2.5 bg-slate-100 rounded w-1/3" />
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0 ml-4">
+                <div className="h-5 w-16 bg-slate-100 rounded-full" />
+                <div className="h-5 w-12 bg-slate-100 rounded" />
+              </div>
+            </div>
+          ))}
         </div>
+      ) : filteredFiles.length === 0 && activeUploads.length === 0 ? (
+        hasExternalSearchOrFilter ? (
+          <div className="flex flex-col items-center justify-center flex-1 text-center p-8">
+            <div className="w-16 h-16 rounded-full bg-blue-50 flex items-center justify-center text-blue-500 mb-4 shadow-2xs">
+              <Search className="w-7 h-7" aria-hidden="true" />
+            </div>
+            <h3 className="text-base font-bold text-slate-900 mb-1.5">
+              {isScopedToSubfolder && currentFolderName
+                ? `No matching files in ${currentFolderName}`
+                : 'No matching files'}
+            </h3>
+            <p className="text-sm text-slate-500 max-w-md mb-6">
+              {hasSearchQuery && isScopedToSubfolder
+                ? `No files in this folder match "${trimmedSearchQuery}". Search across all folders or clear your filters.`
+                : hasSearchQuery
+                ? `No files match "${trimmedSearchQuery}". Try a different search term or clear your filters.`
+                : activeFilterName && isScopedToSubfolder
+                ? `No files in this folder match the "${activeFilterName}" filter. Search across all folders or clear your filters.`
+                : 'No files match your active filters. Clear your filters to view workspace files.'}
+            </p>
+            <div className="flex flex-wrap items-center justify-center gap-3">
+              {isScopedToSubfolder && onSearchAllFolders && (
+                <button
+                  type="button"
+                  onClick={onSearchAllFolders}
+                  className="bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium px-4 py-2 rounded-lg shadow-2xs transition-colors cursor-pointer"
+                >
+                  Search All Folders
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={handleClearAllFilters}
+                className="bg-slate-100 hover:bg-slate-200 text-slate-700 text-sm font-medium px-4 py-2 rounded-lg transition-colors cursor-pointer"
+              >
+                Clear Filters
+              </button>
+            </div>
+          </div>
+        ) : offlineOnly || favoritesActive ? (
+          <div className="flex flex-col items-center justify-center flex-1 text-center p-8">
+            <div className="w-16 h-16 rounded-full bg-blue-50 flex items-center justify-center text-blue-500 mb-4 shadow-xs">
+              <Filter className="w-8 h-8" aria-hidden="true" />
+            </div>
+            <h3 className="text-base font-semibold text-gray-800 mb-1">
+              {offlineOnly ? 'No offline files available' : 'No favorites yet'}
+            </h3>
+            <p className="text-xs text-fg-muted max-w-sm mb-4">
+              {offlineOnly
+                ? 'Download or pin files from the cloud swarm to make them available offline.'
+                : 'Click the star icon on important study documents to collect them here from every folder.'}
+            </p>
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              <button
+                type="button"
+                onClick={handleClearAllFilters}
+                className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-semibold transition-colors cursor-pointer"
+              >
+                Clear Filters
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="flex flex-col items-center justify-center flex-1 text-center p-8">
+            <div className="w-16 h-16 rounded-full bg-blue-50 flex items-center justify-center text-blue-500 mb-4 shadow-xs">
+              <UploadCloud className="w-8 h-8" aria-hidden="true" />
+            </div>
+            <h3 className="text-base font-semibold text-gray-800 mb-1">
+              {isRoot
+                ? `${workspaceName || 'Shared Workspace'} is Empty`
+                : 'This Folder is Empty'}
+            </h3>
+            <p className="text-xs text-fg-muted max-w-sm mb-4">
+              {isPrivateWorkspace
+                ? 'Drag and drop study files, notes, or PDFs here to share them privately with this cohort.'
+                : 'Drag and drop study files, notes, or PDFs here to share them directly across the peer swarm.'}
+            </p>
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              {!isLoading &&
+                !hasActiveSearchOrFilter &&
+                !isRoot &&
+                files.length === 0 &&
+                onDeleteFolder &&
+                currentFolderName && (
+                  <button
+                    type="button"
+                    onClick={() => onDeleteFolder(currentFolderName)}
+                    className="px-3.5 py-2 bg-red-50 hover:bg-red-100 text-red-600 rounded-lg text-xs font-semibold flex items-center gap-2 transition-colors border border-red-200 cursor-pointer"
+                  >
+                    <Trash2 className="w-4 h-4 text-red-600" />
+                    Delete This Empty Folder
+                  </button>
+                )}
+              {onCreateFolder && (
+                <button
+                  type="button"
+                  onClick={onCreateFolder}
+                  className="px-3.5 py-2 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-lg text-xs font-semibold flex items-center gap-2 transition-colors cursor-pointer"
+                >
+                  <FolderPlus className="w-4 h-4 text-blue-600" />
+                  Create Folder
+                </button>
+              )}
+              {onTriggerUpload && (
+                <button
+                  type="button"
+                  onClick={onTriggerUpload}
+                  className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-semibold flex items-center gap-2 shadow-xs transition-colors cursor-pointer"
+                >
+                  <Plus className="w-4 h-4" />
+                  Upload File
+                </button>
+              )}
+            </div>
+          </div>
+        )
       ) : filteredFiles.length === 0 && activeUploads.length > 0 ? (
         <div
           role="status"

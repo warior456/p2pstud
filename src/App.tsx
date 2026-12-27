@@ -3,9 +3,6 @@ import {
   FolderGit2, 
   Settings, 
   RefreshCw,
-  Search,
-  Upload,
-  FileArchive,
   Wifi,
   AlertTriangle,
   Shield,
@@ -43,6 +40,7 @@ import { useToastQueue } from './hooks/useToastQueue';
 import { useSoleSeedFiles } from './hooks/useSoleSeedFiles';
 import { areFileEntriesEqual, areShallowEqual, areStringArraysEqual } from './utils/equality';
 import { Breadcrumbs } from './components/Explorer/Breadcrumbs';
+import { ExplorerCommandToolbar, SearchScope } from './components/Explorer/ExplorerCommandToolbar';
 import { FileTree } from './components/Explorer/FileTree';
 import { isDangerousFile } from './components/Explorer/FileRow';
 import { ViewerErrorBoundary } from './components/Viewers/ViewerErrorBoundary';
@@ -176,6 +174,9 @@ export default function App() {
   const zipActionInFlightRef = useRef<boolean>(false);
   const [paths, setPaths] = useState<string[]>(['Default Network (Open Swarm)']);
   const [files, setFiles] = useState<FileEntry[]>([]);
+  const [isLoadingFiles, setIsLoadingFiles] = useState<boolean>(true);
+  const isLoadingFilesRef = useRef<boolean>(true);
+  isLoadingFilesRef.current = isLoadingFiles;
   const [customFolders, setCustomFolders] = useState<string[]>([]);
   const [uploadQueue, setUploadQueue] = useState<UploadItem[]>([]);
   const uploadQueueRef = useRef<UploadItem[]>([]);
@@ -190,6 +191,8 @@ export default function App() {
     setSettingsSectionNonce((n) => n + 1);
   }, []);
   const [searchQuery, setSearchQuery] = useState('');
+  const [searchScope, setSearchScope] = useState<SearchScope>('folder');
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const [showAllFavorites, setShowAllFavorites] = useState(false);
   const [activeFilterId, setActiveFilterId] = useState<string | null>(null);
   const [customQuickFilters, setCustomQuickFilters] = useState<QuickFilter[]>(() => {
@@ -378,6 +381,7 @@ export default function App() {
 
     setCustomQuickFilters((prev) => [...prev, newFilter]);
     setActiveFilterId(newFilter.id);
+    setSearchScope('all');
     setNewFilterName('');
     setNewFilterExts('');
     setShowAddFilterModal(false);
@@ -565,6 +569,8 @@ export default function App() {
         // Immediately clear stale workspace items, upload queue, modals, and open viewers so nothing flashes or leaks across workspaces
         filesRef.current = [];
         setFiles([]);
+        isLoadingFilesRef.current = true;
+        setIsLoadingFiles(true);
         customFoldersRef.current = [];
         setCustomFolders([]);
         uploadQueueRef.current = [];
@@ -576,6 +582,7 @@ export default function App() {
         setRenamingWorkspaceDb(null);
         setRenameWorkspaceDraft('');
         setSearchQuery('');
+        setSearchScope('folder');
         setActiveFilterId(null);
         setShowAllFavorites(false);
         setSelectedHash(null);
@@ -715,6 +722,11 @@ export default function App() {
       }
     } catch (err) {
       console.warn('Failed to fetch workspace files:', err);
+    } finally {
+      if (workspaceGenRef.current === gen && isLoadingFilesRef.current) {
+        isLoadingFilesRef.current = false;
+        setIsLoadingFiles(false);
+      }
     }
   }, []);
 
@@ -1399,6 +1411,7 @@ export default function App() {
 
   const handleNavigateFolder = useCallback((folderName: string) => {
     setPaths((prev) => [...prev, folderName]);
+    setSearchScope('folder');
     setSelectedHash(null);
     setSelectedHashes([]);
   }, []);
@@ -1409,6 +1422,7 @@ export default function App() {
     } else {
       setPaths(breadcrumbPaths.slice(0, index + 1));
     }
+    setSearchScope('folder');
     setSelectedHash(null);
     setSelectedHashes([]);
     setCurrentView('explorer');
@@ -1536,6 +1550,7 @@ export default function App() {
 
   const handleNavigateUp = useCallback(() => {
     setPaths((prev) => (prev.length > 1 ? prev.slice(0, -1) : prev));
+    setSearchScope('folder');
     setSelectedHash(null);
     setSelectedHashes([]);
   }, []);
@@ -2147,8 +2162,51 @@ export default function App() {
     const next = !showAllFavorites;
     setShowAllFavorites(next);
     setSelectedHashes([]);
-    if (next) setPaths([activeWorkspaceName]);
+    if (next) {
+      setSearchScope('all');
+      setPaths([activeWorkspaceName]);
+    }
   }, [showAllFavorites, activeWorkspaceName]);
+
+  const handleSearchAllFolders = useCallback(() => {
+    setSearchScope('all');
+  }, []);
+
+  const handleClearSearchAndFilters = useCallback(() => {
+    setSearchQuery('');
+    setActiveFilterId(null);
+    setShowAllFavorites(false);
+    setSearchScope('folder');
+  }, []);
+
+  // Preserve keyboard access to explorer search via '/' or Ctrl/Cmd+K
+  useEffect(() => {
+    if (currentView !== 'explorer' || onboardingComplete === false || isNavDrawerOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || !searchInputRef.current) return;
+      if (document.querySelector('dialog[open], [aria-modal="true"]')) return;
+
+      const target = e.target as HTMLElement | null;
+      const isEditable =
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        target instanceof HTMLSelectElement ||
+        Boolean(target?.isContentEditable);
+
+      if ((e.key === 'k' || e.key === 'K') && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        searchInputRef.current.focus();
+        searchInputRef.current.select();
+      } else if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey && !isEditable) {
+        e.preventDefault();
+        searchInputRef.current.focus();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [currentView, onboardingComplete, isNavDrawerOpen]);
+
+  const hasActiveSearchOrFilter = Boolean(searchQuery.trim() || activeFilter);
 
   const handleFileUploaded = useCallback(() => {
     loadWorkspaceFiles();
@@ -2185,6 +2243,22 @@ export default function App() {
 
     if (activeFilter || searchQuery.trim()) {
       const q = searchQuery.trim().toLowerCase();
+      if (searchScope === 'folder' && currentPrefix !== '') {
+        return files
+          .filter((f) => {
+            if (!f.name.startsWith(currentPrefix)) return false;
+            const relName = f.name.slice(currentPrefix.length);
+            const passFilter = matchesFilter(relName);
+            const passSearch =
+              !q || relName.toLowerCase().includes(q) || f.hash.toLowerCase().includes(q);
+            return passFilter && passSearch;
+          })
+          .map((f) => ({
+            ...f,
+            name: f.name.slice(currentPrefix.length),
+          }))
+          .sort((a, b) => a.name.localeCompare(b.name));
+      }
       return files
         .filter((f) => {
           const passFilter = matchesFilter(f.name);
@@ -2256,7 +2330,7 @@ export default function App() {
     fileEntries.sort((a, b) => a.name.localeCompare(b.name));
 
     return [...folderEntries, ...fileEntries];
-  }, [files, customFolders, currentPrefix, searchQuery, showAllFavorites, activeFilter]);
+  }, [files, customFolders, currentPrefix, searchQuery, searchScope, showAllFavorites, activeFilter]);
 
   const pendingDeletionFiles = useMemo(() => {
     const nowSecs = Math.floor(Date.now() / 1000);
@@ -2530,45 +2604,8 @@ export default function App() {
           </div>
         </div>
 
-        {/* Search Bar */}
-        <FormField
-          label="Search workspace files and hashes"
-          visuallyHiddenLabel
-          className="order-3 w-full md:order-none md:flex-1 md:max-w-md md:mx-4 lg:mx-8"
-        >
-          {(controlProps) => (
-            <div className="relative">
-              <Search className="w-4 h-4 absolute left-3 top-2.5 text-fg-icon" aria-hidden="true" />
-              <input
-                {...controlProps}
-                type="text"
-                placeholder="Search workspace files & hashes..."
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                className="w-full pl-9 pr-4 py-1.5 bg-gray-100 hover:bg-gray-100/80 focus:bg-white border border-transparent focus:border-blue-500 rounded-lg text-xs transition-all"
-              />
-            </div>
-          )}
-        </FormField>
-
-        {/* Global Action Buttons */}
+        {/* Global Utility Action Icons */}
         <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
-          <button
-            onClick={handleTriggerZipImport}
-            disabled={importingZip}
-            className="px-2.5 sm:px-3 py-1.5 bg-white border border-gray-300 hover:bg-gray-50 text-gray-700 rounded-lg text-xs font-semibold flex items-center gap-1.5 shadow-2xs transition-colors disabled:opacity-50 cursor-pointer select-none"
-            title="Import and unpack a ZIP archive of course files directly into the active folder"
-          >
-            <FileArchive className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-            <span>{importingZip ? 'Importing ZIP...' : 'Import ZIP'}</span>
-          </button>
-          <button
-            onClick={handleTriggerUpload}
-            className="px-2.5 sm:px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer select-none"
-          >
-            <Upload className="w-3.5 h-3.5 shrink-0" />
-            <span>Upload File</span>
-          </button>
           <IconButton
             label="Refresh Swarm Catalog & Verify Online Seeds"
             title
@@ -2929,7 +2966,11 @@ export default function App() {
                           aria-pressed={isActive}
                           onClick={() => {
                             setCurrentView('explorer');
-                            setActiveFilterId((prev) => (prev === filter.id ? null : filter.id));
+                            const nextFilterId = activeFilterId === filter.id ? null : filter.id;
+                            setActiveFilterId(nextFilterId);
+                            if (nextFilterId !== null) {
+                              setSearchScope('all');
+                            }
                             closeNavDrawer(true);
                           }}
                           className={`flex-1 flex items-center gap-2 px-3 py-1.5 text-xs rounded-lg transition-colors text-left truncate cursor-pointer select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-1 ${
@@ -3036,6 +3077,20 @@ export default function App() {
                 paths={breadcrumbPaths}
                 onNavigate={handleNavigateBreadcrumbs}
                 workspaceMode={isPrivateWorkspace ? 'private' : 'public'}
+                isGlobalSearchScope={
+                  (searchScope === 'all' && hasActiveSearchOrFilter) || showAllFavorites
+                }
+              />
+              <ExplorerCommandToolbar
+                searchQuery={searchQuery}
+                onSearchQueryChange={setSearchQuery}
+                searchScope={searchScope}
+                onSearchScopeChange={setSearchScope}
+                searchInputRef={searchInputRef}
+                importingZip={importingZip}
+                onCreateFolder={handleCreateFolder}
+                onTriggerZipImport={handleTriggerZipImport}
+                onTriggerUpload={handleTriggerUpload}
               />
               {activeFilter && (
                 <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 bg-blue-50/80 border-b border-blue-200/80 text-xs">
@@ -3067,6 +3122,12 @@ export default function App() {
                 currentUserId={nodeId}
                 uploadQueue={uploadQueue}
                 isRoot={paths.length <= 1}
+                isLoading={isLoadingFiles}
+                searchQuery={searchQuery}
+                searchScope={searchScope}
+                activeFilterName={activeFilter?.name ?? null}
+                onSearchAllFolders={handleSearchAllFolders}
+                onClearSearchAndFilters={handleClearSearchAndFilters}
                 currentFolderName={paths.length > 1 ? paths[paths.length - 1] : undefined}
                 workspaceName={activeWorkspace ? getSafeWorkspaceLabel(activeWorkspace) : undefined}
                 workspaceKey={activeWorkspace?.db_file}
