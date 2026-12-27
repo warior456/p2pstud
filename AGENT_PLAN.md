@@ -13,9 +13,9 @@
 
 ## Live Status
 
-- **Current Version:** `v0.3.1`
-- **Last Completed Milestone:** `v0.3.1` — Fixed multi-workspace background-sync bug where enabling background sync on another workspace and switching to it implicitly enabled background sync on the previously active workspace, and added assignable local display names for private workspaces (persisted via opaque BLAKE3 swarm ID in `workspace_names.json` with AUDIT-57 passphrase-equality, length, control-char, and Bidi/RTLO guards, plus inline rename in Sidebar and Settings and optional name input on join/create); see [CHANGELOG.md](./CHANGELOG.md).
-- **Build & Test Baseline:** `cargo clippy --locked --offline --workspace --all-targets --features integration -- -D warnings` (**0 warnings**), GitHub CI full Rust + Frontend test matrix & signed `v0.3.1` multi-platform release verification.
+- **Current Version:** `v0.3.2`
+- **Last Completed Milestone:** `v0.3.2` — Squash-merged and hardened 26 PRs (`#135`–`#142`, `#146`–`#159`, `#161`–`#166`, incorporating `#148`/`#149`/`#160`): dependency & Actions upgrades (`argon2 0.6`, `iroh-relay 1.4.2`, `dompurify 3.5.2`, `vitest 5.1.2`), encrypted identity keys in backups (`#156`), bounded desktop blob connections/streams/auth concurrency (`#158`) with `conn_peers` leak/DoS remediation, `img-parts`/`crc32fast` lossless metadata stripping (`#166`) with streaming encoder & APP14/VP8X hardening, storage bounds/pruning/binary-range queries (`#151`, `#155`, `#162`), global `updater_state.json` (`#153`), per-workspace `rendezvous_url` (`#152`), workspace sync events (`#154`), BannerRail/OverlayStack/PDF study sidebar/toolbar scoped search/feedback banners & vote state (`#146`, `#147`, `#150`, `#161`, `#164`, `#165`), fail-closed async swarm KDF (`rendezvous.rs`), and comprehensive offline Rust/frontend test suites (`#157`, `#159`, `#163`); see [CHANGELOG.md](./CHANGELOG.md).
+- **Build & Test Baseline:** Verified on GitHub Actions CI (`Frontend Test & Build`, `Rust Workspace Test` on `ubuntu-22.04` and `windows-latest` with `--locked --all-targets --features integration`, and `Dependency Audit`).
 - **Next Action:** Prioritize Signed Peer Exchange (`R2.12`) and Anchor-based rendezvous (`R2.13`) to reduce reliance on public `ntfy` servers.
 
 ---

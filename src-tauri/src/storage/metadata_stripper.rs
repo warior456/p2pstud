@@ -81,7 +81,10 @@ fn should_keep_jpeg_segment(marker: u8, contents: &[u8]) -> bool {
         if marker == markers::APP2 && contents.starts_with(JPEG_ICC_PROFILE_PREFIX) {
             return true;
         }
-        if marker == markers::APP14 && contents.starts_with(JPEG_ADOBE_APP14_PREFIX) {
+        if marker == markers::APP14
+            && contents.starts_with(JPEG_ADOBE_APP14_PREFIX)
+            && contents.len() == 12
+        {
             return true;
         }
         return false;
@@ -226,7 +229,9 @@ pub fn strip_jpeg_metadata(data: &[u8]) -> Option<Vec<u8>> {
         }
     }
 
-    Some(jpeg.encoder().bytes().to_vec())
+    let mut out = Vec::with_capacity(data.len());
+    jpeg.encoder().write_to(&mut out).ok()?;
+    Some(out)
 }
 
 /// Strip ancillary privacy-sensitive chunks (`eXIf`, `tEXt`, `zTXt`, `iTXt`, `tIME`) from a PNG
@@ -251,7 +256,9 @@ pub fn strip_png_metadata(data: &[u8]) -> Option<Vec<u8>> {
         )
     });
 
-    Some(png.encoder().bytes().to_vec())
+    let mut out = Vec::with_capacity(data.len());
+    png.encoder().write_to(&mut out).ok()?;
+    Some(out)
 }
 
 /// Strip `EXIF` and `XMP ` RIFF chunks from a WebP container using `img-parts` and clear
@@ -266,16 +273,21 @@ pub fn strip_webp_metadata(data: &[u8]) -> Option<Vec<u8>> {
     for chunk in webp.chunks_mut() {
         if chunk.id() == CHUNK_VP8X {
             if let RiffContent::Data(vp8x_data) = chunk.content_mut() {
-                if vp8x_data.len() >= 10 {
-                    let mut updated = BytesMut::from(&vp8x_data[..]);
-                    updated[0] &= !WEBP_VP8X_METADATA_FLAGS_MASK;
-                    *vp8x_data = updated.freeze();
+                if vp8x_data.len() < 10 {
+                    return None;
                 }
+                let mut updated = BytesMut::from(&vp8x_data[..]);
+                updated[0] &= !WEBP_VP8X_METADATA_FLAGS_MASK;
+                *vp8x_data = updated.freeze();
+            } else {
+                return None;
             }
         }
     }
 
-    Some(webp.encoder().bytes().to_vec())
+    let mut out = Vec::with_capacity(data.len());
+    webp.encoder().write_to(&mut out).ok()?;
+    Some(out)
 }
 
 #[cfg(test)]
@@ -386,6 +398,21 @@ mod tests {
     fn test_strip_jpeg_truncated_scan_without_eoi_fails_closed() {
         let truncated_scan = vec![0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x04, 0x01, 0x00, 0xAA, 0xBB];
         assert!(strip_metadata_strict(&truncated_scan).is_err());
+
+        // Truncated header-only JPEG with neither SOS nor EOI must also fail closed.
+        let truncated_header = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x01, 0x02];
+        assert!(strip_metadata_strict(&truncated_header).is_err());
+
+        // Oversized APP14 ("Adobe\0" + smuggled trailing bytes beyond 12-byte spec) must be stripped.
+        let mut smuggled_app14 = Vec::new();
+        smuggled_app14.extend_from_slice(&[0xFF, 0xD8]);
+        smuggled_app14.extend_from_slice(&make_jpeg_segment(
+            markers::APP14,
+            b"Adobe\0\x64\x00\x00\x00\x00\x02SMUGGLED_SECRET",
+        ));
+        smuggled_app14.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x04, 0x01, 0x00, 0x11, 0x22, 0xFF, 0xD9]);
+        let stripped = strip_metadata_strict(&smuggled_app14).unwrap();
+        assert!(!stripped.windows(15).any(|w| w == b"SMUGGLED_SECRET"));
     }
 
     #[test]
