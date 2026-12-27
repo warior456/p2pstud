@@ -1,6 +1,7 @@
 import type { Mock } from 'vitest';
 import type {
   AppSettings,
+  BackupArchiveInfo,
   BatteryMode,
   DoctorReport,
   NetworkDatabaseInfo,
@@ -47,6 +48,7 @@ export interface TauriIpcState {
   defaultRestorePath: string | null;
   approvedSavePath: string | null;
   approvedRestorePath: string | null;
+  backupArchiveInfoByPath: Record<string, BackupArchiveInfo>;
   doctorReport: DoctorReport;
 }
 
@@ -66,6 +68,7 @@ export interface TauriIpcHarnessOptions {
   defaultSavePath?: string | null;
   restoreDialogQueue?: Array<string | null>;
   defaultRestorePath?: string | null;
+  backupArchiveInfoByPath?: Record<string, BackupArchiveInfo>;
   doctorReport?: DoctorReport;
 }
 
@@ -167,6 +170,9 @@ export function createTauriIpcHarness(options: TauriIpcHarnessOptions = {}): Tau
         : '/backups/p2pstud-restore.zip',
     approvedSavePath: null,
     approvedRestorePath: null,
+    backupArchiveInfoByPath: options.backupArchiveInfoByPath
+      ? clone(options.backupArchiveInfoByPath)
+      : {},
     doctorReport: options.doctorReport ?? {
       results: [
         { test: 'engine_local', ok: true, detail: 'Engine running' },
@@ -507,6 +513,20 @@ export function createTauriIpcHarness(options: TauriIpcHarnessOptions = {}): Tau
             : state.defaultRestorePath;
         state.approvedRestorePath = chosen;
         return chosen;
+      }
+
+      case 'inspect_app_backup': {
+        const filePath = String(args.filePath ?? '');
+        if (!filePath || state.approvedRestorePath !== filePath) {
+          throw new Error('Backup restore path must be approved via native open dialog');
+        }
+        return (
+          state.backupArchiveInfoByPath[filePath] ?? {
+            has_database: true,
+            has_encrypted_identity: false,
+            has_legacy_identity: false,
+          }
+        );
       }
 
       case 'restore_app_backup': {

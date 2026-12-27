@@ -5,6 +5,9 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 use zip::write::SimpleFileOptions;
@@ -14,6 +17,177 @@ use crate::commands::sanitize_ipc_error;
 use crate::storage::hosting_worker::is_blob_cached;
 use crate::storage::db::Database;
 use crate::AppState;
+
+const ENCRYPTED_KEY_ENTRY_NAME: &str = "iroh_secret.key.enc";
+const ENCRYPTED_KEY_MAGIC_PREFIX: &[u8; 7] = b"P2PSKEY";
+const ENCRYPTED_KEY_VERSION_V1: u8 = 0x01;
+const ENCRYPTED_KEY_HEADER_LEN: usize = 8; // 7-byte magic + 1-byte version
+const ENCRYPTED_KEY_SALT_LEN: usize = 16;
+const ENCRYPTED_KEY_NONCE_LEN: usize = 12;
+const ENCRYPTED_KEY_PLAINTEXT_LEN: usize = 32;
+const ENCRYPTED_KEY_TAG_LEN: usize = 16;
+const ENCRYPTED_KEY_ENVELOPE_V1_LEN: usize = ENCRYPTED_KEY_HEADER_LEN
+    + ENCRYPTED_KEY_SALT_LEN
+    + ENCRYPTED_KEY_NONCE_LEN
+    + ENCRYPTED_KEY_PLAINTEXT_LEN
+    + ENCRYPTED_KEY_TAG_LEN;
+const MIN_BACKUP_PASSPHRASE_LEN: usize = 12;
+
+/// RAII wrapper that guarantees sensitive byte buffers are zeroized on drop
+/// across both success and error paths.
+struct ZeroizingBytes(Vec<u8>);
+
+impl ZeroizingBytes {
+    fn new(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl Drop for ZeroizingBytes {
+    fn drop(&mut self) {
+        crate::p2p::identity::zeroize_bytes(&mut self.0);
+    }
+}
+
+/// RAII wrapper for fixed-size 32-byte derived symmetric keys.
+struct ZeroizingKey([u8; 32]);
+
+impl ZeroizingKey {
+    fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl Drop for ZeroizingKey {
+    fn drop(&mut self) {
+        crate::p2p::identity::zeroize_bytes(&mut self.0);
+    }
+}
+
+/// Derive a 32-byte symmetric key from a user passphrase and 16-byte random salt
+/// using Argon2id (64 MiB memory, 3 iterations, 4 lanes), matching `p2p/rendezvous.rs`.
+fn derive_backup_identity_key(
+    passphrase: &[u8],
+    salt: &[u8; ENCRYPTED_KEY_SALT_LEN],
+) -> Result<ZeroizingKey, String> {
+    let params = argon2::Params::new(65_536, 3, 4, Some(32))
+        .map_err(|e| sanitize_ipc_error("Configure backup key derivation", e))?;
+    let kdf = argon2::Argon2::new(
+        argon2::Algorithm::Argon2id,
+        argon2::Version::V0x13,
+        params,
+    );
+    let mut derived = ZeroizingKey([0u8; 32]);
+    kdf.hash_password_into(passphrase, salt, &mut derived.0)
+        .map_err(|_| "Failed to derive encryption key from backup passphrase.".to_string())?;
+    Ok(derived)
+}
+
+/// Encrypt a 32-byte Ed25519 identity key into a versioned ChaCha20-Poly1305 envelope:
+/// `[7-byte magic "P2PSKEY"][1-byte version 0x01][16-byte salt][12-byte nonce][48-byte ciphertext+tag]`
+/// with the 36-byte header authenticated as AAD.
+fn encrypt_identity_key_envelope(secret_key: &[u8], passphrase: &[u8]) -> Result<Vec<u8>, String> {
+    if secret_key.len() != ENCRYPTED_KEY_PLAINTEXT_LEN {
+        return Err("Node identity key must be exactly 32 bytes.".to_string());
+    }
+
+    let mut salt = [0u8; ENCRYPTED_KEY_SALT_LEN];
+    let mut nonce_bytes = [0u8; ENCRYPTED_KEY_NONCE_LEN];
+    let mut rng = rand::rng();
+    rng.fill(&mut salt);
+    rng.fill(&mut nonce_bytes);
+
+    let derived = derive_backup_identity_key(passphrase, &salt)?;
+    let cipher = ChaCha20Poly1305::new_from_slice(derived.as_bytes())
+        .map_err(|_| "Failed to initialize backup cipher.".to_string())?;
+
+    let mut envelope = Vec::with_capacity(ENCRYPTED_KEY_ENVELOPE_V1_LEN);
+    envelope.extend_from_slice(ENCRYPTED_KEY_MAGIC_PREFIX);
+    envelope.push(ENCRYPTED_KEY_VERSION_V1);
+    envelope.extend_from_slice(&salt);
+    envelope.extend_from_slice(&nonce_bytes);
+
+    let nonce = Nonce::from_slice(&nonce_bytes);
+    let ciphertext = cipher
+        .encrypt(
+            nonce,
+            Payload {
+                msg: secret_key,
+                aad: &envelope,
+            },
+        )
+        .map_err(|_| "Failed to encrypt identity key.".to_string())?;
+
+    envelope.extend_from_slice(&ciphertext);
+    debug_assert_eq!(envelope.len(), ENCRYPTED_KEY_ENVELOPE_V1_LEN);
+    Ok(envelope)
+}
+
+/// Decrypt and authenticate a versioned `iroh_secret.key.enc` envelope, returning
+/// the strictly 32-byte plaintext secret key wrapped in `ZeroizingBytes`.
+fn decrypt_identity_key_envelope(
+    envelope: &[u8],
+    passphrase: &[u8],
+) -> Result<ZeroizingBytes, String> {
+    if envelope.len() < ENCRYPTED_KEY_HEADER_LEN
+        || &envelope[..ENCRYPTED_KEY_MAGIC_PREFIX.len()] != ENCRYPTED_KEY_MAGIC_PREFIX
+    {
+        return Err("Invalid encrypted identity key format in backup archive.".to_string());
+    }
+    if envelope[ENCRYPTED_KEY_MAGIC_PREFIX.len()] != ENCRYPTED_KEY_VERSION_V1 {
+        return Err("Unsupported encrypted identity key format version.".to_string());
+    }
+    if envelope.len() != ENCRYPTED_KEY_ENVELOPE_V1_LEN {
+        return Err("Corrupted encrypted identity key envelope in backup archive.".to_string());
+    }
+
+    let salt_start = ENCRYPTED_KEY_HEADER_LEN;
+    let nonce_start = salt_start + ENCRYPTED_KEY_SALT_LEN;
+    let ciphertext_start = nonce_start + ENCRYPTED_KEY_NONCE_LEN;
+
+    let mut salt = [0u8; ENCRYPTED_KEY_SALT_LEN];
+    salt.copy_from_slice(&envelope[salt_start..nonce_start]);
+    let nonce = Nonce::from_slice(&envelope[nonce_start..ciphertext_start]);
+    let aad = &envelope[..ciphertext_start];
+    let ciphertext = &envelope[ciphertext_start..];
+
+    let derived = derive_backup_identity_key(passphrase, &salt)?;
+    let cipher = ChaCha20Poly1305::new_from_slice(derived.as_bytes())
+        .map_err(|_| "Failed to initialize backup cipher.".to_string())?;
+
+    let plaintext = cipher
+        .decrypt(
+            nonce,
+            Payload {
+                msg: ciphertext,
+                aad,
+            },
+        )
+        .map_err(|_| {
+            "Failed to decrypt identity key: incorrect passphrase or corrupted backup.".to_string()
+        })?;
+
+    let decrypted = ZeroizingBytes::new(plaintext);
+    if decrypted.len() != ENCRYPTED_KEY_PLAINTEXT_LEN {
+        return Err("Decrypted identity key has invalid length (expected 32 bytes).".to_string());
+    }
+    Ok(decrypted)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BackupArchiveInfo {
+    pub has_database: bool,
+    pub has_encrypted_identity: bool,
+    pub has_legacy_identity: bool,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportPreflightInfo {
@@ -79,23 +253,49 @@ pub async fn pick_backup_restore_dialog(state: State<'_, AppState>) -> Result<Op
     }
 }
 
-/// Create a secure backup ZIP of the SQLite catalog database only (no large blobs, and
-/// NEVER exports the raw unencrypted `iroh_secret.key` private identity key).
+/// Create a secure backup ZIP of the SQLite catalog database and, when an optional
+/// passphrase is provided, an Argon2id + ChaCha20-Poly1305 encrypted `iroh_secret.key.enc`.
+/// NEVER exports the raw unencrypted `iroh_secret.key` private identity key.
 /// SECURITY (AUDIT-39, TRACK-7): Requires native save-dialog approval for ALL paths,
 /// excludes unencrypted private keys, and streams `p2pstud.db` in 64 KB chunks.
 #[tauri::command]
 pub async fn export_app_backup(
     dest_path: String,
+    identity_passphrase: Option<String>,
     _app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
-    export_app_backup_impl(&state, dest_path).await
+    export_app_backup_with_identity_impl(&state, dest_path, identity_passphrase).await
 }
 
+#[cfg(test)]
 pub(crate) async fn export_app_backup_impl(
     state: &AppState,
     dest_path: String,
 ) -> Result<String, String> {
+    export_app_backup_with_identity_impl(state, dest_path, None).await
+}
+
+pub(crate) async fn export_app_backup_with_identity_impl(
+    state: &AppState,
+    dest_path: String,
+    identity_passphrase: Option<String>,
+) -> Result<String, String> {
+    let passphrase_buf = match identity_passphrase {
+        Some(passphrase) => {
+            let char_count = passphrase.chars().count();
+            let is_blank = passphrase.trim().is_empty();
+            let buf = ZeroizingBytes::new(passphrase.into_bytes());
+            if char_count < MIN_BACKUP_PASSPHRASE_LEN || is_blank {
+                return Err(format!(
+                    "Identity backup passphrase must be at least {MIN_BACKUP_PASSPHRASE_LEN} characters long."
+                ));
+            }
+            Some(buf)
+        }
+        None => None,
+    };
+
     if dest_path.contains('\0') {
         return Err("Invalid destination path: contains null byte".to_string());
     }
@@ -109,15 +309,40 @@ pub(crate) async fn export_app_backup_impl(
 
     let active_secret = state.db.active_network_secret();
     let db_path = state.db.get_network_db_path(&active_secret);
+    let data_dir = state.data_dir.clone();
 
     let dest = PathBuf::from(&dest_path);
     let dest_clone = dest.clone();
     let db_for_checkpoint = state.db.clone();
+    let include_identity = passphrase_buf.is_some();
 
     tokio::task::spawn_blocking(move || -> Result<(), String> {
         if !db_path.exists() {
             return Err("Active workspace database file not found".to_string());
         }
+
+        // Encrypt the node identity key BEFORE creating the destination ZIP archive so
+        // missing/invalid key errors never leave a partial backup file on disk.
+        let encrypted_key_envelope = if let Some(passphrase) = passphrase_buf {
+            let key_path = data_dir.join("iroh_secret.key");
+            if !key_path.exists() || !key_path.is_file() {
+                return Err("Node identity key file (iroh_secret.key) not found".to_string());
+            }
+            let raw_key = ZeroizingBytes::new(
+                std::fs::read(&key_path)
+                    .map_err(|e| sanitize_ipc_error("Read node identity key for backup", e))?,
+            );
+            if raw_key.len() != ENCRYPTED_KEY_PLAINTEXT_LEN {
+                return Err("Node identity key file has invalid length (expected 32 bytes)".to_string());
+            }
+            Some(encrypt_identity_key_envelope(
+                raw_key.as_slice(),
+                passphrase.as_slice(),
+            )?)
+        } else {
+            None
+        };
+
         if let Some(parent) = dest_clone.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -187,6 +412,15 @@ pub(crate) async fn export_app_backup_impl(
                 .map_err(|e| sanitize_ipc_error("Write catalog database to backup", e))?;
         }
 
+        if let Some(envelope) = encrypted_key_envelope {
+            let enc_options =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            zip.start_file(ENCRYPTED_KEY_ENTRY_NAME, enc_options)
+                .map_err(|e| sanitize_ipc_error("Write encrypted identity key to backup", e))?;
+            zip.write_all(&envelope)
+                .map_err(|e| sanitize_ipc_error("Write encrypted identity key to backup", e))?;
+        }
+
         zip.finish()
             .map_err(|e| sanitize_ipc_error("Finalize backup archive", e))?;
         Ok(())
@@ -194,8 +428,78 @@ pub(crate) async fn export_app_backup_impl(
     .await
     .map_err(|e| sanitize_ipc_error("Export backup archive", e))??;
 
-    tracing::info!(dest = %dest.display(), "Exported app backup archive successfully");
+    tracing::info!(
+        dest = %dest.display(),
+        include_identity,
+        "Exported app backup archive successfully"
+    );
     Ok(dest.to_string_lossy().to_string())
+}
+
+/// Inspect a selected backup ZIP archive before restore so the UI can determine whether
+/// to prompt for a decryption passphrase (`iroh_secret.key.enc`) without consuming the
+/// single-use `ReadBackupRestore` approval.
+#[tauri::command]
+pub async fn inspect_app_backup(
+    file_path: String,
+    state: State<'_, AppState>,
+) -> Result<BackupArchiveInfo, String> {
+    inspect_app_backup_impl(&state, file_path).await
+}
+
+pub(crate) async fn inspect_app_backup_impl(
+    state: &AppState,
+    file_path: String,
+) -> Result<BackupArchiveInfo, String> {
+    if !state.is_path_approved_for(crate::ApprovalPurpose::ReadBackupRestore, &file_path) {
+        return Err("Security restriction: Backup file path must be selected via the native file picker.".to_string());
+    }
+
+    tokio::task::spawn_blocking(move || -> Result<BackupArchiveInfo, String> {
+        let path = Path::new(&file_path);
+        if !path.exists() || !path.is_file() {
+            return Err("Selected backup file does not exist".to_string());
+        }
+
+        let file = File::open(path).map_err(|e| sanitize_ipc_error("Open backup file", e))?;
+        let mut archive = zip::ZipArchive::new(file)
+            .map_err(|e| sanitize_ipc_error("Read backup ZIP archive", e))?;
+        if archive.has_duplicate_names() {
+            return Err("Invalid backup archive: duplicate entry detected".to_string());
+        }
+
+        let mut info = BackupArchiveInfo {
+            has_database: false,
+            has_encrypted_identity: false,
+            has_legacy_identity: false,
+        };
+
+        for i in 0..archive.len().min(100) {
+            let entry = archive
+                .by_index(i)
+                .map_err(|e| sanitize_ipc_error("Read backup archive entry", e))?;
+            if crate::commands::file_cmds::is_zip_entry_symlink(&entry) {
+                return Err("Invalid backup archive: symlink entries are not permitted".to_string());
+            }
+            let entry_name = match entry.name() {
+                Ok(n) => n,
+                Err(_) => continue,
+            };
+            match entry_name.as_ref() {
+                "p2pstud.db" => info.has_database = true,
+                ENCRYPTED_KEY_ENTRY_NAME => info.has_encrypted_identity = true,
+                "iroh_secret.key" => info.has_legacy_identity = true,
+                _ => {}
+            }
+        }
+
+        if !info.has_database {
+            return Err("Invalid backup archive: missing 'p2pstud.db' catalog database".to_string());
+        }
+        Ok(info)
+    })
+    .await
+    .map_err(|e| sanitize_ipc_error("Inspect backup archive", e))?
 }
 
 /// Re-apply locally preserved `blocked_blobs` entries after restoring a backup database
@@ -221,13 +525,22 @@ fn restore_preserved_blocked_blobs(
     Ok(())
 }
 
-/// Restore database and identity from a previously exported backup archive.
-/// SECURITY (AUDIT-51): Runs blocking ZIP/DB I/O in `spawn_blocking`, enforces ZIP compression ratio
-/// and symlink checks, validates `iroh_secret.key` is strictly 32 bytes with restricted permissions,
-/// and strips all untrusted settings (stealth, relay, auto-host, updater).
+enum RestoreFailure {
+    RetryablePassphrase(String),
+    Fatal(String),
+}
+
+/// Restore database and (when present and not skipped) identity key from a previously exported
+/// backup archive. Supports passphrase-encrypted `iroh_secret.key.enc`, catalog-only archives,
+/// and legacy `iroh_secret.key` archives.
+/// SECURITY (AUDIT-51): Runs blocking ZIP/DB/Argon2id work in `spawn_blocking`, enforces ZIP
+/// compression ratio and symlink checks, validates decrypted key is strictly 32 bytes before
+/// mutating active DB or key file, installs with `0600` / Windows ACLs, and strips untrusted settings.
 #[tauri::command]
 pub async fn restore_app_backup(
     file_path: String,
+    identity_passphrase: Option<String>,
+    skip_identity: Option<bool>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
@@ -235,14 +548,34 @@ pub async fn restore_app_backup(
         .path()
         .app_data_dir()
         .map_err(|e| sanitize_ipc_error("Resolve app data directory", e))?;
-    restore_app_backup_impl(&state, data_dir, file_path).await
+    restore_app_backup_with_options_impl(
+        &state,
+        data_dir,
+        file_path,
+        identity_passphrase,
+        skip_identity.unwrap_or(false),
+    )
+    .await
 }
 
+#[cfg(test)]
 pub(crate) async fn restore_app_backup_impl(
     state: &AppState,
     data_dir: PathBuf,
     file_path: String,
 ) -> Result<String, String> {
+    restore_app_backup_with_options_impl(state, data_dir, file_path, None, false).await
+}
+
+pub(crate) async fn restore_app_backup_with_options_impl(
+    state: &AppState,
+    data_dir: PathBuf,
+    file_path: String,
+    identity_passphrase: Option<String>,
+    skip_identity: bool,
+) -> Result<String, String> {
+    let passphrase_buf = identity_passphrase.map(|p| ZeroizingBytes::new(p.into_bytes()));
+
     // SECURITY (AUDIT-09, F-10): Backup archive to restore must come from pick_backup_restore_dialog.
     if !state.consume_approved_path_for(crate::ApprovalPurpose::ReadBackupRestore, &file_path) {
         return Err("Security restriction: Backup file path must be selected via the native file picker.".to_string());
@@ -250,34 +583,44 @@ pub(crate) async fn restore_app_backup_impl(
 
     let db = state.db.clone();
     let active_db_path = db.get_network_db_path(&db.active_network_secret());
+    let file_path_for_task = file_path.clone();
 
-    tokio::task::spawn_blocking(move || -> Result<(), String> {
-        let path = Path::new(&file_path);
+    let restore_outcome = tokio::task::spawn_blocking(move || -> Result<bool, RestoreFailure> {
+        let path = Path::new(&file_path_for_task);
         if !path.exists() || !path.is_file() {
-            return Err("Selected backup file does not exist".to_string());
+            return Err(RestoreFailure::Fatal(
+                "Selected backup file does not exist".to_string(),
+            ));
         }
 
-        let file = File::open(path).map_err(|e| sanitize_ipc_error("Open backup file", e))?;
+        let file = File::open(path)
+            .map_err(|e| RestoreFailure::Fatal(sanitize_ipc_error("Open backup file", e)))?;
         let mut archive = zip::ZipArchive::new(file)
-            .map_err(|e| sanitize_ipc_error("Read backup ZIP archive", e))?;
+            .map_err(|e| RestoreFailure::Fatal(sanitize_ipc_error("Read backup ZIP archive", e)))?;
         if archive.has_duplicate_names() {
-            return Err("Invalid backup archive: duplicate entry detected".to_string());
+            return Err(RestoreFailure::Fatal(
+                "Invalid backup archive: duplicate entry detected".to_string(),
+            ));
         }
 
         let mut found_db = false;
         let mut staging_tmp: Option<tempfile::TempPath> = None;
-        let mut key_bytes: Option<Vec<u8>> = None;
+        let mut encrypted_key_bytes: Option<Vec<u8>> = None;
+        let mut legacy_key_bytes: Option<ZeroizingBytes> = None;
 
         const MAX_BACKUP_DB_BYTES: u64 = 512 * 1024 * 1024; // 512 MB
         const MAX_BACKUP_KEY_BYTES: u64 = 64; // Ed25519 secret key is strictly 32 bytes
+        const MAX_BACKUP_ENCRYPTED_KEY_BYTES: u64 = 256; // Versioned v1 envelope is 84 bytes
         const MAX_BACKUP_ZIP_RATIO: u64 = 100;
 
         for i in 0..archive.len().min(100) {
             let mut entry = archive
                 .by_index(i)
-                .map_err(|e| sanitize_ipc_error("Read backup archive entry", e))?;
+                .map_err(|e| RestoreFailure::Fatal(sanitize_ipc_error("Read backup archive entry", e)))?;
             if crate::commands::file_cmds::is_zip_entry_symlink(&entry) {
-                return Err("Invalid backup archive: symlink entries are not permitted".to_string());
+                return Err(RestoreFailure::Fatal(
+                    "Invalid backup archive: symlink entries are not permitted".to_string(),
+                ));
             }
             let entry_name = match entry.name() {
                 Ok(n) => n.to_string(),
@@ -287,7 +630,9 @@ pub(crate) async fn restore_app_backup_impl(
 
             if entry_name == "p2pstud.db" {
                 if found_db {
-                    return Err("Invalid backup archive: duplicate 'p2pstud.db' entry detected".to_string());
+                    return Err(RestoreFailure::Fatal(
+                        "Invalid backup archive: duplicate 'p2pstud.db' entry detected".to_string(),
+                    ));
                 }
                 found_db = true;
                 // Stream directly into an exclusive private tempfile (0o600 / current-user ACL)
@@ -296,18 +641,27 @@ pub(crate) async fn restore_app_backup_impl(
                     .prefix(".p2pstud_restore.")
                     .suffix(".tmp")
                     .tempfile_in(&data_dir)
-                    .map_err(|e| sanitize_ipc_error("Stage restored database", e))?;
+                    .map_err(|e| RestoreFailure::Fatal(sanitize_ipc_error("Stage restored database", e)))?;
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
                     tmp.as_file()
                         .set_permissions(std::fs::Permissions::from_mode(0o600))
-                        .map_err(|e| sanitize_ipc_error("Secure restored database staging file", e))?;
+                        .map_err(|e| {
+                            RestoreFailure::Fatal(sanitize_ipc_error(
+                                "Secure restored database staging file",
+                                e,
+                            ))
+                        })?;
                 }
                 #[cfg(windows)]
                 {
-                    crate::p2p::identity::restrict_file_to_current_user(tmp.path())
-                        .map_err(|e| sanitize_ipc_error("Secure restored database staging file", e))?;
+                    crate::p2p::identity::restrict_file_to_current_user(tmp.path()).map_err(|e| {
+                        RestoreFailure::Fatal(sanitize_ipc_error(
+                            "Secure restored database staging file",
+                            e,
+                        ))
+                    })?;
                 }
                 let mut bounded = crate::commands::file_cmds::BoundedRatioReader::new(
                     &mut entry,
@@ -320,26 +674,50 @@ pub(crate) async fn restore_app_backup_impl(
                 loop {
                     let n = bounded
                         .read(&mut buf)
-                        .map_err(|e| sanitize_ipc_error("Read backup database entry", e))?;
+                        .map_err(|e| RestoreFailure::Fatal(sanitize_ipc_error("Read backup database entry", e)))?;
                     if n == 0 {
                         break;
                     }
                     tmp.as_file_mut()
                         .write_all(&buf[..n])
-                        .map_err(|e| sanitize_ipc_error("Stage restored database", e))?;
+                        .map_err(|e| RestoreFailure::Fatal(sanitize_ipc_error("Stage restored database", e)))?;
                 }
                 tmp.as_file_mut()
                     .flush()
                     .and_then(|_| tmp.as_file().sync_all())
-                    .map_err(|e| sanitize_ipc_error("Stage restored database", e))?;
+                    .map_err(|e| RestoreFailure::Fatal(sanitize_ipc_error("Stage restored database", e)))?;
                 // Close the write handle before opening with SQLite to avoid Windows sharing violations.
                 staging_tmp = Some(tmp.into_temp_path());
+            } else if entry_name == ENCRYPTED_KEY_ENTRY_NAME {
+                if encrypted_key_bytes.is_some() {
+                    return Err(RestoreFailure::Fatal(
+                        "Invalid backup archive: duplicate 'iroh_secret.key.enc' entry detected"
+                            .to_string(),
+                    ));
+                }
+                let mut buf = Vec::new();
+                (&mut entry)
+                    .take(MAX_BACKUP_ENCRYPTED_KEY_BYTES + 1)
+                    .read_to_end(&mut buf)
+                    .map_err(|e| {
+                        RestoreFailure::Fatal(sanitize_ipc_error(
+                            "Read encrypted backup identity key",
+                            e,
+                        ))
+                    })?;
+                if buf.len() as u64 > MAX_BACKUP_ENCRYPTED_KEY_BYTES {
+                    return Err(RestoreFailure::Fatal(
+                        "Invalid backup archive: 'iroh_secret.key.enc' exceeds maximum size"
+                            .to_string(),
+                    ));
+                }
+                encrypted_key_bytes = Some(buf);
             } else if entry_name == "iroh_secret.key" {
-                if key_bytes.is_some() {
-                    if let Some(ref mut kb) = key_bytes {
-                        crate::p2p::identity::zeroize_bytes(kb);
-                    }
-                    return Err("Invalid backup archive: duplicate 'iroh_secret.key' entry detected".to_string());
+                if legacy_key_bytes.is_some() {
+                    return Err(RestoreFailure::Fatal(
+                        "Invalid backup archive: duplicate 'iroh_secret.key' entry detected"
+                            .to_string(),
+                    ));
                 }
                 let mut buf = Vec::new();
                 if let Err(e) = (&mut entry)
@@ -347,28 +725,68 @@ pub(crate) async fn restore_app_backup_impl(
                     .read_to_end(&mut buf)
                 {
                     crate::p2p::identity::zeroize_bytes(&mut buf);
-                    return Err(sanitize_ipc_error("Read backup identity key", e));
+                    return Err(RestoreFailure::Fatal(sanitize_ipc_error(
+                        "Read backup identity key",
+                        e,
+                    )));
                 }
-                if buf.len() != 32 {
-                    crate::p2p::identity::zeroize_bytes(&mut buf);
-                    return Err("Invalid backup archive: 'iroh_secret.key' must be exactly 32 bytes".to_string());
+                let zeroizing_buf = ZeroizingBytes::new(buf);
+                if zeroizing_buf.len() != ENCRYPTED_KEY_PLAINTEXT_LEN {
+                    return Err(RestoreFailure::Fatal(
+                        "Invalid backup archive: 'iroh_secret.key' must be exactly 32 bytes"
+                            .to_string(),
+                    ));
                 }
-                key_bytes = Some(buf);
+                legacy_key_bytes = Some(zeroizing_buf);
             }
         }
 
         let Some(staging_tmp) = staging_tmp else {
-            if let Some(ref mut kb) = key_bytes {
-                crate::p2p::identity::zeroize_bytes(kb);
-            }
-            return Err("Invalid backup archive: missing 'p2pstud.db' catalog database".to_string());
+            return Err(RestoreFailure::Fatal(
+                "Invalid backup archive: missing 'p2pstud.db' catalog database".to_string(),
+            ));
         };
         if !found_db {
-            if let Some(ref mut kb) = key_bytes {
-                crate::p2p::identity::zeroize_bytes(kb);
-            }
-            return Err("Invalid backup archive: missing 'p2pstud.db' catalog database".to_string());
+            return Err(RestoreFailure::Fatal(
+                "Invalid backup archive: missing 'p2pstud.db' catalog database".to_string(),
+            ));
         }
+
+        if encrypted_key_bytes.is_some() && legacy_key_bytes.is_some() {
+            return Err(RestoreFailure::Fatal(
+                "Invalid backup archive: contains both encrypted and legacy identity keys"
+                    .to_string(),
+            ));
+        }
+
+        // Decrypt and validate encrypted identity key BEFORE modifying the active database
+        // or existing `iroh_secret.key`, so a wrong or missing passphrase never corrupts state.
+        let key_bytes: Option<ZeroizingBytes> = if let Some(enc_envelope) = encrypted_key_bytes {
+            if skip_identity {
+                None
+            } else {
+                let Some(ref pass) = passphrase_buf else {
+                    return Err(RestoreFailure::RetryablePassphrase(
+                        "This backup includes an encrypted identity key. Please enter the backup passphrase or choose a catalog-only restore.".to_string(),
+                    ));
+                };
+                if pass.as_slice().is_empty() {
+                    return Err(RestoreFailure::RetryablePassphrase(
+                        "This backup includes an encrypted identity key. Please enter the backup passphrase or choose a catalog-only restore.".to_string(),
+                    ));
+                }
+                let decrypted = decrypt_identity_key_envelope(&enc_envelope, pass.as_slice())
+                    .map_err(RestoreFailure::RetryablePassphrase)?;
+                Some(decrypted)
+            }
+        } else if skip_identity {
+            None
+        } else {
+            legacy_key_bytes
+        };
+
+        // Drop passphrase buffer eagerly as soon as key derivation/decryption is complete.
+        drop(passphrase_buf);
 
         // Safety backup of existing active database before restoring (F-10: owner-only ACLs
         // applied before writing so sensitive catalog metadata is never exposed with inherited ACLs).
@@ -413,95 +831,150 @@ pub(crate) async fn restore_app_backup_impl(
         // files the user previously marked as harmful/unwanted (schema: hash, blocked_at, reason).
         // Fail closed on SQL error instead of silently continuing with an empty snapshot.
         let preserved_blocked = crate::storage::blob_tracker::list_blocked_blobs_detailed(&db)
-            .map_err(|e| sanitize_ipc_error("Preserve local blocklist before restore", e))?;
+            .map_err(|e| {
+                RestoreFailure::Fatal(sanitize_ipc_error(
+                    "Preserve local blocklist before restore",
+                    e,
+                ))
+            })?;
 
         {
             // Verify SQLite integrity of restored database before applying
             {
-                let staging_conn = rusqlite::Connection::open(&staging_tmp)
-                    .map_err(|e| sanitize_ipc_error("Open restored SQLite database", e))?;
+                let staging_conn = rusqlite::Connection::open(&staging_tmp).map_err(|e| {
+                    RestoreFailure::Fatal(sanitize_ipc_error(
+                        "Open restored SQLite database",
+                        e,
+                    ))
+                })?;
                 let integrity: String = staging_conn
                     .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
-                    .map_err(|e| sanitize_ipc_error("Verify restored database integrity", e))?;
+                    .map_err(|e| {
+                        RestoreFailure::Fatal(sanitize_ipc_error(
+                            "Verify restored database integrity",
+                            e,
+                        ))
+                    })?;
                 if integrity != "ok" {
-                    return Err("Restored database failed integrity check".to_string());
+                    return Err(RestoreFailure::Fatal(
+                        "Restored database failed integrity check".to_string(),
+                    ));
                 }
 
                 // Safely apply using SQLite online backup API into active connection
                 let mut target_conn = db.lock();
                 let backup = rusqlite::backup::Backup::new(&staging_conn, &mut target_conn)
-                    .map_err(|e| sanitize_ipc_error("Initialize database restore", e))?;
+                    .map_err(|e| {
+                        RestoreFailure::Fatal(sanitize_ipc_error("Initialize database restore", e))
+                    })?;
                 backup
                     .run_to_completion(10, std::time::Duration::from_millis(10), None)
-                    .map_err(|e| sanitize_ipc_error("Apply restored database pages", e))?;
+                    .map_err(|e| {
+                        RestoreFailure::Fatal(sanitize_ipc_error(
+                            "Apply restored database pages",
+                            e,
+                        ))
+                    })?;
             }
             drop(staging_tmp);
 
             // Apply any pending schema migrations on the restored database immediately
             // and re-apply previously blocked hashes.
-            db.ensure_migrations_current()
-                .map_err(|e| sanitize_ipc_error("Migrate restored database", e))?;
-            restore_preserved_blocked_blobs(&db, &preserved_blocked)
-                .map_err(|e| sanitize_ipc_error("Restore local blocklist after backup restore", e))?;
+            db.ensure_migrations_current().map_err(|e| {
+                RestoreFailure::Fatal(sanitize_ipc_error("Migrate restored database", e))
+            })?;
+            restore_preserved_blocked_blobs(&db, &preserved_blocked).map_err(|e| {
+                RestoreFailure::Fatal(sanitize_ipc_error(
+                    "Restore local blocklist after backup restore",
+                    e,
+                ))
+            })?;
         }
 
-        if let Some(mut key_data) = key_bytes {
+        let restored_identity = if let Some(key_data) = key_bytes {
             let current_key_path = data_dir.join("iroh_secret.key");
-            let mut tmp_key = match tempfile::Builder::new()
+            let mut tmp_key = tempfile::Builder::new()
                 .prefix(".iroh_secret_restore.")
                 .suffix(".tmp")
                 .tempfile_in(&data_dir)
-            {
-                Ok(t) => t,
-                Err(e) => {
-                    crate::p2p::identity::zeroize_bytes(&mut key_data);
-                    return Err(sanitize_ipc_error("Create restored identity key", e));
-                }
-            };
+                .map_err(|e| {
+                    RestoreFailure::Fatal(sanitize_ipc_error("Create restored identity key", e))
+                })?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                if let Err(e) = tmp_key
+                tmp_key
                     .as_file()
                     .set_permissions(std::fs::Permissions::from_mode(0o600))
-                {
-                    crate::p2p::identity::zeroize_bytes(&mut key_data);
-                    return Err(sanitize_ipc_error("Secure restored identity key", e));
-                }
+                    .map_err(|e| {
+                        RestoreFailure::Fatal(sanitize_ipc_error(
+                            "Secure restored identity key",
+                            e,
+                        ))
+                    })?;
             }
             #[cfg(windows)]
             {
-                if let Err(e) = crate::p2p::identity::restrict_file_to_current_user(tmp_key.path()) {
-                    crate::p2p::identity::zeroize_bytes(&mut key_data);
-                    return Err(sanitize_ipc_error("Restrict restored identity key permissions", e));
-                }
+                crate::p2p::identity::restrict_file_to_current_user(tmp_key.path()).map_err(
+                    |e| {
+                        RestoreFailure::Fatal(sanitize_ipc_error(
+                            "Restrict restored identity key permissions",
+                            e,
+                        ))
+                    },
+                )?;
             }
             let write_res = tmp_key
                 .as_file_mut()
-                .write_all(&key_data)
+                .write_all(key_data.as_slice())
                 .and_then(|_| tmp_key.as_file().sync_all());
-            crate::p2p::identity::zeroize_bytes(&mut key_data);
-            write_res.map_err(|e| sanitize_ipc_error("Write restored identity key", e))?;
+            drop(key_data);
+            write_res.map_err(|e| {
+                RestoreFailure::Fatal(sanitize_ipc_error("Write restored identity key", e))
+            })?;
             tmp_key
                 .into_temp_path()
                 .persist(&current_key_path)
-                .map_err(|e| sanitize_ipc_error("Install restored identity key", e.error))?;
+                .map_err(|e| {
+                    RestoreFailure::Fatal(sanitize_ipc_error(
+                        "Install restored identity key",
+                        e.error,
+                    ))
+                })?;
             #[cfg(unix)]
             if let Ok(dir) = std::fs::File::open(&data_dir) {
                 let _ = dir.sync_all();
             }
-        }
+            true
+        } else {
+            false
+        };
 
         // SECURITY (AUDIT-03, AUDIT-51): Strip untrusted updater, stealth, relay, auto-host,
         // and custom storage directory keys from restored backups.
         clear_all_untrusted_restored_settings(&db);
-        Ok(())
+        Ok(restored_identity)
     })
     .await
-    .map_err(|e| sanitize_ipc_error("Restore backup archive", e))??;
+    .map_err(|e| sanitize_ipc_error("Restore backup archive", e))?;
 
-    tracing::info!("Workspace backup successfully restored");
-    Ok("Backup restored successfully. Please restart the application to reload the restored catalog and identity.".to_string())
+    let restored_identity = match restore_outcome {
+        Ok(restored_identity) => restored_identity,
+        Err(RestoreFailure::RetryablePassphrase(msg)) => {
+            // Re-approve the selected path so the user can retry with the right passphrase
+            // or opt into a catalog-only restore without re-opening the file picker.
+            state.approve_path_for(crate::ApprovalPurpose::ReadBackupRestore, &file_path);
+            return Err(msg);
+        }
+        Err(RestoreFailure::Fatal(msg)) => return Err(msg),
+    };
+
+    tracing::info!(restored_identity, "Workspace backup successfully restored");
+    if restored_identity {
+        Ok("Backup restored successfully (catalog database and identity key). Please restart the application to reload the restored catalog and identity.".to_string())
+    } else {
+        Ok("Backup restored successfully (catalog database only — your current node identity key was kept). Please restart the application to reload the restored catalog.".to_string())
+    }
 }
 
 /// Prompt native save dialog for exporting a virtual folder as a ZIP archive.
@@ -4106,5 +4579,323 @@ mod tests {
                 .unwrap_err();
             assert!(err3.contains("native save dialog"), "got: {err3}");
         }
+    }
+
+    #[tokio::test]
+    async fn encrypted_identity_backup_round_trip_restores_key_node_id_and_permissions() {
+        let (src_state, src_dir) = AppState::new_for_test().await;
+        let orig_key = crate::p2p::identity::load_or_create_secret_key(&src_state.data_dir)
+            .expect("create source identity key");
+        let orig_bytes = orig_key.to_bytes();
+        let orig_node_id = orig_key.public().to_string();
+
+        let note_hash = "a".repeat(64);
+        crate::storage::blob_tracker::upsert_blob(
+            &src_state.db,
+            &note_hash,
+            Some("math101/lecture1.md"),
+            512,
+            true,
+            Some(&orig_node_id),
+        )
+        .unwrap();
+
+        let backup_zip = src_dir.path().join("encrypted_identity_backup.zip");
+        let backup_zip_str = backup_zip.to_string_lossy().to_string();
+        let passphrase = "correct-horse-battery-staple".to_string();
+
+        src_state.approve_path_for(crate::ApprovalPurpose::WriteBackupExport, &backup_zip_str);
+        export_app_backup_with_identity_impl(
+            &src_state,
+            backup_zip_str.clone(),
+            Some(passphrase.clone()),
+        )
+        .await
+        .expect("encrypted identity export should succeed");
+
+        // Verify ZIP contains p2pstud.db and iroh_secret.key.enc, NEVER plaintext iroh_secret.key
+        {
+            let file = std::fs::File::open(&backup_zip).unwrap();
+            let mut archive = zip::ZipArchive::new(file).unwrap();
+            let mut names = Vec::new();
+            for i in 0..archive.len() {
+                names.push(archive.by_index(i).unwrap().name().unwrap().to_string());
+            }
+            assert!(names.contains(&"p2pstud.db".to_string()));
+            assert!(names.contains(&ENCRYPTED_KEY_ENTRY_NAME.to_string()));
+            assert!(
+                !names.contains(&"iroh_secret.key".to_string()),
+                "encrypted backup must never contain plaintext iroh_secret.key: {names:?}"
+            );
+
+            let mut enc_entry = archive.by_name(ENCRYPTED_KEY_ENTRY_NAME).unwrap();
+            let mut enc_bytes = Vec::new();
+            std::io::Read::read_to_end(&mut enc_entry, &mut enc_bytes).unwrap();
+            assert_eq!(enc_bytes.len(), ENCRYPTED_KEY_ENVELOPE_V1_LEN);
+            assert!(
+                !enc_bytes.windows(32).any(|w| w == orig_bytes),
+                "encrypted envelope must not contain plaintext key bytes"
+            );
+        }
+
+        // Inspect and restore on a fresh destination workspace
+        let (dst_state, _dst_dir) = AppState::new_for_test().await;
+        dst_state.approve_path_for(crate::ApprovalPurpose::ReadBackupRestore, &backup_zip_str);
+
+        let info = inspect_app_backup_impl(&dst_state, backup_zip_str.clone())
+            .await
+            .expect("inspect should succeed");
+        assert_eq!(
+            info,
+            BackupArchiveInfo {
+                has_database: true,
+                has_encrypted_identity: true,
+                has_legacy_identity: false,
+            }
+        );
+
+        let msg = restore_app_backup_with_options_impl(
+            &dst_state,
+            dst_state.data_dir.clone(),
+            backup_zip_str,
+            Some(passphrase),
+            false,
+        )
+        .await
+        .expect("restore with valid passphrase should succeed");
+        assert!(
+            msg.contains("catalog database and identity key"),
+            "unexpected restore message: {msg}"
+        );
+
+        // Verify restored key, NodeId, file ownership, and Unix 0600 permissions
+        let restored_key_path = dst_state.data_dir.join("iroh_secret.key");
+        assert!(restored_key_path.exists());
+        let restored_key = crate::p2p::identity::load_or_create_secret_key(&dst_state.data_dir)
+            .expect("load restored secret key");
+        assert_eq!(restored_key.to_bytes(), orig_bytes);
+        assert_eq!(restored_key.public().to_string(), orig_node_id);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&restored_key_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "restored iroh_secret.key must be 0600");
+        }
+
+        let restored_blob = crate::storage::blob_tracker::get_blob(&dst_state.db, &note_hash)
+            .unwrap()
+            .expect("restored note should exist");
+        assert_eq!(
+            restored_blob.owner_node_id.as_deref(),
+            Some(orig_node_id.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn encrypted_identity_backup_wrong_passphrase_preserves_state_and_supports_catalog_only_fallback() {
+        let (src_state, src_dir) = AppState::new_for_test().await;
+        let _src_key = crate::p2p::identity::load_or_create_secret_key(&src_state.data_dir).unwrap();
+        let src_hash = "b".repeat(64);
+        crate::storage::blob_tracker::upsert_blob(
+            &src_state.db,
+            &src_hash,
+            Some("phys101/notes.md"),
+            256,
+            true,
+            None,
+        )
+        .unwrap();
+
+        let backup_zip = src_dir.path().join("encrypted_backup.zip");
+        let backup_zip_str = backup_zip.to_string_lossy().to_string();
+        src_state.approve_path_for(crate::ApprovalPurpose::WriteBackupExport, &backup_zip_str);
+        export_app_backup_with_identity_impl(
+            &src_state,
+            backup_zip_str.clone(),
+            Some("my-strong-passphrase-123".to_string()),
+        )
+        .await
+        .expect("export should succeed");
+
+        // Prepare destination workspace with existing DB row and existing identity key
+        let (dst_state, _dst_dir) = AppState::new_for_test().await;
+        let existing_key =
+            crate::p2p::identity::load_or_create_secret_key(&dst_state.data_dir).unwrap();
+        let existing_key_bytes = existing_key.to_bytes();
+        let existing_hash = "c".repeat(64);
+        crate::storage::blob_tracker::upsert_blob(
+            &dst_state.db,
+            &existing_hash,
+            Some("existing/local.pdf"),
+            1024,
+            false,
+            None,
+        )
+        .unwrap();
+
+        dst_state.approve_path_for(crate::ApprovalPurpose::ReadBackupRestore, &backup_zip_str);
+
+        // 1. Missing passphrase fails cleanly without touching DB or existing key
+        let err_missing = restore_app_backup_with_options_impl(
+            &dst_state,
+            dst_state.data_dir.clone(),
+            backup_zip_str.clone(),
+            None,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_missing.contains("passphrase"),
+            "expected passphrase required error, got: {err_missing}"
+        );
+        assert!(crate::storage::blob_tracker::get_blob(&dst_state.db, &existing_hash)
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            std::fs::read(dst_state.data_dir.join("iroh_secret.key")).unwrap(),
+            existing_key_bytes
+        );
+
+        // 2. Wrong passphrase fails cleanly (reusing retryable approval) without touching DB or existing key
+        let err_wrong = restore_app_backup_with_options_impl(
+            &dst_state,
+            dst_state.data_dir.clone(),
+            backup_zip_str.clone(),
+            Some("wrong-passphrase-999".to_string()),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_wrong.contains("incorrect passphrase"),
+            "expected wrong passphrase error, got: {err_wrong}"
+        );
+        assert!(crate::storage::blob_tracker::get_blob(&dst_state.db, &existing_hash)
+            .unwrap()
+            .is_some());
+        assert!(crate::storage::blob_tracker::get_blob(&dst_state.db, &src_hash)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            std::fs::read(dst_state.data_dir.join("iroh_secret.key")).unwrap(),
+            existing_key_bytes
+        );
+
+        // 3. Catalog-only fallback succeeds using the preserved retryable approval and keeps existing key
+        let msg = restore_app_backup_with_options_impl(
+            &dst_state,
+            dst_state.data_dir.clone(),
+            backup_zip_str,
+            None,
+            true,
+        )
+        .await
+        .expect("catalog-only restore fallback should succeed");
+        assert!(
+            msg.contains("catalog database only"),
+            "expected catalog-only restore message, got: {msg}"
+        );
+        assert!(crate::storage::blob_tracker::get_blob(&dst_state.db, &src_hash)
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            std::fs::read(dst_state.data_dir.join("iroh_secret.key")).unwrap(),
+            existing_key_bytes,
+            "catalog-only restore must keep existing identity key"
+        );
+    }
+
+    #[tokio::test]
+    async fn encrypted_identity_backup_rejects_short_passphrase_and_tampered_ciphertext() {
+        let (state, dir) = AppState::new_for_test().await;
+        let orig_key = crate::p2p::identity::load_or_create_secret_key(&state.data_dir).unwrap();
+
+        // Short passphrase (< 12 chars) must be rejected before writing archive
+        let short_dest = dir.path().join("short_pass.zip");
+        let short_dest_str = short_dest.to_string_lossy().to_string();
+        state.approve_path_for(crate::ApprovalPurpose::WriteBackupExport, &short_dest_str);
+        let err = export_app_backup_with_identity_impl(
+            &state,
+            short_dest_str,
+            Some("too-short".to_string()),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("at least 12 characters"), "got: {err}");
+        assert!(!short_dest.exists());
+
+        // Direct envelope tampering tests (ciphertext bitflip, header/AAD bitflip, version, truncation)
+        let passphrase = b"valid-long-backup-passphrase";
+        let envelope = encrypt_identity_key_envelope(&orig_key.to_bytes(), passphrase)
+            .expect("encryption should succeed");
+
+        let mut tampered_ct = envelope.clone();
+        let last_idx = tampered_ct.len() - 1;
+        tampered_ct[last_idx] ^= 0x01;
+        assert!(
+            decrypt_identity_key_envelope(&tampered_ct, passphrase).is_err(),
+            "tampered ciphertext must fail authentication"
+        );
+
+        let mut tampered_salt = envelope.clone();
+        tampered_salt[ENCRYPTED_KEY_HEADER_LEN] ^= 0x80;
+        assert!(
+            decrypt_identity_key_envelope(&tampered_salt, passphrase).is_err(),
+            "tampered salt/AAD must fail authentication"
+        );
+
+        let mut bad_version = envelope.clone();
+        bad_version[ENCRYPTED_KEY_MAGIC_PREFIX.len()] = 0x99;
+        let err_ver = decrypt_identity_key_envelope(&bad_version, passphrase)
+            .err()
+            .unwrap();
+        assert!(err_ver.contains("Unsupported"), "got: {err_ver}");
+
+        let truncated = &envelope[..envelope.len() - 4];
+        assert!(
+            decrypt_identity_key_envelope(truncated, passphrase).is_err(),
+            "truncated envelope must be rejected"
+        );
+    }
+
+    #[tokio::test]
+    async fn catalog_only_backup_inspect_and_restore_report_no_identity_key() {
+        let (src_state, src_dir) = AppState::new_for_test().await;
+        let _key = crate::p2p::identity::load_or_create_secret_key(&src_state.data_dir).unwrap();
+
+        let backup_zip = src_dir.path().join("catalog_only.zip");
+        let backup_zip_str = backup_zip.to_string_lossy().to_string();
+        src_state.approve_path_for(crate::ApprovalPurpose::WriteBackupExport, &backup_zip_str);
+        export_app_backup_impl(&src_state, backup_zip_str.clone())
+            .await
+            .expect("catalog-only export should succeed");
+
+        let (dst_state, _dst_dir) = AppState::new_for_test().await;
+        dst_state.approve_path_for(crate::ApprovalPurpose::ReadBackupRestore, &backup_zip_str);
+        let info = inspect_app_backup_impl(&dst_state, backup_zip_str.clone())
+            .await
+            .expect("inspect should succeed");
+        assert_eq!(
+            info,
+            BackupArchiveInfo {
+                has_database: true,
+                has_encrypted_identity: false,
+                has_legacy_identity: false,
+            }
+        );
+
+        let msg = restore_app_backup_impl(&dst_state, dst_state.data_dir.clone(), backup_zip_str)
+            .await
+            .expect("catalog-only restore should succeed");
+        assert!(
+            msg.contains("catalog database only"),
+            "expected catalog-only message, got: {msg}"
+        );
     }
 }
