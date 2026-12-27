@@ -2105,6 +2105,7 @@ export default function App() {
       if (workspaceGenRef.current !== gen) return;
       refetchStats();
       enqueueToast(`Pinned "${previousEntry?.name ?? 'file'}" for offline access.`, {
+        id: 'pin-status',
         variant: 'success',
         durationMs: 3000,
       });
@@ -2141,6 +2142,7 @@ export default function App() {
       if (workspaceGenRef.current !== gen) return;
       refetchStats();
       enqueueToast(`Unpinned "${previousEntry?.name ?? 'file'}" from offline storage.`, {
+        id: 'pin-status',
         variant: 'info',
         durationMs: 3000,
       });
