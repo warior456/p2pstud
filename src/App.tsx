@@ -241,13 +241,12 @@ export default function App() {
 
   const handleNotify = useCallback(
     (message: string, variant: 'info' | 'success' | 'error' = 'info') => {
-      enqueueToast(message, {
-        variant,
-        durationMs: variant === 'error' ? 5000 : 3000,
-      });
+      enqueueToast(message, { variant });
     },
     [enqueueToast]
   );
+
+  const fileMutationSeqRef = useRef<Map<string, number>>(new Map());
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const zipInputRef = useRef<HTMLInputElement>(null);
@@ -294,6 +293,8 @@ export default function App() {
   }, [reduceMotion]);
 
   const closeNavDrawer = useCallback((restoreFocus = true) => {
+    setRenamingWorkspaceDb(null);
+    setRenameWorkspaceDraft('');
     setIsNavDrawerOpen((wasOpen) => {
       if (wasOpen && restoreFocus) {
         setTimeout(() => {
@@ -314,7 +315,7 @@ export default function App() {
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (document.querySelector('dialog[open]')) {
+        if (document.querySelector('dialog[open]') || renamingWorkspaceDb !== null) {
           return;
         }
         e.preventDefault();
@@ -324,7 +325,7 @@ export default function App() {
     };
     window.addEventListener('keydown', handleKeyDown, true);
     return () => window.removeEventListener('keydown', handleKeyDown, true);
-  }, [isNavDrawerOpen, closeNavDrawer]);
+  }, [isNavDrawerOpen, closeNavDrawer, renamingWorkspaceDb]);
 
   useEffect(() => {
     if (typeof window.matchMedia !== 'function') return;
@@ -1248,6 +1249,10 @@ export default function App() {
       }
     } catch (err) {
       console.error('Failed to export folder ZIP:', err);
+      enqueueToast(`Folder export failed: ${err}`, {
+        id: 'export-zip',
+        variant: 'error',
+      });
       alert(`Folder export failed: ${err}`);
     }
   }, [currentPrefix, enqueueToast]);
@@ -2091,6 +2096,9 @@ export default function App() {
 
   const handlePin = useCallback(async (hash: string) => {
     const gen = workspaceGenRef.current;
+    const seqKey = `pin:${hash}`;
+    const seq = (fileMutationSeqRef.current.get(seqKey) ?? 0) + 1;
+    fileMutationSeqRef.current.set(seqKey, seq);
     const previousEntry = filesByHashRef.current.get(hash);
     const previousSyncState = previousEntry?.sync_state;
     if (previousEntry) {
@@ -2105,13 +2113,13 @@ export default function App() {
       if (workspaceGenRef.current !== gen) return;
       refetchStats();
       enqueueToast(`Pinned "${previousEntry?.name ?? 'file'}" for offline access.`, {
+        id: 'file-pin-status',
         variant: 'success',
-        durationMs: 3000,
       });
     } catch (err) {
       console.error('Failed to pin file:', err);
       if (workspaceGenRef.current !== gen) return;
-      if (previousSyncState !== undefined) {
+      if (previousSyncState !== undefined && fileMutationSeqRef.current.get(seqKey) === seq) {
         setFiles((prev) => {
           const next = prev.map((f) => (f.hash === hash ? { ...f, sync_state: previousSyncState } : f));
           filesRef.current = next;
@@ -2120,13 +2128,16 @@ export default function App() {
       }
       enqueueToast(
         `Could not pin "${previousEntry?.name ?? 'file'}" for offline access. Please try again.`,
-        { variant: 'error', durationMs: 6000 }
+        { variant: 'error' }
       );
     }
   }, [refetchStats, enqueueToast]);
 
   const handleUnpin = useCallback(async (hash: string) => {
     const gen = workspaceGenRef.current;
+    const seqKey = `pin:${hash}`;
+    const seq = (fileMutationSeqRef.current.get(seqKey) ?? 0) + 1;
+    fileMutationSeqRef.current.set(seqKey, seq);
     const previousEntry = filesByHashRef.current.get(hash);
     const previousSyncState = previousEntry?.sync_state;
     if (previousEntry) {
@@ -2141,13 +2152,13 @@ export default function App() {
       if (workspaceGenRef.current !== gen) return;
       refetchStats();
       enqueueToast(`Unpinned "${previousEntry?.name ?? 'file'}" from offline storage.`, {
+        id: 'file-pin-status',
         variant: 'info',
-        durationMs: 3000,
       });
     } catch (err) {
       console.error('Failed to unpin file:', err);
       if (workspaceGenRef.current !== gen) return;
-      if (previousSyncState !== undefined) {
+      if (previousSyncState !== undefined && fileMutationSeqRef.current.get(seqKey) === seq) {
         setFiles((prev) => {
           const next = prev.map((f) => (f.hash === hash ? { ...f, sync_state: previousSyncState } : f));
           filesRef.current = next;
@@ -2156,7 +2167,7 @@ export default function App() {
       }
       enqueueToast(
         `Could not unpin "${previousEntry?.name ?? 'file'}". Please try again.`,
-        { variant: 'error', durationMs: 6000 }
+        { variant: 'error' }
       );
     }
   }, [refetchStats, enqueueToast]);
@@ -2189,6 +2200,9 @@ export default function App() {
 
   const handleRate = useCallback(async (hash: string, rating: 1 | -1 | 0) => {
     const gen = workspaceGenRef.current;
+    const seqKey = `rate:${hash}`;
+    const seq = (fileMutationSeqRef.current.get(seqKey) ?? 0) + 1;
+    fileMutationSeqRef.current.set(seqKey, seq);
     const previousEntry = filesByHashRef.current.get(hash);
     const prevRatingSnapshot = previousEntry
       ? {
@@ -2231,7 +2245,7 @@ export default function App() {
     } catch (err) {
       console.warn('Failed to rate file:', err);
       if (workspaceGenRef.current !== gen) return;
-      if (prevRatingSnapshot) {
+      if (prevRatingSnapshot && fileMutationSeqRef.current.get(seqKey) === seq) {
         setFiles((prev) => {
           const next = prev.map((f) => (f.hash === hash ? { ...f, ...prevRatingSnapshot } : f));
           filesRef.current = next;
@@ -2240,13 +2254,16 @@ export default function App() {
       }
       enqueueToast(
         `Could not update rating for "${previousEntry?.name ?? 'file'}". Please try again.`,
-        { variant: 'error', durationMs: 6000 }
+        { variant: 'error' }
       );
     }
   }, [loadWorkspaceFiles, enqueueToast]);
 
   const handleToggleStar = useCallback(async (hash: string) => {
     const gen = workspaceGenRef.current;
+    const seqKey = `star:${hash}`;
+    const seq = (fileMutationSeqRef.current.get(seqKey) ?? 0) + 1;
+    fileMutationSeqRef.current.set(seqKey, seq);
     const previousEntry = filesByHashRef.current.get(hash);
     const previousStarred = previousEntry?.is_starred;
     if (previousEntry) {
@@ -2265,7 +2282,7 @@ export default function App() {
     } catch (err) {
       console.warn('Failed to toggle star:', err);
       if (workspaceGenRef.current !== gen) return;
-      if (previousStarred !== undefined) {
+      if (previousStarred !== undefined && fileMutationSeqRef.current.get(seqKey) === seq) {
         setFiles((prev) => {
           const next = prev.map((f) => (f.hash === hash ? { ...f, is_starred: previousStarred } : f));
           filesRef.current = next;
@@ -2274,7 +2291,7 @@ export default function App() {
       }
       enqueueToast(
         `Could not update favorite status for "${previousEntry?.name ?? 'file'}". Please try again.`,
-        { variant: 'error', durationMs: 6000 }
+        { variant: 'error' }
       );
     }
   }, [loadWorkspaceFiles, enqueueToast]);
@@ -2311,8 +2328,10 @@ export default function App() {
     if (next) {
       setSearchScope('all');
       setPaths([activeWorkspaceName]);
+    } else if (!activeFilterId) {
+      setSearchScope('folder');
     }
-  }, [showAllFavorites, activeWorkspaceName]);
+  }, [showAllFavorites, activeWorkspaceName, activeFilterId]);
 
   const handleSearchAllFolders = useCallback(() => {
     setSearchScope('all');
@@ -3116,6 +3135,8 @@ export default function App() {
                             setActiveFilterId(nextFilterId);
                             if (nextFilterId !== null) {
                               setSearchScope('all');
+                            } else if (!showAllFavorites) {
+                              setSearchScope('folder');
                             }
                             closeNavDrawer(true);
                           }}
@@ -3231,7 +3252,12 @@ export default function App() {
                 searchQuery={searchQuery}
                 onSearchQueryChange={setSearchQuery}
                 searchScope={searchScope}
-                onSearchScopeChange={setSearchScope}
+                onSearchScopeChange={(nextScope) => {
+                  setSearchScope(nextScope);
+                  if (nextScope === 'folder' && showAllFavorites) {
+                    setShowAllFavorites(false);
+                  }
+                }}
                 searchInputRef={searchInputRef}
                 importingZip={importingZip}
                 onCreateFolder={handleCreateFolder}
@@ -3266,7 +3292,12 @@ export default function App() {
                     <span className="text-gray-500 text-[11px]">· {currentDisplayFiles.length} file(s) matched</span>
                   </div>
                   <button
-                    onClick={() => setActiveFilterId(null)}
+                    onClick={() => {
+                      setActiveFilterId(null);
+                      if (!showAllFavorites) {
+                        setSearchScope('folder');
+                      }
+                    }}
                     className="text-xs text-blue-700 hover:text-blue-950 font-semibold cursor-pointer hover:underline"
                   >
                     ✕ Clear Filter
@@ -3287,6 +3318,7 @@ export default function App() {
                 uploadQueue={uploadQueue}
                 isRoot={paths.length <= 1}
                 isLoading={isLoadingFiles}
+                hasLoadError={Boolean(catalogError)}
                 searchQuery={searchQuery}
                 searchScope={searchScope}
                 activeFilterName={activeFilter?.name ?? null}

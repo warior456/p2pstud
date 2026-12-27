@@ -6174,12 +6174,14 @@ mod tests {
 
         let ep_sender = Endpoint::builder(presets::N0)
             .secret_key(SecretKey::generate())
+            .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
             .relay_mode(iroh::RelayMode::Disabled)
             .bind()
             .await
             .unwrap();
         let ep_recv = Endpoint::builder(presets::N0)
             .secret_key(SecretKey::generate())
+            .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
             .relay_mode(iroh::RelayMode::Disabled)
             .bind()
             .await
@@ -6269,18 +6271,21 @@ mod tests {
 
         let ep_sender = Endpoint::builder(presets::N0)
             .secret_key(SecretKey::generate())
+            .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
             .relay_mode(iroh::RelayMode::Disabled)
             .bind()
             .await
             .unwrap();
         let ep_ok = Endpoint::builder(presets::N0)
             .secret_key(SecretKey::generate())
+            .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
             .relay_mode(iroh::RelayMode::Disabled)
             .bind()
             .await
             .unwrap();
         let ep_wrong = Endpoint::builder(presets::N0)
             .secret_key(SecretKey::generate())
+            .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
             .relay_mode(iroh::RelayMode::Disabled)
             .bind()
             .await
@@ -6380,6 +6385,7 @@ mod tests {
 
         let ep_sender = Endpoint::builder(presets::N0)
             .secret_key(SecretKey::generate())
+            .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
             .relay_mode(iroh::RelayMode::Disabled)
             .bind()
             .await

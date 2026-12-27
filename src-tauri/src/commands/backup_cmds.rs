@@ -902,6 +902,12 @@ pub(crate) async fn restore_app_backup_with_options_impl(
                     e,
                 ))
             })?;
+
+            // SECURITY (AUDIT-03, AUDIT-51): Strip untrusted updater, stealth, relay, auto-host,
+            // and custom storage directory keys IMMEDIATELY after applying the restored DB and
+            // BEFORE installing `iroh_secret.key`, so a key-install error can never leave
+            // unscrubbed untrusted settings in the active database.
+            clear_all_untrusted_restored_settings(&db);
         }
 
         let restored_identity = if let Some(key_data) = key_bytes {
@@ -963,9 +969,6 @@ pub(crate) async fn restore_app_backup_with_options_impl(
             false
         };
 
-        // SECURITY (AUDIT-03, AUDIT-51): Strip untrusted updater, stealth, relay, auto-host,
-        // and custom storage directory keys from restored backups.
-        clear_all_untrusted_restored_settings(&db);
         Ok(restored_identity)
     })
     .await

@@ -1032,8 +1032,12 @@ pub struct Database {
 
 impl Database {
     /// Tighten permissions on an existing sensitive state or SQLite database file (owner-only).
+    /// Refuses to follow symlinks or Windows NTFS junctions so startup hardening can never
+    /// mutate permissions on arbitrary targets outside `data_dir`.
     fn restrict_existing_private_file(path: &Path) {
-        if !path.exists() {
+        if fs::symlink_metadata(path).is_err()
+            || crate::storage::path_utils::is_symlink_or_junction(path)
+        {
             return;
         }
         #[cfg(unix)]
@@ -1259,10 +1263,10 @@ impl Database {
         conn: &Connection,
     ) -> BTreeMap<String, String> {
         let path = data_dir.join(UPDATER_STATE_FILE);
-        if let Ok(meta) = fs::symlink_metadata(&path) {
-            if meta.file_type().is_symlink() {
+        if fs::symlink_metadata(&path).is_ok() {
+            if crate::storage::path_utils::is_symlink_or_junction(&path) {
                 tracing::warn!(
-                    "Refusing to follow symlink at global updater_state.json; falling back to empty updater state"
+                    "Refusing to follow symlink/junction at global updater_state.json; falling back to empty updater state"
                 );
                 Self::delete_legacy_updater_rows_in_conn(conn);
                 return BTreeMap::new();
@@ -1383,7 +1387,6 @@ impl Database {
         Self::restrict_existing_private_file(&data_dir.join("known_networks.json"));
         let sync_file = data_dir.join(SYNC_WORKSPACES_FILE);
         Self::restrict_existing_private_file(&sync_file);
-        Self::restrict_existing_private_file(&data_dir.join(UPDATER_STATE_FILE));
 
         // Determine active network secret from active_network.txt if present
         let initial_secret = if active_txt.exists() {

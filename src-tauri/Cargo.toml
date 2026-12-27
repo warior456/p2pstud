@@ -69,7 +69,6 @@ tracing-subscriber  = { version = "0.3", features = ["env-filter"] }
 
 # Utilities
 bytes          = "1"
-crc32fast      = "1"
 img-parts      = "0.4"
 rand           = "0.10"
 unicode-normalization = "0.1"
@@ -81,6 +80,7 @@ clap = { version = "4", features = ["derive"] }
 rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
 
 [dev-dependencies]
+crc32fast   = "1"
 rusqlite    = { version = "0.41", features = ["trace"] }
 
 [features]

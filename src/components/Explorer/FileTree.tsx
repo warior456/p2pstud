@@ -80,6 +80,8 @@ interface FileTreeProps {
   onInspectSecurity?: (file: FileEntry) => void;
   /** When false, Pending Community Deletion banner is rendered by BannerRail instead of inline. */
   showPendingDeletionBanner?: boolean;
+  /** When true, suppresses the empty workspace/folder placeholder while an error banner is shown. */
+  hasLoadError?: boolean;
   onNotify?: (message: string, variant?: 'info' | 'success' | 'error') => void;
 }
 
@@ -136,6 +138,7 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
   onBlockFile,
   onInspectSecurity,
   showPendingDeletionBanner = true,
+  hasLoadError = false,
   onNotify,
 }) => {
   const [isDragging, setIsDragging] = useState(false);
@@ -535,6 +538,8 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
               </button>
             </div>
           </div>
+        ) : hasLoadError ? (
+          <div className="flex-1" />
         ) : (
           <div className="flex flex-col items-center justify-center flex-1 text-center p-8">
             <div className="w-16 h-16 rounded-full bg-blue-50 flex items-center justify-center text-blue-500 mb-4 shadow-xs">

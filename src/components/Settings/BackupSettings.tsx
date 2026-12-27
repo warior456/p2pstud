@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import {
   Archive,
   Download,
@@ -296,6 +296,8 @@ export function ExportBackupCard() {
     } catch (err) {
       setExportMessage(`Export failed: ${String(err)}`);
       setIsSuccess(false);
+      // Clear destPath because the backend consumes the single-use save dialog approval.
+      setDestPath('');
     } finally {
       setIsExporting(false);
     }
@@ -418,7 +420,8 @@ export function ExportBackupCard() {
             <button
               type="button"
               onClick={handleBrowseExportPath}
-              className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-medium flex items-center gap-1 transition cursor-pointer border border-slate-200"
+              disabled={isExporting}
+              className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-700 rounded-lg text-xs font-medium flex items-center gap-1 transition cursor-pointer border border-slate-200"
               title="Browse destination folder"
             >
               <FolderSearch className="w-3.5 h-3.5" />
@@ -467,11 +470,13 @@ export function RestoreBackupCard() {
   const [isRestoring, setIsRestoring] = useState<boolean>(false);
   const [restoreMessage, setRestoreMessage] = useState<string | null>(null);
   const [restoreSuccess, setRestoreSuccess] = useState<boolean>(false);
+  const inspectReqIdRef = useRef<number>(0);
 
   const handleBrowseRestorePath = async () => {
     try {
       const chosen = await invoke<string | null>('pick_backup_restore_dialog');
       if (chosen) {
+        const reqId = ++inspectReqIdRef.current;
         setRestorePath(chosen);
         setArchiveInfo(null);
         setRestorePassphrase('');
@@ -482,12 +487,16 @@ export function RestoreBackupCard() {
           const info = await invoke<BackupArchiveInfo>('inspect_app_backup', {
             filePath: chosen,
           });
+          if (inspectReqIdRef.current !== reqId) return;
           setArchiveInfo(info);
         } catch (inspectErr) {
+          if (inspectReqIdRef.current !== reqId) return;
           setRestoreMessage(`Could not inspect backup archive: ${String(inspectErr)}`);
           setRestoreSuccess(false);
         } finally {
-          setIsInspecting(false);
+          if (inspectReqIdRef.current === reqId) {
+            setIsInspecting(false);
+          }
         }
       }
     } catch (err) {
@@ -585,7 +594,8 @@ export function RestoreBackupCard() {
             <button
               type="button"
               onClick={handleBrowseRestorePath}
-              className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-medium flex items-center gap-1 transition cursor-pointer border border-slate-200"
+              disabled={isInspecting || isRestoring}
+              className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-700 rounded-lg text-xs font-medium flex items-center gap-1 transition cursor-pointer border border-slate-200"
             >
               <FolderSearch className="w-3.5 h-3.5" />
               <span>Select File...</span>
