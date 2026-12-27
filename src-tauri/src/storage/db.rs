@@ -705,6 +705,14 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX IF NOT EXISTS idx_virtual_folders_owner
         ON virtual_folders(owner_node_id);
     "#,
+    // Migration 0027 — Track local origin on deleted_blobs and index deleted_at for bounded sync & TTL pruning
+    r#"
+    ALTER TABLE deleted_blobs ADD COLUMN is_local_origin INTEGER NOT NULL DEFAULT 0;
+    CREATE INDEX IF NOT EXISTS idx_deleted_blobs_deleted_at
+        ON deleted_blobs(deleted_at DESC, hash ASC);
+    CREATE INDEX IF NOT EXISTS idx_deleted_blobs_local_origin_deleted_at
+        ON deleted_blobs(is_local_origin, deleted_at);
+    "#,
 ];
 
 fn apply_migrations_to_conn(conn: &Connection) -> Result<()> {
@@ -731,6 +739,23 @@ fn apply_migrations_to_conn(conn: &Connection) -> Result<()> {
                 }
                 conn.execute_batch(
                     "CREATE INDEX IF NOT EXISTS idx_virtual_folders_owner ON virtual_folders(owner_node_id);",
+                )?;
+            } else if migration_num == 27 {
+                let has_local_origin_col: bool = conn
+                    .prepare("PRAGMA table_info(deleted_blobs)")?
+                    .query_map([], |r| r.get::<_, String>(1))?
+                    .filter_map(|r| r.ok())
+                    .any(|col| col == "is_local_origin");
+                if !has_local_origin_col {
+                    conn.execute_batch(
+                        "ALTER TABLE deleted_blobs ADD COLUMN is_local_origin INTEGER NOT NULL DEFAULT 0;",
+                    )?;
+                }
+                conn.execute_batch(
+                    "CREATE INDEX IF NOT EXISTS idx_deleted_blobs_deleted_at \
+                         ON deleted_blobs(deleted_at DESC, hash ASC);\n\
+                     CREATE INDEX IF NOT EXISTS idx_deleted_blobs_local_origin_deleted_at \
+                         ON deleted_blobs(is_local_origin, deleted_at);",
                 )?;
             } else {
                 conn.execute_batch(sql)?;
@@ -956,6 +981,20 @@ pub fn canonicalize_node_ids_in_conn(conn: &Connection) -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+/// Remove orphaned rows in `quarantine_reports` and `file_ratings` whose `hash`
+/// is no longer present in `local_blobs`.
+pub fn sweep_orphaned_blob_metadata_in_conn(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "DELETE FROM quarantine_reports WHERE hash NOT IN (SELECT hash FROM local_blobs)",
+        [],
+    )?;
+    conn.execute(
+        "DELETE FROM file_ratings WHERE hash NOT IN (SELECT hash FROM local_blobs)",
+        [],
+    )?;
     Ok(())
 }
 
@@ -1220,7 +1259,14 @@ impl Database {
         conn: &Connection,
     ) -> BTreeMap<String, String> {
         let path = data_dir.join(UPDATER_STATE_FILE);
-        if path.exists() {
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if meta.file_type().is_symlink() {
+                tracing::warn!(
+                    "Refusing to follow symlink at global updater_state.json; falling back to empty updater state"
+                );
+                Self::delete_legacy_updater_rows_in_conn(conn);
+                return BTreeMap::new();
+            }
             Self::restrict_existing_private_file(&path);
             let loaded = match fs::read_to_string(&path) {
                 Ok(content) if content.trim().is_empty() => {
@@ -1364,6 +1410,7 @@ impl Database {
 
         apply_migrations_to_conn(&conn)?;
         canonicalize_node_ids_in_conn(&conn)?;
+        sweep_orphaned_blob_metadata_in_conn(&conn)?;
 
         // Ensure settings.network_secret matches initial_secret on startup (MEDIUM-4)
         conn.execute(
@@ -1477,6 +1524,7 @@ impl Database {
         Self::restrict_existing_private_file(&target_db_file);
         apply_migrations_to_conn(&conn)?;
         canonicalize_node_ids_in_conn(&conn)?;
+        sweep_orphaned_blob_metadata_in_conn(&conn)?;
         conn.execute(
             "INSERT INTO settings(key, value) VALUES('network_secret', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -1808,6 +1856,7 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         apply_migrations_to_conn(&conn)?;
         canonicalize_node_ids_in_conn(&conn)?;
+        sweep_orphaned_blob_metadata_in_conn(&conn)?;
         Ok(())
     }
 
@@ -1947,6 +1996,7 @@ impl Database {
 
         apply_migrations_to_conn(&new_conn)?;
         canonicalize_node_ids_in_conn(&new_conn)?;
+        sweep_orphaned_blob_metadata_in_conn(&new_conn)?;
 
         // Ensure settings in target DB record its own network_secret
         new_conn.execute(
@@ -2196,6 +2246,7 @@ impl Database {
             Self::restrict_existing_private_file(&tgt_path);
             apply_migrations_to_conn(&c)?;
             canonicalize_node_ids_in_conn(&c)?;
+            sweep_orphaned_blob_metadata_in_conn(&c)?;
             Some(c)
         };
         let active_target_guard = if is_target_active {
@@ -2314,6 +2365,8 @@ impl Database {
 
         drop(active_target_guard);
         drop(owned_target_conn);
+
+        let _ = self.register_known_network(tgt_trimmed);
 
         Ok(TransferSummary {
             transferred_count,
@@ -4444,6 +4497,73 @@ mod tests {
     }
 
     #[test]
+    fn startup_sweeps_orphaned_quarantine_reports_and_file_ratings() {
+        let dir = tempfile::tempdir().unwrap();
+        let live_hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let orphan_hash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        {
+            let db = Database::open(dir.path()).unwrap();
+            let conn = db.lock();
+            conn.execute(
+                "INSERT INTO local_blobs(hash, size_bytes, last_accessed_at, is_pinned)
+                 VALUES(?1, 128, 1000, 0)",
+                params![live_hash],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO quarantine_reports(hash, reporter_node_id, reported_at, reason)
+                 VALUES(?1, 'rep_live', 1000, 'live'), (?2, 'rep_orphan', 1000, 'orphan')",
+                params![live_hash, orphan_hash],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO file_ratings(hash, voter_node_id, rating, voted_at)
+                 VALUES(?1, 'voter_live', 1, 1000), (?2, 'voter_orphan', -1, 1000)",
+                params![live_hash, orphan_hash],
+            )
+            .unwrap();
+        }
+
+        // Reopening the database must sweep orphaned metadata while keeping live rows intact
+        let reopened = Database::open(dir.path()).unwrap();
+        let conn = reopened.lock();
+        let live_q: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM quarantine_reports WHERE hash = ?1",
+                params![live_hash],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let orphan_q: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM quarantine_reports WHERE hash = ?1",
+                params![orphan_hash],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let live_r: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM file_ratings WHERE hash = ?1",
+                params![live_hash],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let orphan_r: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM file_ratings WHERE hash = ?1",
+                params![orphan_hash],
+                |r| r.get(0),
+            )
+            .unwrap();
+
+        assert_eq!(live_q, 1);
+        assert_eq!(orphan_q, 0);
+        assert_eq!(live_r, 1);
+        assert_eq!(orphan_r, 0);
+    }
+
+    #[test]
     fn test_global_updater_state_persistence_permissions_and_batch_updates() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("p2pstud.db");
@@ -4648,5 +4768,246 @@ mod tests {
             assert!(db.get_setting("update_target_version").unwrap().is_none());
             assert!(db.get_setting("update_pending").unwrap().is_none());
         }
+    }
+
+    #[test]
+    fn test_transfer_files_registers_new_target_in_known_networks_without_auto_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("p2pstud.db")).unwrap();
+
+        {
+            let conn = db.lock();
+            conn.execute(
+                "INSERT INTO local_blobs (hash, size_bytes, last_accessed_at, is_pinned, name, written_at)
+                 VALUES ('hash_seed_1', 2048, 1700000000, 1, 'notes.pdf', 1700000000)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO local_blobs (hash, size_bytes, last_accessed_at, is_pinned, name, written_at)
+                 VALUES ('hash_cloud_1', 4096, 1700000000, 0, 'remote.pdf', NULL)",
+                [],
+            )
+            .unwrap();
+        }
+
+        // Transfer to a brand-new passphrase with surrounding whitespace
+        let summary = db
+            .transfer_files_to_network("", "  brand-new-target-2026  ", "node_local")
+            .unwrap();
+        assert_eq!(summary.transferred_count, 1);
+        assert_eq!(summary.skipped_cloud_only_count, 1);
+        assert_eq!(summary.total_bytes_transferred, 2048);
+
+        // New trimmed passphrase must appear in list_network_databases with transferred count and opt-in sync disabled
+        let listed = db.list_network_databases().unwrap();
+        let target_info = listed
+            .iter()
+            .find(|d| d.network_secret == "brand-new-target-2026")
+            .expect("newly created transfer destination must be registered in list_network_databases");
+        assert_eq!(target_info.file_count, 1);
+        assert_eq!(target_info.seedable_file_count, 1);
+        assert!(!target_info.is_active);
+        assert!(
+            !target_info.sync_enabled,
+            "transfer target registration must preserve opt-in background sync default"
+        );
+
+        // Reopen from disk to confirm known_networks.json persisted the trimmed destination
+        drop(db);
+        let reopened = Database::open(&dir.path().join("p2pstud.db")).unwrap();
+        let reopened_list = reopened.list_network_databases().unwrap();
+        let persisted_info = reopened_list
+            .iter()
+            .find(|d| d.network_secret == "brand-new-target-2026")
+            .expect("transfer destination must persist in known_networks.json across restart");
+        assert_eq!(persisted_info.file_count, 1);
+        assert!(!persisted_info.sync_enabled);
+
+        // Failed transfer must not register invalid destination
+        let oversized = "z".repeat(MAX_NETWORK_SECRET_LEN + 1);
+        assert!(reopened
+            .transfer_files_to_network("", &oversized, "node_local")
+            .is_err());
+        let after_err = reopened.list_network_databases().unwrap();
+        assert!(after_err.iter().all(|d| d.network_secret != oversized));
+    }
+
+    #[test]
+    fn test_delete_non_syncing_and_syncing_workspaces_return_expected_generation_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("p2pstud.db")).unwrap();
+
+        db.switch_network("inactive-nosync-2026").unwrap();
+        db.switch_network("inactive-syncing-2026").unwrap();
+        db.switch_network("").unwrap();
+        db.set_workspace_sync_enabled("inactive-syncing-2026", true)
+            .unwrap();
+
+        // Deleting a non-syncing inactive workspace returns Ok(false) and removes it from registry
+        let bumped_nosync = db.delete_network_database("inactive-nosync-2026").unwrap();
+        assert!(!bumped_nosync);
+        let list_mid = db.list_network_databases().unwrap();
+        assert!(list_mid
+            .iter()
+            .all(|d| d.network_secret != "inactive-nosync-2026"));
+
+        // Deleting a syncing inactive workspace returns Ok(true) and removes it from registry
+        let bumped_sync = db.delete_network_database("inactive-syncing-2026").unwrap();
+        assert!(bumped_sync);
+        let list_after = db.list_network_databases().unwrap();
+        assert!(list_after
+            .iter()
+            .all(|d| d.network_secret != "inactive-syncing-2026"));
+
+        // Deleting the active workspace fails
+        assert!(db.delete_network_database("").is_err());
+    }
+
+    #[test]
+    fn clear_active_database_wipes_all_9_catalog_tables_and_orphans_preserving_settings_and_other_networks() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Database::open(&dir.path().join("p2pstud.db")).unwrap();
+        let blob_dir = db.resolve_blob_dir();
+        let data_dir = blob_dir.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let active_hash = format!("{:064x}", 0x1111u64);
+        let other_hash = format!("{:064x}", 0x2222u64);
+        let active_blob_path = data_dir.join(format!("{active_hash}.data"));
+        let other_blob_path = data_dir.join(format!("{other_hash}.data"));
+
+        // Seed a separate private network database with its own blob & disk file.
+        db.switch_network("other-private-workspace").unwrap();
+        {
+            let conn = db.lock();
+            conn.execute(
+                "INSERT INTO local_blobs (hash, size_bytes, last_accessed_at, is_pinned, name)
+                 VALUES (?1, 128, 1000, 0, 'other.pdf')",
+                params![&other_hash],
+            )
+            .unwrap();
+        }
+        std::fs::write(&other_blob_path, b"other-workspace-bytes").unwrap();
+
+        // Switch back to the default public workspace and populate all 9 catalog tables + custom settings.
+        db.switch_network("").unwrap();
+        db.set_setting("cache_limit_bytes", "987654321").unwrap();
+        db.set_setting("theme", "dark").unwrap();
+        std::fs::write(&active_blob_path, b"active-workspace-bytes").unwrap();
+
+        {
+            let conn = db.lock();
+            conn.execute(
+                "INSERT INTO local_blobs (hash, size_bytes, last_accessed_at, is_pinned, name)
+                 VALUES (?1, 256, 2000, 0, 'active.pdf')",
+                params![&active_hash],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO file_seeds (hash, peer_node_id, last_seen_at)
+                 VALUES (?1, 'peer_1', 2000)",
+                params![&active_hash],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO virtual_folders (path, created_at) VALUES ('CS101/Lectures', 2000)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO file_keep_votes (hash, voter_node_id, voted_at)
+                 VALUES (?1, 'voter_1', 2000)",
+                params![&active_hash],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO file_ratings (hash, voter_node_id, rating, voted_at)
+                 VALUES (?1, 'voter_1', 1, 2000)",
+                params![&active_hash],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO file_stars (hash, starred_at) VALUES (?1, 2000)",
+                params![&active_hash],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO quarantine_reports (hash, reporter_node_id, reported_at, reason)
+                 VALUES (?1, 'reporter_1', 2000, 'spam')",
+                params![&active_hash],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO transfer_resume_queue (hash, name, total_bytes, received_bytes, source_peer, created_at, updated_at)
+                 VALUES (?1, 'active.pdf', 256, 64, 'peer_1', 2000, 2000)",
+                params![&active_hash],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO deleted_blobs (hash, owner_node_id, deleted_at, signature)
+                 VALUES (?1, 'owner_1', 2000, 'sig_abc')",
+                params![&active_hash],
+            )
+            .unwrap();
+        }
+
+        // Execute clear_active_database on the public workspace.
+        db.clear_active_database().unwrap();
+
+        // All 9 catalog tables in the active DB must be empty.
+        let catalog_tables = [
+            "file_seeds",
+            "local_blobs",
+            "virtual_folders",
+            "file_keep_votes",
+            "file_ratings",
+            "file_stars",
+            "quarantine_reports",
+            "transfer_resume_queue",
+            "deleted_blobs",
+        ];
+        {
+            let conn = db.lock();
+            for table in catalog_tables {
+                let count: i64 = conn
+                    .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(count, 0, "expected table {table} to be cleared");
+            }
+        }
+
+        // Settings in the active DB must be preserved.
+        assert_eq!(
+            db.get_setting("cache_limit_bytes").unwrap().as_deref(),
+            Some("987654321")
+        );
+        assert_eq!(db.get_setting("theme").unwrap().as_deref(), Some("dark"));
+
+        // Active-only disk blob was purged, while the other workspace's disk blob survives.
+        assert!(
+            !active_blob_path.exists(),
+            "orphaned active workspace disk blob must be removed"
+        );
+        assert!(
+            other_blob_path.exists(),
+            "other workspace's disk blob must not be removed"
+        );
+
+        // Other workspace's SQLite database must be completely untouched.
+        db.switch_network("other-private-workspace").unwrap();
+        let other_count: i64 = {
+            let conn = db.lock();
+            conn.query_row(
+                "SELECT COUNT(*) FROM local_blobs WHERE hash = ?1",
+                params![&other_hash],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            other_count, 1,
+            "other network database records must remain intact"
+        );
     }
 }

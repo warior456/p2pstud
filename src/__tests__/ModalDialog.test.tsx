@@ -2,12 +2,18 @@ import { useRef, useState } from 'react';
 import { render, screen, waitFor, act } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import * as pdfjsLib from 'pdfjs-dist';
 import { ModalDialog } from '../components/Modals/ModalDialog';
 import { SecurityDetailsModal } from '../components/Modals/SecurityDetailsModal';
 import { ZipImportModal } from '../components/Explorer/ZipImportModal';
 import { OnboardingWizard } from '../components/Onboarding/OnboardingWizard';
 import App from '../App';
 import { FileEntry } from '../types';
+
+vi.mock('pdfjs-dist', () => ({
+  GlobalWorkerOptions: { workerSrc: '' },
+  getDocument: vi.fn(),
+}));
 
 const mockInvoke = vi.fn();
 const eventHandlers = new Map<string, (event: { payload: unknown }) => void>();
@@ -145,6 +151,55 @@ describe('ModalDialog and 5 Modal Overlays Accessibility', () => {
       await user.keyboard('{Escape}');
       expect(onClose).not.toHaveBeenCalled();
       expect(screen.getByRole('alertdialog', { name: 'Critical Alert' })).toBeInTheDocument();
+    });
+
+    it('stops non-Tab keydown propagation to background window listeners while keeping Escape dismissal intact', async () => {
+      const user = userEvent.setup();
+      const windowKeyDownSpy = vi.fn();
+      window.addEventListener('keydown', windowKeyDownSpy);
+
+      function PropagationHarness() {
+        const [open, setOpen] = useState(false);
+        return (
+          <div>
+            <button type="button" onClick={() => setOpen(true)}>
+              Launch Modal
+            </button>
+            <ModalDialog
+              isOpen={open}
+              onClose={() => setOpen(false)}
+              titleId="prop-modal-title"
+            >
+              <div>
+                <h2 id="prop-modal-title">Isolated Modal</h2>
+                <button type="button">Modal Action</button>
+              </div>
+            </ModalDialog>
+          </div>
+        );
+      }
+
+      try {
+        render(<PropagationHarness />);
+
+        const trigger = screen.getByRole('button', { name: 'Launch Modal' });
+        await user.click(trigger);
+        expect(screen.getByRole('dialog', { name: 'Isolated Modal' })).toBeInTheDocument();
+
+        const modalAction = screen.getByRole('button', { name: 'Modal Action' });
+        modalAction.focus();
+
+        windowKeyDownSpy.mockClear();
+        await user.keyboard('{ArrowRight}{PageDown}+-0[[');
+        expect(windowKeyDownSpy).not.toHaveBeenCalled();
+
+        await user.keyboard('{Escape}');
+        expect(windowKeyDownSpy).not.toHaveBeenCalled();
+        expect(screen.queryByRole('dialog', { name: 'Isolated Modal' })).not.toBeInTheDocument();
+        expect(trigger).toHaveFocus();
+      } finally {
+        window.removeEventListener('keydown', windowKeyDownSpy);
+      }
     });
   });
 
@@ -399,6 +454,125 @@ describe('ModalDialog and 5 Modal Overlays Accessibility', () => {
       await user.keyboard('{Escape}');
       expect(screen.queryByRole('dialog', { name: 'Welcome to P2P Campus Workspace' })).not.toBeInTheDocument();
       expect(rerunBtn).toHaveFocus();
+    });
+
+    it('keeps PdfViewer open and unchanged when dismissing showQuitModal or mobile nav drawer with Escape', async () => {
+      const user = userEvent.setup();
+      const getContextSpy = vi
+        .spyOn(HTMLCanvasElement.prototype, 'getContext')
+        .mockReturnValue({} as CanvasRenderingContext2D);
+
+      const mockPage = {
+        getViewport: vi.fn(({ scale }: { scale: number }) => ({
+          width: 600 * scale,
+          height: 800 * scale,
+          scale,
+        })),
+        render: vi.fn(() => ({ promise: Promise.resolve(), cancel: vi.fn() })),
+        getTextContent: vi.fn().mockResolvedValue({ items: [], styles: {} }),
+      };
+      const mockDoc = {
+        numPages: 4,
+        getPage: vi.fn().mockResolvedValue(mockPage),
+        getOutline: vi.fn().mockResolvedValue(null),
+      };
+      vi.mocked(pdfjsLib.getDocument).mockReturnValue({
+        promise: Promise.resolve(mockDoc),
+        destroy: vi.fn(),
+      } as any);
+
+      setupAppMocks();
+      const baseMock = mockInvoke.getMockImplementation()!;
+      mockInvoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === 'list_files') {
+          return Promise.resolve([
+            {
+              name: 'lecture_notes.pdf',
+              hash: 'pdf-hash-1',
+              size_bytes: 4096,
+              is_dir: false,
+              sync_state: 'cached',
+            },
+          ]);
+        }
+        if (cmd === 'read_file_bytes' && args?.hash === 'pdf-hash-1') {
+          return Promise.resolve(new Uint8Array([0x25, 0x50, 0x44, 0x46]).buffer);
+        }
+        return baseMock(cmd, args);
+      });
+
+      try {
+        render(<App />);
+
+        // Open the PDF file from the explorer
+        const pdfItem = await screen.findByText('lecture_notes.pdf');
+        await user.click(pdfItem);
+
+        await waitFor(() => {
+          expect(screen.getByText('Page 1 of 4')).toBeInTheDocument();
+        });
+        expect(screen.getByText('120%')).toBeInTheDocument();
+        expect(screen.getByRole('complementary', { name: 'Document navigation' })).toBeInTheDocument();
+
+        // 1. Open showQuitModal over PdfViewer
+        await waitFor(() => {
+          expect(eventHandlers.has('app-quit-requested')).toBe(true);
+        });
+        await act(async () => {
+          await eventHandlers.get('app-quit-requested')?.({ payload: null });
+        });
+
+        const alertDialog = await screen.findByRole('alertdialog', { name: 'Sole Seed Shutdown Warning' });
+        expect(alertDialog).toBeInTheDocument();
+
+        // Study shortcuts while quit modal is open must not mutate PDF state
+        await user.keyboard('{ArrowRight}{PageDown}+-0[[');
+        expect(screen.getByText('Page 1 of 4')).toBeInTheDocument();
+        expect(screen.getByText('120%')).toBeInTheDocument();
+        expect(screen.getByRole('complementary', { name: 'Document navigation' })).toBeInTheDocument();
+
+        // Escape closes ONLY the quit modal and keeps PdfViewer open
+        await user.keyboard('{Escape}');
+        expect(screen.queryByRole('alertdialog', { name: 'Sole Seed Shutdown Warning' })).not.toBeInTheDocument();
+        expect(screen.getByText('Page 1 of 4')).toBeInTheDocument();
+        expect(screen.getByText('120%')).toBeInTheDocument();
+
+        // 2. Open mobile navigation drawer over PdfViewer
+        const navToggle = screen.getByRole('button', { name: /Open workspace navigation/i });
+        await user.click(navToggle);
+
+        const drawer = document.getElementById('workspace-navigation-drawer');
+        expect(drawer).toHaveAttribute('role', 'dialog');
+        expect(drawer).toHaveAttribute('aria-modal', 'true');
+
+        // Study shortcuts while mobile drawer is open must not mutate PDF state
+        await user.keyboard('{ArrowRight}{PageDown}+-0[[');
+        expect(screen.getByText('Page 1 of 4')).toBeInTheDocument();
+        expect(screen.getByText('120%')).toBeInTheDocument();
+        expect(screen.getByRole('complementary', { name: 'Document navigation' })).toBeInTheDocument();
+
+        // Escape closes ONLY the mobile navigation drawer and keeps PdfViewer open
+        await user.keyboard('{Escape}');
+        await waitFor(() => {
+          expect(navToggle).toHaveAttribute('aria-expanded', 'false');
+          expect(navToggle).toHaveFocus();
+        });
+        expect(drawer).not.toHaveAttribute('aria-modal');
+        expect(screen.getByText('Page 1 of 4')).toBeInTheDocument();
+
+        // 3. After closing overlays, PdfViewer shortcuts work normally again
+        await user.keyboard('{ArrowRight}');
+        await waitFor(() => {
+          expect(screen.getByText('Page 2 of 4')).toBeInTheDocument();
+        });
+
+        await user.keyboard('{Escape}');
+        await waitFor(() => {
+          expect(screen.queryByText('Page 2 of 4')).not.toBeInTheDocument();
+        });
+      } finally {
+        getContextSpy.mockRestore();
+      }
     });
   });
 });
