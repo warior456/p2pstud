@@ -9,11 +9,15 @@ import {
   Sparkles,
   FolderSearch,
   AlertTriangle,
+  KeyRound,
+  Info,
 } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { UpdateInfo, UpdateDownloadProgress } from '../../types';
-import { FormField, ProgressBar, StatusBanner } from '../ui';
+import { BackupArchiveInfo, UpdateInfo, UpdateDownloadProgress } from '../../types';
+import { FormField, ProgressBar, StatusBanner, TargetCheckbox } from '../ui';
+
+const MIN_BACKUP_PASSPHRASE_LENGTH = 12;
 
 export function SoftwareUpdatesCard() {
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
@@ -206,6 +210,18 @@ export function ExportBackupCard() {
   const [exportMessage, setExportMessage] = useState<string | null>(null);
   const [isSuccess, setIsSuccess] = useState<boolean>(false);
   const [destPath, setDestPath] = useState<string>('');
+  const [includeIdentity, setIncludeIdentity] = useState<boolean>(false);
+  const [passphrase, setPassphrase] = useState<string>('');
+  const [confirmPassphrase, setConfirmPassphrase] = useState<string>('');
+
+  const handleToggleIncludeIdentity = (checked: boolean) => {
+    setIncludeIdentity(checked);
+    setExportMessage(null);
+    if (!checked) {
+      setPassphrase('');
+      setConfirmPassphrase('');
+    }
+  };
 
   const handleBrowseExportPath = async () => {
     try {
@@ -219,8 +235,25 @@ export function ExportBackupCard() {
   };
 
   const handleExportBackup = async () => {
-    setIsExporting(true);
     setExportMessage(null);
+
+    if (includeIdentity) {
+      const passphraseChars = Array.from(passphrase).length;
+      if (passphraseChars < MIN_BACKUP_PASSPHRASE_LENGTH || !passphrase.trim()) {
+        setExportMessage(
+          `Passphrase must be at least ${MIN_BACKUP_PASSPHRASE_LENGTH} characters long.`
+        );
+        setIsSuccess(false);
+        return;
+      }
+      if (passphrase !== confirmPassphrase) {
+        setExportMessage('Passphrases do not match.');
+        setIsSuccess(false);
+        return;
+      }
+    }
+
+    setIsExporting(true);
     try {
       let targetPath = destPath.trim();
       if (!targetPath) {
@@ -231,10 +264,23 @@ export function ExportBackupCard() {
         targetPath = chosen;
         setDestPath(chosen);
       }
-      const savedPath = await invoke<string>('export_app_backup', { destPath: targetPath });
-      setExportMessage(`Backup successfully saved to: ${savedPath}`);
+      const savedPath = includeIdentity
+        ? await invoke<string>('export_app_backup', {
+            destPath: targetPath,
+            identityPassphrase: passphrase,
+          })
+        : await invoke<string>('export_app_backup', {
+            destPath: targetPath,
+          });
+      setExportMessage(
+        includeIdentity
+          ? `Backup successfully saved to: ${savedPath} (includes encrypted identity key).`
+          : `Backup successfully saved to: ${savedPath} (catalog only — identity key was not included).`
+      );
       setIsSuccess(true);
       setDestPath('');
+      setPassphrase('');
+      setConfirmPassphrase('');
     } catch (err) {
       setExportMessage(`Export failed: ${String(err)}`);
       setIsSuccess(false);
@@ -252,17 +298,94 @@ export function ExportBackupCard() {
         <div>
           <h3 className="text-sm font-bold text-slate-900">Export Workspace Backup</h3>
           <p className="text-xs text-slate-600 mt-1 leading-relaxed">
-            Creates a secure ZIP archive containing your private Ed25519 node identity key (
-            <code className="text-blue-700 bg-blue-50 px-1 py-0.5 rounded font-mono text-[11px]">iroh_secret.key</code>)
-            and workspace catalog (
-            <code className="text-blue-700 bg-blue-50 px-1 py-0.5 rounded font-mono text-[11px]">p2pstud.db</code>).
+            Creates a portable ZIP archive of your workspace catalog (
+            <code className="text-blue-700 bg-blue-50 px-1 py-0.5 rounded font-mono text-[11px]">p2pstud.db</code>
+            ). Optionally include your passphrase-encrypted Ed25519 node identity key (
+            <code className="text-blue-700 bg-blue-50 px-1 py-0.5 rounded font-mono text-[11px]">
+              iroh_secret.key.enc
+            </code>
+            ) to preserve file ownership when migrating devices.
           </p>
         </div>
       </div>
 
-      <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 flex items-center gap-2.5 text-xs text-amber-900">
-        <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0" />
-        <span className="font-medium">Keep your backup file secure: it contains your cryptographic identity key.</span>
+      <div className="bg-slate-50 border border-slate-200 rounded-lg p-3.5 space-y-3">
+        <TargetCheckbox
+          id="include-encrypted-identity"
+          checked={includeIdentity}
+          onChange={(e) => handleToggleIncludeIdentity(e.target.checked)}
+          wrapperClassName="w-full justify-start gap-2.5"
+          className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+        >
+          <span className="text-xs font-semibold text-slate-800 flex items-center gap-1.5">
+            <KeyRound className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+            <span>Include encrypted identity key</span>
+          </span>
+        </TargetCheckbox>
+
+        {includeIdentity ? (
+          <>
+            <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 flex items-start gap-2.5 text-xs text-amber-900">
+              <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+              <span className="leading-relaxed">
+                Your identity key will be encrypted with Argon2id + ChaCha20-Poly1305 and stored as{' '}
+                <code className="font-mono text-[11px] bg-amber-100 px-1 py-0.5 rounded">
+                  iroh_secret.key.enc
+                </code>
+                . Unencrypted keys are never written to backups. Store this passphrase safely — it cannot be recovered.
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <FormField
+                label="Identity Backup Passphrase"
+                labelClassName="block text-xs font-semibold text-slate-700"
+                className="space-y-1.5"
+                description="Minimum 12 characters."
+                descriptionClassName="text-[11px] text-slate-500"
+              >
+                {(controlProps) => (
+                  <input
+                    {...controlProps}
+                    type="password"
+                    autoComplete="new-password"
+                    value={passphrase}
+                    onChange={(e) => setPassphrase(e.target.value)}
+                    placeholder="At least 12 characters..."
+                    className="w-full bg-white border border-slate-300 rounded-lg px-3 py-1.5 text-xs text-slate-900 placeholder-slate-400 shadow-2xs"
+                  />
+                )}
+              </FormField>
+
+              <FormField
+                label="Confirm Passphrase"
+                labelClassName="block text-xs font-semibold text-slate-700"
+                className="space-y-1.5"
+              >
+                {(controlProps) => (
+                  <input
+                    {...controlProps}
+                    type="password"
+                    autoComplete="new-password"
+                    value={confirmPassphrase}
+                    onChange={(e) => setConfirmPassphrase(e.target.value)}
+                    placeholder="Re-enter passphrase..."
+                    className="w-full bg-white border border-slate-300 rounded-lg px-3 py-1.5 text-xs text-slate-900 placeholder-slate-400 shadow-2xs"
+                  />
+                )}
+              </FormField>
+            </div>
+          </>
+        ) : (
+          <div className="bg-blue-50/70 border border-blue-200 rounded-lg p-3 flex items-start gap-2.5 text-xs text-blue-900">
+            <Info className="w-4 h-4 text-blue-600 shrink-0 mt-0.5" />
+            <span className="leading-relaxed">
+              Catalog-only backup: this archive will contain only{' '}
+              <code className="font-mono text-[11px] bg-blue-100 px-1 py-0.5 rounded">p2pstud.db</code>{' '}
+              and will not transfer your node identity or file ownership to another device.
+            </span>
+          </div>
+        )}
       </div>
 
       <FormField
@@ -312,7 +435,11 @@ export function ExportBackupCard() {
             : 'bg-red-50 text-red-800 border border-red-200'
         }`}
       >
-        {isSuccess && <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />}
+        {isSuccess ? (
+          <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+        ) : (
+          <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
+        )}
         <span>{exportMessage}</span>
       </StatusBanner>
     </div>
@@ -321,6 +448,10 @@ export function ExportBackupCard() {
 
 export function RestoreBackupCard() {
   const [restorePath, setRestorePath] = useState<string>('');
+  const [archiveInfo, setArchiveInfo] = useState<BackupArchiveInfo | null>(null);
+  const [isInspecting, setIsInspecting] = useState<boolean>(false);
+  const [restorePassphrase, setRestorePassphrase] = useState<string>('');
+  const [skipIdentityRestore, setSkipIdentityRestore] = useState<boolean>(false);
   const [isRestoring, setIsRestoring] = useState<boolean>(false);
   const [restoreMessage, setRestoreMessage] = useState<string | null>(null);
   const [restoreSuccess, setRestoreSuccess] = useState<boolean>(false);
@@ -330,29 +461,76 @@ export function RestoreBackupCard() {
       const chosen = await invoke<string | null>('pick_backup_restore_dialog');
       if (chosen) {
         setRestorePath(chosen);
+        setArchiveInfo(null);
+        setRestorePassphrase('');
+        setSkipIdentityRestore(false);
+        setRestoreMessage(null);
+        setIsInspecting(true);
+        try {
+          const info = await invoke<BackupArchiveInfo>('inspect_app_backup', {
+            filePath: chosen,
+          });
+          setArchiveInfo(info);
+        } catch (inspectErr) {
+          setRestoreMessage(`Could not inspect backup archive: ${String(inspectErr)}`);
+          setRestoreSuccess(false);
+        } finally {
+          setIsInspecting(false);
+        }
       }
     } catch (err) {
       console.error('Failed to open restore dialog:', err);
     }
   };
 
+  const willRestoreEncryptedIdentity =
+    Boolean(archiveInfo?.has_encrypted_identity) && !skipIdentityRestore;
+  const willRestoreIdentity =
+    willRestoreEncryptedIdentity ||
+    (Boolean(archiveInfo?.has_legacy_identity) && !skipIdentityRestore);
+
   const handleRestoreBackup = async () => {
     if (!restorePath.trim()) return;
-    if (
-      !confirm(
-        'Warning: Restoring will overwrite your current workspace database and identity with the backup. A safety copy of your current database will be preserved. Do you wish to proceed?'
-      )
-    ) {
+
+    if (willRestoreEncryptedIdentity && !restorePassphrase) {
+      setRestoreMessage(
+        'Please enter the backup passphrase to decrypt the identity key, or select catalog-only restore.'
+      );
+      setRestoreSuccess(false);
+      return;
+    }
+
+    const confirmText = willRestoreIdentity
+      ? 'Warning: Restoring will overwrite your current workspace catalog database and node identity key with the backup. A safety copy of your current database will be preserved. Do you wish to proceed?'
+      : 'Warning: Restoring will overwrite your current workspace catalog database with the backup. Your current node identity key will be kept, and a safety copy of your current database will be preserved. Do you wish to proceed?';
+
+    if (!confirm(confirmText)) {
       return;
     }
 
     setIsRestoring(true);
     setRestoreMessage(null);
     try {
-      const msg = await invoke<string>('restore_app_backup', { filePath: restorePath.trim() });
+      const trimmedRestorePath = restorePath.trim();
+      const msg = willRestoreEncryptedIdentity
+        ? await invoke<string>('restore_app_backup', {
+            filePath: trimmedRestorePath,
+            identityPassphrase: restorePassphrase,
+          })
+        : skipIdentityRestore
+          ? await invoke<string>('restore_app_backup', {
+              filePath: trimmedRestorePath,
+              skipIdentity: true,
+            })
+          : await invoke<string>('restore_app_backup', {
+              filePath: trimmedRestorePath,
+            });
       setRestoreMessage(msg);
       setRestoreSuccess(true);
       setRestorePath('');
+      setArchiveInfo(null);
+      setRestorePassphrase('');
+      setSkipIdentityRestore(false);
     } catch (err) {
       setRestoreMessage(`Restore failed: ${String(err)}`);
       setRestoreSuccess(false);
@@ -370,7 +548,7 @@ export function RestoreBackupCard() {
         <div>
           <h3 className="text-sm font-bold text-slate-900">Restore Workspace Backup</h3>
           <p className="text-xs text-slate-600 mt-1 leading-relaxed">
-            Restore your catalog database and identity key from an existing{' '}
+            Restore your workspace catalog database (and encrypted identity key, if included) from an existing{' '}
             <code className="text-emerald-700 bg-emerald-50 px-1 py-0.5 rounded font-mono text-[11px]">.zip</code> backup
             archive.
           </p>
@@ -403,7 +581,7 @@ export function RestoreBackupCard() {
             <button
               type="button"
               onClick={handleRestoreBackup}
-              disabled={isRestoring || !restorePath.trim()}
+              disabled={isRestoring || isInspecting || !restorePath.trim() || !archiveInfo}
               className="px-4 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 shadow-2xs transition cursor-pointer"
             >
               <Upload className="w-3.5 h-3.5" />
@@ -412,6 +590,82 @@ export function RestoreBackupCard() {
           </div>
         )}
       </FormField>
+
+      {archiveInfo && (
+        <div className="bg-slate-50 border border-slate-200 rounded-lg p-3.5 space-y-3">
+          {archiveInfo.has_encrypted_identity ? (
+            <>
+              <div className="flex items-start gap-2 text-xs text-slate-800">
+                <KeyRound className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                <span className="leading-relaxed">
+                  This backup contains an encrypted identity key (
+                  <code className="font-mono text-[11px] bg-emerald-50 text-emerald-800 px-1 py-0.5 rounded">
+                    iroh_secret.key.enc
+                  </code>
+                  ). Enter the backup passphrase to restore both your catalog and node identity.
+                </span>
+              </div>
+
+              {!skipIdentityRestore && (
+                <FormField
+                  label="Backup Passphrase"
+                  labelClassName="block text-xs font-semibold text-slate-700"
+                  className="space-y-1.5"
+                >
+                  {(controlProps) => (
+                    <input
+                      {...controlProps}
+                      type="password"
+                      autoComplete="current-password"
+                      value={restorePassphrase}
+                      onChange={(e) => setRestorePassphrase(e.target.value)}
+                      placeholder="Enter backup passphrase..."
+                      className="w-full bg-white border border-slate-300 rounded-lg px-3 py-1.5 text-xs text-slate-900 placeholder-slate-400 shadow-2xs"
+                    />
+                  )}
+                </FormField>
+              )}
+
+              <TargetCheckbox
+                id="skip-encrypted-identity-restore"
+                checked={skipIdentityRestore}
+                onChange={(e) => {
+                  setSkipIdentityRestore(e.target.checked);
+                  setRestoreMessage(null);
+                  if (e.target.checked) {
+                    setRestorePassphrase('');
+                  }
+                }}
+                wrapperClassName="w-full justify-start gap-2"
+                className="h-4 w-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+              >
+                <span className="text-xs text-slate-700">
+                  Restore catalog only (skip encrypted identity key)
+                </span>
+              </TargetCheckbox>
+            </>
+          ) : archiveInfo.has_legacy_identity ? (
+            <div className="flex items-start gap-2 text-xs text-amber-900">
+              <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+              <span className="leading-relaxed">
+                Legacy backup detected: contains both{' '}
+                <code className="font-mono text-[11px] bg-amber-100 px-1 py-0.5 rounded">p2pstud.db</code>{' '}
+                and an unencrypted{' '}
+                <code className="font-mono text-[11px] bg-amber-100 px-1 py-0.5 rounded">iroh_secret.key</code>.
+              </span>
+            </div>
+          ) : (
+            <div className="flex items-start gap-2 text-xs text-slate-700">
+              <Info className="w-4 h-4 text-blue-600 shrink-0 mt-0.5" />
+              <span className="leading-relaxed">
+                Catalog-only backup detected (
+                <code className="font-mono text-[11px] bg-slate-200/70 px-1 py-0.5 rounded">p2pstud.db</code>
+                ). Your current node identity key will be kept.
+              </span>
+            </div>
+          )}
+        </div>
+      )}
 
       <StatusBanner
         urgency={restoreMessage && !restoreSuccess ? 'assertive' : 'polite'}
