@@ -271,6 +271,141 @@ pub(crate) fn is_navigation_url_allowed(url: &tauri::Url, is_debug: bool) -> boo
     }
 }
 
+/// Outcome of evaluating whether clicking Quit in the system tray can exit immediately
+/// or must reveal the main window and prompt the user for confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TrayQuitDecision {
+    pub has_sole_seeds: bool,
+    pub has_pending_update: bool,
+}
+
+impl TrayQuitDecision {
+    pub(crate) fn should_prompt(self) -> bool {
+        self.has_sole_seeds || self.has_pending_update
+    }
+}
+
+/// Evaluate whether quitting from the system tray requires user confirmation due to
+/// sole-seeded files in any enabled sync workspace or a staged update installer on disk.
+pub(crate) async fn evaluate_tray_quit_guard_impl(
+    db: &Arc<Database>,
+    our_node_id: &str,
+    endpoint_opt: Option<&iroh::Endpoint>,
+) -> TrayQuitDecision {
+    let workspaces = db.enabled_sync_workspaces();
+    let mut has_sole_seeds = false;
+    for (_secret, ws_db) in workspaces {
+        if let Some(endpoint) = endpoint_opt {
+            crate::commands::peer_cmds::verify_candidate_remote_seeds(
+                endpoint,
+                &ws_db,
+                our_node_id,
+            )
+            .await;
+        }
+        let sole_seeds = crate::storage::blob_tracker::get_sole_seed_files(&ws_db, our_node_id)
+            .unwrap_or_default();
+        if !sole_seeds.is_empty() {
+            has_sole_seeds = true;
+        }
+    }
+    let has_pending_update = db
+        .get_setting("update_pending")
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some("true")
+        && db
+            .get_setting("update_installer_path")
+            .ok()
+            .flatten()
+            .map(|p| {
+                !p.trim().is_empty()
+                    && std::path::Path::new(p.trim_start_matches(r"\\?\")).is_file()
+            })
+            .unwrap_or(false);
+    TrayQuitDecision {
+        has_sole_seeds,
+        has_pending_update,
+    }
+}
+
+/// Reconcile local blob storage on startup: prune orphaned disk blobs, re-index valid
+/// uncached `.data` files into `FsStore`, reset ghost `local_blobs` rows to remote status,
+/// and refresh `DiskSizeCache`.
+pub(crate) async fn reconcile_startup_blobs_impl(
+    store: &iroh_blobs::store::fs::FsStore,
+    blob_dir: std::path::PathBuf,
+    db: Arc<Database>,
+    disk_cache: &Arc<DiskSizeCache>,
+) {
+    // First prune any orphaned files on disk left over from old sessions / database resets
+    let cleanup_dir = blob_dir.clone();
+    let cleanup_db = db.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        storage::path_utils::cleanup_orphaned_disk_blobs(&cleanup_dir, &cleanup_db)
+    })
+    .await;
+    disk_cache.mark_dirty();
+
+    let heal_data_dir = blob_dir.join("data");
+    if let Ok(mut dir_entries) = tokio::fs::read_dir(&heal_data_dir).await {
+        while let Ok(Some(entry)) = dir_entries.next_entry().await {
+            let path = entry.path();
+            if let Some(name) = path.file_name().and_then(|f| f.to_str()) {
+                if name.ends_with(".data") {
+                    let hash_str = name.trim_end_matches(".data");
+                    if let Ok(parsed) = hash_str.parse::<iroh_blobs::Hash>() {
+                        if !storage::hosting_worker::is_blob_cached(store, &parsed).await {
+                            // Stream from disk instead of loading multi-GB blobs into RAM (Track 8)
+                            if store.blobs().add_path(&path).await.is_ok() {
+                                tracing::info!(hash = %hash_str, "Re-indexed existing disk blob into redb store");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Reconcile local_blobs in SQLite: if a blob was marked written_at > 0
+    // but the bytes are missing from both redb store and disk, reset written_at = 0
+    let candidate_hashes: Vec<String> = {
+        let conn = db.lock();
+        let list = if let Ok(mut stmt) =
+            conn.prepare("SELECT hash FROM local_blobs WHERE written_at IS NOT NULL AND written_at > 0")
+        {
+            if let Ok(rows) = stmt.query_map([], |r| r.get(0)) {
+                rows.flatten().collect()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        list
+    };
+
+    for hash_str in candidate_hashes {
+        if let Ok(parsed) = hash_str.parse::<iroh_blobs::Hash>() {
+            let in_store = storage::hosting_worker::is_blob_cached(store, &parsed).await;
+            let in_data_dir = tokio::fs::try_exists(heal_data_dir.join(format!("{hash_str}.data")))
+                .await
+                .unwrap_or(false);
+            let in_blob_dir = tokio::fs::try_exists(blob_dir.join(format!("{hash_str}.data")))
+                .await
+                .unwrap_or(false);
+            if !in_store && !in_data_dir && !in_blob_dir {
+                let _ = storage::blob_tracker::mark_blob_remote(&db, &hash_str);
+                tracing::warn!(hash = %hash_str, "Reconciled ghost blob: content missing from disk/store, marked remote");
+            }
+        }
+    }
+
+    // Refresh disk-size cache after startup auto-heal & orphan cleanup complete
+    disk_cache.refresh_now(blob_dir).await;
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // Initialise logging (respects RUST_LOG env var).
@@ -400,46 +535,13 @@ pub fn run() {
                                         guard.as_ref().map(|e| e.endpoint.clone()),
                                     )
                                 };
-                                let workspaces = db.enabled_sync_workspaces();
-                                let mut has_sole_seeds = false;
-                                for (_secret, ws_db) in workspaces {
-                                    if let Some(ref endpoint) = endpoint_opt {
-                                        crate::commands::peer_cmds::verify_candidate_remote_seeds(
-                                            endpoint,
-                                            &ws_db,
-                                            &our_node_id,
-                                        )
-                                        .await;
-                                    }
-                                    let sole_seeds =
-                                        crate::storage::blob_tracker::get_sole_seed_files(
-                                            &ws_db,
-                                            &our_node_id,
-                                        )
-                                        .unwrap_or_default();
-                                    if !sole_seeds.is_empty() {
-                                        has_sole_seeds = true;
-                                    }
-                                }
-                                let has_pending_update = db
-                                    .get_setting("update_pending")
-                                    .ok()
-                                    .flatten()
-                                    .as_deref()
-                                    == Some("true")
-                                    && db
-                                        .get_setting("update_installer_path")
-                                        .ok()
-                                        .flatten()
-                                        .map(|p| {
-                                            !p.trim().is_empty()
-                                                && std::path::Path::new(
-                                                    p.trim_start_matches(r"\\?\"),
-                                                )
-                                                .is_file()
-                                        })
-                                        .unwrap_or(false);
-                                if !has_sole_seeds && !has_pending_update {
+                                let decision = evaluate_tray_quit_guard_impl(
+                                    &db,
+                                    &our_node_id,
+                                    endpoint_opt.as_ref(),
+                                )
+                                .await;
+                                if !decision.should_prompt() {
                                     // Direct shutdown when not the sole active seed and no staged update awaits install
                                     app_handle_clone.exit(0);
                                 } else {
@@ -512,69 +614,13 @@ pub fn run() {
                 let heal_db = db_clone.clone();
                 let heal_disk_cache = disk_cache_clone.clone();
                 tauri::async_runtime::spawn(async move {
-                    // First prune any orphaned files on disk left over from old sessions / database resets
-                    let cleanup_dir = heal_blob_dir.clone();
-                    let cleanup_db = heal_db.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        storage::path_utils::cleanup_orphaned_disk_blobs(&cleanup_dir, &cleanup_db)
-                    })
+                    reconcile_startup_blobs_impl(
+                        &heal_store,
+                        heal_blob_dir,
+                        heal_db,
+                        &heal_disk_cache,
+                    )
                     .await;
-                    heal_disk_cache.mark_dirty();
-
-                    let heal_data_dir = heal_blob_dir.join("data");
-                    if let Ok(mut dir_entries) = tokio::fs::read_dir(&heal_data_dir).await {
-                        while let Ok(Some(entry)) = dir_entries.next_entry().await {
-                            let path = entry.path();
-                            if let Some(name) = path.file_name().and_then(|f| f.to_str()) {
-                                if name.ends_with(".data") {
-                                    let hash_str = name.trim_end_matches(".data");
-                                    if let Ok(parsed) = hash_str.parse::<iroh_blobs::Hash>() {
-                                        if !storage::hosting_worker::is_blob_cached(&heal_store, &parsed).await {
-                                            // Stream from disk instead of loading multi-GB blobs into RAM (Track 8)
-                                            if heal_store.blobs().add_path(&path).await.is_ok() {
-                                                tracing::info!(hash = %hash_str, "Re-indexed existing disk blob into redb store");
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Reconcile local_blobs in SQLite: if a blob was marked written_at > 0
-                    // but the bytes are missing from both redb store and disk, reset written_at = 0
-                    let candidate_hashes: Vec<String> = {
-                        let conn = heal_db.lock();
-                        let list = if let Ok(mut stmt) = conn.prepare("SELECT hash FROM local_blobs WHERE written_at IS NOT NULL AND written_at > 0") {
-                            if let Ok(rows) = stmt.query_map([], |r| r.get(0)) {
-                                rows.flatten().collect()
-                            } else {
-                                Vec::new()
-                            }
-                        } else {
-                            Vec::new()
-                        };
-                        list
-                    };
-
-                    for hash_str in candidate_hashes {
-                        if let Ok(parsed) = hash_str.parse::<iroh_blobs::Hash>() {
-                            let in_store = storage::hosting_worker::is_blob_cached(&heal_store, &parsed).await;
-                            let in_data_dir = tokio::fs::try_exists(heal_data_dir.join(format!("{hash_str}.data")))
-                                .await
-                                .unwrap_or(false);
-                            let in_blob_dir = tokio::fs::try_exists(heal_blob_dir.join(format!("{hash_str}.data")))
-                                .await
-                                .unwrap_or(false);
-                            if !in_store && !in_data_dir && !in_blob_dir {
-                                let _ = storage::blob_tracker::mark_blob_remote(&heal_db, &hash_str);
-                                tracing::warn!(hash = %hash_str, "Reconciled ghost blob: content missing from disk/store, marked remote");
-                            }
-                        }
-                    }
-
-                    // Refresh disk-size cache after startup auto-heal & orphan cleanup complete
-                    heal_disk_cache.refresh_now(heal_blob_dir).await;
                 });
 
                 // 2. Start the Iroh node with the loaded store (shared store, no file lock conflict).
@@ -945,5 +991,287 @@ mod tests {
             assert!(!is_navigation_url_allowed(&u, false), "release MUST block {blocked}");
             assert!(!is_navigation_url_allowed(&u, true), "debug MUST block {blocked}");
         }
+    }
+
+    #[tokio::test]
+    async fn reconcile_startup_blobs_cleans_orphans_reindexes_disk_blobs_resets_ghosts_and_refreshes_cache() {
+        let dir = TempDir::new().expect("tempdir");
+        let data_dir = dir.path().to_path_buf();
+        let db = Arc::new(Database::open(&data_dir.join("p2pstud.db")).expect("open db"));
+        let blob_dir = data_dir.join("blobs");
+        let blob_data_dir = blob_dir.join("data");
+        std::fs::create_dir_all(&blob_data_dir).expect("create blob data dir");
+        let store = IrohEngine::load_store(&blob_dir)
+            .await
+            .expect("load store");
+        let disk_cache = Arc::new(DiskSizeCache::new());
+
+        // 1. Valid uncached disk blob registered in local_blobs -> must survive orphan cleanup
+        //    and be re-indexed into FsStore.
+        let valid_bytes = b"valid startup disk blob waiting to be reindexed";
+        let valid_hash = iroh_blobs::Hash::new(valid_bytes);
+        let valid_hash_hex = valid_hash.to_hex().to_string();
+        let valid_disk_path = blob_data_dir.join(format!("{valid_hash_hex}.data"));
+        std::fs::write(&valid_disk_path, valid_bytes).expect("write valid disk blob");
+        crate::storage::blob_tracker::upsert_blob(
+            &db,
+            &valid_hash_hex,
+            Some("startup/valid.txt"),
+            valid_bytes.len() as u64,
+            false,
+            Some("owner_local"),
+        )
+        .expect("upsert valid blob");
+        assert!(
+            !crate::storage::hosting_worker::is_blob_cached(&store, &valid_hash).await,
+            "valid disk blob should not be cached in FsStore before startup reconciliation"
+        );
+
+        // 2. Orphaned disk blob not referenced in any SQLite database -> must be pruned.
+        let orphan_bytes = b"orphaned disk blob from stale session";
+        let orphan_hash = iroh_blobs::Hash::new(orphan_bytes);
+        let orphan_hash_hex = orphan_hash.to_hex().to_string();
+        let orphan_disk_path = blob_data_dir.join(format!("{orphan_hash_hex}.data"));
+        std::fs::write(&orphan_disk_path, orphan_bytes).expect("write orphan disk blob");
+
+        // 3. Ghost local_blobs row (written_at > 0, missing from both FsStore and disk) ->
+        //    must be reset to remote status via mark_blob_remote.
+        let ghost_hash_hex = iroh_blobs::Hash::new(b"ghost-blob-missing-from-disk-and-store")
+            .to_hex()
+            .to_string();
+        crate::storage::blob_tracker::upsert_blob(
+            &db,
+            &ghost_hash_hex,
+            Some("startup/ghost.txt"),
+            42,
+            false,
+            Some("owner_local"),
+        )
+        .expect("upsert ghost blob");
+        crate::storage::blob_tracker::mark_blob_local(&db, &ghost_hash_hex)
+            .expect("mark ghost local");
+        assert!(
+            crate::storage::blob_tracker::get_blob(&db, &ghost_hash_hex)
+                .expect("query ghost")
+                .expect("ghost row")
+                .written_at
+                .unwrap_or(0)
+                > 0
+        );
+
+        reconcile_startup_blobs_impl(&store, blob_dir.clone(), db.clone(), &disk_cache).await;
+
+        assert!(
+            !orphan_disk_path.exists(),
+            "orphaned .data file must be removed during startup reconciliation"
+        );
+        assert!(
+            valid_disk_path.exists(),
+            "known valid .data file must be preserved during orphan cleanup"
+        );
+        assert!(
+            crate::storage::hosting_worker::is_blob_cached(&store, &valid_hash).await,
+            "valid uncached .data file must be re-indexed into FsStore"
+        );
+
+        let ghost_after = crate::storage::blob_tracker::get_blob(&db, &ghost_hash_hex)
+            .expect("query ghost after reconcile")
+            .expect("ghost row still present");
+        assert_eq!(
+            ghost_after.written_at,
+            Some(0),
+            "ghost local_blobs row must be reset to remote status (written_at = 0)"
+        );
+
+        assert!(
+            !disk_cache.is_dirty(),
+            "DiskSizeCache must be clean after startup reconciliation refresh"
+        );
+        let expected_size = crate::storage::path_utils::calculate_dir_size(&blob_dir);
+        assert_eq!(
+            disk_cache.get_cached(),
+            expected_size,
+            "DiskSizeCache must reflect refreshed blob_dir byte size"
+        );
+        assert!(
+            disk_cache.get_cached() >= valid_bytes.len() as u64,
+            "refreshed DiskSizeCache size should include remaining blob data"
+        );
+    }
+
+    #[tokio::test]
+    async fn evaluate_tray_quit_guard_checks_primary_and_secondary_enabled_workspaces() {
+        let dir = TempDir::new().expect("tempdir");
+        let db = Arc::new(Database::open(&dir.path().join("p2pstud.db")).expect("open db"));
+        let our_node_id = "node_local_sole_seed";
+
+        // 1. Safe exit when no sole seeds and no pending update.
+        let decision = evaluate_tray_quit_guard_impl(&db, our_node_id, None).await;
+        assert_eq!(
+            decision,
+            TrayQuitDecision {
+                has_sole_seeds: false,
+                has_pending_update: false,
+            }
+        );
+        assert!(!decision.should_prompt());
+
+        // 2. Local file with an active remote seeder is NOT a sole seed -> safe exit.
+        let shared_hash = iroh_blobs::Hash::new(b"shared-primary-file")
+            .to_hex()
+            .to_string();
+        crate::storage::blob_tracker::upsert_blob(
+            &db,
+            &shared_hash,
+            Some("shared.pdf"),
+            1024,
+            false,
+            Some(our_node_id),
+        )
+        .expect("upsert shared");
+        crate::storage::blob_tracker::mark_blob_local(&db, &shared_hash)
+            .expect("mark shared local");
+        {
+            let conn = db.lock();
+            conn.execute(
+                "INSERT INTO file_seeds (hash, peer_node_id, last_seen_at) VALUES (?1, ?2, ?3)",
+                rusqlite::params![
+                    &shared_hash,
+                    "remote_peer_active",
+                    crate::storage::blob_tracker::now_unix()
+                ],
+            )
+            .expect("insert remote seed");
+        }
+        let decision = evaluate_tray_quit_guard_impl(&db, our_node_id, None).await;
+        assert!(!decision.has_sole_seeds);
+        assert!(!decision.should_prompt());
+
+        // 3. Sole-seed file in primary workspace -> prompt.
+        let primary_sole_hash = iroh_blobs::Hash::new(b"primary-sole-seed-file")
+            .to_hex()
+            .to_string();
+        crate::storage::blob_tracker::upsert_blob(
+            &db,
+            &primary_sole_hash,
+            Some("primary-only.pdf"),
+            2048,
+            false,
+            Some(our_node_id),
+        )
+        .expect("upsert primary sole");
+        crate::storage::blob_tracker::mark_blob_local(&db, &primary_sole_hash)
+            .expect("mark primary sole local");
+        let decision = evaluate_tray_quit_guard_impl(&db, our_node_id, None).await;
+        assert!(decision.has_sole_seeds);
+        assert!(!decision.has_pending_update);
+        assert!(decision.should_prompt());
+
+        // Give the primary file a fresh remote seed so primary is safe again.
+        {
+            let conn = db.lock();
+            conn.execute(
+                "INSERT INTO file_seeds (hash, peer_node_id, last_seen_at) VALUES (?1, ?2, ?3)",
+                rusqlite::params![
+                    &primary_sole_hash,
+                    "remote_peer_backup",
+                    crate::storage::blob_tracker::now_unix()
+                ],
+            )
+            .expect("insert backup seed");
+        }
+
+        // 4. Create a secondary workspace with a sole-seed file, then switch back to primary.
+        db.switch_network("secondary-workspace")
+            .expect("switch to secondary");
+        let secondary_sole_hash = iroh_blobs::Hash::new(b"secondary-sole-seed-file")
+            .to_hex()
+            .to_string();
+        crate::storage::blob_tracker::upsert_blob(
+            &db,
+            &secondary_sole_hash,
+            Some("secondary-only.pdf"),
+            4096,
+            false,
+            Some(our_node_id),
+        )
+        .expect("upsert secondary sole");
+        crate::storage::blob_tracker::mark_blob_local(&db, &secondary_sole_hash)
+            .expect("mark secondary sole local");
+        db.switch_network("").expect("switch back to primary");
+
+        // While secondary is NOT sync-enabled, tray quit only checks enabled workspaces -> safe exit.
+        let decision = evaluate_tray_quit_guard_impl(&db, our_node_id, None).await;
+        assert!(!decision.has_sole_seeds);
+        assert!(!decision.should_prompt());
+
+        // Enabling background sync on secondary workspace causes tray quit to prompt.
+        db.set_workspace_sync_enabled("secondary-workspace", true)
+            .expect("enable secondary sync");
+        let decision = evaluate_tray_quit_guard_impl(&db, our_node_id, None).await;
+        assert!(decision.has_sole_seeds);
+        assert!(!decision.has_pending_update);
+        assert!(decision.should_prompt());
+    }
+
+    #[tokio::test]
+    async fn evaluate_tray_quit_guard_validates_pending_update_installer_paths() {
+        let dir = TempDir::new().expect("tempdir");
+        let db = Arc::new(Database::open(&dir.path().join("p2pstud.db")).expect("open db"));
+        let our_node_id = "node_local_updater";
+
+        // Pending flag set without installer path -> safe exit.
+        db.set_setting("update_pending", "true")
+            .expect("set update_pending");
+        let decision = evaluate_tray_quit_guard_impl(&db, our_node_id, None).await;
+        assert!(!decision.has_pending_update);
+        assert!(!decision.should_prompt());
+
+        // Blank / whitespace installer path -> safe exit.
+        db.set_setting("update_installer_path", "   ")
+            .expect("set blank installer path");
+        let decision = evaluate_tray_quit_guard_impl(&db, our_node_id, None).await;
+        assert!(!decision.has_pending_update);
+        assert!(!decision.should_prompt());
+
+        // Missing installer file on disk -> safe exit.
+        let missing_path = dir.path().join("does-not-exist-installer.bin");
+        db.set_setting(
+            "update_installer_path",
+            &missing_path.to_string_lossy(),
+        )
+        .expect("set missing installer path");
+        let decision = evaluate_tray_quit_guard_impl(&db, our_node_id, None).await;
+        assert!(!decision.has_pending_update);
+        assert!(!decision.should_prompt());
+
+        // Existing installer file -> prompt.
+        let installer_path = dir.path().join("p2pstud-update-installer.bin");
+        std::fs::write(&installer_path, b"fake installer payload").expect("write installer");
+        db.set_setting(
+            "update_installer_path",
+            &installer_path.to_string_lossy(),
+        )
+        .expect("set valid installer path");
+        let decision = evaluate_tray_quit_guard_impl(&db, our_node_id, None).await;
+        assert!(!decision.has_sole_seeds);
+        assert!(decision.has_pending_update);
+        assert!(decision.should_prompt());
+
+        // Windows extended-length `\\?\`-prefixed path to existing installer file -> prompt.
+        let extended_path = format!(r"\\?\{}", installer_path.display());
+        db.set_setting("update_installer_path", &extended_path)
+            .expect("set extended installer path");
+        let decision = evaluate_tray_quit_guard_impl(&db, our_node_id, None).await;
+        assert!(!decision.has_sole_seeds);
+        assert!(decision.has_pending_update);
+        assert!(decision.should_prompt());
+
+        // Clearing update_pending with existing installer file -> safe exit.
+        db.set_setting("update_pending", "false")
+            .expect("clear update_pending");
+        let decision = evaluate_tray_quit_guard_impl(&db, our_node_id, None).await;
+        assert!(!decision.has_pending_update);
+        assert!(!decision.should_prompt());
     }
 }
