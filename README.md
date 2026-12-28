@@ -151,14 +151,15 @@ docker compose logs | grep "Node identity loaded"
 ```
 
 ### Bandwidth Throttling on Light VPS Instances
-While `anchor.rs` includes a staged userspace `SessionLimiter`, VPS operators needing hard kernel-level egress limits can use `wondershaper` / `tc`:
+VPS operators needing hard kernel-level egress limits can use `wondershaper` / `tc`:
 ```bash
 # Cap outbound bandwidth to 2 MB/s (16 Mbit/s) on eth0
 sudo wondershaper eth0 102400 16384
 # Clear limits: sudo wondershaper clear eth0
 ```
 
-### Private Relay on Port 443 (Optional — requires domain)
+### Private Relay Behind a TLS Reverse Proxy (Optional — requires domain)
+Terminate TLS in a reverse proxy (Caddy/nginx) on port 443 and forward to the embedded HTTP relay on localhost:
 ```bash
-anchor --data-dir /var/lib/p2pstud --relay-port 443 --cert-dir /etc/letsencrypt/live/relay.yourdomain.org
+anchor --data-dir /var/lib/p2pstud --relay-port 8443 --relay-bind-addr 127.0.0.1 --allow-insecure-http-relay
 ```

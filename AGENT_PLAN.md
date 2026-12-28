@@ -34,7 +34,7 @@
 | **Medium** | R25.3 | Real-world soak testing, RAM check & parser fuzzing | 📋 Planned | Test on real `eduroam`/campus Wi-Fi, verify end-to-end Windows/Linux auto-update, measure ≤ 120 MB idle RAM under load, and add `cargo-fuzz` targets (sync, ZIP, EXIF, announcement). |
 | **Low** | R2.15 | Optional Mainline DHT (BEP 44 / `pkarr`) discovery | 📋 Planned | **Trusted networks only** (strictly disabled on Campus stealth) for zero-server fallback when `ntfy` and anchors are unavailable. |
 | — | R14.4 | Phase 3 Institutional Auth (`docs/KULEUVEN_AUTH_SPEC.md`) | ⏳ Deferred | Do not implement until zero-domain / light-VPS constraints are lifted. |
-| — | R5.5–R5.7 | Anchor userspace rate limiter activation (`SessionLimiter`) | ⏳ Staged | Use Linux `tc` / `wondershaper` on VPS until `iroh-blobs` exposes per-stream hooks. |
+| — | R5.5–R5.7 | Anchor VPS egress rate limiting | ⏳ Deferred | Enforce hard VPS blob egress caps with Linux `tc` / `wondershaper` until `iroh-blobs` exposes per-stream hooks (embedded relay per-client receive rate limiting uses `--max-session-bps`; per-peer connection rate limiting uses `AnchorRateLimiter`). |
 
 ---
 

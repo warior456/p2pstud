@@ -28,5 +28,5 @@ trigger: always_on
 
 ## 5. Deferred & Staged Architecture
 - `docs/KULEUVEN_AUTH_SPEC.md` is **Phase 3 Deferred** — do not implement (constrained by zero-domain / light-VPS design).
-- `SessionLimiter` in `src-tauri/src/bin/anchor.rs` is **staged** — VPS operators use Linux `tc` / `wondershaper` for hard egress caps.
+- VPS blob egress caps are enforced at the OS level via Linux `tc` / `wondershaper` (dead `SessionLimiter` removed from `src-tauri/src/bin/anchor.rs`).
 - `--no-relay` is the default zero-domain anchor mode (uses public EU relay fallback).
