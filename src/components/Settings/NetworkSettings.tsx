@@ -1,9 +1,9 @@
 import React, { useId, useState, useMemo, useEffect } from 'react';
 import {
   Plus,
-  Trash2,
+  Trash,
   Shield,
-  Home,
+  House,
   Stethoscope,
   Radio,
   Copy,
@@ -20,7 +20,7 @@ import {
   Wifi,
   Database as DatabaseIcon,
   ArrowRightLeft,
-  CheckCircle2,
+  CircleCheck,
   Pencil,
   X,
 } from 'lucide-react';
@@ -53,7 +53,7 @@ export const WifiProfileCard: React.FC<{ data: NetworkSettingsData }> = ({ data 
             )}
             {profileInfo?.profile === 'trusted' && (
               <span className="px-2 py-0.5 bg-emerald-50 text-emerald-700 text-xs font-bold rounded-full flex items-center gap-1 border border-emerald-200">
-                <Home className="w-3 h-3 text-emerald-600" />
+                <House className="w-3 h-3 text-emerald-600" />
                 Trusted Network Active
               </span>
             )}
@@ -177,7 +177,7 @@ export const NetworkProfilesCard: React.FC<{ data: NetworkSettingsData }> = ({ d
             }`}
           >
             <div className="flex items-center gap-2 text-xs font-semibold text-emerald-900">
-              <Home className="w-4 h-4 text-emerald-600 shrink-0" />
+              <House className="w-4 h-4 text-emerald-600 shrink-0" />
               Force Trusted
             </div>
             <p className="text-[11px] text-slate-500 mt-1">Unrestricted transfer</p>
@@ -211,7 +211,7 @@ export const NetworkProfilesCard: React.FC<{ data: NetworkSettingsData }> = ({ d
                     onClick={() => handleDeleteRule(rule.ssid)}
                     className="text-fg-icon hover:text-red-600 rounded transition cursor-pointer"
                   >
-                    <Trash2 className="w-3.5 h-3.5" />
+                    <Trash className="w-3.5 h-3.5" />
                   </IconButton>
                 </div>
               </div>
@@ -1040,7 +1040,7 @@ export const WorkspacesCard: React.FC<{ data: NetworkSettingsData }> = ({ data }
                         className="px-2.5 py-1 text-xs bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-lg font-medium transition cursor-pointer flex items-center gap-1"
                         title="Clear and reset all files in this active network"
                       >
-                        <Trash2 className="w-3.5 h-3.5 text-rose-600" />
+                        <Trash className="w-3.5 h-3.5 text-rose-600" />
                         Clear Database
                       </button>
                     ) : (
@@ -1050,7 +1050,7 @@ export const WorkspacesCard: React.FC<{ data: NetworkSettingsData }> = ({ data }
                         className="px-2.5 py-1 text-xs bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-lg font-medium transition cursor-pointer flex items-center gap-1"
                         title="Permanently delete this network database"
                       >
-                        <Trash2 className="w-3.5 h-3.5 text-rose-600" />
+                        <Trash className="w-3.5 h-3.5 text-rose-600" />
                         Delete Database
                       </button>
                     )}
@@ -1168,7 +1168,7 @@ export const WorkspacesCard: React.FC<{ data: NetworkSettingsData }> = ({ data }
             {transferSummary && (
               <>
                 <div className="flex items-center gap-1 text-emerald-800 font-bold">
-                  <CheckCircle2 className="w-4 h-4" />
+                  <CircleCheck className="w-4 h-4" />
                   Transfer Completed!
                 </div>
                 <p className="text-emerald-700">

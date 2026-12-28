@@ -4,14 +4,14 @@ import {
   Settings, 
   RefreshCw,
   Wifi,
-  AlertTriangle,
+  TriangleExclamationPoint,
   Shield,
   X,
   Power,
   Plus,
-  Trash2,
-  Filter,
-  Loader2,
+  Trash,
+  Funnel,
+  LoaderCircle,
   Menu,
   Lock,
   Globe,
@@ -150,7 +150,7 @@ function ViewerLoadingFallback({ label }: { label: string }) {
       aria-live="polite"
       className="flex-1 flex flex-col items-center justify-center gap-2 bg-gray-50 text-gray-500 p-6"
     >
-      <Loader2 className="w-8 h-8 animate-spin text-blue-500" />
+      <LoaderCircle className="w-8 h-8 animate-spin text-blue-500" />
       <p className="text-sm font-medium">{label}</p>
     </div>
   );
@@ -2563,7 +2563,7 @@ export default function App() {
             className="bg-red-50 border-b border-red-200 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-red-900 shadow-2xs"
           >
             <div className="flex items-center gap-2 min-w-0">
-              <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" aria-hidden="true" />
+              <TriangleExclamationPoint className="w-4 h-4 text-red-600 shrink-0" aria-hidden="true" />
               <span>
                 <strong>Pending Community Deletion:</strong> {count}{' '}
                 {count === 1 ? 'file has' : 'files have'} reached the 86% delete consensus and will be permanently deleted after the 24h grace period. Review and click <strong>Defend</strong> to keep files you need!
@@ -2997,7 +2997,7 @@ export default function App() {
                           <div className="flex items-center justify-between gap-1.5">
                             <div className="flex items-center gap-2 min-w-0">
                               {isPending ? (
-                                <Loader2
+                                <LoaderCircle
                                   className="w-3.5 h-3.5 text-indigo-600 animate-spin motion-reduce:animate-none shrink-0"
                                   aria-hidden="true"
                                 />
@@ -3151,7 +3151,7 @@ export default function App() {
                               : `Filter by ${filter.extensions.join(', ')}`
                           }
                         >
-                          <Filter className={`w-3.5 h-3.5 shrink-0 ${isActive ? 'text-blue-600' : 'text-fg-icon'}`} />
+                          <Funnel className={`w-3.5 h-3.5 shrink-0 ${isActive ? 'text-blue-600' : 'text-fg-icon'}`} />
                           <span className="truncate">{filter.name}</span>
                           {isActive && (
                             <span className="ml-auto text-[10px] bg-blue-100 text-blue-700 px-1.5 py-0.2 rounded font-mono">
@@ -3166,7 +3166,7 @@ export default function App() {
                             onClick={(e) => handleDeleteCustomFilter(filter.id, filter.name, e)}
                             className="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 text-fg-icon hover:text-rose-600 focus-visible:text-rose-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 focus-visible:ring-offset-1 rounded transition-opacity cursor-pointer select-none mr-1"
                           >
-                            <Trash2 className="w-3 h-3" />
+                            <Trash className="w-3 h-3" />
                           </IconButton>
                         )}
                       </div>
@@ -3270,7 +3270,7 @@ export default function App() {
                   className="bg-rose-50 border-b border-rose-200 text-rose-950 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
                 >
                   <div className="flex items-center gap-2 font-medium min-w-0">
-                    <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" aria-hidden="true" />
+                    <TriangleExclamationPoint className="w-4 h-4 text-rose-600 shrink-0" aria-hidden="true" />
                     <span>{catalogError}</span>
                   </div>
                   <button
@@ -3285,7 +3285,7 @@ export default function App() {
               {activeFilter && (
                 <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 bg-blue-50/80 border-b border-blue-200/80 text-xs">
                   <div className="flex flex-wrap items-center gap-2 min-w-0">
-                    <Filter className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                    <Funnel className="w-3.5 h-3.5 text-blue-600 shrink-0" />
                     <span className="text-gray-700">
                       Active filter: <strong className="text-blue-900">{activeFilter.name}</strong> ({activeFilter.extensions.join(', ')})
                     </span>
@@ -3508,7 +3508,7 @@ export default function App() {
         <div className="bg-white rounded-xl shadow-2xl w-full border border-gray-200 p-6 space-y-4">
           <div className="flex items-start gap-3">
             <div className="w-10 h-10 rounded-full bg-amber-50 text-amber-600 flex items-center justify-center border border-amber-200 shrink-0">
-              <AlertTriangle className="w-5 h-5" aria-hidden="true" />
+              <TriangleExclamationPoint className="w-5 h-5" aria-hidden="true" />
             </div>
             <div>
               <h3 id="quit-modal-title" className="text-sm font-bold text-gray-900">
@@ -3588,7 +3588,7 @@ export default function App() {
         <div className="bg-white rounded-xl shadow-xl w-full p-5 space-y-4 animate-in fade-in zoom-in-95">
           <div className="flex items-center justify-between">
             <h3 id="add-filter-modal-title" className="text-sm font-bold text-gray-900 flex items-center gap-2">
-              <Filter className="w-4 h-4 text-blue-600" aria-hidden="true" />
+              <Funnel className="w-4 h-4 text-blue-600" aria-hidden="true" />
               Add Custom Quick Filter
             </h3>
             <IconButton

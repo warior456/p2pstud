@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { marked } from 'marked';
 import DOMPurify from 'dompurify';
-import { Save, CheckCircle2, Loader2 } from 'lucide-react';
+import { Save, CircleCheck, LoaderCircle } from 'lucide-react';
 import { readFileBytes } from '../../utils/readFileBytes';
 import { FormField } from '../ui';
 
@@ -148,7 +148,7 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
           <div role="status" aria-live="polite" className="flex items-center">
             {loading ? (
               <span className="flex items-center text-xs text-gray-500 gap-1">
-                <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" /> Loading...
+                <LoaderCircle className="w-3.5 h-3.5 animate-spin" aria-hidden="true" /> Loading...
               </span>
             ) : saving ? (
               <span className="flex items-center text-xs text-blue-600 gap-1">
@@ -156,7 +156,7 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
               </span>
             ) : saved ? (
               <span className="flex items-center text-xs text-status-success gap-1">
-                <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" /> Saved
+                <CircleCheck className="w-3.5 h-3.5" aria-hidden="true" /> Saved
               </span>
             ) : (
               <span className="text-xs text-status-warning">Unsaved changes</span>
