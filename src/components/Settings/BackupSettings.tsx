@@ -15,7 +15,14 @@ import {
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { BackupArchiveInfo, UpdateInfo, UpdateDownloadProgress } from '../../types';
-import { FormField, ProgressBar, StatusBanner, TargetCheckbox } from '../ui';
+import {
+  FormField,
+  PassphraseInput,
+  ProgressBar,
+  RestartRequiredBanner,
+  StatusBanner,
+  TargetCheckbox,
+} from '../ui';
 
 const MIN_BACKUP_PASSPHRASE_LENGTH = 12;
 
@@ -226,6 +233,16 @@ export function ExportBackupCard() {
   const [passphrase, setPassphrase] = useState<string>('');
   const [confirmPassphrase, setConfirmPassphrase] = useState<string>('');
 
+  const passphraseChars = Array.from(passphrase).length;
+  const isPassphraseBlank = passphrase.length > 0 && !passphrase.trim();
+  const isPassphraseLengthMet =
+    passphraseChars >= MIN_BACKUP_PASSPHRASE_LENGTH && !isPassphraseBlank;
+  const hasConfirmInput = confirmPassphrase.length > 0;
+  const isConfirmMatching =
+    hasConfirmInput && passphrase.trim().length > 0 && passphrase === confirmPassphrase;
+  const isConfirmMismatch = hasConfirmInput && passphrase !== confirmPassphrase;
+  const isPassphraseValid = !includeIdentity || (isPassphraseLengthMet && passphrase === confirmPassphrase);
+
   const handleToggleIncludeIdentity = (checked: boolean) => {
     setIncludeIdentity(checked);
     setExportMessage(null);
@@ -296,8 +313,6 @@ export function ExportBackupCard() {
     } catch (err) {
       setExportMessage(`Export failed: ${String(err)}`);
       setIsSuccess(false);
-      // Clear destPath because the backend consumes the single-use save dialog approval.
-      setDestPath('');
     } finally {
       setIsExporting(false);
     }
@@ -351,43 +366,74 @@ export function ExportBackupCard() {
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <FormField
+              <PassphraseInput
                 label="Identity Backup Passphrase"
                 labelClassName="block text-xs font-semibold text-slate-700"
                 className="space-y-1.5"
-                description="Minimum 12 characters."
+                showLabel="Show passphrase"
+                hideLabel="Hide passphrase"
+                autoComplete="new-password"
+                value={passphrase}
+                onChange={setPassphrase}
+                placeholder="At least 12 characters..."
+                invalid={isPassphraseBlank || (passphraseChars > 0 && !isPassphraseLengthMet)}
+                description={
+                  isPassphraseBlank ? (
+                    <span className="inline-flex items-center gap-1 text-red-600 font-medium">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <span>Passphrase cannot be blank or whitespace only.</span>
+                    </span>
+                  ) : isPassphraseLengthMet ? (
+                    <span className="inline-flex items-center gap-1 text-emerald-700 font-medium">
+                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <span>
+                        {passphraseChars} / {MIN_BACKUP_PASSPHRASE_LENGTH} characters minimum met
+                      </span>
+                    </span>
+                  ) : passphraseChars > 0 ? (
+                    <span className="inline-flex items-center gap-1 text-amber-700 font-medium">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <span>
+                        {passphraseChars} / {MIN_BACKUP_PASSPHRASE_LENGTH} characters minimum
+                      </span>
+                    </span>
+                  ) : (
+                    <span>
+                      0 / {MIN_BACKUP_PASSPHRASE_LENGTH} characters minimum
+                    </span>
+                  )
+                }
                 descriptionClassName="text-[11px] text-slate-500"
-              >
-                {(controlProps) => (
-                  <input
-                    {...controlProps}
-                    type="password"
-                    autoComplete="new-password"
-                    value={passphrase}
-                    onChange={(e) => setPassphrase(e.target.value)}
-                    placeholder="At least 12 characters..."
-                    className="w-full bg-white border border-slate-300 rounded-lg px-3 py-1.5 text-xs text-slate-900 placeholder-slate-400 shadow-2xs"
-                  />
-                )}
-              </FormField>
+              />
 
-              <FormField
+              <PassphraseInput
                 label="Confirm Passphrase"
                 labelClassName="block text-xs font-semibold text-slate-700"
                 className="space-y-1.5"
-              >
-                {(controlProps) => (
-                  <input
-                    {...controlProps}
-                    type="password"
-                    autoComplete="new-password"
-                    value={confirmPassphrase}
-                    onChange={(e) => setConfirmPassphrase(e.target.value)}
-                    placeholder="Re-enter passphrase..."
-                    className="w-full bg-white border border-slate-300 rounded-lg px-3 py-1.5 text-xs text-slate-900 placeholder-slate-400 shadow-2xs"
-                  />
-                )}
-              </FormField>
+                showLabel="Show passphrase confirmation"
+                hideLabel="Hide passphrase confirmation"
+                autoComplete="new-password"
+                value={confirmPassphrase}
+                onChange={setConfirmPassphrase}
+                placeholder="Re-enter passphrase..."
+                invalid={isConfirmMismatch}
+                description={
+                  isConfirmMismatch ? (
+                    <span className="inline-flex items-center gap-1 text-red-600 font-medium">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <span>Passphrases do not match.</span>
+                    </span>
+                  ) : isConfirmMatching ? (
+                    <span className="inline-flex items-center gap-1 text-emerald-700 font-medium">
+                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <span>Passphrases match</span>
+                    </span>
+                  ) : (
+                    <span>Re-enter passphrase to confirm.</span>
+                  )
+                }
+                descriptionClassName="text-[11px] text-slate-500"
+              />
             </div>
           </>
         ) : (
@@ -430,7 +476,7 @@ export function ExportBackupCard() {
             <button
               type="button"
               onClick={handleExportBackup}
-              disabled={isExporting}
+              disabled={isExporting || (includeIdentity && !isPassphraseValid)}
               className="px-4 py-1.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 shadow-2xs transition cursor-pointer"
             >
               <Download className="w-3.5 h-3.5" />
@@ -629,23 +675,17 @@ export function RestoreBackupCard() {
               </div>
 
               {!skipIdentityRestore && (
-                <FormField
+                <PassphraseInput
                   label="Backup Passphrase"
                   labelClassName="block text-xs font-semibold text-slate-700"
                   className="space-y-1.5"
-                >
-                  {(controlProps) => (
-                    <input
-                      {...controlProps}
-                      type="password"
-                      autoComplete="current-password"
-                      value={restorePassphrase}
-                      onChange={(e) => setRestorePassphrase(e.target.value)}
-                      placeholder="Enter backup passphrase..."
-                      className="w-full bg-white border border-slate-300 rounded-lg px-3 py-1.5 text-xs text-slate-900 placeholder-slate-400 shadow-2xs"
-                    />
-                  )}
-                </FormField>
+                  showLabel="Show restore passphrase"
+                  hideLabel="Hide restore passphrase"
+                  autoComplete="current-password"
+                  value={restorePassphrase}
+                  onChange={setRestorePassphrase}
+                  placeholder="Enter backup passphrase..."
+                />
               )}
 
               <TargetCheckbox
@@ -667,15 +707,32 @@ export function RestoreBackupCard() {
               </TargetCheckbox>
             </>
           ) : archiveInfo.has_legacy_identity ? (
-            <div className="flex items-start gap-2 text-xs text-amber-900">
-              <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-              <span className="leading-relaxed">
-                Legacy backup detected: contains both{' '}
-                <code className="font-mono text-[11px] bg-amber-100 px-1 py-0.5 rounded">p2pstud.db</code>{' '}
-                and an unencrypted{' '}
-                <code className="font-mono text-[11px] bg-amber-100 px-1 py-0.5 rounded">iroh_secret.key</code>.
-              </span>
-            </div>
+            <>
+              <div className="flex items-start gap-2 text-xs text-amber-900">
+                <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                <span className="leading-relaxed">
+                  Legacy backup detected: contains both{' '}
+                  <code className="font-mono text-[11px] bg-amber-100 px-1 py-0.5 rounded">p2pstud.db</code>{' '}
+                  and an unencrypted{' '}
+                  <code className="font-mono text-[11px] bg-amber-100 px-1 py-0.5 rounded">iroh_secret.key</code>.
+                </span>
+              </div>
+
+              <TargetCheckbox
+                id="skip-legacy-identity-restore"
+                checked={skipIdentityRestore}
+                onChange={(e) => {
+                  setSkipIdentityRestore(e.target.checked);
+                  setRestoreMessage(null);
+                }}
+                wrapperClassName="w-full justify-start gap-2"
+                className="h-4 w-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+              >
+                <span className="text-xs text-slate-700">
+                  Restore catalog only (keep current identity key)
+                </span>
+              </TargetCheckbox>
+            </>
           ) : (
             <div className="flex items-start gap-2 text-xs text-slate-700">
               <Info className="w-4 h-4 text-blue-600 shrink-0 mt-0.5" />
@@ -689,23 +746,19 @@ export function RestoreBackupCard() {
         </div>
       )}
 
-      <StatusBanner
-        urgency={restoreMessage && !restoreSuccess ? 'assertive' : 'polite'}
-        visible={Boolean(restoreMessage)}
-        keepMounted
-        className={`p-3 rounded-lg text-xs flex items-center gap-2 font-medium ${
-          restoreSuccess
-            ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
-            : 'bg-red-50 text-red-800 border border-red-200'
-        }`}
-      >
-        {restoreSuccess ? (
-          <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-        ) : (
+      {restoreSuccess && restoreMessage ? (
+        <RestartRequiredBanner message={restoreMessage} />
+      ) : (
+        <StatusBanner
+          urgency="assertive"
+          visible={Boolean(restoreMessage)}
+          keepMounted
+          className="p-3 rounded-lg text-xs flex items-center gap-2 font-medium bg-red-50 text-red-800 border border-red-200"
+        >
           <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
-        )}
-        <span>{restoreMessage}</span>
-      </StatusBanner>
+          <span>{restoreMessage}</span>
+        </StatusBanner>
+      )}
     </div>
   );
 }

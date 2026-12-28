@@ -13,8 +13,6 @@ import {
   RefreshCw,
   Key,
   Lock,
-  Eye,
-  EyeOff,
   Server,
   Globe,
   Wifi,
@@ -26,7 +24,7 @@ import {
 } from 'lucide-react';
 import { getSafeWorkspaceLabel } from '../../types';
 import { ConnectionDoctor } from '../Onboarding/ConnectionDoctor';
-import { FormField, IconButton, StatusBanner } from '../ui';
+import { FormField, IconButton, PassphraseInput, StatusBanner } from '../ui';
 import { SaveStatusPill } from './SaveStatusPill';
 import { useNetworkSettingsData, type NetworkSettingsData } from './useNetworkSettingsData';
 
@@ -572,34 +570,22 @@ export const NetworkSecretCard: React.FC<{ data: NetworkSettingsData }> = ({ dat
       </StatusBanner>
 
       <form onSubmit={handleSaveSecret} className="space-y-3">
-        <FormField
+        <PassphraseInput
           label="Network Secret Passphrase"
           labelClassName="text-xs font-semibold text-slate-700"
           description="Leave blank to use the default open network. Changing this secret isolates your workspace from other student groups."
           descriptionClassName="text-[11px] text-fg-muted mt-1"
-        >
-          {(controlProps) => (
-            <div className="relative mt-1">
-              <input
-                {...controlProps}
-                ref={secretInputRef}
-                type={showSecret ? 'text' : 'password'}
-                placeholder="Enter secret passphrase (e.g. course-group-2026)"
-                value={networkSecret}
-                onChange={(e) => setNetworkSecret(e.target.value)}
-                className="w-full text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg pl-3 pr-12 py-2 focus:bg-white focus:border-indigo-500 transition-all"
-              />
-              <IconButton
-                label={showSecret ? 'Hide passphrase' : 'Show passphrase'}
-                title
-                onClick={() => setShowSecret(!showSecret)}
-                className="absolute right-2 top-1/2 -translate-y-1/2 text-fg-icon hover:text-slate-600 rounded cursor-pointer"
-              >
-                {showSecret ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-              </IconButton>
-            </div>
-          )}
-        </FormField>
+          inputWrapperClassName="relative mt-1"
+          inputRef={secretInputRef}
+          visible={showSecret}
+          onVisibleChange={setShowSecret}
+          showLabel="Show passphrase"
+          hideLabel="Hide passphrase"
+          placeholder="Enter secret passphrase (e.g. course-group-2026)"
+          value={networkSecret}
+          onChange={setNetworkSecret}
+          inputClassName="w-full text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg pl-3 pr-12 py-2 focus:bg-white focus:border-indigo-500 transition-all"
+        />
 
         <FormField
           label="Workspace Name (Optional)"

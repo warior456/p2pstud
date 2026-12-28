@@ -12,3 +12,7 @@ export { ProgressBar } from './ProgressBar';
 export type { ProgressBarProps } from './ProgressBar';
 export { Tabs } from './Tabs';
 export type { TabsProps, TabItem } from './Tabs';
+export { PassphraseInput } from './PassphraseInput';
+export type { PassphraseInputProps } from './PassphraseInput';
+export { RestartRequiredBanner } from './RestartRequiredBanner';
+export type { RestartRequiredBannerProps } from './RestartRequiredBanner';

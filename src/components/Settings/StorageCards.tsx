@@ -15,7 +15,7 @@ import {
 } from 'lucide-react';
 import { StorageStats, BlockedFileRecord } from '../../types';
 import { formatGigabytes } from '../../utils/formatters';
-import { FormField, StatusBanner } from '../ui';
+import { FormField, RestartRequiredBanner, StatusBanner } from '../ui';
 import { useAutoSaveSetting } from '../../hooks/useAutoSaveSetting';
 import { SaveStatusPill, combineSaveStatuses } from './SaveStatusPill';
 
@@ -380,18 +380,18 @@ export const CacheLocationCard: React.FC = () => {
             </div>
           )}
         </FormField>
-        <StatusBanner
-          urgency={cacheDirFeedback?.isError ? 'assertive' : 'polite'}
-          visible={Boolean(cacheDirFeedback)}
-          keepMounted
-          className={`p-2 rounded text-[11px] font-medium ${
-            cacheDirFeedback?.isError
-              ? 'bg-red-50 text-red-700 border border-red-200'
-              : 'bg-emerald-50 text-emerald-800 border border-emerald-200'
-          }`}
-        >
-          {cacheDirFeedback?.msg}
-        </StatusBanner>
+        {cacheDirFeedback && !cacheDirFeedback.isError ? (
+          <RestartRequiredBanner message={cacheDirFeedback.msg} />
+        ) : (
+          <StatusBanner
+            urgency="assertive"
+            visible={Boolean(cacheDirFeedback?.isError)}
+            keepMounted
+            className="p-2 rounded text-[11px] font-medium bg-red-50 text-red-700 border border-red-200"
+          >
+            {cacheDirFeedback?.msg}
+          </StatusBanner>
+        )}
       </div>
     </div>
   );

@@ -737,6 +737,7 @@ pub fn run() {
             commands::backup_cmds::install_app_update,
             commands::backup_cmds::dismiss_app_update,
             commands::backup_cmds::confirm_app_exit,
+            commands::backup_cmds::restart_app,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

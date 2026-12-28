@@ -243,4 +243,41 @@ describe('StorageCards workflows', () => {
       );
     });
   });
+
+  it('renders Restart Now button after cache location change and handles restart_app success and fallback error', async () => {
+    const user = userEvent.setup();
+    harness.setCommandHandler('restart_app', () => undefined);
+
+    render(<CacheLocationCard />);
+
+    await waitFor(() => {
+      expect(
+        (screen.getByLabelText(/Cache Storage Location/i) as HTMLInputElement).value
+      ).toBe('/var/lib/p2pstud/cache');
+    });
+
+    // Update cache location -> shows Restart Now button
+    pickedDirQueue.push('/mnt/secondary/p2pstud-cache');
+    await user.click(screen.getByRole('button', { name: /Choose Folder\.\.\./i }));
+
+    const restartBtn = await screen.findByRole('button', { name: /Restart Now/i });
+    await user.click(restartBtn);
+    await waitFor(() => {
+      expect(harness.getCalls('restart_app')).toHaveLength(1);
+    });
+
+    // Reset default -> shows Restart Now button; if restart_app rejects, renders assertive fallback message
+    await user.click(screen.getByRole('button', { name: /Reset Default/i }));
+    const resetRestartBtn = await screen.findByRole('button', { name: /Restart Now/i });
+
+    harness.failNext('restart_app', 'Platform restart blocked');
+    await user.click(resetRestartBtn);
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(
+        /Could not restart automatically.*Platform restart blocked.*manually/i
+      );
+    });
+    expect(harness.getCalls('restart_app')).toHaveLength(2);
+  });
 });
