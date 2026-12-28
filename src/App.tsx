@@ -39,6 +39,7 @@ import { useInterval } from './hooks/useInterval';
 import { useToastQueue } from './hooks/useToastQueue';
 import { useSoleSeedFiles } from './hooks/useSoleSeedFiles';
 import { areFileEntriesEqual, areShallowEqual, areStringArraysEqual } from './utils/equality';
+import { toggleSelectionHash } from './utils/selection';
 import { Breadcrumbs } from './components/Explorer/Breadcrumbs';
 import { ExplorerCommandToolbar, SearchScope } from './components/Explorer/ExplorerCommandToolbar';
 import { FileTree } from './components/Explorer/FileTree';
@@ -545,6 +546,42 @@ export default function App() {
   // Low-frequency safety poll (60s), paused when hidden
   useInterval(refreshNetworkProfile, 60000);
 
+  const runQuitCheck = useCallback(
+    async (options: { trackVerifying: boolean; onError: 'open-modal' | 'exit' }) => {
+      try {
+        if (options.trackVerifying) {
+          setIsVerifyingQuit(true);
+        }
+        const soleSeeds = await invoke<any[]>('get_sole_seed_files');
+        const pending = await invoke<string | null>('get_setting', { key: 'update_pending' });
+        const isPending = pending === 'true';
+        if (options.trackVerifying) {
+          setIsVerifyingQuit(false);
+        }
+
+        if ((!soleSeeds || soleSeeds.length === 0) && !isPending) {
+          // Not the only one seeding and no update pending: cleanly quit
+          await invoke('confirm_app_exit', { installUpdate: false });
+        } else {
+          // Only one seeding or update pending: open warning popup
+          setSoleSeedsOnQuit(soleSeeds || []);
+          setIsUpdatePending(isPending);
+          setShowQuitModal(true);
+        }
+      } catch (_) {
+        if (options.trackVerifying) {
+          setIsVerifyingQuit(false);
+        }
+        if (options.onError === 'open-modal') {
+          setShowQuitModal(true);
+        } else {
+          await invoke('confirm_app_exit', { installUpdate: false });
+        }
+      }
+    },
+    []
+  );
+
   // Listen to background Tauri events (network profile change events, new SSIDs, scarcity replication)
   useEffect(() => {
     let active = true;
@@ -665,25 +702,9 @@ export default function App() {
     );
 
     trackUnlisten(
-      listen('app-quit-requested', async () => {
-        try {
-          const soleSeeds = await invoke<any[]>('get_sole_seed_files');
-          const pending = await invoke<string | null>('get_setting', { key: 'update_pending' });
-          const isPending = pending === 'true';
-
-          if ((!soleSeeds || soleSeeds.length === 0) && !isPending) {
-            // Not the only one seeding and no update pending: cleanly quit
-            await invoke('confirm_app_exit', { installUpdate: false });
-          } else {
-            // Only one seeding or update pending: open warning popup
-            setSoleSeedsOnQuit(soleSeeds || []);
-            setIsUpdatePending(isPending);
-            setShowQuitModal(true);
-          }
-        } catch (_) {
-          setShowQuitModal(true);
-        }
-      })
+      listen('app-quit-requested', () =>
+        runQuitCheck({ trackVerifying: false, onError: 'open-modal' })
+      )
     );
 
     return () => {
@@ -783,73 +804,139 @@ export default function App() {
 
   const currentPrefix = paths.length > 1 ? paths.slice(1).join('/') + '/' : '';
 
-  const handleUploadSelectedFiles = useCallback(async (selected: SelectedFileInfo[]) => {
-    if (!selected || selected.length === 0) return;
-
-    const gen = workspaceGenRef.current;
-    const workspaceDbFile = activeWorkspaceRef.current?.db_file;
-
-    const zipFiles = selected.filter((f) => f.name.toLowerCase().endsWith('.zip'));
-    const regularFiles = selected.filter((f) => !f.name.toLowerCase().endsWith('.zip'));
-
-    if (zipFiles.length > 0) {
-      if (zipFiles.length > 1) {
-        enqueueToast(
-          `Only one ZIP archive can be processed at a time. Opening "${zipFiles[0].name}" (${zipFiles.length - 1} other archive(s) skipped).`,
-          { variant: 'warning' }
-        );
+  const runUploadPipeline = useCallback(
+    async <T,>(
+      entries: T[],
+      adapter: {
+        getName: (entry: T) => string;
+        getSize: (entry: T) => number;
+        buildZipPayload: (zipEntry: T) => ZipFileItem;
+        uploadEntry: (
+          entry: T,
+          targetName: string,
+          markUploading: () => void,
+          isStale: () => boolean
+        ) => Promise<boolean>;
+        errorLogPrefix: string;
+        clearRetryFieldsOnComplete?: boolean;
+        getRetryPatchOnError?: (queue: UploadItem[], entry: T, itemId: string) => Partial<UploadItem>;
+        resetFileInputIfNoZips?: boolean;
       }
-      const zipFile = zipFiles[0];
-      setPendingZipFile({
-        name: zipFile.name,
-        size_bytes: zipFile.size_bytes,
-        path: zipFile.path,
+    ) => {
+      if (entries.length === 0) return;
+
+      const gen = workspaceGenRef.current;
+      const workspaceDbFile = activeWorkspaceRef.current?.db_file;
+      const isStale = () => workspaceGenRef.current !== gen;
+
+      const zipFiles = entries.filter((f) => adapter.getName(f).toLowerCase().endsWith('.zip'));
+      const regularFiles = entries.filter((f) => !adapter.getName(f).toLowerCase().endsWith('.zip'));
+
+      if (zipFiles.length > 0) {
+        if (zipFiles.length > 1) {
+          enqueueToast(
+            `Only one ZIP archive can be processed at a time. Opening "${adapter.getName(zipFiles[0])}" (${zipFiles.length - 1} other archive(s) skipped).`,
+            { variant: 'warning' }
+          );
+        }
+        setPendingZipFile(adapter.buildZipPayload(zipFiles[0]));
+        setShowZipModal(true);
+      }
+
+      if (regularFiles.length === 0) return;
+
+      const newItems: UploadItem[] = regularFiles.map((f) => {
+        const entryName = adapter.getName(f);
+        return {
+          id: `${entryName}-${Date.now()}-${Math.random()}`,
+          name: currentPrefix ? `${currentPrefix}${entryName}` : entryName,
+          size_bytes: adapter.getSize(f),
+          status: 'preparing',
+          workspaceDbFile,
+        };
       });
-      setShowZipModal(true);
-    }
 
-    if (regularFiles.length === 0) return;
+      setUploadQueue((prev) => [...prev, ...newItems]);
 
-    const newItems: UploadItem[] = regularFiles.map((f) => ({
-      id: `${f.name}-${Date.now()}-${Math.random()}`,
-      name: currentPrefix ? `${currentPrefix}${f.name}` : f.name,
-      size_bytes: f.size_bytes,
-      status: 'preparing',
-      workspaceDbFile,
-    }));
+      for (let i = 0; i < regularFiles.length; i++) {
+        if (isStale()) return;
+        const entry = regularFiles[i];
+        const item = newItems[i];
+        const targetName = item.name;
+        const markUploading = () => {
+          setUploadQueue((prev) =>
+            prev.map((q) => (q.id === item.id ? { ...q, status: 'uploading' } : q))
+          );
+        };
 
-    setUploadQueue((prev) => [...prev, ...newItems]);
-
-    for (let i = 0; i < regularFiles.length; i++) {
-      if (workspaceGenRef.current !== gen) return;
-      const f = regularFiles[i];
-      const item = newItems[i];
-      const targetName = item.name;
-
-      try {
-        setUploadQueue((prev) =>
-          prev.map((q) => (q.id === item.id ? { ...q, status: 'uploading' } : q))
-        );
-        await invoke('upload_file_path', { filePath: f.path, targetName });
-        if (workspaceGenRef.current !== gen) return;
-        setUploadQueue((prev) =>
-          prev.map((q) => (q.id === item.id ? { ...q, status: 'completed', error: undefined } : q))
-        );
-      } catch (err) {
-        console.error('Failed to upload file by path:', err);
-        if (workspaceGenRef.current !== gen) return;
-        setUploadQueue((prev) =>
-          prev.map((q) =>
-            q.id === item.id ? { ...q, status: 'error', error: String(err) } : q
-          )
-        );
+        try {
+          const completed = await adapter.uploadEntry(entry, targetName, markUploading, isStale);
+          if (!completed || isStale()) return;
+          setUploadQueue((prev) =>
+            prev.map((q) =>
+              q.id === item.id
+                ? adapter.clearRetryFieldsOnComplete
+                  ? {
+                      ...q,
+                      status: 'completed',
+                      error: undefined,
+                      retryFile: undefined,
+                      retryBytes: undefined,
+                    }
+                  : { ...q, status: 'completed', error: undefined }
+                : q
+            )
+          );
+        } catch (err) {
+          console.error(adapter.errorLogPrefix, err);
+          if (isStale()) return;
+          setUploadQueue((prev) =>
+            prev.map((q) => {
+              if (q.id !== item.id) return q;
+              const retryPatch = adapter.getRetryPatchOnError?.(prev, entry, item.id);
+              return {
+                ...q,
+                status: 'error',
+                error: String(err),
+                ...retryPatch,
+              };
+            })
+          );
+        }
       }
-    }
 
-    if (workspaceGenRef.current !== gen) return;
-    await loadWorkspaceFiles();
-    refetchStats();
-  }, [currentPrefix, loadWorkspaceFiles, refetchStats, enqueueToast]);
+      if (adapter.resetFileInputIfNoZips && fileInputRef.current && zipFiles.length === 0) {
+        fileInputRef.current.value = '';
+      }
+
+      if (isStale()) return;
+      await loadWorkspaceFiles();
+      refetchStats();
+    },
+    [currentPrefix, loadWorkspaceFiles, refetchStats, enqueueToast]
+  );
+
+  const handleUploadSelectedFiles = useCallback(
+    async (selected: SelectedFileInfo[]) => {
+      if (!selected || selected.length === 0) return;
+      await runUploadPipeline(selected, {
+        getName: (f) => f.name,
+        getSize: (f) => f.size_bytes,
+        buildZipPayload: (zipFile) => ({
+          name: zipFile.name,
+          size_bytes: zipFile.size_bytes,
+          path: zipFile.path,
+        }),
+        uploadEntry: async (f, targetName, markUploading) => {
+          markUploading();
+          await invoke('upload_file_path', { filePath: f.path, targetName });
+          return true;
+        },
+        errorLogPrefix: 'Failed to upload file by path:',
+      });
+    },
+    [runUploadPipeline]
+  );
 
   const handleTriggerUpload = useCallback(async () => {
     try {
@@ -863,97 +950,39 @@ export default function App() {
     }
   }, [handleUploadSelectedFiles]);
 
-  const handleUploadFiles = useCallback(async (selectedFiles: FileList | File[]) => {
-    if (!selectedFiles || selectedFiles.length === 0) return;
-
-    const gen = workspaceGenRef.current;
-    const workspaceDbFile = activeWorkspaceRef.current?.db_file;
-
-    const fileList = Array.from(selectedFiles);
-    const zipFiles = fileList.filter((f) => f.name.toLowerCase().endsWith('.zip'));
-    const regularFiles = fileList.filter((f) => !f.name.toLowerCase().endsWith('.zip'));
-
-    if (zipFiles.length > 0) {
-      if (zipFiles.length > 1) {
-        enqueueToast(
-          `Only one ZIP archive can be processed at a time. Opening "${zipFiles[0].name}" (${zipFiles.length - 1} other archive(s) skipped).`,
-          { variant: 'warning' }
-        );
-      }
-      const zipFile = zipFiles[0];
-      // Lazily read bytes only when the user confirms Unpack / Upload as ZIP (memory-safe & AUDIT-09 compliant).
-      setPendingZipFile({
-        name: zipFile.name,
-        size_bytes: zipFile.size,
-        file: zipFile,
+  const handleUploadFiles = useCallback(
+    async (selectedFiles: FileList | File[]) => {
+      if (!selectedFiles || selectedFiles.length === 0) return;
+      await runUploadPipeline(Array.from(selectedFiles), {
+        getName: (f) => f.name,
+        getSize: (f) => f.size,
+        // Lazily read bytes only when the user confirms Unpack / Upload as ZIP (memory-safe & AUDIT-09 compliant).
+        buildZipPayload: (zipFile) => ({
+          name: zipFile.name,
+          size_bytes: zipFile.size,
+          file: zipFile,
+        }),
+        uploadEntry: async (file, targetName, markUploading, isStale) => {
+          // SECURITY (AUDIT-09): HTML5 drop / <input> files are never pre-approved by native
+          // pick_files_dialog, so always stream bytes via upload_file_bytes.
+          const buffer = await file.arrayBuffer();
+          if (isStale()) return false;
+          const bytes = Array.from(new Uint8Array(buffer));
+          markUploading();
+          await invoke('upload_file_bytes', { name: targetName, data: bytes });
+          return true;
+        },
+        errorLogPrefix: 'Failed to upload file:',
+        clearRetryFieldsOnComplete: true,
+        getRetryPatchOnError: (queue, file, itemId) => ({
+          retryFile: canRetainRetryPayload(queue, file.size, itemId) ? file : undefined,
+          retryBytes: undefined,
+        }),
+        resetFileInputIfNoZips: true,
       });
-      setShowZipModal(true);
-    }
-
-    if (regularFiles.length === 0) return;
-
-    const newItems: UploadItem[] = regularFiles.map((f) => ({
-      id: `${f.name}-${Date.now()}-${Math.random()}`,
-      name: currentPrefix ? `${currentPrefix}${f.name}` : f.name,
-      size_bytes: f.size,
-      status: 'preparing',
-      workspaceDbFile,
-    }));
-
-    setUploadQueue((prev) => [...prev, ...newItems]);
-
-    for (let i = 0; i < regularFiles.length; i++) {
-      if (workspaceGenRef.current !== gen) return;
-      const file = regularFiles[i];
-      const item = newItems[i];
-      const targetName = item.name;
-
-      try {
-        // SECURITY (AUDIT-09): HTML5 drop / <input> files are never pre-approved by native
-        // pick_files_dialog, so always stream bytes via upload_file_bytes.
-        const buffer = await file.arrayBuffer();
-        if (workspaceGenRef.current !== gen) return;
-        const bytes = Array.from(new Uint8Array(buffer));
-        setUploadQueue((prev) =>
-          prev.map((q) => (q.id === item.id ? { ...q, status: 'uploading' } : q))
-        );
-        await invoke('upload_file_bytes', { name: targetName, data: bytes });
-        if (workspaceGenRef.current !== gen) return;
-
-        setUploadQueue((prev) =>
-          prev.map((q) =>
-            q.id === item.id
-              ? { ...q, status: 'completed', error: undefined, retryFile: undefined, retryBytes: undefined }
-              : q
-          )
-        );
-      } catch (err) {
-        console.error('Failed to upload file:', err);
-        if (workspaceGenRef.current !== gen) return;
-        setUploadQueue((prev) =>
-          prev.map((q) => {
-            if (q.id !== item.id) return q;
-            const retainFile = canRetainRetryPayload(prev, file.size, item.id) ? file : undefined;
-            return {
-              ...q,
-              status: 'error',
-              error: String(err),
-              retryFile: retainFile,
-              retryBytes: undefined,
-            };
-          })
-        );
-      }
-    }
-
-    if (fileInputRef.current && zipFiles.length === 0) {
-      fileInputRef.current.value = '';
-    }
-
-    if (workspaceGenRef.current !== gen) return;
-    await loadWorkspaceFiles();
-    refetchStats();
-  }, [currentPrefix, loadWorkspaceFiles, refetchStats, enqueueToast]);
+    },
+    [runUploadPipeline]
+  );
 
   const handleFileInputChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files.length > 0) {
@@ -1332,28 +1361,8 @@ export default function App() {
     } catch (_) {}
   };
 
-  const handleRequestQuit = async () => {
-    try {
-      setIsVerifyingQuit(true);
-      const soleSeeds = await invoke<any[]>('get_sole_seed_files');
-      const pending = await invoke<string | null>('get_setting', { key: 'update_pending' });
-      const isPending = pending === 'true';
-      setIsVerifyingQuit(false);
-
-      if ((!soleSeeds || soleSeeds.length === 0) && !isPending) {
-        // Not sole seeder: cleanly exit immediately
-        await invoke('confirm_app_exit', { installUpdate: false });
-      } else {
-        // Only one seeding: display warning confirmation popup
-        setSoleSeedsOnQuit(soleSeeds || []);
-        setIsUpdatePending(isPending);
-        setShowQuitModal(true);
-      }
-    } catch (_) {
-      setIsVerifyingQuit(false);
-      await invoke('confirm_app_exit', { installUpdate: false });
-    }
-  };
+  const handleRequestQuit = () =>
+    runQuitCheck({ trackVerifying: true, onError: 'exit' });
 
   const handleMinimizeToTray = async () => {
     setShowQuitModal(false);
@@ -1690,15 +1699,7 @@ export default function App() {
   };
 
   const handleToggleSelectHash = useCallback((hash: string) => {
-    setSelectedHashes((prev) => {
-      const next = new Set(prev);
-      if (next.has(hash)) {
-        next.delete(hash);
-      } else {
-        next.add(hash);
-      }
-      return Array.from(next);
-    });
+    setSelectedHashes((prev) => toggleSelectionHash(prev, hash));
   }, []);
 
   const handleSetSelectedHashes = useCallback((hashes: string[]) => {
@@ -1778,32 +1779,41 @@ export default function App() {
     }
   }, [nodeId, loadWorkspaceFiles, refetchStats, enqueueToast]);
 
-  const handleBatchMove = useCallback(async (hashes: string[]) => {
-    if (!hashes || hashes.length === 0) return;
-    const knownFolders = new Set<string>();
-    for (const f of filesRef.current) {
-      if (f.name.includes('/')) {
-        const parts = f.name.split('/');
-        parts.pop();
-        let acc = '';
-        for (const p of parts) {
-          acc = acc ? `${acc}/${p}` : p;
-          knownFolders.add(acc);
+  const promptMoveDestination = useCallback(
+    (promptTitle: string, emptyFolderFallback: string): string | null => {
+      const knownFolders = new Set<string>();
+      for (const f of filesRef.current) {
+        if (f.name.includes('/')) {
+          const parts = f.name.split('/');
+          parts.pop();
+          let acc = '';
+          for (const p of parts) {
+            acc = acc ? `${acc}/${p}` : p;
+            knownFolders.add(acc);
+          }
         }
       }
-    }
-    for (const cf of customFoldersRef.current) {
-      knownFolders.add(cf);
-    }
+      for (const cf of customFoldersRef.current) {
+        knownFolders.add(cf);
+      }
 
-    const folderList = Array.from(knownFolders).sort();
-    const folderHelp = folderList.length > 0 
-      ? `\n\nAvailable folders:\n- (leave empty for Root)\n` + folderList.map((f) => `- ${f}`).join('\n')
-      : '\n\nEnter destination folder name (or leave empty for Root)';
+      const folderList = Array.from(knownFolders).sort();
+      const folderHelp =
+        folderList.length > 0
+          ? `\n\nAvailable folders:\n- (leave empty for Root)\n` +
+            folderList.map((f) => `- ${f}`).join('\n')
+          : emptyFolderFallback;
 
-    const destination = prompt(
-      `Move ${hashes.length} selected file(s) to folder:${folderHelp}`,
-      currentPrefix.replace(/\/$/, '')
+      return prompt(`${promptTitle}${folderHelp}`, currentPrefix.replace(/\/$/, ''));
+    },
+    [currentPrefix]
+  );
+
+  const handleBatchMove = useCallback(async (hashes: string[]) => {
+    if (!hashes || hashes.length === 0) return;
+    const destination = promptMoveDestination(
+      `Move ${hashes.length} selected file(s) to folder:`,
+      '\n\nEnter destination folder name (or leave empty for Root)'
     );
 
     if (destination === null) return;
@@ -1820,7 +1830,7 @@ export default function App() {
     } catch (err) {
       alert(`Batch move error: ${err}`);
     }
-  }, [currentPrefix, loadWorkspaceFiles, loadWorkspaceFolders, enqueueToast]);
+  }, [promptMoveDestination, loadWorkspaceFiles, loadWorkspaceFolders, enqueueToast]);
 
   const handleBatchDownload = useCallback(async (hashes: string[]) => {
     if (!hashes || hashes.length === 0) return;
@@ -1984,35 +1994,14 @@ export default function App() {
     const file = filesByHashRef.current.get(hash);
     if (!file) return;
 
-    const knownFolders = new Set<string>();
-    for (const f of filesRef.current) {
-      if (f.name.includes('/')) {
-        const parts = f.name.split('/');
-        parts.pop();
-        let acc = '';
-        for (const p of parts) {
-          acc = acc ? `${acc}/${p}` : p;
-          knownFolders.add(acc);
-        }
-      }
-    }
-    for (const cf of customFoldersRef.current) {
-      knownFolders.add(cf);
-    }
-
-    const folderList = Array.from(knownFolders).sort();
-    const folderHelp = folderList.length > 0 
-      ? `\n\nAvailable folders:\n- (leave empty for Root)\n` + folderList.map((f) => `- ${f}`).join('\n')
-      : '\n\nEnter folder name (or leave empty for Root)';
-
-    const destination = prompt(
-      `Move "${file.name}" to folder:${folderHelp}`,
-      currentPrefix.replace(/\/$/, '')
+    const destination = promptMoveDestination(
+      `Move "${file.name}" to folder:`,
+      '\n\nEnter folder name (or leave empty for Root)'
     );
 
     if (destination === null) return;
     await handleMoveFile(hash, destination.trim());
-  }, [currentPrefix, handleMoveFile]);
+  }, [promptMoveDestination, handleMoveFile]);
 
   const handleMoveToFolder = useCallback(async (sourceHash: string, targetFolderName: string) => {
     const targetPath = currentPrefix ? `${currentPrefix}${targetFolderName}` : targetFolderName;
@@ -2094,83 +2083,87 @@ export default function App() {
     if (f) handleSelectFile(f);
   }, [handleSelectFile]);
 
-  const handlePin = useCallback(async (hash: string) => {
-    const gen = workspaceGenRef.current;
-    const seqKey = `pin:${hash}`;
-    const seq = (fileMutationSeqRef.current.get(seqKey) ?? 0) + 1;
-    fileMutationSeqRef.current.set(seqKey, seq);
-    const previousEntry = filesByHashRef.current.get(hash);
-    const previousSyncState = previousEntry?.sync_state;
-    if (previousEntry) {
-      setFiles((prev) => {
-        const next = prev.map((f) => (f.hash === hash ? { ...f, sync_state: 'pinned' as const } : f));
-        filesRef.current = next;
-        return next;
-      });
-    }
-    try {
-      await invoke('pin_file', { hash });
-      if (workspaceGenRef.current !== gen) return;
-      refetchStats();
-      enqueueToast(`Pinned "${previousEntry?.name ?? 'file'}" for offline access.`, {
-        id: 'file-pin-status',
-        variant: 'success',
-      });
-    } catch (err) {
-      console.error('Failed to pin file:', err);
-      if (workspaceGenRef.current !== gen) return;
-      if (previousSyncState !== undefined && fileMutationSeqRef.current.get(seqKey) === seq) {
+  const runPinMutation = useCallback(
+    async (
+      hash: string,
+      options: {
+        targetSyncState: 'pinned' | 'cached';
+        getSuccessMessage: (fileName: string) => string;
+        successVariant: 'success' | 'info';
+        errorLogPrefix: string;
+        getErrorMessage: (fileName: string) => string;
+      }
+    ) => {
+      const gen = workspaceGenRef.current;
+      const seqKey = `pin:${hash}`;
+      const seq = (fileMutationSeqRef.current.get(seqKey) ?? 0) + 1;
+      fileMutationSeqRef.current.set(seqKey, seq);
+      const previousEntry = filesByHashRef.current.get(hash);
+      const previousSyncState = previousEntry?.sync_state;
+      if (previousEntry) {
         setFiles((prev) => {
-          const next = prev.map((f) => (f.hash === hash ? { ...f, sync_state: previousSyncState } : f));
+          const next = prev.map((f) =>
+            f.hash === hash ? { ...f, sync_state: options.targetSyncState } : f
+          );
           filesRef.current = next;
           return next;
         });
       }
-      enqueueToast(
-        `Could not pin "${previousEntry?.name ?? 'file'}" for offline access. Please try again.`,
-        { variant: 'error' }
-      );
-    }
-  }, [refetchStats, enqueueToast]);
+      const fileName = previousEntry?.name ?? 'file';
+      try {
+        if (options.targetSyncState === 'pinned') {
+          await invoke('pin_file', { hash });
+        } else {
+          await invoke('unpin_file', { hash });
+        }
+        if (workspaceGenRef.current !== gen) return;
+        refetchStats();
+        enqueueToast(options.getSuccessMessage(fileName), {
+          id: 'file-pin-status',
+          variant: options.successVariant,
+        });
+      } catch (err) {
+        console.error(options.errorLogPrefix, err);
+        if (workspaceGenRef.current !== gen) return;
+        if (previousSyncState !== undefined && fileMutationSeqRef.current.get(seqKey) === seq) {
+          setFiles((prev) => {
+            const next = prev.map((f) =>
+              f.hash === hash ? { ...f, sync_state: previousSyncState } : f
+            );
+            filesRef.current = next;
+            return next;
+          });
+        }
+        enqueueToast(options.getErrorMessage(fileName), { variant: 'error' });
+      }
+    },
+    [refetchStats, enqueueToast]
+  );
 
-  const handleUnpin = useCallback(async (hash: string) => {
-    const gen = workspaceGenRef.current;
-    const seqKey = `pin:${hash}`;
-    const seq = (fileMutationSeqRef.current.get(seqKey) ?? 0) + 1;
-    fileMutationSeqRef.current.set(seqKey, seq);
-    const previousEntry = filesByHashRef.current.get(hash);
-    const previousSyncState = previousEntry?.sync_state;
-    if (previousEntry) {
-      setFiles((prev) => {
-        const next = prev.map((f) => (f.hash === hash ? { ...f, sync_state: 'cached' as const } : f));
-        filesRef.current = next;
-        return next;
-      });
-    }
-    try {
-      await invoke('unpin_file', { hash });
-      if (workspaceGenRef.current !== gen) return;
-      refetchStats();
-      enqueueToast(`Unpinned "${previousEntry?.name ?? 'file'}" from offline storage.`, {
-        id: 'file-pin-status',
-        variant: 'info',
-      });
-    } catch (err) {
-      console.error('Failed to unpin file:', err);
-      if (workspaceGenRef.current !== gen) return;
-      if (previousSyncState !== undefined && fileMutationSeqRef.current.get(seqKey) === seq) {
-        setFiles((prev) => {
-          const next = prev.map((f) => (f.hash === hash ? { ...f, sync_state: previousSyncState } : f));
-          filesRef.current = next;
-          return next;
-        });
-      }
-      enqueueToast(
-        `Could not unpin "${previousEntry?.name ?? 'file'}". Please try again.`,
-        { variant: 'error' }
-      );
-    }
-  }, [refetchStats, enqueueToast]);
+  const handlePin = useCallback(
+    (hash: string) =>
+      runPinMutation(hash, {
+        targetSyncState: 'pinned',
+        getSuccessMessage: (fileName) => `Pinned "${fileName}" for offline access.`,
+        successVariant: 'success',
+        errorLogPrefix: 'Failed to pin file:',
+        getErrorMessage: (fileName) =>
+          `Could not pin "${fileName}" for offline access. Please try again.`,
+      }),
+    [runPinMutation]
+  );
+
+  const handleUnpin = useCallback(
+    (hash: string) =>
+      runPinMutation(hash, {
+        targetSyncState: 'cached',
+        getSuccessMessage: (fileName) => `Unpinned "${fileName}" from offline storage.`,
+        successVariant: 'info',
+        errorLogPrefix: 'Failed to unpin file:',
+        getErrorMessage: (fileName) => `Could not unpin "${fileName}". Please try again.`,
+      }),
+    [runPinMutation]
+  );
 
   const handleSaveAs = useCallback(async (hash: string) => {
     const file = filesByHashRef.current.get(hash);

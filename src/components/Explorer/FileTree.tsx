@@ -20,6 +20,7 @@ import {
 import { FileEntry, UploadItem, isActiveUploadStage } from '../../types';
 import { isSameNodeId } from '../../utils/nodeId';
 import { formatBytes } from '../../utils/formatters';
+import { toggleSelectionHash } from '../../utils/selection';
 import { FileRow } from './FileRow';
 import { TargetCheckbox } from '../ui/TargetCheckbox';
 import { StatusBanner } from '../ui';
@@ -231,15 +232,7 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
       if (onToggleSelectHash) {
         onToggleSelectHash(hash);
       } else {
-        setInternalSelectedHashes((prev) => {
-          const next = new Set(prev);
-          if (next.has(hash)) {
-            next.delete(hash);
-          } else {
-            next.add(hash);
-          }
-          return Array.from(next);
-        });
+        setInternalSelectedHashes((prev) => toggleSelectionHash(prev, hash));
       }
     },
     [onToggleSelectHash]
