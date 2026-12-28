@@ -1,6 +1,6 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
 
-export interface ActionMenuItem {
+interface ActionMenuItem {
   id: string;
   label: string;
   icon?: React.ReactNode;
@@ -13,7 +13,7 @@ export interface ActionMenuItem {
   onSelect: (e: React.MouseEvent<HTMLButtonElement>) => void;
 }
 
-export interface ActionMenuSeparator {
+interface ActionMenuSeparator {
   id: string;
   type: 'separator';
 }

@@ -1,6 +1,6 @@
 import React from 'react';
 
-export interface ProgressBarProps {
+interface ProgressBarProps {
   /** Current numeric progress value. Clamped between min and max. Omit (or set indeterminate) when progress is unknown. */
   value?: number;
   /** Render an indeterminate animated track and omit aria-valuenow. */

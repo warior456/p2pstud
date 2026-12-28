@@ -69,7 +69,7 @@ export function computeClampedPdfScale(
   };
 }
 
-export type PdfZoomMode = 'custom' | 'fit-width' | 'fit-page';
+type PdfZoomMode = 'custom' | 'fit-width' | 'fit-page';
 
 export interface PdfViewerProps {
   data: Uint8Array | null;

@@ -21,9 +21,9 @@ export interface BandwidthSettingsProps {
   onStatsUpdated?: () => void;
 }
 
-export type TelemetryBadgeState = 'live' | 'seeking' | 'offline';
+type TelemetryBadgeState = 'live' | 'seeking' | 'offline';
 
-export function getTelemetryBadgeState(stats?: StorageStats | null): TelemetryBadgeState {
+function getTelemetryBadgeState(stats?: StorageStats | null): TelemetryBadgeState {
   const isOnline = Boolean(stats?.is_online);
   if (!isOnline) return 'offline';
   const hasActiveConnectivity = (stats?.peer_count ?? 0) > 0 || Boolean(stats?.relay_connected);

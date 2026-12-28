@@ -1,11 +1,11 @@
 import React, { useId } from 'react';
 
-export interface FormFieldControlProps {
+interface FormFieldControlProps {
   id: string;
   'aria-describedby'?: string;
 }
 
-export interface FormFieldProps {
+interface FormFieldProps {
   /** Required accessible label text associated with the form control via htmlFor/id (WCAG H44). */
   label: string;
   /** Optional explicit id override; defaults to a stable React 18 useId() value. */

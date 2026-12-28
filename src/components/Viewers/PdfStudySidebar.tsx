@@ -4,9 +4,9 @@ import { BookOpen, FileText } from 'lucide-react';
 import { Tabs, type TabItem } from '../ui';
 import { computeClampedPdfScale } from './PdfViewer';
 
-export type SidebarTabId = 'thumbnails' | 'outline';
+type SidebarTabId = 'thumbnails' | 'outline';
 
-export const MAX_THUMBNAIL_WIDTH = 160;
+const MAX_THUMBNAIL_WIDTH = 160;
 const MAX_OUTLINE_DEPTH = 16;
 const MAX_OUTLINE_ITEMS = 1000;
 

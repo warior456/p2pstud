@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { ChevronDown, Check } from 'lucide-react';
 
-export type BannerId =
+type BannerId =
   | 'offline'
   | 'pending-deletion'
   | 'unrecognized-network'

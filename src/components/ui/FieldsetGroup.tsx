@@ -1,6 +1,6 @@
 import React, { useId } from 'react';
 
-export interface FieldsetGroupProps {
+interface FieldsetGroupProps {
   /** Required group legend text rendered inside semantic <legend> (WCAG H71 / SC 1.3.1). */
   legend: string;
   /** Optional decorative icon displayed beside the legend text. */

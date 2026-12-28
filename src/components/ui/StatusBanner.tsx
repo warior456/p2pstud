@@ -2,7 +2,7 @@ import React from 'react';
 
 export type StatusBannerUrgency = 'polite' | 'assertive';
 
-export interface StatusBannerProps extends React.HTMLAttributes<HTMLElement> {
+interface StatusBannerProps extends React.HTMLAttributes<HTMLElement> {
   /**
    * 'polite' renders role="status" with aria-live="polite" (WCAG ARIA22).
    * 'assertive' renders role="alert" with aria-live="assertive" (WCAG ARIA19).

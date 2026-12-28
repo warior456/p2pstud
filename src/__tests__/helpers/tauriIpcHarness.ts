@@ -12,25 +12,25 @@ import type {
   UpdateInfo,
 } from '../../types';
 
-export interface TauriEvent<T = unknown> {
+interface TauriEvent<T = unknown> {
   event: string;
   id: number;
   payload: T;
 }
 
-export type TauriEventCallback<T = unknown> = (event: TauriEvent<T>) => void;
+type TauriEventCallback<T = unknown> = (event: TauriEvent<T>) => void;
 
-export type TauriCommandHandler = (
+type TauriCommandHandler = (
   args: Record<string, unknown>,
   state: TauriIpcState
 ) => unknown | Promise<unknown>;
 
-export interface TauriCallRecord {
+interface TauriCallRecord {
   command: string;
   args: Record<string, unknown>;
 }
 
-export interface TauriIpcState {
+interface TauriIpcState {
   settings: AppSettings;
   databases: NetworkDatabaseInfo[];
   ssidRules: SsidRule[];

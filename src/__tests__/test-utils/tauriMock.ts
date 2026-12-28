@@ -34,7 +34,7 @@ export interface MockBlobRecord {
   is_starred?: boolean;
 }
 
-export type InvokeHandler = (args?: Record<string, unknown>) => unknown | Promise<unknown>;
+type InvokeHandler = (args?: Record<string, unknown>) => unknown | Promise<unknown>;
 
 export interface TauriMockOptions {
   files?: MockBlobRecord[];

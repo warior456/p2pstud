@@ -12,7 +12,7 @@ export interface ZipFileItem {
   data?: Uint8Array;
 }
 
-export type ZipTarget = File | ZipFileItem;
+type ZipTarget = File | ZipFileItem;
 
 interface ZipImportModalProps {
   isOpen: boolean;
