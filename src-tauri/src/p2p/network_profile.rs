@@ -16,7 +16,6 @@ use crate::storage::db::Database;
 
 pub const MAX_CAMPUS_BACKGROUND_BPS: u64 = 512 * 1024; // 512 KB/s
 pub const MAX_LECTURE_BACKGROUND_BPS: u64 = 128 * 1024; // 128 KB/s
-pub const LEDBAT_RTT_THRESHOLD_MS: u64 = 150;
 
 static CACHED_SSID: RwLock<Option<(Option<String>, Instant)>> = RwLock::new(None);
 const CACHE_TTL_SECS: u64 = 60;
@@ -307,7 +306,8 @@ pub fn resolve_network_profile(
 }
 
 /// Check what discovery flags are permitted for a given profile.
-pub fn is_discovery_allowed(profile: NetworkProfile) -> (bool, bool) {
+#[cfg(test)]
+fn is_discovery_allowed(profile: NetworkProfile) -> (bool, bool) {
     match profile {
         NetworkProfile::Campus => (false, false), // DHT disabled, mDNS disabled
         NetworkProfile::Trusted => (true, true),  // DHT enabled, mDNS enabled
