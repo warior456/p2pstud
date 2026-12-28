@@ -1348,6 +1348,143 @@ impl CatalogSyncHandler {
     }
 }
 
+/// Serialize a `SyncMessage` reply, write it to `send` within `io_timeout`,
+/// and record uploaded bytes on success. Returns `Some(len)` when written and
+/// accounted, or `None` if serialization, write, or timeout failed.
+async fn write_sync_reply<W>(
+    send: &mut W,
+    reply: &SyncMessage,
+    io_timeout: std::time::Duration,
+) -> Option<u64>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncWriteExt;
+
+    let reply_bytes = serde_json::to_vec(reply).ok()?;
+    let len = reply_bytes.len() as u64;
+    if matches!(
+        tokio::time::timeout(io_timeout, send.write_all(&reply_bytes)).await,
+        Ok(Ok(()))
+    ) {
+        crate::p2p::bandwidth::record_global_upload(len);
+        Some(len)
+    } else {
+        None
+    }
+}
+
+/// Shared QUIC connection accept loop for catalog sync protocol handlers.
+///
+/// Enforces staleness checks, races `accept_bi` against `shutdown_rx`, applies
+/// per-peer rate limiting and global `sync_stream_semaphore` concurrency permits
+/// (held until `send.finish()` completes), performs timed `recv.read_to_end`,
+/// re-verifies `db.network_generation() == expected_gen` before download accounting,
+/// and dispatches valid `SyncMessage` frames to `on_message`.
+async fn accept_sync_connection<FStale, FMsg, Fut>(
+    connection: iroh::endpoint::Connection,
+    db: Arc<Database>,
+    expected_gen: u64,
+    mut shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    is_stale: FStale,
+    on_message: FMsg,
+) -> std::result::Result<(), iroh::protocol::AcceptError>
+where
+    FStale: Fn() -> bool + Send,
+    FMsg: Fn(
+            SyncMessage,
+            iroh::endpoint::SendStream,
+            iroh::EndpointId,
+            Option<String>,
+            std::time::Duration,
+        ) -> Fut
+        + Send
+        + Sync
+        + 'static,
+    Fut: Future<Output = iroh::endpoint::SendStream> + Send + 'static,
+{
+    // SECURITY (AUDIT-27, F-03): Reject connections on stale routers or switched generations.
+    if is_stale() {
+        connection.close(4u32.into(), b"network_switched");
+        return Ok(());
+    }
+
+    let remote_id = connection.remote_id();
+    let sender_peer = Some(remote_id.to_string());
+    let on_message = Arc::new(on_message);
+
+    // Loop to accept all incoming bi-directional streams on this connection,
+    // racing against router shutdown so network switches immediately terminate active connections.
+    loop {
+        if let Some(ref rx) = shutdown_rx {
+            if *rx.borrow() {
+                connection.close(4u32.into(), b"network_switched");
+                break;
+            }
+        }
+        let next_stream = match shutdown_rx.as_mut() {
+            Some(rx) => {
+                tokio::select! {
+                    res = connection.accept_bi() => Some(res),
+                    _ = async {
+                        loop {
+                            if rx.changed().await.is_err() || *rx.borrow() {
+                                break;
+                            }
+                        }
+                    } => None,
+                }
+            }
+            None => Some(connection.accept_bi().await),
+        };
+
+        let Some(Ok((mut send, mut recv))) = next_stream else {
+            if next_stream.is_none() {
+                connection.close(4u32.into(), b"network_switched");
+            }
+            break;
+        };
+
+        if is_stale() {
+            connection.close(4u32.into(), b"network_switched");
+            break;
+        }
+        if !check_peer_sync_rate_limit(remote_id) {
+            tracing::warn!(remote = %remote_id, "Catalog sync rate limit exceeded; rejecting stream");
+            let _ = send.finish();
+            continue;
+        }
+        let Ok(permit) = sync_stream_semaphore().clone().try_acquire_owned() else {
+            tracing::warn!(remote = %remote_id, "Global sync concurrency limit reached; rejecting stream");
+            let _ = send.finish();
+            continue;
+        };
+
+        let db = db.clone();
+        let sender_peer = sender_peer.clone();
+        let on_message = Arc::clone(&on_message);
+        tokio::spawn(async move {
+            let _permit = permit;
+            let io_timeout = std::time::Duration::from_secs(15);
+            if let Ok(Ok(bytes)) =
+                tokio::time::timeout(io_timeout, recv.read_to_end(2 * 1024 * 1024)).await
+            {
+                // Re-verify generation after async read completes (F-03).
+                if db.network_generation() != expected_gen {
+                    let _ = send.finish();
+                    return;
+                }
+                crate::p2p::bandwidth::record_global_download(bytes.len() as u64);
+                if let Ok(msg) = serde_json::from_slice::<SyncMessage>(&bytes) {
+                    send = on_message(msg, send, remote_id, sender_peer, io_timeout).await;
+                }
+            }
+            let _ = send.finish();
+        });
+    }
+    Ok(())
+}
+
 impl ProtocolHandler for CatalogSyncHandler {
     fn accept(
         &self,
@@ -1355,169 +1492,100 @@ impl ProtocolHandler for CatalogSyncHandler {
     ) -> impl Future<Output = std::result::Result<(), iroh::protocol::AcceptError>> + Send {
         let this = self.clone();
         async move {
-            // SECURITY (AUDIT-27, F-03): Reject connections on stale routers or switched generations.
-            if this.db.network_generation() != this.expected_gen
-                || this.expected_alpn != get_sync_alpn(&this.db)
-            {
-                connection.close(4u32.into(), b"network_switched");
-                return Ok(());
-            }
+            let db = this.db.clone();
+            let expected_gen = this.expected_gen;
+            let shutdown_rx = this.shutdown_rx.clone();
+            let stale_check_handler = this.clone();
 
-            let remote_id = connection.remote_id();
-            let sender_peer = Some(remote_id.to_string());
-            let mut shutdown_rx = this.shutdown_rx.clone();
-
-            // Loop to accept all incoming bi-directional streams on this connection,
-            // racing against router shutdown so network switches immediately terminate active connections.
-            loop {
-                if let Some(ref rx) = shutdown_rx {
-                    if *rx.borrow() {
-                        connection.close(4u32.into(), b"network_switched");
-                        break;
-                    }
-                }
-                let next_stream = match shutdown_rx.as_mut() {
-                    Some(rx) => {
-                        tokio::select! {
-                            res = connection.accept_bi() => Some(res),
-                            _ = async {
-                                loop {
-                                    if rx.changed().await.is_err() || *rx.borrow() {
-                                        break;
-                                    }
-                                }
-                            } => None,
-                        }
-                    }
-                    None => Some(connection.accept_bi().await),
-                };
-
-                let Some(Ok((mut send, mut recv))) = next_stream else {
-                    if next_stream.is_none() {
-                        connection.close(4u32.into(), b"network_switched");
-                    }
-                    break;
-                };
-
-                if this.db.network_generation() != this.expected_gen
-                    || this.expected_alpn != get_sync_alpn(&this.db)
-                {
-                    connection.close(4u32.into(), b"network_switched");
-                    break;
-                }
-                if !check_peer_sync_rate_limit(remote_id) {
-                    tracing::warn!(remote = %remote_id, "Catalog sync rate limit exceeded; rejecting stream");
-                    let _ = send.finish();
-                    continue;
-                }
-                let Ok(permit) = sync_stream_semaphore().clone().try_acquire_owned() else {
-                    tracing::warn!(remote = %remote_id, "Global sync concurrency limit reached; rejecting stream");
-                    let _ = send.finish();
-                    continue;
-                };
-                let this = this.clone();
-                let sender_peer = sender_peer.clone();
-                let is_private_swarm = this.is_private;
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    let io_timeout = std::time::Duration::from_secs(15);
-                    if let Ok(Ok(bytes)) =
-                        tokio::time::timeout(io_timeout, recv.read_to_end(2 * 1024 * 1024)).await
-                    {
-                        // Re-verify generation after async read completes (F-03).
-                        if this.db.network_generation() != this.expected_gen {
-                            let _ = send.finish();
-                            return;
-                        }
-                        crate::p2p::bandwidth::record_global_download(bytes.len() as u64);
-                        if let Ok(msg) = serde_json::from_slice::<SyncMessage>(&bytes) {
-                            if is_private_swarm {
-                                if matches!(msg, SyncMessage::SwarmAuthChallenge { .. }) {
-                                    if !check_swarm_auth_failure_backoff(remote_id) {
-                                        tracing::warn!(
-                                            remote = %remote_id,
-                                            "Rate-limited private-swarm auth challenge after repeated failures"
-                                        );
-                                        let _ = send.finish();
-                                        return;
-                                    }
-                                    match this.handle_message(msg, sender_peer.as_deref()).await {
-                                        Ok(Some(reply)) => {
-                                            // Peer proved knowledge of `network_secret` bound to both EndpointIds
-                                            // and this exact network generation (F-03).
-                                            if this.db.network_generation() == this.expected_gen {
-                                                register_active_peer_for_swarm(
-                                                    remote_id,
-                                                    this.swarm_id,
-                                                    this.expected_gen,
-                                                    &this.db,
-                                                );
-                                                record_authenticated_swarm_peer_for_swarm(
-                                                    remote_id,
-                                                    this.swarm_id,
-                                                    this.expected_gen,
-                                                    &this.db,
-                                                );
-                                                if let Ok(reply_bytes) = serde_json::to_vec(&reply) {
-                                                    let len = reply_bytes.len() as u64;
-                                                    if tokio::time::timeout(io_timeout, send.write_all(&reply_bytes))
-                                                        .await
-                                                        .is_ok()
-                                                    {
-                                                        crate::p2p::bandwidth::record_global_upload(len);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        _ => {
-                                            record_swarm_auth_failure(remote_id);
-                                            tracing::warn!(
-                                                remote = %remote_id,
-                                                "Rejected unauthenticated private-swarm auth challenge"
-                                            );
-                                        }
-                                    }
-                                } else if is_authenticated_swarm_peer_for_swarm(remote_id, this.swarm_id, this.expected_gen) {
-                                    if let Ok(Some(reply)) = this.handle_message(msg, sender_peer.as_deref()).await {
-                                        if let Ok(reply_bytes) = serde_json::to_vec(&reply) {
-                                            let len = reply_bytes.len() as u64;
-                                            if tokio::time::timeout(io_timeout, send.write_all(&reply_bytes))
-                                                .await
-                                                .is_ok()
-                                            {
-                                                crate::p2p::bandwidth::record_global_upload(len);
-                                            }
-                                        }
-                                    }
-                                } else {
+            accept_sync_connection(
+                connection,
+                db,
+                expected_gen,
+                shutdown_rx,
+                move || {
+                    stale_check_handler.db.network_generation() != stale_check_handler.expected_gen
+                        || stale_check_handler.expected_alpn
+                            != get_sync_alpn(&stale_check_handler.db)
+                },
+                move |msg, mut send, remote_id, sender_peer, io_timeout| {
+                    let this = this.clone();
+                    async move {
+                        if this.is_private {
+                            if matches!(msg, SyncMessage::SwarmAuthChallenge { .. }) {
+                                if !check_swarm_auth_failure_backoff(remote_id) {
                                     tracing::warn!(
                                         remote = %remote_id,
-                                        "Rejected unauthenticated sync message on private swarm"
+                                        "Rate-limited private-swarm auth challenge after repeated failures"
                                     );
+                                    return send;
                                 }
-                            } else {
-                                // SECURITY (AUDIT-43, F-03): On open swarms, register only in
-                                // generation-bound ACTIVE_SWARM_PEERS and NEVER insert into
-                                // authenticated_swarm_peers (private-swarm auth requires cryptographic proof).
-                                register_active_peer_for_swarm(remote_id, this.swarm_id, this.expected_gen, &this.db);
-                                if let Ok(Some(reply)) = this.handle_message(msg, sender_peer.as_deref()).await {
-                                    if let Ok(reply_bytes) = serde_json::to_vec(&reply) {
-                                        let len = reply_bytes.len() as u64;
-                                        if tokio::time::timeout(io_timeout, send.write_all(&reply_bytes))
-                                            .await
-                                            .is_ok()
-                                        {
-                                            crate::p2p::bandwidth::record_global_upload(len);
+                                match this.handle_message(msg, sender_peer.as_deref()).await {
+                                    Ok(Some(reply)) => {
+                                        // Peer proved knowledge of `network_secret` bound to both EndpointIds
+                                        // and this exact network generation (F-03).
+                                        if this.db.network_generation() == this.expected_gen {
+                                            register_active_peer_for_swarm(
+                                                remote_id,
+                                                this.swarm_id,
+                                                this.expected_gen,
+                                                &this.db,
+                                            );
+                                            record_authenticated_swarm_peer_for_swarm(
+                                                remote_id,
+                                                this.swarm_id,
+                                                this.expected_gen,
+                                                &this.db,
+                                            );
+                                            let _ =
+                                                write_sync_reply(&mut send, &reply, io_timeout)
+                                                    .await;
                                         }
                                     }
+                                    _ => {
+                                        record_swarm_auth_failure(remote_id);
+                                        tracing::warn!(
+                                            remote = %remote_id,
+                                            "Rejected unauthenticated private-swarm auth challenge"
+                                        );
+                                    }
                                 }
+                            } else if is_authenticated_swarm_peer_for_swarm(
+                                remote_id,
+                                this.swarm_id,
+                                this.expected_gen,
+                            ) {
+                                if let Ok(Some(reply)) =
+                                    this.handle_message(msg, sender_peer.as_deref()).await
+                                {
+                                    let _ = write_sync_reply(&mut send, &reply, io_timeout).await;
+                                }
+                            } else {
+                                tracing::warn!(
+                                    remote = %remote_id,
+                                    "Rejected unauthenticated sync message on private swarm"
+                                );
+                            }
+                        } else {
+                            // SECURITY (AUDIT-43, F-03): On open swarms, register only in
+                            // generation-bound ACTIVE_SWARM_PEERS and NEVER insert into
+                            // authenticated_swarm_peers (private-swarm auth requires cryptographic proof).
+                            register_active_peer_for_swarm(
+                                remote_id,
+                                this.swarm_id,
+                                this.expected_gen,
+                                &this.db,
+                            );
+                            if let Ok(Some(reply)) =
+                                this.handle_message(msg, sender_peer.as_deref()).await
+                            {
+                                let _ = write_sync_reply(&mut send, &reply, io_timeout).await;
                             }
                         }
+                        send
                     }
-                    let _ = send.finish();
-                });
-            }
-            Ok(())
+                },
+            )
+            .await
         }
     }
 }
@@ -1563,241 +1631,176 @@ impl ProtocolHandler for MultiPrivateCatalogSyncHandler {
     ) -> impl Future<Output = std::result::Result<(), iroh::protocol::AcceptError>> + Send {
         let this = self.clone();
         async move {
-            if this.primary_db.network_generation() != this.expected_gen
-                || this.workspaces.is_empty()
-            {
-                connection.close(4u32.into(), b"network_switched");
-                return Ok(());
-            }
-
-            let remote_id = connection.remote_id();
-            let sender_peer = Some(remote_id.to_string());
-            let mut shutdown_rx = this.shutdown_rx.clone();
+            let db = this.primary_db.clone();
+            let expected_gen = this.expected_gen;
+            let shutdown_rx = this.shutdown_rx.clone();
+            let stale_check_handler = this.clone();
             let bound_handler: Arc<tokio::sync::RwLock<Option<Arc<CatalogSyncHandler>>>> =
                 Arc::new(tokio::sync::RwLock::new(None));
+            let conn_for_rebind = connection.clone();
 
-            loop {
-                if let Some(ref rx) = shutdown_rx {
-                    if *rx.borrow() {
-                        connection.close(4u32.into(), b"network_switched");
-                        break;
-                    }
-                }
-                let next_stream = match shutdown_rx.as_mut() {
-                    Some(rx) => {
-                        tokio::select! {
-                            res = connection.accept_bi() => Some(res),
-                            _ = async {
-                                loop {
-                                    if rx.changed().await.is_err() || *rx.borrow() {
-                                        break;
-                                    }
+            accept_sync_connection(
+                connection,
+                db,
+                expected_gen,
+                shutdown_rx,
+                move || {
+                    stale_check_handler.primary_db.network_generation()
+                        != stale_check_handler.expected_gen
+                        || stale_check_handler.workspaces.is_empty()
+                },
+                move |msg, mut send, remote_id, sender_peer, io_timeout| {
+                    let this = this.clone();
+                    let bound_handler = bound_handler.clone();
+                    let conn_for_stream = conn_for_rebind.clone();
+                    async move {
+                        match msg {
+                            SyncMessage::SwarmAuthChallenge {
+                                nonce_hex,
+                                client_mac_hex,
+                            } => {
+                                if !check_swarm_auth_failure_backoff(remote_id) {
+                                    tracing::warn!(
+                                        remote = %remote_id,
+                                        "Rate-limited private-swarm auth challenge after repeated failures"
+                                    );
+                                    return send;
                                 }
-                            } => None,
-                        }
-                    }
-                    None => Some(connection.accept_bi().await),
-                };
-
-                let Some(Ok((mut send, mut recv))) = next_stream else {
-                    if next_stream.is_none() {
-                        connection.close(4u32.into(), b"network_switched");
-                    }
-                    break;
-                };
-
-                if this.primary_db.network_generation() != this.expected_gen {
-                    connection.close(4u32.into(), b"network_switched");
-                    break;
-                }
-                if !check_peer_sync_rate_limit(remote_id) {
-                    tracing::warn!(remote = %remote_id, "Catalog sync rate limit exceeded; rejecting stream");
-                    let _ = send.finish();
-                    continue;
-                }
-                let Ok(permit) = sync_stream_semaphore().clone().try_acquire_owned() else {
-                    tracing::warn!(remote = %remote_id, "Global sync concurrency limit reached; rejecting stream");
-                    let _ = send.finish();
-                    continue;
-                };
-                let this = this.clone();
-                let sender_peer = sender_peer.clone();
-                let bound_handler = bound_handler.clone();
-                let conn_for_stream = connection.clone();
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    let io_timeout = std::time::Duration::from_secs(15);
-                    if let Ok(Ok(bytes)) =
-                        tokio::time::timeout(io_timeout, recv.read_to_end(2 * 1024 * 1024)).await
-                    {
-                        if this.primary_db.network_generation() != this.expected_gen {
-                            let _ = send.finish();
-                            return;
-                        }
-                        crate::p2p::bandwidth::record_global_download(bytes.len() as u64);
-                        if let Ok(msg) = serde_json::from_slice::<SyncMessage>(&bytes) {
-                            match msg {
-                                SyncMessage::SwarmAuthChallenge {
-                                    nonce_hex,
-                                    client_mac_hex,
-                                } => {
-                                    if !check_swarm_auth_failure_backoff(remote_id) {
-                                        tracing::warn!(
-                                            remote = %remote_id,
-                                            "Rate-limited private-swarm auth challenge after repeated failures"
-                                        );
-                                        let _ = send.finish();
-                                        return;
-                                    }
-                                    let peer_id_str = sender_peer.as_deref().unwrap_or("");
-                                    // Full scan over all workspaces (constant iteration count; avoids
-                                    // short-circuit index timing leaks, HIGH-3).
-                                    let matched = hex::decode(&nonce_hex)
-                                        .ok()
-                                        .filter(|n| n.len() == 32)
-                                        .and_then(|nonce| {
-                                            this.workspaces.iter().fold(None, |acc, ws| {
-                                                let Some(key) = ws.auth_key.as_ref() else {
-                                                    return acc;
-                                                };
-                                                let ok = verify_swarm_auth_mac_with_key(
+                                let peer_id_str = sender_peer.as_deref().unwrap_or("");
+                                // Full scan over all workspaces (constant iteration count; avoids
+                                // short-circuit index timing leaks, HIGH-3).
+                                let matched = hex::decode(&nonce_hex)
+                                    .ok()
+                                    .filter(|n| n.len() == 32)
+                                    .and_then(|nonce| {
+                                        this.workspaces.iter().fold(None, |acc, ws| {
+                                            let Some(key) = ws.auth_key.as_ref() else {
+                                                return acc;
+                                            };
+                                            let ok = verify_swarm_auth_mac_with_key(
+                                                key,
+                                                "client",
+                                                peer_id_str,
+                                                &ws.our_node_id,
+                                                &nonce,
+                                                &client_mac_hex,
+                                            );
+                                            if ok && acc.is_none() {
+                                                let server_mac = compute_swarm_auth_mac_with_key(
                                                     key,
-                                                    "client",
+                                                    "server",
                                                     peer_id_str,
                                                     &ws.our_node_id,
                                                     &nonce,
-                                                    &client_mac_hex,
                                                 );
-                                                if ok && acc.is_none() {
-                                                    let server_mac = compute_swarm_auth_mac_with_key(
-                                                        key,
-                                                        "server",
-                                                        peer_id_str,
-                                                        &ws.our_node_id,
-                                                        &nonce,
-                                                    );
-                                                    Some((
-                                                        Arc::clone(ws),
-                                                        SyncMessage::SwarmAuthResponse {
-                                                            server_mac_hex: hex::encode(server_mac),
-                                                        },
-                                                    ))
-                                                } else {
-                                                    acc
-                                                }
-                                            })
-                                        });
-
-                                    match matched {
-                                        Some((ws, reply)) => {
-                                            if this.primary_db.network_generation() == this.expected_gen {
-                                                // SECURITY (HIGH-3): Bind each /p2pstud/sync/2 QUIC
-                                                // connection to at most ONE SwarmId for its lifetime
-                                                // so interleaved streams can never race across workspaces.
-                                                let rebind_violation = {
-                                                    let mut guard = bound_handler.write().await;
-                                                    match guard.as_ref() {
-                                                        Some(existing) if existing.swarm_id != ws.swarm_id => true,
-                                                        Some(_) => false,
-                                                        None => {
-                                                            *guard = Some(Arc::clone(&ws));
-                                                            false
-                                                        }
-                                                    }
-                                                };
-                                                if rebind_violation {
-                                                    tracing::warn!(
-                                                        remote = %remote_id,
-                                                        "Rejected cross-workspace rebind attempt on /p2pstud/sync/2 connection"
-                                                    );
-                                                    conn_for_stream.close(2u32.into(), b"cross_swarm_rebind");
-                                                    let _ = send.finish();
-                                                    return;
-                                                }
-                                                register_active_peer_for_swarm(
-                                                    remote_id,
-                                                    ws.swarm_id,
-                                                    this.expected_gen,
-                                                    &this.primary_db,
-                                                );
-                                                record_authenticated_swarm_peer_for_swarm(
-                                                    remote_id,
-                                                    ws.swarm_id,
-                                                    this.expected_gen,
-                                                    &this.primary_db,
-                                                );
-                                                if let Ok(reply_bytes) = serde_json::to_vec(&reply) {
-                                                    let len = reply_bytes.len() as u64;
-                                                    if tokio::time::timeout(
-                                                        io_timeout,
-                                                        send.write_all(&reply_bytes),
-                                                    )
-                                                    .await
-                                                    .is_ok()
-                                                    {
-                                                        crate::p2p::bandwidth::record_global_upload(len);
-                                                    }
-                                                }
+                                                Some((
+                                                    Arc::clone(ws),
+                                                    SyncMessage::SwarmAuthResponse {
+                                                        server_mac_hex: hex::encode(server_mac),
+                                                    },
+                                                ))
+                                            } else {
+                                                acc
                                             }
-                                        }
-                                        None => {
-                                            record_swarm_auth_failure(remote_id);
-                                            tracing::warn!(
-                                                remote = %remote_id,
-                                                "Rejected unauthenticated private-swarm auth challenge (matched no enabled workspace)"
+                                        })
+                                    });
+
+                                match matched {
+                                    Some((ws, reply)) => {
+                                        if this.primary_db.network_generation() == this.expected_gen
+                                        {
+                                            // SECURITY (HIGH-3): Bind each /p2pstud/sync/2 QUIC
+                                            // connection to at most ONE SwarmId for its lifetime
+                                            // so interleaved streams can never race across workspaces.
+                                            let rebind_violation = {
+                                                let mut guard = bound_handler.write().await;
+                                                match guard.as_ref() {
+                                                    Some(existing)
+                                                        if existing.swarm_id != ws.swarm_id =>
+                                                    {
+                                                        true
+                                                    }
+                                                    Some(_) => false,
+                                                    None => {
+                                                        *guard = Some(Arc::clone(&ws));
+                                                        false
+                                                    }
+                                                }
+                                            };
+                                            if rebind_violation {
+                                                tracing::warn!(
+                                                    remote = %remote_id,
+                                                    "Rejected cross-workspace rebind attempt on /p2pstud/sync/2 connection"
+                                                );
+                                                conn_for_stream
+                                                    .close(2u32.into(), b"cross_swarm_rebind");
+                                                return send;
+                                            }
+                                            register_active_peer_for_swarm(
+                                                remote_id,
+                                                ws.swarm_id,
+                                                this.expected_gen,
+                                                &this.primary_db,
                                             );
+                                            record_authenticated_swarm_peer_for_swarm(
+                                                remote_id,
+                                                ws.swarm_id,
+                                                this.expected_gen,
+                                                &this.primary_db,
+                                            );
+                                            let _ =
+                                                write_sync_reply(&mut send, &reply, io_timeout)
+                                                    .await;
                                         }
                                     }
-                                }
-                                other_msg => {
-                                    // SECURITY (CRITICAL-1, HIGH-3): Require per-connection SwarmAuthChallenge
-                                    // unconditionally on `/p2pstud/sync/2` (no single-workspace fallback).
-                                    let target = {
-                                        let guard = bound_handler.read().await;
-                                        guard.as_ref().map(Arc::clone)
-                                    };
-                                    if let Some(ws) = target {
-                                        if is_authenticated_swarm_peer_for_swarm(
-                                            remote_id,
-                                            ws.swarm_id,
-                                            this.expected_gen,
-                                        ) {
-                                            if let Ok(Some(reply)) =
-                                                ws.handle_message(other_msg, sender_peer.as_deref()).await
-                                            {
-                                                if let Ok(reply_bytes) = serde_json::to_vec(&reply) {
-                                                    let len = reply_bytes.len() as u64;
-                                                    if tokio::time::timeout(
-                                                        io_timeout,
-                                                        send.write_all(&reply_bytes),
-                                                    )
-                                                    .await
-                                                    .is_ok()
-                                                    {
-                                                        crate::p2p::bandwidth::record_global_upload(len);
-                                                    }
-                                                }
-                                            }
-                                        } else {
-                                            tracing::warn!(
-                                                remote = %remote_id,
-                                                "Rejected unauthenticated sync message on private swarm"
-                                            );
-                                        }
-                                    } else {
+                                    None => {
+                                        record_swarm_auth_failure(remote_id);
                                         tracing::warn!(
                                             remote = %remote_id,
-                                            "Rejected unbound sync message on private swarm (SwarmAuthChallenge required)"
+                                            "Rejected unauthenticated private-swarm auth challenge (matched no enabled workspace)"
                                         );
                                     }
                                 }
                             }
+                            other_msg => {
+                                // SECURITY (CRITICAL-1, HIGH-3): Require per-connection SwarmAuthChallenge
+                                // unconditionally on `/p2pstud/sync/2` (no single-workspace fallback).
+                                let target = {
+                                    let guard = bound_handler.read().await;
+                                    guard.as_ref().map(Arc::clone)
+                                };
+                                if let Some(ws) = target {
+                                    if is_authenticated_swarm_peer_for_swarm(
+                                        remote_id,
+                                        ws.swarm_id,
+                                        this.expected_gen,
+                                    ) {
+                                        if let Ok(Some(reply)) =
+                                            ws.handle_message(other_msg, sender_peer.as_deref()).await
+                                        {
+                                            let _ =
+                                                write_sync_reply(&mut send, &reply, io_timeout)
+                                                    .await;
+                                        }
+                                    } else {
+                                        tracing::warn!(
+                                            remote = %remote_id,
+                                            "Rejected unauthenticated sync message on private swarm"
+                                        );
+                                    }
+                                } else {
+                                    tracing::warn!(
+                                        remote = %remote_id,
+                                        "Rejected unbound sync message on private swarm (SwarmAuthChallenge required)"
+                                    );
+                                }
+                            }
                         }
+                        send
                     }
-                    let _ = send.finish();
-                });
-            }
-            Ok(())
+                },
+            )
+            .await
         }
     }
 }
@@ -2801,15 +2804,14 @@ where
     ordered.into_iter().flatten().collect()
 }
 
-/// Fan out `sync_catalog_with_peer` across `peer_addrs` with bounded concurrency and
-/// per-peer timeouts so slow or unresponsive peers do not block remaining peers.
-pub async fn sync_catalog_with_peers(
+async fn fan_out_peer_sync(
     endpoint: &Endpoint,
     db: &Arc<Database>,
     store: Option<&iroh_blobs::store::fs::FsStore>,
     peer_addrs: Vec<EndpointAddr>,
     max_concurrency: usize,
     per_peer_timeout: std::time::Duration,
+    respect_cooldown: bool,
 ) {
     if peer_addrs.is_empty() {
         return;
@@ -2828,9 +2830,35 @@ pub async fn sync_catalog_with_peers(
             let db = db.clone();
             let store = store.clone();
             async move {
-                let _ = sync_catalog_with_peer(&endpoint, &db, store.as_ref(), addr).await;
+                if respect_cooldown {
+                    let _ = sync_catalog_with_peer_if_due(&endpoint, &db, store.as_ref(), addr).await;
+                } else {
+                    let _ = sync_catalog_with_peer(&endpoint, &db, store.as_ref(), addr).await;
+                }
             }
         },
+    )
+    .await;
+}
+
+/// Fan out `sync_catalog_with_peer` across `peer_addrs` with bounded concurrency and
+/// per-peer timeouts so slow or unresponsive peers do not block remaining peers.
+pub async fn sync_catalog_with_peers(
+    endpoint: &Endpoint,
+    db: &Arc<Database>,
+    store: Option<&iroh_blobs::store::fs::FsStore>,
+    peer_addrs: Vec<EndpointAddr>,
+    max_concurrency: usize,
+    per_peer_timeout: std::time::Duration,
+) {
+    fan_out_peer_sync(
+        endpoint,
+        db,
+        store,
+        peer_addrs,
+        max_concurrency,
+        per_peer_timeout,
+        false,
     )
     .await;
 }
@@ -2845,26 +2873,14 @@ pub async fn sync_catalog_with_peers_if_due(
     max_concurrency: usize,
     per_peer_timeout: std::time::Duration,
 ) {
-    if peer_addrs.is_empty() {
-        return;
-    }
-
-    let endpoint = endpoint.clone();
-    let db = db.clone();
-    let store = store.cloned();
-
-    run_bounded_concurrent(
+    fan_out_peer_sync(
+        endpoint,
+        db,
+        store,
         peer_addrs,
         max_concurrency,
-        Some(per_peer_timeout),
-        move |addr| {
-            let endpoint = endpoint.clone();
-            let db = db.clone();
-            let store = store.clone();
-            async move {
-                let _ = sync_catalog_with_peer_if_due(&endpoint, &db, store.as_ref(), addr).await;
-            }
-        },
+        per_peer_timeout,
+        true,
     )
     .await;
 }
@@ -6464,5 +6480,65 @@ mod tests {
         assert_eq!(stealth_local.ip_addrs().count(), 0);
         let local_relays: Vec<_> = stealth_local.relay_urls().cloned().collect();
         assert_eq!(local_relays, vec![custom_relay]);
+    }
+
+    #[tokio::test]
+    async fn write_sync_reply_serializes_accounts_upload_and_handles_timeout() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        use tokio::io::AsyncReadExt;
+
+        struct StalledWriter;
+        impl tokio::io::AsyncWrite for StalledWriter {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Poll::Pending
+            }
+
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Pending
+            }
+
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Pending
+            }
+        }
+
+        let reply = SyncMessage::SwarmAuthResponse {
+            server_mac_hex: "ab".repeat(32),
+        };
+        let expected_bytes = serde_json::to_vec(&reply).unwrap();
+
+        // 1. Successful write serializes the reply and returns accounted byte count.
+        let (mut client, mut server) = tokio::io::duplex(1024);
+        let written = write_sync_reply(&mut server, &reply, std::time::Duration::from_secs(1)).await;
+        assert_eq!(written, Some(expected_bytes.len() as u64));
+        drop(server);
+
+        let mut received = Vec::new();
+        client.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received, expected_bytes);
+
+        // 2. Stalled writer times out and does not record upload bytes.
+        let mut stalled = StalledWriter;
+        let timed_out =
+            write_sync_reply(&mut stalled, &reply, std::time::Duration::from_millis(20)).await;
+        assert_eq!(timed_out, None);
+
+        // 3. Broken/closed stream returns None without recording upload bytes.
+        let (closed_client, mut broken_server) = tokio::io::duplex(1024);
+        drop(closed_client);
+        let failed =
+            write_sync_reply(&mut broken_server, &reply, std::time::Duration::from_secs(1)).await;
+        assert_eq!(failed, None);
     }
 }
