@@ -751,14 +751,91 @@ async fn save_note_impl(
     Ok(new_hash)
 }
 
-/// Upload a file to the shared cloud workspace via in-memory bytes (e.g. from UI file input).
+/// Decode a UTF-8 percent-encoded IPC header value (produced by JS `encodeURIComponent`).
+/// Unlike `application/x-www-form-urlencoded`, `+` is preserved literally.
+pub(crate) fn decode_ipc_header_value(raw: &str) -> Result<String, String> {
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("Invalid percent-encoding in IPC header".to_string());
+            }
+            let hi = (bytes[i + 1] as char)
+                .to_digit(16)
+                .ok_or_else(|| "Invalid percent-encoding in IPC header".to_string())?;
+            let lo = (bytes[i + 2] as char)
+                .to_digit(16)
+                .ok_or_else(|| "Invalid percent-encoding in IPC header".to_string())?;
+            decoded.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(decoded).map_err(|_| "IPC header is not valid UTF-8".to_string())
+}
+
+pub(crate) fn extract_upload_file_bytes_request(
+    headers: &tauri::http::HeaderMap,
+    body: &tauri::ipc::InvokeBody,
+) -> Result<(String, Vec<u8>), String> {
+    let raw_name = headers
+        .get("x-file-name")
+        .ok_or_else(|| "Missing required 'x-file-name' IPC header".to_string())?
+        .to_str()
+        .map_err(|_| "Invalid ASCII in 'x-file-name' IPC header".to_string())?;
+    let name = decode_ipc_header_value(raw_name)?;
+    if name.trim().is_empty() {
+        return Err("Invalid filename: name cannot be empty".to_string());
+    }
+    let data = match body {
+        tauri::ipc::InvokeBody::Raw(bytes) => bytes.clone(),
+        tauri::ipc::InvokeBody::Json(_) => {
+            return Err("Expected raw binary IPC body for upload_file_bytes".to_string());
+        }
+    };
+    Ok((name, data))
+}
+
+pub(crate) fn extract_import_zip_bytes_request(
+    headers: &tauri::http::HeaderMap,
+    body: &tauri::ipc::InvokeBody,
+) -> Result<(Vec<u8>, Option<String>), String> {
+    let target_folder = match headers.get("x-target-folder") {
+        Some(val) => {
+            let raw = val
+                .to_str()
+                .map_err(|_| "Invalid ASCII in 'x-target-folder' IPC header".to_string())?;
+            let decoded = decode_ipc_header_value(raw)?;
+            if decoded.trim().is_empty() {
+                None
+            } else {
+                Some(decoded)
+            }
+        }
+        None => None,
+    };
+    let data = match body {
+        tauri::ipc::InvokeBody::Raw(bytes) => bytes.clone(),
+        tauri::ipc::InvokeBody::Json(_) => {
+            return Err("Expected raw binary IPC body for import_zip_bytes".to_string());
+        }
+    };
+    Ok((data, target_folder))
+}
+
+/// Upload a file to the shared cloud workspace via raw binary IPC (`tauri::ipc::Request`)
+/// with the target filename supplied in the percent-encoded `x-file-name` header.
 #[tauri::command]
 pub async fn upload_file_bytes(
     app: AppHandle,
-    name: String,
-    data: Vec<u8>,
+    request: tauri::ipc::Request<'_>,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
+    let (name, data) = extract_upload_file_bytes_request(request.headers(), request.body())?;
     upload_file_bytes_impl(Some(&app), name, data, &state).await
 }
 
@@ -2078,8 +2155,8 @@ pub struct ZipImportSummary {
     pub errors: Vec<String>,
 }
 
-/// File metadata returned by native file selection dialogs.
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+/// File metadata returned by native file selection dialogs and native drag-and-drop events.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct SelectedFileInfo {
     pub path: String,
     pub name: String,
@@ -2720,14 +2797,16 @@ pub async fn import_zip_archive_internal<R: std::io::Read + std::io::Seek + Send
     Ok(summary)
 }
 
-/// Unpack and import in-memory ZIP archive bytes (e.g. from web drag-and-drop).
+/// Unpack and import in-memory ZIP archive bytes via raw binary IPC (`tauri::ipc::Request`)
+/// with an optional percent-encoded `x-target-folder` header.
 #[tauri::command]
 pub async fn import_zip_bytes(
     app: AppHandle,
-    data: Vec<u8>,
-    target_folder: Option<String>,
+    request: tauri::ipc::Request<'_>,
     state: State<'_, AppState>,
 ) -> Result<ZipImportSummary, String> {
+    let (data, target_folder) =
+        extract_import_zip_bytes_request(request.headers(), request.body())?;
     import_zip_bytes_impl(Some(&app), data, target_folder, &state).await
 }
 

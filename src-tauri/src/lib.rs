@@ -245,6 +245,77 @@ impl AppState {
     }
 }
 
+/// Structured payload emitted to the frontend when OS files are dropped onto the window.
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+pub struct NativeFileDropPayload {
+    pub files: Vec<commands::file_cmds::SelectedFileInfo>,
+    pub rejected: Vec<String>,
+}
+
+/// Inspect OS-dropped filesystem paths on the Rust backend, register regular files in
+/// `AppState`'s AUDIT-09 / F-10 allowlist, and reject directories or non-regular files
+/// with clear user-facing error descriptions.
+pub(crate) fn process_dropped_paths(
+    state: &AppState,
+    paths: &[std::path::PathBuf],
+) -> NativeFileDropPayload {
+    let mut files = Vec::new();
+    let mut rejected = Vec::new();
+
+    for path in paths {
+        let display_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| "dropped item".to_string());
+
+        let meta = match std::fs::metadata(path) {
+            Ok(m) => m,
+            Err(_) => {
+                rejected.push(format!(
+                    "\"{display_name}\" could not be accessed or does not exist"
+                ));
+                continue;
+            }
+        };
+
+        if meta.is_dir() {
+            rejected.push(format!(
+                "\"{display_name}\" is a folder (compress as a .zip archive or drop individual files instead)"
+            ));
+            continue;
+        }
+
+        if !meta.is_file() {
+            rejected.push(format!("\"{display_name}\" is not a regular file"));
+            continue;
+        }
+
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        let path_str = path.to_string_lossy().to_string();
+
+        // SECURITY (AUDIT-09, F-10, F-07): Approve only OS-dropped regular files on the backend.
+        // For `.zip` archives, approve both ReadUploadFile and ReadImportZip (single-use pair).
+        state.approve_path_for(ApprovalPurpose::ReadUploadFile, &path_str);
+        if name.to_ascii_lowercase().ends_with(".zip") {
+            state.approve_path_for(ApprovalPurpose::ReadImportZip, &path_str);
+        }
+
+        files.push(commands::file_cmds::SelectedFileInfo {
+            path: path_str,
+            name,
+            size_bytes: meta.len(),
+        });
+    }
+
+    NativeFileDropPayload { files, rejected }
+}
+
 /// Validate whether a WebView navigation target URL is permitted.
 ///
 /// SECURITY (AUDIT-14, AUDIT-47, TRACK-3):
@@ -636,12 +707,31 @@ pub fn run() {
 
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::CloseRequested { api, .. } => {
                 // Minimize to system tray so P2P syncing continues in background
                 api.prevent_close();
                 let _ = window.hide();
             }
+            tauri::WindowEvent::DragDrop(drag_event) => match drag_event {
+                tauri::DragDropEvent::Enter { .. } => {
+                    let _ = window.emit("native-drag-enter", ());
+                }
+                tauri::DragDropEvent::Leave => {
+                    let _ = window.emit("native-drag-leave", ());
+                }
+                tauri::DragDropEvent::Drop { paths, .. } => {
+                    let _ = window.emit("native-drag-leave", ());
+                    if !paths.is_empty() {
+                        let state = window.state::<AppState>();
+                        let payload = process_dropped_paths(&state, paths);
+                        let _ = window.emit("native-file-drop", payload);
+                    }
+                }
+                tauri::DragDropEvent::Over { .. } => {}
+                _ => {}
+            },
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             commands::storage_cmds::get_storage_stats,
@@ -945,5 +1035,58 @@ mod tests {
             assert!(!is_navigation_url_allowed(&u, false), "release MUST block {blocked}");
             assert!(!is_navigation_url_allowed(&u, true), "debug MUST block {blocked}");
         }
+    }
+
+    #[tokio::test]
+    async fn process_dropped_paths_approves_regular_and_zip_files_and_rejects_directories() {
+        let (state, dir) = AppState::new_for_test().await;
+
+        let regular_path = dir.path().join("lecture.pdf");
+        std::fs::write(&regular_path, b"pdf-content").expect("write regular file");
+
+        let zip_path = dir.path().join("course-pack.ZIP");
+        std::fs::write(&zip_path, b"PK\x03\x04dummy").expect("write zip file");
+
+        let subdir_path = dir.path().join("my_folder");
+        std::fs::create_dir_all(&subdir_path).expect("create subdir");
+
+        let missing_path = dir.path().join("missing.txt");
+
+        let payload = process_dropped_paths(
+            &state,
+            &[
+                regular_path.clone(),
+                zip_path.clone(),
+                subdir_path.clone(),
+                missing_path.clone(),
+            ],
+        );
+
+        assert_eq!(payload.files.len(), 2);
+        assert_eq!(payload.files[0].name, "lecture.pdf");
+        assert_eq!(payload.files[0].size_bytes, 11);
+        assert_eq!(payload.files[1].name, "course-pack.ZIP");
+        assert_eq!(payload.files[1].size_bytes, 9);
+
+        assert_eq!(payload.rejected.len(), 2);
+        assert!(payload.rejected[0].contains("my_folder") && payload.rejected[0].contains("folder"));
+        assert!(payload.rejected[1].contains("missing.txt"));
+
+        // Regular file: approved for ReadUploadFile only (not ReadImportZip).
+        let regular_str = regular_path.to_string_lossy().to_string();
+        assert!(state.is_path_approved_for(ApprovalPurpose::ReadUploadFile, &regular_str));
+        assert!(!state.is_path_approved_for(ApprovalPurpose::ReadImportZip, &regular_str));
+
+        // ZIP archive: approved for both ReadUploadFile and ReadImportZip (single-use pair).
+        let zip_str = zip_path.to_string_lossy().to_string();
+        assert!(state.is_path_approved_for(ApprovalPurpose::ReadUploadFile, &zip_str));
+        assert!(state.is_path_approved_for(ApprovalPurpose::ReadImportZip, &zip_str));
+
+        // Rejected directory & missing path: must NOT be approved.
+        let subdir_str = subdir_path.to_string_lossy().to_string();
+        let missing_str = missing_path.to_string_lossy().to_string();
+        assert!(!state.is_path_approved_for(ApprovalPurpose::ReadUploadFile, &subdir_str));
+        assert!(!state.is_path_approved_for(ApprovalPurpose::ReadImportZip, &subdir_str));
+        assert!(!state.is_path_approved_for(ApprovalPurpose::ReadUploadFile, &missing_str));
     }
 }
