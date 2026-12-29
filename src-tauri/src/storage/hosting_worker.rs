@@ -13,7 +13,9 @@ use crate::p2p::bandwidth::BandwidthTracker;
 use crate::p2p::engine::IrohEngine;
 use crate::p2p::sync::{broadcast_catalog_event_with_db, SyncMessage};
 use crate::storage::path_utils::DiskSizeCache;
-use crate::storage::blob_tracker::{list_all_blobs_for_node, touch_blob, BlobRecord};
+use crate::storage::blob_tracker::{
+    list_all_blobs_for_node, mark_blob_local, touch_blob, BlobRecord,
+};
 use crate::storage::db::Database;
 
 /// Interval between cache fill evaluations.
@@ -89,13 +91,17 @@ pub fn is_auto_hosting_allowed(db: &Database) -> bool {
 /// `size_bytes = 0`), persists the verified `actual_size` in SQLite, deletes store tags and physical
 /// files from disk, and returns `false` (evicted). Returns `true` when the blob fits within quota.
 async fn enforce_post_download_quota(
-    db: &Database,
+    db: &Arc<Database>,
+    start_gen: u64,
     store: &iroh_blobs::store::fs::FsStore,
     missing: &BlobRecord,
     current_cached_bytes: u64,
     actual_size: u64,
     target_bytes: u64,
 ) -> bool {
+    if db.network_generation() != start_gen {
+        return false;
+    }
     if target_bytes < u64::MAX && current_cached_bytes.saturating_add(actual_size) > target_bytes {
         tracing::warn!(
             hash = %missing.hash,
@@ -104,21 +110,37 @@ async fn enforce_post_download_quota(
             target_bytes,
             "Auto-hosted blob actual size exceeds target quota — evicting"
         );
-        {
-            let conn = db.lock();
-            let _ = conn.execute(
-                "UPDATE local_blobs SET size_bytes = ?1 WHERE hash = ?2",
-                rusqlite::params![actual_size as i64, &missing.hash],
-            );
+        let hash_lower = missing.hash.to_ascii_lowercase();
+        let Some(blob_dir) = db.run_for_generation(start_gen, || {
+            {
+                let conn = db.lock();
+                let _ = conn.execute(
+                    "UPDATE local_blobs SET size_bytes = ?1 WHERE hash = ?2",
+                    rusqlite::params![actual_size as i64, &hash_lower],
+                );
+            }
+            db.resolve_blob_dir()
+        }) else {
+            return false;
+        };
+
+        let db_check = Arc::clone(db);
+        let hash_check = hash_lower.clone();
+        let referenced_elsewhere = tokio::task::spawn_blocking(move || {
+            db_check.is_hash_referenced_in_other_workspaces(&hash_check)
+        })
+        .await
+        .unwrap_or(true);
+
+        if db.network_generation() != start_gen {
+            return false;
         }
-        let referenced_elsewhere = db.is_hash_referenced_in_other_workspaces(&missing.hash);
         if !referenced_elsewhere {
             let _ = store.tags().delete(missing.hash.as_bytes()).await;
             if let Some(name) = &missing.name {
                 let _ = store.tags().delete(name.as_bytes()).await;
             }
-            let blob_dir = db.resolve_blob_dir();
-            let hash_owned = missing.hash.clone();
+            let hash_owned = hash_lower;
             let _ = tokio::task::spawn_blocking(move || {
                 crate::storage::path_utils::delete_blob_files_from_disk(&blob_dir, &hash_owned);
             })
@@ -136,6 +158,7 @@ pub async fn run_hosting_fill_pass(
     engine: &IrohEngine,
     bandwidth: Option<&Arc<BandwidthTracker>>,
 ) -> Result<usize> {
+    let start_gen = db.network_generation();
     let paused_on_battery = crate::p2p::network_profile::should_pause_on_battery(db);
     let eco_mode = crate::p2p::network_profile::is_battery_eco_mode(db);
     let my_node_id = engine.node_id().to_string();
@@ -152,6 +175,9 @@ pub async fn run_hosting_fill_pass(
             let engine = engine.clone();
             async move {
                 for seeder in candidate_seeders {
+                    if db.network_generation() != start_gen {
+                        return None;
+                    }
                     if let Ok(seeder_id) = seeder.parse::<iroh::EndpointId>() {
                         crate::p2p::sync::ensure_private_swarm_auth(
                             &engine.endpoint,
@@ -159,6 +185,9 @@ pub async fn run_hosting_fill_pass(
                             seeder_id,
                         )
                         .await;
+                        if db.network_generation() != start_gen {
+                            return None;
+                        }
                         let downloader = engine.store.downloader(&engine.endpoint);
                         if matches!(
                             tokio::time::timeout(
@@ -168,6 +197,9 @@ pub async fn run_hosting_fill_pass(
                             .await,
                             Ok(Ok(_))
                         ) {
+                            if db.network_generation() != start_gen {
+                                return None;
+                            }
                             if let Some(actual_size) =
                                 get_cached_blob_size(&engine.store, &parsed_hash).await
                             {
@@ -184,6 +216,9 @@ pub async fn run_hosting_fill_pass(
             let db = db.clone();
             let my_node_id = my_node_id.clone();
             async move {
+                if db.network_generation() != start_gen {
+                    return;
+                }
                 broadcast_catalog_event_with_db(
                     &engine.endpoint,
                     &db,
@@ -219,10 +254,7 @@ where
     B: FnMut(String) -> BFut,
     BFut: std::future::Future<Output = ()>,
 {
-    if !is_auto_hosting_allowed(db) {
-        tracing::debug!("Auto-fill hosting pass skipped: auto-hosting public files is disabled");
-        return Ok(0);
-    }
+    let start_gen = db.network_generation();
 
     if paused_on_battery {
         tracing::debug!("Auto-fill hosting pass skipped: running on battery power");
@@ -235,14 +267,30 @@ where
         return Ok(0);
     }
 
-    let target_bytes = get_target_hosting_bytes(db)?;
-    let all_records = list_all_blobs_for_node(db, Some(my_node_id))?;
+    let Some(init_res) = db.run_for_generation(start_gen, || -> Result<Option<(u64, Vec<BlobRecord>)>> {
+        if !is_auto_hosting_allowed(db) {
+            return Ok(None);
+        }
+        let target_bytes = get_target_hosting_bytes(db)?;
+        let all_records = list_all_blobs_for_node(db, Some(my_node_id))?;
+        Ok(Some((target_bytes, all_records)))
+    }) else {
+        return Ok(0);
+    };
+
+    let Some((target_bytes, all_records)) = init_res? else {
+        tracing::debug!("Auto-fill hosting pass skipped: auto-hosting public files is disabled");
+        return Ok(0);
+    };
 
     // Calculate current locally cached bytes
     let mut current_cached_bytes = 0u64;
     let mut missing_blobs = Vec::new();
 
     for record in &all_records {
+        if db.network_generation() != start_gen {
+            return Ok(0);
+        }
         if let Ok(parsed_hash) = record.hash.parse::<iroh_blobs::Hash>() {
             if let Some(actual_size) = get_cached_blob_size(store, &parsed_hash).await {
                 // AUDIT-13: Account quota using actual stored bytes rather than untrusted catalog size_bytes
@@ -251,6 +299,10 @@ where
                 missing_blobs.push(record.clone());
             }
         }
+    }
+
+    if db.network_generation() != start_gen {
+        return Ok(0);
     }
 
     // If cache is already at or above target quota (80% or 100% in mirror), nothing to fetch
@@ -270,6 +322,9 @@ where
     let mut downloaded_count = 0;
 
     for missing in missing_blobs {
+        if db.network_generation() != start_gen {
+            break;
+        }
         let seeds = missing.seed_count;
         if current_cached_bytes >= target_bytes {
             break;
@@ -286,34 +341,37 @@ where
                 candidate_seeders.push(owner.clone());
             }
         }
-        {
-            let conn = db.lock();
-            let seed_res: Result<Vec<String>, rusqlite::Error> = (|| {
-                let mut stmt = conn.prepare(
-                    "SELECT peer_node_id FROM file_seeds WHERE hash = ?1 AND peer_node_id != ?2 ORDER BY last_seen_at DESC",
-                )?;
-                let rows =
-                    stmt.query_map(rusqlite::params![&missing.hash, my_node_id], |r| r.get(0))?;
-                let mut list = Vec::new();
-                for r in rows.flatten() {
-                    list.push(r);
-                }
-                Ok(list)
-            })();
-            if let Ok(list) = seed_res {
-                for r in list {
-                    if !candidate_seeders.contains(&r) {
-                        candidate_seeders.push(r);
-                    }
+        let Some(seed_res) = db.with_conn_for_gen(start_gen, |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT peer_node_id FROM file_seeds WHERE hash = ?1 AND peer_node_id != ?2 ORDER BY last_seen_at DESC",
+            )?;
+            let rows =
+                stmt.query_map(rusqlite::params![&missing.hash, my_node_id], |r| r.get(0))?;
+            let mut list = Vec::new();
+            for r in rows.flatten() {
+                list.push(r);
+            }
+            Ok::<Vec<String>, rusqlite::Error>(list)
+        }) else {
+            break;
+        };
+        if let Ok(list) = seed_res {
+            for r in list {
+                if !candidate_seeders.contains(&r) {
+                    candidate_seeders.push(r);
                 }
             }
         }
 
         let actual_downloaded_size = download_blob(parsed_hash, candidate_seeders).await;
+        if db.network_generation() != start_gen {
+            break;
+        }
 
         if let Some(actual_size) = actual_downloaded_size {
             if !enforce_post_download_quota(
                 db,
+                start_gen,
                 store,
                 &missing,
                 current_cached_bytes,
@@ -322,17 +380,42 @@ where
             )
             .await
             {
+                if db.network_generation() != start_gen {
+                    break;
+                }
                 continue;
+            }
+
+            let hash_lower = missing.hash.to_ascii_lowercase();
+            let recorded = db.run_for_generation(start_gen, || {
+                let _ = mark_blob_local(db, &hash_lower);
+                let _ = touch_blob(db, &hash_lower);
+                let conn = db.lock();
+                if actual_size > 0 {
+                    let _ = conn.execute(
+                        "UPDATE local_blobs SET size_bytes = ?1 WHERE hash = ?2",
+                        rusqlite::params![actual_size as i64, &hash_lower],
+                    );
+                }
+                let _ = conn.execute(
+                    "DELETE FROM catalog_entry_senders WHERE hash = ?1",
+                    rusqlite::params![&hash_lower],
+                );
+            });
+            if recorded.is_none() {
+                break;
             }
 
             current_cached_bytes = current_cached_bytes.saturating_add(actual_size);
             downloaded_count += 1;
-            let _ = touch_blob(db, &missing.hash);
             if let Some(bw) = bandwidth {
                 bw.record_download(actual_size);
             }
 
             // Broadcast to the swarm that this node is now actively seeding this blob!
+            if db.network_generation() != start_gen {
+                break;
+            }
             on_seeded(missing.hash.clone()).await;
 
             tracing::info!(
@@ -737,5 +820,138 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(rec.size_bytes, 2000);
+    }
+
+    #[tokio::test]
+    async fn test_run_hosting_fill_pass_kept_blob_marks_local_updates_size_and_clears_sender() {
+        let dir = TempDir::new().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("test_fill_accounting.db")).unwrap());
+        let store = iroh_blobs::store::fs::FsStore::load(dir.path().join("blobs"))
+            .await
+            .unwrap();
+
+        db.set_setting("network_secret", "private-accounting").unwrap();
+        db.set_setting("cache_limit_bytes", "10000").unwrap();
+
+        let owner_id = iroh::SecretKey::generate().public().to_string();
+        let hash = iroh_blobs::Hash::new(b"kept-hosting-blob")
+            .to_hex()
+            .to_string();
+        crate::storage::blob_tracker::upsert_remote_catalog_blob(
+            &db,
+            &hash,
+            Some("course/notes.pdf"),
+            10, // Untrusted peer-advertised size
+            Some(&owner_id),
+            Some(&owner_id),
+        )
+        .unwrap();
+
+        // Confirm initial state: catalog-only (written_at == 0) and tracked in catalog_entry_senders
+        let before = crate::storage::blob_tracker::get_blob(&db, &hash)
+            .unwrap()
+            .unwrap();
+        assert_eq!(before.written_at.unwrap_or(0), 0);
+        let senders_before: i64 = db
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM catalog_entry_senders WHERE hash = ?1",
+                rusqlite::params![&hash],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(senders_before, 1);
+
+        let downloaded = run_hosting_fill_pass_with_store(
+            &db,
+            &store,
+            "local_node",
+            false,
+            false,
+            None,
+            |_parsed_hash, _seeders| async { Some(4096) },
+            |_h| async {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(downloaded, 1);
+
+        let after = crate::storage::blob_tracker::get_blob(&db, &hash)
+            .unwrap()
+            .unwrap();
+        assert!(
+            after.written_at.unwrap_or(0) > 0,
+            "kept auto-hosted blob must be marked local (written_at > 0)"
+        );
+        assert_eq!(
+            after.size_bytes, 4096,
+            "kept auto-hosted blob must persist verified actual_size"
+        );
+        let senders_after: i64 = db
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM catalog_entry_senders WHERE hash = ?1",
+                rusqlite::params![&hash],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            senders_after, 0,
+            "kept auto-hosted blob must clear its catalog_entry_senders row"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_run_hosting_fill_pass_aborts_on_workspace_switch_mid_download() {
+        let dir = TempDir::new().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("p2pstud.db")).unwrap());
+        let store = iroh_blobs::store::fs::FsStore::load(dir.path().join("blobs"))
+            .await
+            .unwrap();
+
+        db.set_setting("auto_host_public_files", "true").unwrap();
+        db.set_setting("cache_limit_bytes", "10000").unwrap();
+
+        let owner_id = iroh::SecretKey::generate().public().to_string();
+        let hash = iroh_blobs::Hash::new(b"switch-mid-hosting")
+            .to_hex()
+            .to_string();
+        crate::storage::blob_tracker::upsert_remote_catalog_blob(
+            &db,
+            &hash,
+            Some("ws_a/file.pdf"),
+            100,
+            Some(&owner_id),
+            Some(&owner_id),
+        )
+        .unwrap();
+
+        let mut broadcasts = 0usize;
+        let db_for_dl = Arc::clone(&db);
+        let downloaded = run_hosting_fill_pass_with_store(
+            &db,
+            &store,
+            "local_node",
+            false,
+            false,
+            None,
+            move |_parsed_hash, _seeders| {
+                let db_switch = Arc::clone(&db_for_dl);
+                async move {
+                    // Simulate user switching workspace while download is in-flight
+                    db_switch.switch_network("workspace-b-switch").unwrap();
+                    Some(100)
+                }
+            },
+            |_h| {
+                broadcasts += 1;
+                async {}
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(downloaded, 0, "pass must abort after workspace switch");
+        assert_eq!(broadcasts, 0, "must not broadcast FileSeeded into new workspace");
     }
 }

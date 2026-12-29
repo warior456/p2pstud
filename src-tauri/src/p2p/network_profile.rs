@@ -169,7 +169,11 @@ pub fn detect_os_ssid() -> Option<String> {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-        let output = std::process::Command::new("netsh")
+        let netsh_exe =
+            crate::storage::path_utils::resolve_windows_system_exe(&["System32", "netsh.exe"])
+                .ok()?;
+
+        let output = std::process::Command::new(&netsh_exe)
             .args(["wlan", "show", "interfaces"])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
@@ -678,6 +682,24 @@ pub fn delete_ssid_rule_db(db: &Database, ssid: &str) -> Result<()> {
     Ok(())
 }
 
+/// Re-evaluate the active network profile after an OS network event settles.
+/// Always calls `resolve_network_profile` BEFORE checking whether the SSID changed so the
+/// fail-closed `CURRENT_PROFILE_IS_CAMPUS` flag is restored to `false` on Trusted Wi-Fi
+/// after same-SSID DHCP renewals or interface flaps.
+fn evaluate_network_change_event(
+    db: &Database,
+    last_detected_ssid: &mut Option<String>,
+    current_ssid: Option<&str>,
+) -> (NetworkProfile, Option<String>, bool) {
+    let (profile, override_active) = resolve_network_profile(db, current_ssid);
+    let ssid_changed = last_detected_ssid.as_deref() != current_ssid;
+    if ssid_changed {
+        tracing::info!(old = ?last_detected_ssid, new = ?current_ssid, "OS network change detected");
+        *last_detected_ssid = current_ssid.map(str::to_string);
+    }
+    (profile, override_active, ssid_changed)
+}
+
 /// Background monitor task that subscribes to native OS network change events (Windows & Linux)
 /// and emits 'network-new-ssid' and 'network-profile-changed' events to the frontend.
 pub fn spawn_network_profile_monitor(
@@ -704,12 +726,12 @@ pub fn spawn_network_profile_monitor(
             invalidate_ssid_cache();
             let current_ssid = detect_os_ssid();
 
-            if current_ssid != last_detected_ssid {
-                tracing::info!(old = ?last_detected_ssid, new = ?current_ssid, "OS network change detected");
-                last_detected_ssid = current_ssid.clone();
+            // Always resolve the network profile before checking for an SSID change so
+            // same-SSID DHCP/interface events do not leave Campus Stealth stuck `true`.
+            let (profile, override_active, ssid_changed) =
+                evaluate_network_change_event(&db, &mut last_detected_ssid, current_ssid.as_deref());
 
-                let (profile, override_active) = resolve_network_profile(&db, current_ssid.as_deref());
-
+            if ssid_changed {
                 // Immediately update Iroh endpoint address filter to reflect new network environment.
                 // AUDIT-12: Use blocking_read() on this dedicated OS thread so profile application
                 // is never silently skipped under write-lock contention.
@@ -1133,6 +1155,43 @@ mod tests {
         assert_eq!(
             resolve_network_profile(&db, Some("Home_Living_Room_5G")),
             (NetworkProfile::Trusted, None)
+        );
+    }
+
+    #[test]
+    fn same_ssid_network_event_restores_trusted_flag_and_keeps_campus_true() {
+        let _sync_guard = crate::p2p::sync::global_sync_state_test_lock().blocking_lock();
+        let (_dir, db) = make_test_db();
+        save_ssid_rule(&db, "HomeFiber_5G", "trusted").unwrap();
+
+        // 1. Trusted SSID: OS event fails closed to `true`, then same-SSID re-evaluation
+        //    must clear `CURRENT_PROFILE_IS_CAMPUS` back to `false` even when SSID is unchanged.
+        let mut last_ssid = Some("HomeFiber_5G".to_string());
+        set_campus_stealth_flag(true);
+        assert!(is_campus_stealth_active());
+
+        let (profile, override_active, ssid_changed) =
+            evaluate_network_change_event(&db, &mut last_ssid, Some("HomeFiber_5G"));
+        assert_eq!(profile, NetworkProfile::Trusted);
+        assert_eq!(override_active, None);
+        assert!(!ssid_changed);
+        assert!(
+            !is_campus_stealth_active(),
+            "same-SSID re-evaluation on Trusted Wi-Fi must clear fail-closed campus stealth flag"
+        );
+
+        // 2. Campus SSID: same-SSID re-evaluation must keep `CURRENT_PROFILE_IS_CAMPUS` as `true`.
+        let mut last_campus_ssid = Some("eduroam".to_string());
+        set_campus_stealth_flag(true);
+
+        let (campus_profile, campus_override, campus_changed) =
+            evaluate_network_change_event(&db, &mut last_campus_ssid, Some("eduroam"));
+        assert_eq!(campus_profile, NetworkProfile::Campus);
+        assert_eq!(campus_override, None);
+        assert!(!campus_changed);
+        assert!(
+            is_campus_stealth_active(),
+            "same-SSID re-evaluation on Campus Wi-Fi must keep campus stealth flag active"
         );
     }
 }

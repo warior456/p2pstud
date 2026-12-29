@@ -984,8 +984,8 @@ pub fn canonicalize_node_ids_in_conn(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Remove orphaned rows in `quarantine_reports` and `file_ratings` whose `hash`
-/// is no longer present in `local_blobs`.
+/// Remove orphaned rows in `quarantine_reports`, `file_ratings`, `file_delete_votes`,
+/// `file_keep_votes`, and `file_seeds` whose `hash` is no longer present in `local_blobs`.
 pub fn sweep_orphaned_blob_metadata_in_conn(conn: &Connection) -> Result<()> {
     conn.execute(
         "DELETE FROM quarantine_reports WHERE hash NOT IN (SELECT hash FROM local_blobs)",
@@ -993,6 +993,18 @@ pub fn sweep_orphaned_blob_metadata_in_conn(conn: &Connection) -> Result<()> {
     )?;
     conn.execute(
         "DELETE FROM file_ratings WHERE hash NOT IN (SELECT hash FROM local_blobs)",
+        [],
+    )?;
+    conn.execute(
+        "DELETE FROM file_delete_votes WHERE hash NOT IN (SELECT hash FROM local_blobs)",
+        [],
+    )?;
+    conn.execute(
+        "DELETE FROM file_keep_votes WHERE hash NOT IN (SELECT hash FROM local_blobs)",
+        [],
+    )?;
+    conn.execute(
+        "DELETE FROM file_seeds WHERE hash NOT IN (SELECT hash FROM local_blobs)",
         [],
     )?;
     Ok(())
@@ -2241,6 +2253,13 @@ impl Database {
 
         // Open target connection (or reuse active connection directly to avoid bumping
         // network_generation and breaking in-flight P2P routers, HIGH-5).
+        // Hold `network_switch_lock` read guard across the `active_network_secret()` check
+        // and target DB writes so a concurrent `switch_network` cannot swap `self.conn` mid-transfer.
+        // Lock order: `network_switch_lock` -> `conn` -> `active_network_secret`.
+        let _switch_guard = self
+            .network_switch_lock
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let is_target_active = tgt_trimmed == self.active_network_secret();
         let mut owned_target_conn = if is_target_active {
             None
@@ -2368,6 +2387,7 @@ impl Database {
 
         drop(active_target_guard);
         drop(owned_target_conn);
+        drop(_switch_guard);
 
         let _ = self.register_known_network(tgt_trimmed);
 
@@ -2449,25 +2469,41 @@ impl Database {
 
     /// Clear all file catalog records, virtual folders, and seeds from the active network database.
     pub fn clear_active_database(&self) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        // SECURITY (AUDIT-39): Removed non-existent `DELETE FROM files;` and wrapped in a transaction.
-        conn.execute_batch(
-            "BEGIN IMMEDIATE;
-             DELETE FROM file_seeds;
-             DELETE FROM local_blobs;
-             DELETE FROM virtual_folders;
-             DELETE FROM file_keep_votes;
-             DELETE FROM file_ratings;
-             DELETE FROM file_stars;
-             DELETE FROM quarantine_reports;
-             DELETE FROM transfer_resume_queue;
-             DELETE FROM deleted_blobs;
-             COMMIT;",
-        )?;
-        drop(conn);
+        let hashes_to_purge: Vec<String> = {
+            let conn = self.conn.lock().unwrap();
+            let hashes = {
+                let mut stmt = conn.prepare("SELECT hash FROM local_blobs")?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                rows.filter_map(|r| r.ok()).collect::<Vec<String>>()
+            };
+            // SECURITY (AUDIT-39): Removed non-existent `DELETE FROM files;` and wrapped in a transaction.
+            conn.execute_batch(
+                "BEGIN IMMEDIATE;
+                 DELETE FROM file_seeds;
+                 DELETE FROM local_blobs;
+                 DELETE FROM virtual_folders;
+                 DELETE FROM file_delete_votes;
+                 DELETE FROM file_keep_votes;
+                 DELETE FROM file_ratings;
+                 DELETE FROM file_stars;
+                 DELETE FROM quarantine_reports;
+                 DELETE FROM transfer_resume_queue;
+                 DELETE FROM deleted_blobs;
+                 DELETE FROM catalog_entry_senders;
+                 COMMIT;",
+            )?;
+            hashes
+        };
 
-        // Also purge physical blob files from disk to match the cleared database
+        // Explicitly delete disk blob files for every cleared hash not referenced by another
+        // workspace so single-workspace installs wipe 100% of cleared blobs from disk, then
+        // also run orphan cleanup for any stray disk files.
         let blob_dir = self.resolve_blob_dir();
+        for h in &hashes_to_purge {
+            if !self.is_hash_referenced_in_other_workspaces(h) {
+                crate::storage::path_utils::delete_blob_files_from_disk(&blob_dir, h);
+            }
+        }
         let _ = crate::storage::path_utils::cleanup_orphaned_disk_blobs(&blob_dir, self);
 
         Ok(())
@@ -4526,44 +4562,53 @@ mod tests {
                 params![live_hash, orphan_hash],
             )
             .unwrap();
+            conn.execute(
+                "INSERT INTO file_delete_votes(hash, voter_node_id, voted_at)
+                 VALUES(?1, 'dv_live', 1000), (?2, 'dv_orphan', 1000)",
+                params![live_hash, orphan_hash],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO file_keep_votes(hash, voter_node_id, voted_at)
+                 VALUES(?1, 'kv_live', 1000), (?2, 'kv_orphan', 1000)",
+                params![live_hash, orphan_hash],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO file_seeds(hash, peer_node_id, last_seen_at)
+                 VALUES(?1, 'seed_live', 1000), (?2, 'seed_orphan', 1000)",
+                params![live_hash, orphan_hash],
+            )
+            .unwrap();
         }
 
-        // Reopening the database must sweep orphaned metadata while keeping live rows intact
+        // Reopening the database must sweep orphaned metadata across all 5 tables while keeping live rows intact
         let reopened = Database::open(dir.path()).unwrap();
         let conn = reopened.lock();
-        let live_q: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM quarantine_reports WHERE hash = ?1",
-                params![live_hash],
-                |r| r.get(0),
-            )
-            .unwrap();
-        let orphan_q: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM quarantine_reports WHERE hash = ?1",
-                params![orphan_hash],
-                |r| r.get(0),
-            )
-            .unwrap();
-        let live_r: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM file_ratings WHERE hash = ?1",
-                params![live_hash],
-                |r| r.get(0),
-            )
-            .unwrap();
-        let orphan_r: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM file_ratings WHERE hash = ?1",
-                params![orphan_hash],
-                |r| r.get(0),
-            )
-            .unwrap();
-
-        assert_eq!(live_q, 1);
-        assert_eq!(orphan_q, 0);
-        assert_eq!(live_r, 1);
-        assert_eq!(orphan_r, 0);
+        for table in [
+            "quarantine_reports",
+            "file_ratings",
+            "file_delete_votes",
+            "file_keep_votes",
+            "file_seeds",
+        ] {
+            let live_count: i64 = conn
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM {table} WHERE hash = ?1"),
+                    params![live_hash],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let orphan_count: i64 = conn
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM {table} WHERE hash = ?1"),
+                    params![orphan_hash],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(live_count, 1, "live row must remain in {table}");
+            assert_eq!(orphan_count, 0, "orphan row must be swept from {table}");
+        }
     }
 
     #[test]
@@ -5012,6 +5057,61 @@ mod tests {
             other_count, 1,
             "other network database records must remain intact"
         );
+    }
+
+    #[test]
+    fn clear_active_database_single_workspace_wipes_disk_blobs_delete_votes_and_senders() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Database::open(&dir.path().join("p2pstud.db")).unwrap();
+        let blob_dir = db.resolve_blob_dir();
+        let data_dir = blob_dir.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let h1 = format!("{:064x}", 0xaaaa_1111u64);
+        let h2 = format!("{:064x}", 0xbbbb_2222u64);
+        let h1_data = data_dir.join(format!("{h1}.data"));
+        let h1_obao = data_dir.join(format!("{h1}.obao4"));
+        let h2_data = data_dir.join(format!("{h2}.data"));
+        std::fs::write(&h1_data, b"single-workspace-blob-1").unwrap();
+        std::fs::write(&h1_obao, b"outboard-1").unwrap();
+        std::fs::write(&h2_data, b"single-workspace-blob-2").unwrap();
+
+        {
+            let conn = db.lock();
+            conn.execute(
+                "INSERT INTO local_blobs (hash, size_bytes, last_accessed_at, is_pinned, name)
+                 VALUES (?1, 128, 1000, 0, 'doc1.pdf'), (?2, 256, 1000, 1, 'doc2.pdf')",
+                params![&h1, &h2],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO file_delete_votes (hash, voter_node_id, voted_at)
+                 VALUES (?1, 'voter_1', 1000)",
+                params![&h1],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO catalog_entry_senders (hash, sender_peer_id)
+                 VALUES (?1, 'sender_1'), (?2, 'sender_2')",
+                params![&h1, &h2],
+            )
+            .unwrap();
+        }
+
+        // Single-workspace clear must wipe disk files AND file_delete_votes + catalog_entry_senders
+        db.clear_active_database().unwrap();
+
+        assert!(!h1_data.exists(), "h1 .data file must be wiped on single-workspace clear");
+        assert!(!h1_obao.exists(), "h1 .obao4 file must be wiped on single-workspace clear");
+        assert!(!h2_data.exists(), "h2 .data file must be wiped on single-workspace clear");
+
+        let conn = db.lock();
+        for table in ["local_blobs", "file_delete_votes", "catalog_entry_senders"] {
+            let count: i64 = conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 0, "expected {table} to be empty after clear_active_database");
+        }
     }
 
     #[cfg(unix)]

@@ -604,8 +604,14 @@ export function RestoreBackupCard() {
       setRestorePassphrase('');
       setSkipIdentityRestore(false);
     } catch (err) {
-      setRestoreMessage(`Restore failed: ${String(err)}`);
+      const errMsg = String(err);
+      setRestoreMessage(`Restore failed: ${errMsg}`);
       setRestoreSuccess(false);
+      // Clear expired/unapproved restore path so the user must re-select via the native file picker.
+      if (errMsg.includes('native file picker')) {
+        setRestorePath('');
+        setArchiveInfo(null);
+      }
     } finally {
       setIsRestoring(false);
     }

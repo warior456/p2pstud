@@ -1089,6 +1089,9 @@ impl CatalogSyncHandler {
                     return Ok(None);
                 }
                 self.db.run_for_generation(self.expected_gen, || {
+                    if get_blob(&self.db, &hash).ok().flatten().is_none() {
+                        return;
+                    }
                     // SECURITY (AUDIT-06): Bind seeder identity strictly to authenticated QUIC peer
                     if let Some(peer_id) = sender_peer_id.filter(|s| crate::storage::db::is_matching_node_id(s, &seeder_node_id)) {
                         let _ = record_peer_seed(&self.db, &hash, peer_id);
@@ -1376,23 +1379,121 @@ where
     }
 }
 
-/// Shared QUIC connection accept loop for catalog sync protocol handlers.
-///
-/// Enforces staleness checks, races `accept_bi` against `shutdown_rx`, applies
-/// per-peer rate limiting and global `sync_stream_semaphore` concurrency permits
-/// (held until `send.finish()` completes), performs timed `recv.read_to_end`,
-/// re-verifies `db.network_generation() == expected_gen` before download accounting,
-/// and dispatches valid `SyncMessage` frames to `on_message`.
-async fn accept_sync_connection<FStale, FMsg, Fut>(
-    connection: iroh::endpoint::Connection,
+/// Maximum concurrent in-flight sync streams allowed per remote peer.
+pub const MAX_CONCURRENT_STREAMS_PER_PEER: usize = 4;
+
+/// Idle timeout waiting for the next bi-directional stream on an incoming sync connection.
+pub const SYNC_CONN_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Tight stream I/O timeout for unauthenticated or initial sync reads (auth handshakes, open swarm).
+pub const UNAUTH_STREAM_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Standard stream I/O timeout for already-authenticated private-swarm catalog syncs.
+pub const AUTH_STREAM_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Lightweight per-peer concurrent resource tracker backed by a bounded `Mutex<HashMap<EndpointId, usize>>`.
+/// Guarantees counter decrements on drop, cancellation, timeout, or panic via `PeerConcurrencyGuard`.
+#[derive(Debug)]
+pub struct PeerConcurrencyTracker {
+    counts: Arc<std::sync::Mutex<std::collections::HashMap<iroh::EndpointId, usize>>>,
+    max_per_peer: usize,
+    max_tracked_peers: usize,
+}
+
+/// RAII guard decrementing the peer's active count when dropped.
+#[derive(Debug)]
+pub struct PeerConcurrencyGuard {
+    counts: Arc<std::sync::Mutex<std::collections::HashMap<iroh::EndpointId, usize>>>,
+    peer_id: iroh::EndpointId,
+}
+
+impl Drop for PeerConcurrencyGuard {
+    fn drop(&mut self) {
+        let mut lock = self
+            .counts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(count) = lock.get_mut(&self.peer_id) {
+            if *count <= 1 {
+                lock.remove(&self.peer_id);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+impl PeerConcurrencyTracker {
+    pub const DEFAULT_MAX_TRACKED_PEERS: usize = 4096;
+
+    pub fn new(max_per_peer: usize) -> Self {
+        Self::with_capacity_cap(max_per_peer, Self::DEFAULT_MAX_TRACKED_PEERS)
+    }
+
+    pub fn with_capacity_cap(max_per_peer: usize, max_tracked_peers: usize) -> Self {
+        Self {
+            counts: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            max_per_peer: max_per_peer.max(1),
+            max_tracked_peers: max_tracked_peers.max(1),
+        }
+    }
+
+    /// Attempt to reserve one concurrent slot for `peer_id`.
+    /// Returns `None` if the peer has reached `max_per_peer`, the tracker is at its peer cap,
+    /// or the internal mutex is poisoned (fail closed).
+    pub fn try_acquire(&self, peer_id: iroh::EndpointId) -> Option<PeerConcurrencyGuard> {
+        let mut lock = self.counts.lock().ok()?;
+        let current = lock.get(&peer_id).copied().unwrap_or(0);
+        if current >= self.max_per_peer {
+            return None;
+        }
+        if current == 0 && lock.len() >= self.max_tracked_peers {
+            return None;
+        }
+        lock.insert(peer_id, current + 1);
+        Some(PeerConcurrencyGuard {
+            counts: Arc::clone(&self.counts),
+            peer_id,
+        })
+    }
+
+    /// Current active count for `peer_id`.
+    pub fn active_count(&self, peer_id: iroh::EndpointId) -> usize {
+        self.counts
+            .lock()
+            .ok()
+            .and_then(|lock| lock.get(&peer_id).copied())
+            .unwrap_or(0)
+    }
+}
+
+struct SyncAcceptContext {
     db: Arc<Database>,
     expected_gen: u64,
-    mut shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    conn_semaphore: Arc<tokio::sync::Semaphore>,
+    stream_semaphore: Arc<tokio::sync::Semaphore>,
+    peer_conns: Arc<PeerConcurrencyTracker>,
+    peer_streams: Arc<PeerConcurrencyTracker>,
+}
+
+/// Shared QUIC connection accept loop for catalog sync protocol handlers.
+///
+/// Enforces staleness checks, bounded incoming connection permits, per-connection idle timeouts,
+/// races `accept_bi` against `shutdown_rx`, applies per-peer rate limiting, per-peer concurrent
+/// stream caps, and pool-isolated stream semaphores (held until `send.finish()` completes),
+/// performs timed `recv.read_to_end`, re-verifies `db.network_generation() == expected_gen`
+/// before download accounting, and dispatches valid `SyncMessage` frames to `on_message`.
+async fn accept_sync_connection<FStale, FTimeout, FMsg, Fut>(
+    connection: iroh::endpoint::Connection,
+    ctx: SyncAcceptContext,
     is_stale: FStale,
+    stream_io_timeout: FTimeout,
     on_message: FMsg,
 ) -> std::result::Result<(), iroh::protocol::AcceptError>
 where
     FStale: Fn() -> bool + Send,
+    FTimeout: Fn(iroh::EndpointId) -> std::time::Duration + Send,
     FMsg: Fn(
             SyncMessage,
             iroh::endpoint::SendStream,
@@ -1405,6 +1506,16 @@ where
         + 'static,
     Fut: Future<Output = iroh::endpoint::SendStream> + Send + 'static,
 {
+    let SyncAcceptContext {
+        db,
+        expected_gen,
+        mut shutdown_rx,
+        conn_semaphore,
+        stream_semaphore,
+        peer_conns,
+        peer_streams,
+    } = ctx;
+
     // SECURITY (AUDIT-27, F-03): Reject connections on stale routers or switched generations.
     if is_stale() {
         connection.close(4u32.into(), b"network_switched");
@@ -1412,11 +1523,42 @@ where
     }
 
     let remote_id = connection.remote_id();
+    // Enforce per-peer rate limit and per-peer concurrent connection cap BEFORE consuming
+    // a global `conn_semaphore` permit so a single peer opening silent idle connections
+    // cannot exhaust all 64 global permits.
+    if !check_peer_sync_rate_limit(remote_id) {
+        tracing::warn!(remote = %remote_id, "Incoming sync connection rate limit exceeded; closing connection");
+        connection.close(4u32.into(), b"rate_limited");
+        return Ok(());
+    }
+    let Some(_peer_conn_guard) = peer_conns.try_acquire(remote_id) else {
+        tracing::warn!(remote = %remote_id, "Per-peer concurrent sync connection cap exceeded; closing connection");
+        connection.close(4u32.into(), b"rate_limited");
+        return Ok(());
+    };
+    let Ok(_conn_permit) = conn_semaphore.try_acquire_owned() else {
+        tracing::warn!(remote = %remote_id, "Incoming sync connection limit reached; rejecting connection");
+        connection.close(5u32.into(), b"server_busy");
+        return Ok(());
+    };
+
     let sender_peer = Some(remote_id.to_string());
     let on_message = Arc::new(on_message);
 
+    enum NextStream {
+        Stream(
+            std::result::Result<
+                (iroh::endpoint::SendStream, iroh::endpoint::RecvStream),
+                iroh::endpoint::ConnectionError,
+            >,
+        ),
+        Shutdown,
+        IdleTimeout,
+    }
+
     // Loop to accept all incoming bi-directional streams on this connection,
-    // racing against router shutdown so network switches immediately terminate active connections.
+    // racing against router shutdown and per-connection idle timeout so network switches
+    // and idle Slowloris connections are terminated promptly.
     loop {
         if let Some(ref rx) = shutdown_rx {
             if *rx.borrow() {
@@ -1427,24 +1569,37 @@ where
         let next_stream = match shutdown_rx.as_mut() {
             Some(rx) => {
                 tokio::select! {
-                    res = connection.accept_bi() => Some(res),
+                    res = connection.accept_bi() => NextStream::Stream(res),
                     _ = async {
                         loop {
                             if rx.changed().await.is_err() || *rx.borrow() {
                                 break;
                             }
                         }
-                    } => None,
+                    } => NextStream::Shutdown,
+                    _ = tokio::time::sleep(SYNC_CONN_IDLE_TIMEOUT) => NextStream::IdleTimeout,
                 }
             }
-            None => Some(connection.accept_bi().await),
+            None => {
+                tokio::select! {
+                    res = connection.accept_bi() => NextStream::Stream(res),
+                    _ = tokio::time::sleep(SYNC_CONN_IDLE_TIMEOUT) => NextStream::IdleTimeout,
+                }
+            }
         };
 
-        let Some(Ok((mut send, mut recv))) = next_stream else {
-            if next_stream.is_none() {
+        let (mut send, mut recv) = match next_stream {
+            NextStream::Stream(Ok(pair)) => pair,
+            NextStream::Stream(Err(_)) => break,
+            NextStream::Shutdown => {
                 connection.close(4u32.into(), b"network_switched");
+                break;
             }
-            break;
+            NextStream::IdleTimeout => {
+                tracing::debug!(remote = %remote_id, "Closing idle sync connection after timeout");
+                connection.close(4u32.into(), b"idle_timeout");
+                break;
+            }
         };
 
         if is_stale() {
@@ -1452,22 +1607,31 @@ where
             break;
         }
         if !check_peer_sync_rate_limit(remote_id) {
-            tracing::warn!(remote = %remote_id, "Catalog sync rate limit exceeded; rejecting stream");
+            tracing::warn!(remote = %remote_id, "Catalog sync rate limit exceeded; closing connection");
             let _ = send.finish();
-            continue;
+            connection.close(4u32.into(), b"rate_limited");
+            return Ok(());
         }
-        let Ok(permit) = sync_stream_semaphore().clone().try_acquire_owned() else {
+        let Some(peer_stream_guard) = peer_streams.try_acquire(remote_id) else {
+            tracing::warn!(remote = %remote_id, "Per-peer concurrent sync stream cap exceeded; closing connection");
+            let _ = send.finish();
+            connection.close(4u32.into(), b"rate_limited");
+            return Ok(());
+        };
+        let Ok(permit) = stream_semaphore.clone().try_acquire_owned() else {
             tracing::warn!(remote = %remote_id, "Global sync concurrency limit reached; rejecting stream");
+            drop(peer_stream_guard);
             let _ = send.finish();
             continue;
         };
 
+        let io_timeout = stream_io_timeout(remote_id);
         let db = db.clone();
         let sender_peer = sender_peer.clone();
         let on_message = Arc::clone(&on_message);
         tokio::spawn(async move {
             let _permit = permit;
-            let io_timeout = std::time::Duration::from_secs(15);
+            let _peer_stream_guard = peer_stream_guard;
             if let Ok(Ok(bytes)) =
                 tokio::time::timeout(io_timeout, recv.read_to_end(2 * 1024 * 1024)).await
             {
@@ -1494,20 +1658,55 @@ impl ProtocolHandler for CatalogSyncHandler {
     ) -> impl Future<Output = std::result::Result<(), iroh::protocol::AcceptError>> + Send {
         let this = self.clone();
         async move {
-            let db = this.db.clone();
-            let expected_gen = this.expected_gen;
-            let shutdown_rx = this.shutdown_rx.clone();
+            let (conn_semaphore, stream_semaphore, peer_conns, peer_streams) = if this.is_private {
+                (
+                    private_sync_conn_semaphore().clone(),
+                    private_sync_stream_semaphore().clone(),
+                    private_sync_peer_conns().clone(),
+                    private_sync_peer_streams().clone(),
+                )
+            } else {
+                (
+                    open_sync_conn_semaphore().clone(),
+                    open_sync_stream_semaphore().clone(),
+                    open_sync_peer_conns().clone(),
+                    open_sync_peer_streams().clone(),
+                )
+            };
+            let ctx = SyncAcceptContext {
+                db: this.db.clone(),
+                expected_gen: this.expected_gen,
+                shutdown_rx: this.shutdown_rx.clone(),
+                conn_semaphore,
+                stream_semaphore,
+                peer_conns,
+                peer_streams,
+            };
             let stale_check_handler = this.clone();
+            let is_private_timeout = this.is_private;
+            let swarm_id_timeout = this.swarm_id;
+            let expected_gen_timeout = this.expected_gen;
 
             accept_sync_connection(
                 connection,
-                db,
-                expected_gen,
-                shutdown_rx,
+                ctx,
                 move || {
                     stale_check_handler.db.network_generation() != stale_check_handler.expected_gen
                         || stale_check_handler.expected_alpn
                             != get_sync_alpn(&stale_check_handler.db)
+                },
+                move |remote_id| {
+                    if is_private_timeout
+                        && is_authenticated_swarm_peer_for_swarm(
+                            remote_id,
+                            swarm_id_timeout,
+                            expected_gen_timeout,
+                        )
+                    {
+                        AUTH_STREAM_IO_TIMEOUT
+                    } else {
+                        UNAUTH_STREAM_IO_TIMEOUT
+                    }
                 },
                 move |msg, mut send, remote_id, sender_peer, io_timeout| {
                     let this = this.clone();
@@ -1633,27 +1832,41 @@ impl ProtocolHandler for MultiPrivateCatalogSyncHandler {
     ) -> impl Future<Output = std::result::Result<(), iroh::protocol::AcceptError>> + Send {
         let this = self.clone();
         async move {
-            let db = this.primary_db.clone();
-            let expected_gen = this.expected_gen;
-            let shutdown_rx = this.shutdown_rx.clone();
+            let ctx = SyncAcceptContext {
+                db: this.primary_db.clone(),
+                expected_gen: this.expected_gen,
+                shutdown_rx: this.shutdown_rx.clone(),
+                conn_semaphore: private_sync_conn_semaphore().clone(),
+                stream_semaphore: private_sync_stream_semaphore().clone(),
+                peer_conns: private_sync_peer_conns().clone(),
+                peer_streams: private_sync_peer_streams().clone(),
+            };
             let stale_check_handler = this.clone();
             let bound_handler: Arc<tokio::sync::RwLock<Option<Arc<CatalogSyncHandler>>>> =
                 Arc::new(tokio::sync::RwLock::new(None));
+            let conn_authenticated = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let conn_authenticated_timeout = Arc::clone(&conn_authenticated);
             let conn_for_rebind = connection.clone();
 
             accept_sync_connection(
                 connection,
-                db,
-                expected_gen,
-                shutdown_rx,
+                ctx,
                 move || {
                     stale_check_handler.primary_db.network_generation()
                         != stale_check_handler.expected_gen
                         || stale_check_handler.workspaces.is_empty()
                 },
+                move |_remote_id| {
+                    if conn_authenticated_timeout.load(std::sync::atomic::Ordering::Acquire) {
+                        AUTH_STREAM_IO_TIMEOUT
+                    } else {
+                        UNAUTH_STREAM_IO_TIMEOUT
+                    }
+                },
                 move |msg, mut send, remote_id, sender_peer, io_timeout| {
                     let this = this.clone();
                     let bound_handler = bound_handler.clone();
+                    let conn_authenticated = Arc::clone(&conn_authenticated);
                     let conn_for_stream = conn_for_rebind.clone();
                     async move {
                         match msg {
@@ -1738,6 +1951,8 @@ impl ProtocolHandler for MultiPrivateCatalogSyncHandler {
                                                     .close(2u32.into(), b"cross_swarm_rebind");
                                                 return send;
                                             }
+                                            conn_authenticated
+                                                .store(true, std::sync::atomic::Ordering::Release);
                                             register_active_peer_for_swarm(
                                                 remote_id,
                                                 ws.swarm_id,
@@ -1807,10 +2022,52 @@ impl ProtocolHandler for MultiPrivateCatalogSyncHandler {
     }
 }
 
-/// Global concurrency cap on in-flight incoming catalog sync stream handlers (AUDIT-07).
-fn sync_stream_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
+/// Dedicated concurrency cap on in-flight open-swarm catalog sync streams (isolated from private swarms).
+fn open_sync_stream_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
     static SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
     SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(64)))
+}
+
+/// Dedicated concurrency cap on in-flight private-swarm catalog sync/auth streams.
+fn private_sync_stream_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
+    static SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(64)))
+}
+
+/// Dedicated concurrency cap on simultaneous incoming open-swarm sync connections.
+fn open_sync_conn_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
+    static SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(64)))
+}
+
+/// Dedicated concurrency cap on simultaneous incoming private-swarm sync connections.
+fn private_sync_conn_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
+    static SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(64)))
+}
+
+/// Per-peer concurrent connection cap for open-swarm sync connections (prevents idle-conn DoS).
+fn open_sync_peer_conns() -> &'static Arc<PeerConcurrencyTracker> {
+    static TRACKER: std::sync::OnceLock<Arc<PeerConcurrencyTracker>> = std::sync::OnceLock::new();
+    TRACKER.get_or_init(|| Arc::new(PeerConcurrencyTracker::new(MAX_CONCURRENT_STREAMS_PER_PEER)))
+}
+
+/// Per-peer concurrent connection cap for private-swarm sync/auth connections.
+fn private_sync_peer_conns() -> &'static Arc<PeerConcurrencyTracker> {
+    static TRACKER: std::sync::OnceLock<Arc<PeerConcurrencyTracker>> = std::sync::OnceLock::new();
+    TRACKER.get_or_init(|| Arc::new(PeerConcurrencyTracker::new(MAX_CONCURRENT_STREAMS_PER_PEER)))
+}
+
+/// Per-peer concurrent stream cap for open-swarm sync connections.
+fn open_sync_peer_streams() -> &'static Arc<PeerConcurrencyTracker> {
+    static TRACKER: std::sync::OnceLock<Arc<PeerConcurrencyTracker>> = std::sync::OnceLock::new();
+    TRACKER.get_or_init(|| Arc::new(PeerConcurrencyTracker::new(MAX_CONCURRENT_STREAMS_PER_PEER)))
+}
+
+/// Per-peer concurrent stream cap for private-swarm sync/auth connections.
+fn private_sync_peer_streams() -> &'static Arc<PeerConcurrencyTracker> {
+    static TRACKER: std::sync::OnceLock<Arc<PeerConcurrencyTracker>> = std::sync::OnceLock::new();
+    TRACKER.get_or_init(|| Arc::new(PeerConcurrencyTracker::new(MAX_CONCURRENT_STREAMS_PER_PEER)))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1826,7 +2083,16 @@ struct ActivePeerEntry {
     last_seen: std::time::Instant,
 }
 
-static ACTIVE_SWARM_PEERS: std::sync::RwLock<Vec<ActivePeerEntry>> = std::sync::RwLock::new(Vec::new());
+const MAX_ACTIVE_SWARM_PEERS: usize = 128;
+const MAX_TRACKED_SWARMS: usize = 16;
+
+type ActiveSwarmPeerMap = std::collections::HashMap<SwarmId, Vec<ActivePeerEntry>>;
+
+fn active_swarm_peers() -> &'static std::sync::RwLock<ActiveSwarmPeerMap> {
+    static PEERS: std::sync::OnceLock<std::sync::RwLock<ActiveSwarmPeerMap>> =
+        std::sync::OnceLock::new();
+    PEERS.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
+}
 
 /// Dedicated bounded LRU map of peers cryptographically authenticated on a private swarm,
 /// keyed by `(EndpointId, SwarmId)` and tagged with `(network_generation, authenticated_at)` (F-03, F-08).
@@ -2053,7 +2319,6 @@ fn register_active_peer_in_swarm_gen(
     verified_sync: bool,
     now: std::time::Instant,
 ) {
-    const MAX_ACTIVE_SWARM_PEERS: usize = 128;
     if let Some(existing) = entries
         .iter_mut()
         .find(|e| e.peer_id == peer_id && e.swarm_id == swarm_id)
@@ -2098,6 +2363,44 @@ fn register_active_peer_in_swarm_gen(
     });
 }
 
+fn register_active_peer_in_map(
+    map: &mut ActiveSwarmPeerMap,
+    peer_id: iroh::EndpointId,
+    swarm_id: SwarmId,
+    generation: u64,
+    verified_sync: bool,
+    now: std::time::Instant,
+) {
+    if !map.contains_key(&swarm_id) && map.len() >= MAX_TRACKED_SWARMS {
+        // Drop empty swarm buckets first before evicting any active bucket.
+        map.retain(|_, entries| !entries.is_empty());
+        if map.len() >= MAX_TRACKED_SWARMS {
+            let is_incoming_open = swarm_id == DEFAULT_SWARM_ID;
+            // Evict the oldest-activity swarm bucket, while NEVER letting open-swarm traffic
+            // evict an active private swarm's peers.
+            let victim = map
+                .iter()
+                .filter(|(sid, entries)| {
+                    entries.is_empty() || !is_incoming_open || **sid == DEFAULT_SWARM_ID
+                })
+                .min_by_key(|(_, entries)| {
+                    entries.iter().map(|e| e.last_seen).max().unwrap_or(now)
+                })
+                .map(|(sid, _)| *sid);
+            if let Some(evict_sid) = victim {
+                map.remove(&evict_sid);
+            } else {
+                // All tracked swarm slots are held by active private swarms and incoming
+                // traffic is open-swarm: refuse to evict private swarms.
+                return;
+            }
+        }
+    }
+
+    let bucket = map.entry(swarm_id).or_default();
+    register_active_peer_in_swarm_gen(bucket, peer_id, swarm_id, generation, verified_sync, now);
+}
+
 #[cfg(test)]
 fn register_active_peer_in(
     entries: &mut Vec<ActivePeerEntry>,
@@ -2115,8 +2418,8 @@ fn register_active_peer_with_tier_swarm_gen(
     verified_sync: bool,
 ) {
     let now = std::time::Instant::now();
-    if let Ok(mut lock) = ACTIVE_SWARM_PEERS.write() {
-        register_active_peer_in_swarm_gen(&mut lock, peer_id, swarm_id, generation, verified_sync, now);
+    if let Ok(mut lock) = active_swarm_peers().write() {
+        register_active_peer_in_map(&mut lock, peer_id, swarm_id, generation, verified_sync, now);
     }
 }
 
@@ -2146,14 +2449,22 @@ fn register_verified_active_peer(peer_id: iroh::EndpointId) {
 }
 
 pub fn unregister_active_peer(peer_id: iroh::EndpointId) {
-    if let Ok(mut lock) = ACTIVE_SWARM_PEERS.write() {
-        lock.retain(|entry| entry.peer_id != peer_id);
+    if let Ok(mut lock) = active_swarm_peers().write() {
+        for entries in lock.values_mut() {
+            entries.retain(|entry| entry.peer_id != peer_id);
+        }
+        lock.retain(|_, entries| !entries.is_empty());
     }
 }
 
 pub fn unregister_active_peer_for_swarm(peer_id: iroh::EndpointId, swarm_id: SwarmId) {
-    if let Ok(mut lock) = ACTIVE_SWARM_PEERS.write() {
-        lock.retain(|entry| !(entry.peer_id == peer_id && entry.swarm_id == swarm_id));
+    if let Ok(mut lock) = active_swarm_peers().write() {
+        if let Some(entries) = lock.get_mut(&swarm_id) {
+            entries.retain(|entry| entry.peer_id != peer_id);
+            if entries.is_empty() {
+                lock.remove(&swarm_id);
+            }
+        }
     }
 }
 
@@ -2416,7 +2727,7 @@ fn is_peer_sync_due(peer_id: iroh::EndpointId, cooldown: std::time::Duration) ->
 
 /// Clear all registered active & authenticated swarm peers (called on network switch, AUDIT-27).
 pub fn clear_active_peers() {
-    if let Ok(mut lock) = ACTIVE_SWARM_PEERS.write() {
+    if let Ok(mut lock) = active_swarm_peers().write() {
         lock.clear();
     }
     if let Ok(mut lock) = authenticated_swarm_peers().write() {
@@ -2663,11 +2974,16 @@ pub fn check_peer_blob_rate_limit(peer_id: iroh::EndpointId) -> bool {
 
 /// Retrieve all currently registered active peer endpoint IDs for a specific workspace swarm and generation.
 pub fn get_active_peer_ids_for_swarm(swarm_id: SwarmId, active_gen: u64) -> Vec<iroh::EndpointId> {
-    if let Ok(lock) = ACTIVE_SWARM_PEERS.read() {
-        lock.iter()
-            .filter(|entry| entry.swarm_id == swarm_id && entry.generation == active_gen)
-            .map(|entry| entry.peer_id)
-            .collect()
+    if let Ok(lock) = active_swarm_peers().read() {
+        lock.get(&swarm_id)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter(|entry| entry.generation == active_gen)
+                    .map(|entry| entry.peer_id)
+                    .collect()
+            })
+            .unwrap_or_default()
     } else {
         Vec::new()
     }
@@ -2675,9 +2991,10 @@ pub fn get_active_peer_ids_for_swarm(swarm_id: SwarmId, active_gen: u64) -> Vec<
 
 /// Retrieve all currently registered active peer endpoint IDs for a specific generation (F-03).
 pub fn get_active_peer_ids_for_gen(active_gen: u64) -> Vec<iroh::EndpointId> {
-    if let Ok(lock) = ACTIVE_SWARM_PEERS.read() {
+    if let Ok(lock) = active_swarm_peers().read() {
         let mut seen = std::collections::HashSet::new();
-        lock.iter()
+        lock.values()
+            .flat_map(|entries| entries.iter())
             .filter(|entry| entry.generation == active_gen)
             .filter_map(|entry| seen.insert(entry.peer_id).then_some(entry.peer_id))
             .collect()
@@ -2688,9 +3005,10 @@ pub fn get_active_peer_ids_for_gen(active_gen: u64) -> Vec<iroh::EndpointId> {
 
 /// Retrieve all currently registered active peer endpoint IDs (deduplicated across swarms).
 pub fn get_active_peer_ids() -> Vec<iroh::EndpointId> {
-    if let Ok(lock) = ACTIVE_SWARM_PEERS.read() {
+    if let Ok(lock) = active_swarm_peers().read() {
         let mut seen = std::collections::HashSet::new();
-        lock.iter()
+        lock.values()
+            .flat_map(|entries| entries.iter())
             .filter_map(|entry| seen.insert(entry.peer_id).then_some(entry.peer_id))
             .collect()
     } else {
@@ -6541,5 +6859,191 @@ mod tests {
         let failed =
             write_sync_reply(&mut broken_server, &reply, std::time::Duration::from_secs(1)).await;
         assert_eq!(failed, None);
+    }
+
+    #[test]
+    fn cross_swarm_open_sybil_flood_cannot_evict_private_swarm_peers() {
+        let mut map = ActiveSwarmPeerMap::new();
+        let base = std::time::Instant::now();
+        let private_swarm = crate::storage::db::swarm_id_for_secret("private-course-isolation");
+        let private_peer = SecretKey::generate().public();
+
+        // Register an unverified private-swarm peer (even unverified classmates must survive).
+        register_active_peer_in_map(&mut map, private_peer, private_swarm, 1, false, base);
+        assert_eq!(map.get(&private_swarm).map(Vec::len), Some(1));
+
+        // Flood 200 open-swarm peers (both unverified and verified) after the private peer.
+        for i in 0..200u64 {
+            let sybil = SecretKey::generate().public();
+            register_active_peer_in_map(
+                &mut map,
+                sybil,
+                DEFAULT_SWARM_ID,
+                1,
+                i % 2 == 0,
+                base + std::time::Duration::from_millis(10 + i),
+            );
+        }
+
+        // Open-swarm bucket is capped at MAX_ACTIVE_SWARM_PEERS (128), while private peer is untouched.
+        assert_eq!(
+            map.get(&DEFAULT_SWARM_ID).map(Vec::len),
+            Some(MAX_ACTIVE_SWARM_PEERS)
+        );
+        let private_entries = map
+            .get(&private_swarm)
+            .expect("private swarm bucket must remain present");
+        assert_eq!(private_entries.len(), 1);
+        assert_eq!(private_entries[0].peer_id, private_peer);
+
+        // Even when MAX_TRACKED_SWARMS (16) distinct private swarms are active, open-swarm
+        // traffic must NEVER evict any active private swarm bucket.
+        let mut full_private_map = ActiveSwarmPeerMap::new();
+        let mut private_swarms = Vec::new();
+        for idx in 0..MAX_TRACKED_SWARMS {
+            let sid = crate::storage::db::swarm_id_for_secret(&format!("private-group-{idx}"));
+            let peer = SecretKey::generate().public();
+            register_active_peer_in_map(
+                &mut full_private_map,
+                peer,
+                sid,
+                1,
+                false,
+                base + std::time::Duration::from_millis(idx as u64),
+            );
+            private_swarms.push((sid, peer));
+        }
+        assert_eq!(full_private_map.len(), MAX_TRACKED_SWARMS);
+
+        let open_sybil = SecretKey::generate().public();
+        register_active_peer_in_map(
+            &mut full_private_map,
+            open_sybil,
+            DEFAULT_SWARM_ID,
+            1,
+            false,
+            base + std::time::Duration::from_secs(60),
+        );
+        assert_eq!(full_private_map.len(), MAX_TRACKED_SWARMS);
+        assert!(!full_private_map.contains_key(&DEFAULT_SWARM_ID));
+        for (sid, peer) in private_swarms {
+            assert_eq!(
+                full_private_map.get(&sid).and_then(|v| v.first()).map(|e| e.peer_id),
+                Some(peer),
+                "open-swarm traffic must never evict an active private swarm bucket"
+            );
+        }
+    }
+
+    #[test]
+    fn peer_concurrency_tracker_enforces_cap_and_releases_on_drop() {
+        let tracker = PeerConcurrencyTracker::new(MAX_CONCURRENT_STREAMS_PER_PEER);
+        let peer_a = SecretKey::generate().public();
+        let peer_b = SecretKey::generate().public();
+
+        let mut guards = Vec::new();
+        for i in 0..MAX_CONCURRENT_STREAMS_PER_PEER {
+            let g = tracker
+                .try_acquire(peer_a)
+                .unwrap_or_else(|| panic!("slot {i} should be acquired"));
+            guards.push(g);
+        }
+        assert_eq!(tracker.active_count(peer_a), MAX_CONCURRENT_STREAMS_PER_PEER);
+        assert!(
+            tracker.try_acquire(peer_a).is_none(),
+            "peer exceeding MAX_CONCURRENT_STREAMS_PER_PEER must be rejected"
+        );
+
+        // Independent peer_b is unaffected by peer_a hitting its cap.
+        let guard_b = tracker
+            .try_acquire(peer_b)
+            .expect("independent peer must acquire slot");
+        assert_eq!(tracker.active_count(peer_b), 1);
+
+        // Dropping one guard releases a slot immediately via RAII.
+        guards.pop();
+        assert_eq!(
+            tracker.active_count(peer_a),
+            MAX_CONCURRENT_STREAMS_PER_PEER - 1
+        );
+        let reacquired = tracker
+            .try_acquire(peer_a)
+            .expect("slot must be re-acquirable immediately after guard drop");
+        assert_eq!(tracker.active_count(peer_a), MAX_CONCURRENT_STREAMS_PER_PEER);
+
+        // Dropping all guards removes the peer entry cleanly back to 0.
+        drop(reacquired);
+        drop(guards);
+        drop(guard_b);
+        assert_eq!(tracker.active_count(peer_a), 0);
+        assert_eq!(tracker.active_count(peer_b), 0);
+    }
+
+    #[tokio::test]
+    async fn file_seeded_for_unknown_hash_does_not_insert_orphan_seed() {
+        let dir = TempDir::new().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("test.db")).unwrap());
+        let sender = SecretKey::generate().public().to_string();
+        let handler = CatalogSyncHandler::new(db.clone(), None, "local_node".to_string());
+
+        let unknown_hash = "9898989898989898989898989898989898989898989898989898989898989898";
+        let known_hash = "7676767676767676767676767676767676767676767676767676767676767676";
+
+        // 1. Unknown hash must NOT insert into file_seeds.
+        handler
+            .handle_message(
+                SyncMessage::FileSeeded {
+                    hash: unknown_hash.to_string(),
+                    seeder_node_id: sender.clone(),
+                },
+                Some(&sender),
+            )
+            .await
+            .unwrap();
+        let orphan_count: i64 = db
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM file_seeds WHERE hash = ?1",
+                rusqlite::params![unknown_hash],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            orphan_count, 0,
+            "FileSeeded for unknown hash must not insert orphan row into file_seeds"
+        );
+
+        // 2. Known blob in local_blobs DOES record the peer seed.
+        crate::storage::blob_tracker::upsert_blob(
+            &db,
+            known_hash,
+            Some("Course/known.pdf"),
+            1024,
+            false,
+            Some(&sender),
+        )
+        .unwrap();
+        handler
+            .handle_message(
+                SyncMessage::FileSeeded {
+                    hash: known_hash.to_string(),
+                    seeder_node_id: sender.clone(),
+                },
+                Some(&sender),
+            )
+            .await
+            .unwrap();
+        let known_count: i64 = db
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM file_seeds WHERE hash = ?1",
+                rusqlite::params![known_hash],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            known_count, 1,
+            "FileSeeded for known blob must record seeder in file_seeds"
+        );
     }
 }

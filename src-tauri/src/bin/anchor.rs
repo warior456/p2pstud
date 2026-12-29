@@ -35,8 +35,10 @@ use tracing_subscriber::EnvFilter;
 use p2pstud_lib::p2p::identity::load_or_create_secret_key;
 use p2pstud_lib::p2p::sync::{
     check_swarm_auth_failure_backoff, compute_swarm_auth_mac_with_key, derive_swarm_auth_key,
-    derive_sync_alpn, record_swarm_auth_failure, verify_swarm_auth_mac_with_key, SyncMessage,
-    DEFAULT_SYNC_ALPN, SWARM_AUTH_TTL,
+    derive_sync_alpn, record_swarm_auth_failure, verify_swarm_auth_mac_with_key,
+    PeerConcurrencyTracker, SyncMessage, AUTH_STREAM_IO_TIMEOUT, DEFAULT_SYNC_ALPN,
+    MAX_CONCURRENT_STREAMS_PER_PEER, SWARM_AUTH_TTL, SYNC_CONN_IDLE_TIMEOUT,
+    UNAUTH_STREAM_IO_TIMEOUT,
 };
 
 /// P2P Campus Workspace — headless anchor node
@@ -226,27 +228,114 @@ const MAX_ANCHOR_GET_MANY_HASHES: usize = 256;
 /// Maximum concurrent incoming `iroh_blobs` connections accepted by the anchor node.
 const MAX_ANCHOR_CONCURRENT_CONNS: usize = 256;
 
+/// Maximum concurrent incoming `iroh_blobs` connections allowed per remote peer.
+const MAX_ANCHOR_CONCURRENT_CONNS_PER_PEER: usize = 4;
+
+/// Maximum lifetime of a public-anchor `iroh_blobs` connection before recycling so a small
+/// group of peers cannot permanently hold all concurrency permits.
+const PUBLIC_ANCHOR_MAX_CONN_LIFETIME: Duration = Duration::from_secs(30 * 60);
+
+/// Maximum number of tracked `connection_id -> EndpointId` entries in `build_hardened_anchor_blobs_protocol`.
+const MAX_ANCHOR_TRACKED_BLOB_CONNECTIONS: usize = 1024;
+
 /// Build a `BlobsProtocol` for the anchor node with `Push` disabled, non-blob `HashSeq`
-/// traversal rejected, and `GetMany` batch size capped (TRACK-6).
+/// traversal rejected, `GetMany` batch size capped, and per-peer stream rate limiting
+/// across multiplexed `GetRequest`/`GetManyRequest`/`ObserveRequest` streams (TRACK-6).
 fn build_hardened_anchor_blobs_protocol(store: &BlobStore) -> BlobsProtocol {
+    build_hardened_anchor_blobs_protocol_with_limiter(
+        store,
+        Arc::new(AnchorRateLimiter::default_stream_limits()),
+    )
+}
+
+fn build_hardened_anchor_blobs_protocol_with_limiter(
+    store: &BlobStore,
+    stream_rate_limiter: Arc<AnchorRateLimiter>,
+) -> BlobsProtocol {
     let mask = EventMask {
-        connected: ConnectMode::None,
+        connected: ConnectMode::Intercept,
         get: RequestMode::Intercept,
         get_many: RequestMode::Intercept,
         push: RequestMode::Disabled,
-        observe: ObserveMode::None,
+        observe: ObserveMode::Intercept,
         throttle: ThrottleMode::None,
     };
     let (events, mut rx) = EventSender::channel(128, mask);
+    let conn_peers: Arc<RwLock<HashMap<u64, (EndpointId, Instant)>>> =
+        Arc::new(RwLock::new(HashMap::new()));
     tokio::spawn(async move {
+        let max_conn_entry_age = SWARM_AUTH_TTL.max(PUBLIC_ANCHOR_MAX_CONN_LIFETIME);
         while let Some(msg) = rx.recv().await {
             match msg {
+                ProviderMessage::ClientConnected(msg) => {
+                    let decision = if let Some(ep_id) = msg.inner.endpoint_id {
+                        match conn_peers.write() {
+                            Ok(mut map) => {
+                                let now = Instant::now();
+                                if !map.contains_key(&msg.inner.connection_id)
+                                    && map.len() >= MAX_ANCHOR_TRACKED_BLOB_CONNECTIONS
+                                {
+                                    map.retain(|_, (_, ts)| {
+                                        now.saturating_duration_since(*ts) < max_conn_entry_age
+                                    });
+                                }
+                                if !map.contains_key(&msg.inner.connection_id)
+                                    && map.len() >= MAX_ANCHOR_TRACKED_BLOB_CONNECTIONS
+                                {
+                                    if let Some(oldest_conn_id) = map
+                                        .iter()
+                                        .min_by_key(|(_, (_, ts))| *ts)
+                                        .map(|(cid, _)| *cid)
+                                    {
+                                        map.remove(&oldest_conn_id);
+                                    }
+                                    tracing::warn!(
+                                        remote = %ep_id,
+                                        "Anchor blob connection peer map cap reached; evicted oldest entry"
+                                    );
+                                }
+                                map.insert(msg.inner.connection_id, (ep_id, now));
+                                Ok(())
+                            }
+                            Err(_) => Err(AbortReason::Permission),
+                        }
+                    } else {
+                        Err(AbortReason::Permission)
+                    };
+                    let _ = msg.tx.send(decision).await;
+                }
+                ProviderMessage::ConnectionClosed(msg) => {
+                    if let Ok(mut map) = conn_peers.write() {
+                        map.remove(&msg.connection_id);
+                    }
+                }
                 ProviderMessage::GetRequestReceived(msg) => {
+                    let Some(remote_id) = conn_peers
+                        .read()
+                        .ok()
+                        .and_then(|map| map.get(&msg.inner.connection_id).map(|(id, _)| *id))
+                    else {
+                        tracing::warn!(
+                            connection_id = msg.inner.connection_id,
+                            "Anchor rejected GetRequest for unknown connection_id"
+                        );
+                        let _ = msg.tx.send(Err(AbortReason::Permission)).await;
+                        continue;
+                    };
+                    if !stream_rate_limiter.check(remote_id) {
+                        tracing::warn!(
+                            remote = %remote_id,
+                            "Anchor per-peer blob stream rate limit exceeded; rejecting GetRequest"
+                        );
+                        let _ = msg.tx.send(Err(AbortReason::Permission)).await;
+                        continue;
+                    }
                     let decision = if msg.inner.request.ranges.is_blob() {
                         Ok(())
                     } else {
                         tracing::warn!(
                             hash = %msg.inner.request.hash,
+                            remote = %remote_id,
                             "Anchor rejected non-blob (HashSeq) GetRequest"
                         );
                         Err(AbortReason::Permission)
@@ -254,32 +343,69 @@ fn build_hardened_anchor_blobs_protocol(store: &BlobStore) -> BlobsProtocol {
                     let _ = msg.tx.send(decision).await;
                 }
                 ProviderMessage::GetManyRequestReceived(msg) => {
+                    let Some(remote_id) = conn_peers
+                        .read()
+                        .ok()
+                        .and_then(|map| map.get(&msg.inner.connection_id).map(|(id, _)| *id))
+                    else {
+                        tracing::warn!(
+                            connection_id = msg.inner.connection_id,
+                            "Anchor rejected GetManyRequest for unknown connection_id"
+                        );
+                        let _ = msg.tx.send(Err(AbortReason::Permission)).await;
+                        continue;
+                    };
+                    if !stream_rate_limiter.check(remote_id) {
+                        tracing::warn!(
+                            remote = %remote_id,
+                            "Anchor per-peer blob stream rate limit exceeded; rejecting GetManyRequest"
+                        );
+                        let _ = msg.tx.send(Err(AbortReason::Permission)).await;
+                        continue;
+                    }
                     let count = msg.inner.request.hashes.len();
                     let decision = if count > 0 && count <= MAX_ANCHOR_GET_MANY_HASHES {
                         Ok(())
                     } else {
                         tracing::warn!(
                             count,
+                            remote = %remote_id,
                             "Anchor rejected GetManyRequest outside allowed hash bounds"
                         );
                         Err(AbortReason::Permission)
                     };
                     let _ = msg.tx.send(decision).await;
                 }
+                ProviderMessage::ObserveRequestReceived(msg) => {
+                    let Some(remote_id) = conn_peers
+                        .read()
+                        .ok()
+                        .and_then(|map| map.get(&msg.inner.connection_id).map(|(id, _)| *id))
+                    else {
+                        tracing::warn!(
+                            connection_id = msg.inner.connection_id,
+                            "Anchor rejected ObserveRequest for unknown connection_id"
+                        );
+                        let _ = msg.tx.send(Err(AbortReason::Permission)).await;
+                        continue;
+                    };
+                    if !stream_rate_limiter.check(remote_id) {
+                        tracing::warn!(
+                            remote = %remote_id,
+                            "Anchor per-peer blob stream rate limit exceeded; rejecting ObserveRequest"
+                        );
+                        let _ = msg.tx.send(Err(AbortReason::Permission)).await;
+                        continue;
+                    }
+                    let _ = msg.tx.send(Ok(())).await;
+                }
                 ProviderMessage::PushRequestReceived(msg) => {
                     let _ = msg.tx.send(Err(AbortReason::Permission)).await;
-                }
-                ProviderMessage::ObserveRequestReceived(msg) => {
-                    let _ = msg.tx.send(Ok(())).await;
-                }
-                ProviderMessage::ClientConnected(msg) => {
-                    let _ = msg.tx.send(Ok(())).await;
                 }
                 ProviderMessage::Throttle(msg) => {
                     let _ = msg.tx.send(Ok(())).await;
                 }
                 ProviderMessage::ClientConnectedNotify(_)
-                | ProviderMessage::ConnectionClosed(_)
                 | ProviderMessage::GetRequestReceivedNotify(_)
                 | ProviderMessage::GetManyRequestReceivedNotify(_)
                 | ProviderMessage::PushRequestReceivedNotify(_)
@@ -388,6 +514,7 @@ struct AnchorRateLimiter {
 
 impl AnchorRateLimiter {
     const DEFAULT_MAX_PER_WINDOW: u32 = 40;
+    const DEFAULT_MAX_STREAMS_PER_WINDOW: u32 = 120;
     const DEFAULT_WINDOW: Duration = Duration::from_secs(10);
     const MAX_TRACKED_PEERS: usize = 4096;
 
@@ -401,6 +528,10 @@ impl AnchorRateLimiter {
 
     fn default_limits() -> Self {
         Self::new(Self::DEFAULT_MAX_PER_WINDOW, Self::DEFAULT_WINDOW)
+    }
+
+    fn default_stream_limits() -> Self {
+        Self::new(Self::DEFAULT_MAX_STREAMS_PER_WINDOW, Self::DEFAULT_WINDOW)
     }
 
     fn check(&self, peer_id: EndpointId) -> bool {
@@ -448,13 +579,16 @@ impl AnchorRateLimiter {
 
 /// Guarded `BlobsProtocol` wrapper for the headless anchor node.
 /// - Enforces private-workspace peer authentication when `--workspace-id` is configured.
-/// - Enforces per-peer incoming connection rate limiting and concurrent connection bounds.
+/// - Enforces per-peer incoming connection rate limiting, per-peer concurrent connection caps,
+///   global concurrent connection bounds, and public-anchor connection lifetime limits.
 #[derive(Debug, Clone)]
 struct AnchorBlobsProtocol {
     inner: BlobsProtocol,
     auth_state: Option<Arc<AnchorAuthState>>,
     rate_limiter: Arc<AnchorRateLimiter>,
     conn_semaphore: Arc<Semaphore>,
+    peer_conns: Arc<PeerConcurrencyTracker>,
+    public_max_conn_lifetime: Duration,
 }
 
 impl AnchorBlobsProtocol {
@@ -468,7 +602,17 @@ impl AnchorBlobsProtocol {
             auth_state,
             rate_limiter,
             conn_semaphore: Arc::new(Semaphore::new(MAX_ANCHOR_CONCURRENT_CONNS)),
+            peer_conns: Arc::new(PeerConcurrencyTracker::new(
+                MAX_ANCHOR_CONCURRENT_CONNS_PER_PEER,
+            )),
+            public_max_conn_lifetime: PUBLIC_ANCHOR_MAX_CONN_LIFETIME,
         }
+    }
+
+    #[cfg(test)]
+    fn with_public_max_conn_lifetime(mut self, max_lifetime: Duration) -> Self {
+        self.public_max_conn_lifetime = max_lifetime;
+        self
     }
 }
 
@@ -503,6 +647,14 @@ impl ProtocolHandler for AnchorBlobsProtocol {
                 connection.close(3u32.into(), b"rate_limited");
                 return Ok(());
             }
+            let Some(_peer_conn_guard) = this.peer_conns.try_acquire(remote_id) else {
+                tracing::warn!(
+                    remote = %remote_id,
+                    "Per-peer anchor blob concurrent connection limit reached"
+                );
+                connection.close(3u32.into(), b"rate_limited");
+                return Ok(());
+            };
             let Ok(_permit) = this.conn_semaphore.clone().try_acquire_owned() else {
                 tracing::warn!(
                     remote = %remote_id,
@@ -511,22 +663,38 @@ impl ProtocolHandler for AnchorBlobsProtocol {
                 connection.close(5u32.into(), b"server_busy");
                 return Ok(());
             };
-            // SECURITY (F-08): Evict long-lived multiplexed QUIC connections when credential TTL expires.
+            // SECURITY (F-08): Evict long-lived multiplexed QUIC connections when credential TTL
+            // expires (private anchor) or max public connection lifetime elapses (public anchor).
+            let conn_for_close = connection.clone();
+            let mut inner_fut = std::pin::pin!(this.inner.accept(connection));
             if let Some(ttl) = remaining_auth_ttl {
-                let conn_for_close = connection.clone();
-                tokio::select! {
-                    res = this.inner.accept(connection) => res,
-                    _ = tokio::time::sleep(ttl) => {
+                match tokio::time::timeout(ttl, &mut inner_fut).await {
+                    Ok(res) => res,
+                    Err(_) => {
                         tracing::info!(
                             remote = %remote_id,
                             "Closing anchor blob connection after workspace auth TTL expiry"
                         );
                         conn_for_close.close(6u32.into(), b"auth_expired");
+                        let _ = tokio::time::timeout(Duration::from_millis(250), &mut inner_fut)
+                            .await;
                         Ok(())
                     }
                 }
             } else {
-                this.inner.accept(connection).await
+                match tokio::time::timeout(this.public_max_conn_lifetime, &mut inner_fut).await {
+                    Ok(res) => res,
+                    Err(_) => {
+                        tracing::info!(
+                            remote = %remote_id,
+                            "Closing public anchor blob connection after max lifetime"
+                        );
+                        conn_for_close.close(5u32.into(), b"conn_lifetime_expired");
+                        let _ = tokio::time::timeout(Duration::from_millis(250), &mut inner_fut)
+                            .await;
+                        Ok(())
+                    }
+                }
             }
         }
     }
@@ -541,13 +709,16 @@ struct AnchorWorkspaceAuthHandler {
     our_node_id: Arc<String>,
     auth_state: Arc<AnchorAuthState>,
     rate_limiter: Arc<AnchorRateLimiter>,
+    conn_semaphore: Arc<Semaphore>,
     stream_semaphore: Arc<Semaphore>,
+    peer_conns: Arc<PeerConcurrencyTracker>,
+    peer_streams: Arc<PeerConcurrencyTracker>,
 }
 
 impl AnchorWorkspaceAuthHandler {
+    const MAX_CONCURRENT_CONNS: usize = 64;
     const MAX_CONCURRENT_STREAMS: usize = 64;
     const MAX_AUTH_MSG_BYTES: usize = 64 * 1024;
-    const IO_TIMEOUT: Duration = Duration::from_secs(15);
 
     fn new(
         workspace_secret: String,
@@ -561,7 +732,10 @@ impl AnchorWorkspaceAuthHandler {
             our_node_id: Arc::new(our_node_id),
             auth_state,
             rate_limiter,
+            conn_semaphore: Arc::new(Semaphore::new(Self::MAX_CONCURRENT_CONNS)),
             stream_semaphore: Arc::new(Semaphore::new(Self::MAX_CONCURRENT_STREAMS)),
+            peer_conns: Arc::new(PeerConcurrencyTracker::new(MAX_ANCHOR_CONCURRENT_CONNS_PER_PEER)),
+            peer_streams: Arc::new(PeerConcurrencyTracker::new(MAX_CONCURRENT_STREAMS_PER_PEER)),
         }
     }
 }
@@ -574,32 +748,91 @@ impl ProtocolHandler for AnchorWorkspaceAuthHandler {
         let this = self.clone();
         async move {
             let remote_id = connection.remote_id();
+            if !this.rate_limiter.check(remote_id) {
+                tracing::warn!(
+                    remote = %remote_id,
+                    "Rate-limited incoming anchor workspace auth connection"
+                );
+                connection.close(4u32.into(), b"rate_limited");
+                return Ok(());
+            }
+            let Some(_peer_conn_guard) = this.peer_conns.try_acquire(remote_id) else {
+                tracing::warn!(
+                    remote = %remote_id,
+                    "Per-peer anchor workspace auth concurrent connection cap exceeded"
+                );
+                connection.close(4u32.into(), b"rate_limited");
+                return Ok(());
+            };
+            let Ok(_conn_permit) = this.conn_semaphore.clone().try_acquire_owned() else {
+                tracing::warn!(
+                    remote = %remote_id,
+                    "Anchor workspace auth incoming connection limit reached"
+                );
+                connection.close(5u32.into(), b"server_busy");
+                return Ok(());
+            };
             let remote_id_str = remote_id.to_string();
 
-            while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+            loop {
+                let (mut send, mut recv) = match tokio::time::timeout(
+                    SYNC_CONN_IDLE_TIMEOUT,
+                    connection.accept_bi(),
+                )
+                .await
+                {
+                    Ok(Ok(pair)) => pair,
+                    Ok(Err(_)) => break,
+                    Err(_) => {
+                        tracing::debug!(
+                            remote = %remote_id,
+                            "Closing idle anchor workspace auth connection after timeout"
+                        );
+                        connection.close(4u32.into(), b"idle_timeout");
+                        break;
+                    }
+                };
+
                 if !this.rate_limiter.check(remote_id) {
                     tracing::warn!(
                         remote = %remote_id,
-                        "Rate-limited incoming anchor workspace auth stream"
+                        "Rate-limited incoming anchor workspace auth stream; closing connection"
                     );
                     let _ = send.finish();
-                    continue;
+                    connection.close(4u32.into(), b"rate_limited");
+                    return Ok(());
                 }
+                let Some(peer_stream_guard) = this.peer_streams.try_acquire(remote_id) else {
+                    tracing::warn!(
+                        remote = %remote_id,
+                        "Per-peer anchor workspace auth concurrent stream cap exceeded; closing connection"
+                    );
+                    let _ = send.finish();
+                    connection.close(4u32.into(), b"rate_limited");
+                    return Ok(());
+                };
                 let Ok(permit) = this.stream_semaphore.clone().try_acquire_owned() else {
                     tracing::warn!(
                         remote = %remote_id,
                         "Anchor workspace auth concurrency limit reached; rejecting stream"
                     );
+                    drop(peer_stream_guard);
                     let _ = send.finish();
                     continue;
                 };
 
+                let io_timeout = if this.auth_state.is_authenticated(remote_id) {
+                    AUTH_STREAM_IO_TIMEOUT
+                } else {
+                    UNAUTH_STREAM_IO_TIMEOUT
+                };
                 let handler = this.clone();
                 let peer_str = remote_id_str.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
+                    let _peer_stream_guard = peer_stream_guard;
                     if let Ok(Ok(bytes)) = tokio::time::timeout(
-                        Self::IO_TIMEOUT,
+                        io_timeout,
                         recv.read_to_end(Self::MAX_AUTH_MSG_BYTES),
                     )
                     .await
@@ -678,7 +911,7 @@ impl ProtocolHandler for AnchorWorkspaceAuthHandler {
                             if let Some(reply_msg) = reply {
                                 if let Ok(reply_bytes) = serde_json::to_vec(&reply_msg) {
                                     let _ = tokio::time::timeout(
-                                        Self::IO_TIMEOUT,
+                                        io_timeout,
                                         send.write_all(&reply_bytes),
                                     )
                                     .await;
@@ -701,19 +934,25 @@ impl ProtocolHandler for AnchorWorkspaceAuthHandler {
 struct AnchorPublicSyncHandler {
     our_node_id: Arc<String>,
     rate_limiter: Arc<AnchorRateLimiter>,
+    conn_semaphore: Arc<Semaphore>,
     stream_semaphore: Arc<Semaphore>,
+    peer_conns: Arc<PeerConcurrencyTracker>,
+    peer_streams: Arc<PeerConcurrencyTracker>,
 }
 
 impl AnchorPublicSyncHandler {
+    const MAX_CONCURRENT_CONNS: usize = 64;
     const MAX_CONCURRENT_STREAMS: usize = 64;
     const MAX_MSG_BYTES: usize = 64 * 1024;
-    const IO_TIMEOUT: Duration = Duration::from_secs(15);
 
     fn new(our_node_id: String, rate_limiter: Arc<AnchorRateLimiter>) -> Self {
         Self {
             our_node_id: Arc::new(our_node_id),
             rate_limiter,
+            conn_semaphore: Arc::new(Semaphore::new(Self::MAX_CONCURRENT_CONNS)),
             stream_semaphore: Arc::new(Semaphore::new(Self::MAX_CONCURRENT_STREAMS)),
+            peer_conns: Arc::new(PeerConcurrencyTracker::new(MAX_ANCHOR_CONCURRENT_CONNS_PER_PEER)),
+            peer_streams: Arc::new(PeerConcurrencyTracker::new(MAX_CONCURRENT_STREAMS_PER_PEER)),
         }
     }
 }
@@ -726,20 +965,74 @@ impl ProtocolHandler for AnchorPublicSyncHandler {
         let this = self.clone();
         async move {
             let remote_id = connection.remote_id();
-            while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+            if !this.rate_limiter.check(remote_id) {
+                tracing::warn!(
+                    remote = %remote_id,
+                    "Rate-limited incoming public anchor sync connection"
+                );
+                connection.close(4u32.into(), b"rate_limited");
+                return Ok(());
+            }
+            let Some(_peer_conn_guard) = this.peer_conns.try_acquire(remote_id) else {
+                tracing::warn!(
+                    remote = %remote_id,
+                    "Per-peer public anchor sync concurrent connection cap exceeded"
+                );
+                connection.close(4u32.into(), b"rate_limited");
+                return Ok(());
+            };
+            let Ok(_conn_permit) = this.conn_semaphore.clone().try_acquire_owned() else {
+                tracing::warn!(
+                    remote = %remote_id,
+                    "Public anchor sync incoming connection limit reached"
+                );
+                connection.close(5u32.into(), b"server_busy");
+                return Ok(());
+            };
+
+            loop {
+                let (mut send, mut recv) = match tokio::time::timeout(
+                    SYNC_CONN_IDLE_TIMEOUT,
+                    connection.accept_bi(),
+                )
+                .await
+                {
+                    Ok(Ok(pair)) => pair,
+                    Ok(Err(_)) => break,
+                    Err(_) => {
+                        tracing::debug!(
+                            remote = %remote_id,
+                            "Closing idle public anchor sync connection after timeout"
+                        );
+                        connection.close(4u32.into(), b"idle_timeout");
+                        break;
+                    }
+                };
+
                 if !this.rate_limiter.check(remote_id) {
                     tracing::warn!(
                         remote = %remote_id,
-                        "Rate-limited incoming public anchor sync stream"
+                        "Rate-limited incoming public anchor sync stream; closing connection"
                     );
                     let _ = send.finish();
-                    continue;
+                    connection.close(4u32.into(), b"rate_limited");
+                    return Ok(());
                 }
+                let Some(peer_stream_guard) = this.peer_streams.try_acquire(remote_id) else {
+                    tracing::warn!(
+                        remote = %remote_id,
+                        "Per-peer public anchor sync concurrent stream cap exceeded; closing connection"
+                    );
+                    let _ = send.finish();
+                    connection.close(4u32.into(), b"rate_limited");
+                    return Ok(());
+                };
                 let Ok(permit) = this.stream_semaphore.clone().try_acquire_owned() else {
                     tracing::warn!(
                         remote = %remote_id,
                         "Public anchor sync concurrency limit reached; rejecting stream"
                     );
+                    drop(peer_stream_guard);
                     let _ = send.finish();
                     continue;
                 };
@@ -747,8 +1040,9 @@ impl ProtocolHandler for AnchorPublicSyncHandler {
                 let handler = this.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
+                    let _peer_stream_guard = peer_stream_guard;
                     if let Ok(Ok(bytes)) = tokio::time::timeout(
-                        Self::IO_TIMEOUT,
+                        UNAUTH_STREAM_IO_TIMEOUT,
                         recv.read_to_end(Self::MAX_MSG_BYTES),
                     )
                     .await
@@ -762,7 +1056,7 @@ impl ProtocolHandler for AnchorPublicSyncHandler {
                             };
                             if let Ok(reply_bytes) = serde_json::to_vec(&reply) {
                                 let _ = tokio::time::timeout(
-                                    Self::IO_TIMEOUT,
+                                    UNAUTH_STREAM_IO_TIMEOUT,
                                     send.write_all(&reply_bytes),
                                 )
                                 .await;
@@ -1538,6 +1832,212 @@ mod tests {
         )
         .await??;
         assert_close_code(after_conn, 2, b"unauthorized_workspace_peer").await;
+
+        let _ = router.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn anchor_blobs_enforces_per_peer_concurrent_connection_cap_and_releases_on_close(
+    ) -> Result<()> {
+        let anchor_dir = tempfile::TempDir::new()?;
+        let anchor_store = BlobStore::load(&anchor_dir.path().join("blobs")).await?;
+        let anchor_ep = bind_loopback_endpoint(None).await?;
+        let anchor_addr = anchor_ep.addr();
+        let peer_ep = bind_loopback_endpoint(None).await?;
+
+        let blobs = build_hardened_anchor_blobs_protocol(&anchor_store);
+        let rate_limiter = Arc::new(AnchorRateLimiter::default_limits());
+        let guarded_blobs = AnchorBlobsProtocol::new(blobs, None, rate_limiter);
+        let router = Router::builder(anchor_ep)
+            .accept(iroh_blobs::ALPN, guarded_blobs)
+            .spawn();
+
+        // Hold MAX_ANCHOR_CONCURRENT_CONNS_PER_PEER (4) simultaneous blob connections open.
+        let mut active_conns = Vec::new();
+        for _ in 0..MAX_ANCHOR_CONCURRENT_CONNS_PER_PEER {
+            let conn = tokio::time::timeout(
+                Duration::from_secs(10),
+                peer_ep.connect(anchor_addr.clone(), iroh_blobs::ALPN),
+            )
+            .await??;
+            active_conns.push(conn);
+        }
+        // Give anchor accept loop time to acquire all 4 per-peer guards.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        // 5th concurrent blob connection from the same peer must be rejected with code 3 ("rate_limited").
+        let fifth_conn = tokio::time::timeout(
+            Duration::from_secs(10),
+            peer_ep.connect(anchor_addr.clone(), iroh_blobs::ALPN),
+        )
+        .await??;
+        assert_close_code(fifth_conn, 3, b"rate_limited").await;
+
+        // Closing one active connection releases its RAII per-peer slot so a replacement stays open.
+        if let Some(conn) = active_conns.pop() {
+            conn.close(0u32.into(), b"done");
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        let replacement = tokio::time::timeout(
+            Duration::from_secs(10),
+            peer_ep.connect(anchor_addr, iroh_blobs::ALPN),
+        )
+        .await??;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), replacement.closed())
+                .await
+                .is_err(),
+            "replacement blob connection should remain open after releasing a per-peer slot"
+        );
+
+        replacement.close(0u32.into(), b"done");
+        for conn in active_conns {
+            conn.close(0u32.into(), b"done");
+        }
+        let _ = router.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn anchor_blobs_public_max_conn_lifetime_evicts_idle_connection() -> Result<()> {
+        let anchor_dir = tempfile::TempDir::new()?;
+        let anchor_store = BlobStore::load(&anchor_dir.path().join("blobs")).await?;
+        let anchor_ep = bind_loopback_endpoint(None).await?;
+        let anchor_addr = anchor_ep.addr();
+        let peer_ep = bind_loopback_endpoint(None).await?;
+
+        let blobs = build_hardened_anchor_blobs_protocol(&anchor_store);
+        let rate_limiter = Arc::new(AnchorRateLimiter::default_limits());
+        let guarded_blobs = AnchorBlobsProtocol::new(blobs, None, rate_limiter)
+            .with_public_max_conn_lifetime(Duration::from_millis(200));
+        let router = Router::builder(anchor_ep)
+            .accept(iroh_blobs::ALPN, guarded_blobs)
+            .spawn();
+
+        let idle_conn = tokio::time::timeout(
+            Duration::from_secs(10),
+            peer_ep.connect(anchor_addr, iroh_blobs::ALPN),
+        )
+        .await??;
+        assert_close_code(idle_conn, 5, b"conn_lifetime_expired").await;
+
+        let _ = router.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn anchor_blobs_stream_rate_limiter_throttles_multiplexed_requests() -> Result<()> {
+        let anchor_dir = tempfile::TempDir::new()?;
+        let anchor_store = BlobStore::load(&anchor_dir.path().join("blobs")).await?;
+        let anchor_ep = bind_loopback_endpoint(None).await?;
+        let anchor_addr = anchor_ep.addr();
+
+        let payload = b"Anchor multiplexed stream rate-limit payload";
+        let hash = anchor_store
+            .blobs()
+            .add_bytes(bytes::Bytes::from_static(payload))
+            .await?
+            .hash;
+
+        // Allow only 2 blob stream requests per 10s window per peer on a single QUIC connection.
+        let stream_limiter = Arc::new(AnchorRateLimiter::new(2, Duration::from_secs(10)));
+        let blobs = build_hardened_anchor_blobs_protocol_with_limiter(&anchor_store, stream_limiter);
+        let conn_limiter = Arc::new(AnchorRateLimiter::default_limits());
+        let guarded_blobs = AnchorBlobsProtocol::new(blobs, None, conn_limiter);
+        let router = Router::builder(anchor_ep)
+            .accept(iroh_blobs::ALPN, guarded_blobs)
+            .spawn();
+
+        let peer_a = bind_loopback_endpoint(None).await?;
+        let peer_b = bind_loopback_endpoint(None).await?;
+
+        // Open ONE QUIC connection for peer_a and multiplex 3 blob streams over it.
+        let conn_a = tokio::time::timeout(
+            Duration::from_secs(10),
+            peer_a.connect(anchor_addr.clone(), iroh_blobs::ALPN),
+        )
+        .await??;
+        for idx in 0..2 {
+            let bytes = tokio::time::timeout(
+                Duration::from_secs(10),
+                iroh_blobs::get::request::get_blob(conn_a.clone(), hash).bytes(),
+            )
+            .await??;
+            assert_eq!(&bytes[..], payload, "stream {idx} within budget must succeed");
+        }
+
+        // 3rd multiplexed stream on the same connection exceeds per-peer stream rate limit.
+        let third_res = tokio::time::timeout(
+            Duration::from_secs(10),
+            iroh_blobs::get::request::get_blob(conn_a.clone(), hash).bytes(),
+        )
+        .await;
+        assert!(
+            matches!(third_res, Ok(Err(_))),
+            "3rd multiplexed blob stream exceeding stream rate limit must be rejected"
+        );
+
+        // An independent peer_b must NOT be affected by peer_a's stream rate limit.
+        let conn_b = tokio::time::timeout(
+            Duration::from_secs(10),
+            peer_b.connect(anchor_addr, iroh_blobs::ALPN),
+        )
+        .await??;
+        let bytes_b = tokio::time::timeout(
+            Duration::from_secs(10),
+            iroh_blobs::get::request::get_blob(conn_b.clone(), hash).bytes(),
+        )
+        .await??;
+        assert_eq!(&bytes_b[..], payload);
+
+        conn_a.close(0u32.into(), b"done");
+        conn_b.close(0u32.into(), b"done");
+        let _ = router.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn anchor_public_sync_closes_connection_when_rate_limit_or_stream_cap_exceeded(
+    ) -> Result<()> {
+        let anchor_ep = bind_loopback_endpoint(None).await?;
+        let anchor_addr = anchor_ep.addr();
+        let peer_ep = bind_loopback_endpoint(None).await?;
+
+        // Budget of 2 per 10s window: 1 token for the incoming connection accept + 1 token for the
+        // first sync stream. The 2nd stream on the same connection must close the QUIC connection
+        // with code 4 ("rate_limited").
+        let rate_limiter = Arc::new(AnchorRateLimiter::new(2, Duration::from_secs(10)));
+        let public_sync = AnchorPublicSyncHandler::new(anchor_ep.id().to_string(), rate_limiter);
+        let router = Router::builder(anchor_ep)
+            .accept(DEFAULT_SYNC_ALPN, public_sync)
+            .spawn();
+
+        let conn = tokio::time::timeout(
+            Duration::from_secs(10),
+            peer_ep.connect(anchor_addr, DEFAULT_SYNC_ALPN),
+        )
+        .await??;
+
+        let announce = serde_json::to_vec(&SyncMessage::NodeAnnounce {
+            node_id: peer_ep.id().to_string(),
+            app_version: "0.1.66".to_string(),
+        })?;
+
+        // 1st stream succeeds.
+        let (mut send1, mut recv1) = conn.open_bi().await?;
+        send1.write_all(&announce).await?;
+        send1.finish()?;
+        let reply1 =
+            tokio::time::timeout(Duration::from_secs(5), recv1.read_to_end(16 * 1024)).await??;
+        assert!(!reply1.is_empty());
+
+        // 2nd stream triggers rate limiter and closes the QUIC connection with code 4 ("rate_limited").
+        let (mut send2, _recv2) = conn.open_bi().await?;
+        let _ = send2.write_all(&announce).await;
+        let _ = send2.finish();
+        assert_close_code(conn, 4, b"rate_limited").await;
 
         let _ = router.shutdown().await;
         Ok(())

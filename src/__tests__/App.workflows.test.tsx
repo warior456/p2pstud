@@ -1,4 +1,4 @@
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import App from '../App';
 import { setupTauriMock, MockBlobRecord } from './test-utils/tauriMock';
@@ -233,6 +233,39 @@ describe('App core workflows', () => {
       await waitFor(() => {
         expect(invokeMock).toHaveBeenCalledWith('confirm_app_exit', { installUpdate: false });
       });
+    });
+
+    it('switches back to Explorer view and highlights sole-seed files when clicking Show Files from Settings', async () => {
+      setupTauriMock({
+        files: [BASE_FILES[0]],
+        soleSeeds: [
+          {
+            hash: BASE_FILES[0].hash,
+            name: BASE_FILES[0].name!,
+            size_bytes: BASE_FILES[0].size_bytes,
+          },
+        ],
+      });
+
+      render(<App />);
+      await screen.findByText('lecture1.pdf');
+
+      // Navigate to Settings view so Explorer is no longer mounted
+      const nav = screen.getByRole('navigation', { name: 'Workspace navigation' });
+      fireEvent.click(within(nav).getByRole('button', { name: /^Settings$/i }));
+      expect(await screen.findByRole('heading', { name: /Settings/i })).toBeInTheDocument();
+      expect(screen.queryByText('lecture1.pdf')).not.toBeInTheDocument();
+
+      // Click "Show Files" on SoleSeedBanner -> must switch back to Explorer and select the sole-seed file
+      fireEvent.click(await screen.findByRole('button', { name: 'Show Files' }));
+
+      const checkbox = (await screen.findByLabelText('Select lecture1.pdf')) as HTMLInputElement;
+      await waitFor(() => {
+        expect(checkbox.checked).toBe(true);
+      });
+      expect(
+        screen.getByText(/Highlighted 1 rare\/sole-seeded file\(s\) across your workspace\./i)
+      ).toBeInTheDocument();
     });
   });
 });

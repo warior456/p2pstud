@@ -615,9 +615,11 @@ pub(crate) async fn restore_app_backup_with_options_impl(
     let passphrase_buf = identity_passphrase.map(|p| ZeroizingBytes::new(p.into_bytes()));
 
     // SECURITY (AUDIT-09, F-10): Backup archive to restore must come from pick_backup_restore_dialog.
-    if !state.consume_approved_path_for(crate::ApprovalPurpose::ReadBackupRestore, &file_path) {
+    let Some(approved_at) =
+        state.consume_approved_path_with_timestamp(crate::ApprovalPurpose::ReadBackupRestore, &file_path)
+    else {
         return Err("Security restriction: Backup file path must be selected via the native file picker.".to_string());
-    }
+    };
 
     let db = state.db.clone();
     let active_db_path = db.get_network_db_path(&db.active_network_secret());
@@ -1006,9 +1008,13 @@ pub(crate) async fn restore_app_backup_with_options_impl(
     let restored_identity = match restore_outcome {
         Ok(restored_identity) => restored_identity,
         Err(RestoreFailure::RetryablePassphrase(msg)) => {
-            // Re-approve the selected path so the user can retry with the right passphrase
-            // or opt into a catalog-only restore without re-opening the file picker.
-            state.approve_path_for(crate::ApprovalPurpose::ReadBackupRestore, &file_path);
+            // Re-approve the selected path preserving its original approval timestamp so
+            // retryable passphrase failures never extend the F-10 120s TTL window.
+            state.reapprove_path_for_at(
+                crate::ApprovalPurpose::ReadBackupRestore,
+                &file_path,
+                approved_at,
+            );
             return Err(msg);
         }
         Err(RestoreFailure::Fatal(msg)) => return Err(msg),
@@ -1134,6 +1140,75 @@ pub async fn export_folder_zip(
     .await
 }
 
+/// Attempt to download an uncached cloud-only blob from known swarm peers (owner first,
+/// then recorded seeders) into the local `FsStore` for folder ZIP export.
+async fn try_download_blob_into_store_for_export(
+    state: &AppState,
+    engine: &crate::p2p::engine::IrohEngine,
+    hash_str: &str,
+    parsed_hash: iroh_blobs::Hash,
+    owner_node_id: Option<&str>,
+) -> bool {
+    let hash_lower = hash_str.to_ascii_lowercase();
+    let my_node_id = engine.node_id().to_string();
+
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(owner) = owner_node_id {
+        if !crate::storage::db::is_matching_node_id(owner, &my_node_id) {
+            candidates.push(owner.to_string());
+        }
+    }
+    {
+        let conn = state.db.lock();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT peer_node_id FROM file_seeds WHERE hash = ?1 AND peer_node_id != ?2 ORDER BY last_seen_at DESC",
+        ) {
+            if let Ok(rows) =
+                stmt.query_map(rusqlite::params![&hash_lower, &my_node_id], |r| {
+                    r.get::<_, String>(0)
+                })
+            {
+                for peer in rows.flatten() {
+                    if !candidates
+                        .iter()
+                        .any(|c| crate::storage::db::is_matching_node_id(c, &peer))
+                    {
+                        candidates.push(peer);
+                    }
+                }
+            }
+        };
+    }
+
+    for peer in candidates {
+        let Ok(peer_id) = peer.parse::<iroh::EndpointId>() else {
+            continue;
+        };
+        crate::p2p::sync::ensure_private_swarm_auth(&engine.endpoint, &state.db, peer_id).await;
+        let downloader = engine.store.downloader(&engine.endpoint);
+        if matches!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(120),
+                downloader.download(parsed_hash, vec![peer_id]),
+            )
+            .await,
+            Ok(Ok(_))
+        ) {
+            if let Some(actual_size) =
+                crate::storage::hosting_worker::get_cached_blob_size(&engine.store, &parsed_hash)
+                    .await
+            {
+                let _ = crate::storage::blob_tracker::mark_blob_local(&state.db, &hash_lower);
+                state.bandwidth.record_download(actual_size);
+                state.disk_size_cache.mark_dirty();
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
 pub(crate) async fn export_folder_zip_impl(
     state: &AppState,
     virtual_path: String,
@@ -1150,10 +1225,12 @@ pub(crate) async fn export_folder_zip_impl(
 
     let (prefix, folder_blobs) = collect_folder_blobs(&state.db, &virtual_path)?;
 
-    // SECURITY (AUDIT-38): Clone store handle and drop engine_lock.read() before disk/ZIP I/O.
-    // Fall back to the preloaded local store when the network engine is offline/uninitialized.
-    let store = match state.snapshot_engine().await {
-        Some(engine) => engine.store,
+    // SECURITY (AUDIT-38): Snapshot engine/store handle and drop engine_lock.read() before disk/ZIP I/O.
+    // Keep `engine_opt` so cloud-only blobs can be fetched on demand from active swarm peers,
+    // while still supporting local-only export when the network engine is offline.
+    let engine_opt = state.snapshot_engine().await;
+    let store = match engine_opt.as_ref() {
+        Some(engine) => engine.store.clone(),
         None => state
             .snapshot_store()
             .await
@@ -1185,8 +1262,17 @@ pub(crate) async fn export_folder_zip_impl(
     let zip = std::sync::Arc::new(std::sync::Mutex::new(Some(ZipWriter::new(file))));
     let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
 
+    #[derive(Clone, Serialize)]
+    struct ExportProgress {
+        done: u32,
+        total: u32,
+    }
+
     let total = folder_blobs.len() as u32;
+    let folder_had_files = !folder_blobs.is_empty();
     let mut done = 0u32;
+    let mut exported_count: usize = 0;
+    let mut skipped_missing: Vec<String> = Vec::new();
 
     for blob in folder_blobs {
         let name = blob.name.unwrap_or_else(|| format!("{}.bin", &blob.hash[..8]));
@@ -1202,116 +1288,216 @@ pub(crate) async fn export_folder_zip_impl(
             _ => continue,
         };
 
-        if let Ok(hash) = blob.hash.parse::<iroh_blobs::Hash>() {
-            let mut use_buffered = !can_stream_large_export(&safe_zip_entry, blob.size_bytes);
-            if !use_buffered {
-                let mut reader = store.blobs().reader(hash);
-                let mut header = [0u8; 4096];
-                let mut header_len = 0usize;
-                let mut header_read_failed = false;
-                while header_len < header.len() {
-                    match tokio::io::AsyncReadExt::read(&mut reader, &mut header[header_len..]).await {
-                        Ok(0) => break,
-                        Ok(n) => header_len += n,
-                        Err(e) => {
-                            tracing::warn!(
-                                entry = %safe_zip_entry,
-                                error = %e,
-                                "Skipping entry after header read failure during streamed folder ZIP export"
-                            );
-                            header_read_failed = true;
-                            break;
-                        }
-                    }
+        let Ok(hash) = blob.hash.parse::<iroh_blobs::Hash>() else {
+            skipped_missing.push(safe_zip_entry);
+            continue;
+        };
+
+        let mut cached_size =
+            crate::storage::hosting_worker::get_cached_blob_size(&store, &hash).await;
+        if cached_size.is_none() {
+            if let Some(engine) = engine_opt.as_ref() {
+                if try_download_blob_into_store_for_export(
+                    state,
+                    engine,
+                    &blob.hash,
+                    hash,
+                    blob.owner_node_id.as_deref(),
+                )
+                .await
+                {
+                    cached_size =
+                        crate::storage::hosting_worker::get_cached_blob_size(&store, &hash).await;
                 }
-                if header_read_failed {
-                    continue;
-                }
-                if header_len > 0 {
-                    if crate::commands::file_cmds::is_executable_masquerading_as_doc(
-                        Path::new(&safe_zip_entry),
-                        &header[..header_len],
-                    ) {
+            }
+        }
+
+        let Some(actual_cached_size) = cached_size else {
+            tracing::warn!(
+                entry = %safe_zip_entry,
+                hash = %blob.hash,
+                "Cloud-only file unavailable locally and could not be downloaded from swarm peers during folder ZIP export"
+            );
+            skipped_missing.push(safe_zip_entry);
+            done += 1;
+            if let Some(app) = app {
+                let _ = app.emit("export-progress", ExportProgress { done, total });
+            }
+            continue;
+        };
+
+        let effective_size = actual_cached_size.max(blob.size_bytes);
+        let mut use_buffered = !can_stream_large_export(&safe_zip_entry, effective_size);
+        if !use_buffered {
+            let mut reader = store.blobs().reader(hash);
+            let mut header = [0u8; 4096];
+            let mut header_len = 0usize;
+            let mut header_read_failed = false;
+            while header_len < header.len() {
+                match tokio::io::AsyncReadExt::read(&mut reader, &mut header[header_len..]).await {
+                    Ok(0) => break,
+                    Ok(n) => header_len += n,
+                    Err(e) => {
                         tracing::warn!(
                             entry = %safe_zip_entry,
-                            "Skipping masquerading executable file during streamed folder ZIP export"
+                            error = %e,
+                            "Skipping entry after header read failure during streamed folder ZIP export"
+                        );
+                        header_read_failed = true;
+                        break;
+                    }
+                }
+            }
+            if header_read_failed {
+                skipped_missing.push(safe_zip_entry);
+                done += 1;
+                continue;
+            }
+            if header_len > 0 {
+                if crate::commands::file_cmds::is_executable_masquerading_as_doc(
+                    Path::new(&safe_zip_entry),
+                    &header[..header_len],
+                ) {
+                    tracing::warn!(
+                        entry = %safe_zip_entry,
+                        "Skipping masquerading executable file during streamed folder ZIP export"
+                    );
+                    continue;
+                }
+                if !can_stream_export_header(&header[..header_len]) {
+                    if effective_size
+                        > crate::storage::metadata_stripper::MAX_STRIPPABLE_IMAGE_BYTES
+                    {
+                        tracing::warn!(
+                            entry = %safe_zip_entry,
+                            size_bytes = effective_size,
+                            "Skipping oversized image exceeding 100 MB metadata-stripping safety limit during folder ZIP export"
                         );
                         continue;
                     }
-                    if !can_stream_export_header(&header[..header_len]) {
-                        let actual_size = crate::storage::hosting_worker::get_cached_blob_size(
-                            &store, &hash,
-                        )
-                        .await
-                        .unwrap_or(blob.size_bytes)
-                        .max(blob.size_bytes);
-                        if actual_size
-                            > crate::storage::metadata_stripper::MAX_STRIPPABLE_IMAGE_BYTES
-                        {
-                            tracing::warn!(
-                                entry = %safe_zip_entry,
-                                size_bytes = actual_size,
-                                "Skipping oversized image exceeding 100 MB metadata-stripping safety limit during folder ZIP export"
-                            );
-                            continue;
+                    use_buffered = true;
+                } else {
+                    let zip_ref = zip.clone();
+                    let entry_name = safe_zip_entry.clone();
+                    let hdr = header[..header_len].to_vec();
+                    let hdr_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+                        let mut guard = zip_ref.lock().map_err(|_| "ZIP writer lock poisoned".to_string())?;
+                        let z = guard.as_mut().ok_or_else(|| "ZIP writer already finalized".to_string())?;
+                        z.start_file(&entry_name, options)
+                            .map_err(|e| sanitize_ipc_error("Add entry to ZIP", e))?;
+                        z.write_all(&hdr)
+                            .map_err(|e| sanitize_ipc_error("Write entry to ZIP", e))?;
+                        Ok(())
+                    })
+                    .await
+                    .map_err(|e| sanitize_ipc_error("ZIP write worker", e))
+                    .and_then(|res| res);
+                    if let Err(err) = hdr_res {
+                        if let Ok(mut guard) = zip.lock() {
+                            guard.take();
                         }
-                        use_buffered = true;
-                    } else {
+                        let _ = std::fs::remove_file(&dest);
+                        return Err(err);
+                    }
+
+                    let mut chunk = vec![0u8; 64 * 1024];
+                    loop {
+                        let n = match tokio::io::AsyncReadExt::read(&mut reader, &mut chunk).await {
+                            Ok(0) => break,
+                            Ok(n) => n,
+                            Err(e) => {
+                                if let Ok(mut guard) = zip.lock() {
+                                    guard.take();
+                                }
+                                let _ = std::fs::remove_file(&dest);
+                                return Err(sanitize_ipc_error("Read cached blob stream", e));
+                            }
+                        };
+                        let data = chunk[..n].to_vec();
                         let zip_ref = zip.clone();
-                        let entry_name = safe_zip_entry.clone();
-                        let hdr = header[..header_len].to_vec();
-                        tokio::task::spawn_blocking(move || -> Result<(), String> {
+                        let write_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
                             let mut guard = zip_ref.lock().map_err(|_| "ZIP writer lock poisoned".to_string())?;
                             let z = guard.as_mut().ok_or_else(|| "ZIP writer already finalized".to_string())?;
-                            z.start_file(&entry_name, options)
-                                .map_err(|e| sanitize_ipc_error("Add entry to ZIP", e))?;
-                            z.write_all(&hdr)
+                            z.write_all(&data)
                                 .map_err(|e| sanitize_ipc_error("Write entry to ZIP", e))?;
                             Ok(())
                         })
                         .await
-                        .map_err(|e| sanitize_ipc_error("ZIP write worker", e))??;
-
-                        let mut chunk = vec![0u8; 64 * 1024];
-                        loop {
-                            let n = match tokio::io::AsyncReadExt::read(&mut reader, &mut chunk).await {
-                                Ok(0) => break,
-                                Ok(n) => n,
-                                Err(e) => return Err(sanitize_ipc_error("Read cached blob stream", e)),
-                            };
-                            let data = chunk[..n].to_vec();
-                            let zip_ref = zip.clone();
-                            tokio::task::spawn_blocking(move || -> Result<(), String> {
-                                let mut guard = zip_ref.lock().map_err(|_| "ZIP writer lock poisoned".to_string())?;
-                                let z = guard.as_mut().ok_or_else(|| "ZIP writer already finalized".to_string())?;
-                                z.write_all(&data)
-                                    .map_err(|e| sanitize_ipc_error("Write entry to ZIP", e))?;
-                                Ok(())
-                            })
-                            .await
-                            .map_err(|e| sanitize_ipc_error("ZIP write worker", e))??;
+                        .map_err(|e| sanitize_ipc_error("ZIP write worker", e))
+                        .and_then(|res| res);
+                        if let Err(err) = write_res {
+                            if let Ok(mut guard) = zip.lock() {
+                                guard.take();
+                            }
+                            let _ = std::fs::remove_file(&dest);
+                            return Err(err);
                         }
                     }
+                    exported_count += 1;
                 }
             }
-            if use_buffered {
-                if let Ok(data_bytes) = store.blobs().get_bytes(hash).await {
-                    if !data_bytes.is_empty() {
-                        // SECURITY (TRACK-5): Fail closed on masquerading executables/macros and
-                        // strictly strip EXIF/GPS/XMP metadata on batch folder ZIP exports.
-                        if crate::commands::file_cmds::is_executable_masquerading_as_doc(
+        }
+        if use_buffered {
+            let ext_lower = Path::new(&safe_zip_entry)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            let is_image_ext = matches!(
+                ext_lower.as_str(),
+                "jpg" | "jpeg" | "png" | "webp" | "gif" | "tif" | "tiff"
+            );
+            if is_image_ext
+                && effective_size > crate::storage::metadata_stripper::MAX_STRIPPABLE_IMAGE_BYTES
+            {
+                tracing::warn!(
+                    entry = %safe_zip_entry,
+                    size_bytes = effective_size,
+                    "Skipping oversized image exceeding 100 MB metadata-stripping safety limit during folder ZIP export"
+                );
+                done += 1;
+                if let Some(app) = app {
+                    let _ = app.emit("export-progress", ExportProgress { done, total });
+                }
+                continue;
+            }
+            if effective_size > crate::commands::file_cmds::MAX_IN_MEMORY_READ_BYTES {
+                tracing::warn!(
+                    entry = %safe_zip_entry,
+                    size_bytes = effective_size,
+                    "Skipping oversized buffered entry exceeding 256 MB safety limit during folder ZIP export"
+                );
+                done += 1;
+                if let Some(app) = app {
+                    let _ = app.emit("export-progress", ExportProgress { done, total });
+                }
+                continue;
+            }
+            match store.blobs().get_bytes(hash).await {
+                Ok(data_bytes) => {
+                    // SECURITY (TRACK-5): Fail closed on masquerading executables/macros and
+                    // strictly strip EXIF/GPS/XMP metadata on batch folder ZIP exports.
+                    if !data_bytes.is_empty()
+                        && crate::commands::file_cmds::is_executable_masquerading_as_doc(
                             Path::new(&safe_zip_entry),
                             &data_bytes,
-                        ) {
-                            tracing::warn!(
-                                entry = %safe_zip_entry,
-                                "Skipping masquerading executable/macro file during folder ZIP export"
-                            );
-                            continue;
+                        )
+                    {
+                        tracing::warn!(
+                            entry = %safe_zip_entry,
+                            "Skipping masquerading executable/macro file during folder ZIP export"
+                        );
+                        done += 1;
+                        if let Some(app) = app {
+                            let _ = app.emit("export-progress", ExportProgress { done, total });
                         }
-                        let safe_bytes = match crate::storage::metadata_stripper::strip_metadata_strict(
-                            &data_bytes,
-                        ) {
+                        continue;
+                    }
+                    let safe_bytes = if data_bytes.is_empty() {
+                        Vec::new()
+                    } else {
+                        match crate::storage::metadata_stripper::strip_metadata_strict(&data_bytes)
+                        {
                             Ok(b) => b,
                             Err(e) => {
                                 tracing::warn!(
@@ -1319,47 +1505,86 @@ pub(crate) async fn export_folder_zip_impl(
                                     error = %e,
                                     "Skipping malformed image failing EXIF stripping during folder ZIP export"
                                 );
+                                done += 1;
+                                if let Some(app) = app {
+                                    let _ = app
+                                        .emit("export-progress", ExportProgress { done, total });
+                                }
                                 continue;
                             }
-                        };
-                        let zip_ref = zip.clone();
-                        let entry_name = safe_zip_entry.clone();
-                        tokio::task::spawn_blocking(move || -> Result<(), String> {
-                            let mut guard = zip_ref.lock().map_err(|_| "ZIP writer lock poisoned".to_string())?;
-                            let z = guard.as_mut().ok_or_else(|| "ZIP writer already finalized".to_string())?;
-                            z.start_file(&entry_name, options)
-                                .map_err(|e| sanitize_ipc_error("Add entry to ZIP", e))?;
-                            z.write_all(&safe_bytes)
-                                .map_err(|e| sanitize_ipc_error("Write entry to ZIP", e))?;
-                            Ok(())
-                        })
-                        .await
-                        .map_err(|e| sanitize_ipc_error("ZIP write worker", e))??;
+                        }
+                    };
+                    let zip_ref = zip.clone();
+                    let entry_name = safe_zip_entry.clone();
+                    let write_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+                        let mut guard = zip_ref
+                            .lock()
+                            .map_err(|_| "ZIP writer lock poisoned".to_string())?;
+                        let z = guard
+                            .as_mut()
+                            .ok_or_else(|| "ZIP writer already finalized".to_string())?;
+                        z.start_file(&entry_name, options)
+                            .map_err(|e| sanitize_ipc_error("Add entry to ZIP", e))?;
+                        z.write_all(&safe_bytes)
+                            .map_err(|e| sanitize_ipc_error("Write entry to ZIP", e))?;
+                        Ok(())
+                    })
+                    .await
+                    .map_err(|e| sanitize_ipc_error("ZIP write worker", e))
+                    .and_then(|res| res);
+                    if let Err(err) = write_res {
+                        if let Ok(mut guard) = zip.lock() {
+                            guard.take();
+                        }
+                        let _ = std::fs::remove_file(&dest);
+                        return Err(err);
                     }
+                    exported_count += 1;
+                }
+                Err(_) => {
+                    skipped_missing.push(safe_zip_entry);
                 }
             }
         }
 
         done += 1;
-        #[derive(Clone, Serialize)]
-        struct ExportProgress {
-            done: u32,
-            total: u32,
-        }
         if let Some(app) = app {
             let _ = app.emit("export-progress", ExportProgress { done, total });
         }
+    }
+
+    if folder_had_files && (!skipped_missing.is_empty() || exported_count == 0) {
+        if let Ok(mut guard) = zip.lock() {
+            guard.take();
+        }
+        let _ = std::fs::remove_file(&dest);
+        if !skipped_missing.is_empty() {
+            let count = skipped_missing.len();
+            let preview: Vec<&str> = skipped_missing.iter().take(3).map(String::as_str).collect();
+            let suffix = if count > 3 {
+                format!(" (and {} more)", count - 3)
+            } else {
+                String::new()
+            };
+            return Err(format!(
+                "Export failed: {count} cloud-only file(s) could not be downloaded from online peers: {}{suffix}. Connect to peers seeding these files and try again.",
+                preview.join(", "),
+            ));
+        }
+        return Err(
+            "Export failed: no exportable files were written to the ZIP archive.".to_string(),
+        );
     }
 
     let zip_ref = zip.clone();
     tokio::task::spawn_blocking(move || -> Result<(), String> {
         let mut guard = zip_ref.lock().map_err(|_| "ZIP writer lock poisoned".to_string())?;
         let z = guard.take().ok_or_else(|| "ZIP writer already finalized".to_string())?;
-        z.finish().map_err(|e| format!("Failed to finalize export ZIP: {e}"))?;
+        z.finish().map_err(|e| sanitize_ipc_error("Finalize export ZIP", e))?;
         Ok(())
     })
     .await
-    .map_err(|e| format!("ZIP finalize worker failed: {e}"))??;
+    .map_err(|e| sanitize_ipc_error("Finalize export ZIP", e))??;
 
     if let Err(e) = crate::commands::file_cmds::attach_windows_zone_identifier_export(&dest) {
         let _ = std::fs::remove_file(&dest);
@@ -1726,11 +1951,25 @@ impl Sha256Hasher {
 
 /// Stream a file through FIPS 180-4 SHA-256 and return its uppercase hex digest.
 fn sha256_file_streaming(path: &Path) -> Result<String, String> {
-    let mut file = File::open(path).map_err(|e| format!("Failed reading '{}': {e}", path.display()))?;
+    let mut file = File::open(path).map_err(|e| {
+        tracing::warn!(
+            path = %crate::storage::path_utils::redact_sensitive_path(path),
+            error = %e,
+            "Failed opening file for SHA-256 verification"
+        );
+        sanitize_ipc_error("Read file for SHA-256 verification", e)
+    })?;
     let mut hasher = Sha256Hasher::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
-        let n = file.read(&mut buf).map_err(|e| format!("Failed reading '{}': {e}", path.display()))?;
+        let n = file.read(&mut buf).map_err(|e| {
+            tracing::warn!(
+                path = %crate::storage::path_utils::redact_sensitive_path(path),
+                error = %e,
+                "Failed reading file for SHA-256 verification"
+            );
+            sanitize_ipc_error("Read file for SHA-256 verification", e)
+        })?;
         if n == 0 {
             break;
         }
@@ -1741,13 +1980,25 @@ fn sha256_file_streaming(path: &Path) -> Result<String, String> {
 
 /// Stream a file through BLAKE3 and return its hex digest (matches `iroh_blobs::Hash`).
 fn hash_file_streaming(path: &Path) -> Result<String, String> {
-    let mut file = File::open(path).map_err(|e| format!("Failed reading '{}': {e}", path.display()))?;
+    let mut file = File::open(path).map_err(|e| {
+        tracing::warn!(
+            path = %crate::storage::path_utils::redact_sensitive_path(path),
+            error = %e,
+            "Failed opening file for BLAKE3 verification"
+        );
+        sanitize_ipc_error("Read file for BLAKE3 verification", e)
+    })?;
     let mut hasher = blake3::Hasher::new();
     let mut buffer = vec![0u8; 64 * 1024];
     loop {
-        let read = file
-            .read(&mut buffer)
-            .map_err(|e| format!("Failed reading '{}': {e}", path.display()))?;
+        let read = file.read(&mut buffer).map_err(|e| {
+            tracing::warn!(
+                path = %crate::storage::path_utils::redact_sensitive_path(path),
+                error = %e,
+                "Failed reading file for BLAKE3 verification"
+            );
+            sanitize_ipc_error("Read file for BLAKE3 verification", e)
+        })?;
         if read == 0 {
             break;
         }
@@ -2694,7 +2945,7 @@ pub(crate) async fn verify_staged_installer_for_install(
         Ok((b3, s256))
     })
     .await
-    .map_err(|e| format!("Installer verification worker failed: {e}"))??;
+    .map_err(|e| sanitize_ipc_error("Verify staged installer", e))??;
     if actual_hash != expected_hash {
         clear_staged_update_settings(&state.db);
         let _ = std::fs::remove_file(&canonical_installer);
@@ -2742,8 +2993,9 @@ fn build_windows_updater_script(installer_path: &str) -> String {
     if lower_installer.ends_with(".msi") {
         script.push_str(
             "Write-Host 'Applying MSI update silently...' -ForegroundColor Green; \
+             $msiExe = [System.IO.Path]::Combine([System.Environment]::SystemDirectory, 'msiexec.exe'); \
              $msiArg = '\"' + $env:P2PSTUD_INSTALLER + '\"'; \
-             $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList '/i', $msiArg, '/quiet', '/norestart' -Wait -PassThru; \
+             $proc = Start-Process -FilePath $msiExe -ArgumentList '/i', $msiArg, '/quiet', '/norestart' -Wait -PassThru; \
              Write-Host \"Installer finished with exit code $($proc.ExitCode).\" -ForegroundColor Cyan; ",
         );
         script.push_str(WINDOWS_UPDATER_PS_RELAUNCH_TRAILER);
@@ -2838,6 +3090,46 @@ fn replace_binary_atomically_via_sibling(
     Ok(())
 }
 
+/// Snapshot of staged update metadata captured before clearing settings so that
+/// spawning failures can restore the staged installer for user retry.
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", target_os = "linux", test)),
+    allow(dead_code)
+)]
+struct StagedUpdateSnapshot {
+    pending: Option<String>,
+    installer_path: Option<String>,
+    installer_hash: Option<String>,
+    installer_sig: Option<String>,
+    installer_sha256: Option<String>,
+}
+
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", target_os = "linux", test)),
+    allow(dead_code)
+)]
+impl StagedUpdateSnapshot {
+    fn capture(db: &Database) -> Self {
+        Self {
+            pending: db.get_setting("update_pending").ok().flatten(),
+            installer_path: db.get_setting("update_installer_path").ok().flatten(),
+            installer_hash: db.get_setting("update_installer_hash").ok().flatten(),
+            installer_sig: db.get_setting("update_installer_sig").ok().flatten(),
+            installer_sha256: db.get_setting("update_installer_sha256").ok().flatten(),
+        }
+    }
+
+    fn restore(&self, db: &Database) {
+        let _ = db.update_global_updater_settings(&[
+            ("update_pending", self.pending.as_deref().or(Some("true"))),
+            ("update_installer_path", self.installer_path.as_deref()),
+            ("update_installer_hash", self.installer_hash.as_deref()),
+            ("update_installer_sig", self.installer_sig.as_deref()),
+            ("update_installer_sha256", self.installer_sha256.as_deref()),
+        ]);
+    }
+}
+
 /// Apply the pending update by spawning the installer and exiting the app.
 #[tauri::command]
 pub async fn install_app_update(_app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
@@ -2851,7 +3143,13 @@ pub async fn install_app_update(_app: AppHandle, state: State<'_, AppState>) -> 
     #[cfg(not(target_os = "windows"))]
     let _ = actual_sha256;
 
-    tracing::info!(path = %canonical_installer.display(), "Launching cryptographically verified installer and restarting application");
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    let staged_snapshot = StagedUpdateSnapshot::capture(&state.db);
+
+    tracing::info!(
+        path = %crate::storage::path_utils::redact_sensitive_path(&canonical_installer),
+        "Launching cryptographically verified installer and restarting application"
+    );
 
     #[cfg(target_os = "windows")]
     {
@@ -2886,6 +3184,11 @@ pub async fn install_app_update(_app: AppHandle, state: State<'_, AppState>) -> 
         ])
         .map_err(|e| sanitize_ipc_error("Resolve Windows PowerShell", e))?;
 
+        // Clear staged update settings and release IrohEngine/FsStore/SQLite WAL BEFORE spawning
+        // the detached PowerShell updater so `Stop-Process -Force` never races with DB/lock cleanup.
+        clear_staged_update_settings(&state.db);
+        let _ = prepare_app_restart_impl(&state).await;
+
         let spawn_res = std::process::Command::new(ps_exe)
             .arg("-NoProfile")
             .arg("-NonInteractive")
@@ -2900,15 +3203,19 @@ pub async fn install_app_update(_app: AppHandle, state: State<'_, AppState>) -> 
 
         match spawn_res {
             Ok(_) => {
-                clear_staged_update_settings(&state.db);
                 tracing::info!("Updater console spawned successfully, exiting host process");
                 std::process::exit(0);
             }
             Err(e) => {
-                // Keep the staged installer usable so the user can retry the install.
-                let _ = state.db.set_setting("update_pending", "true");
-                tracing::error!(error = %e, "Failed to spawn updater process");
-                Err(format!("Failed to launch updater: {e}"))
+                // Restore staged installer metadata and reopen local FsStore so the still-running
+                // app remains usable and the user can retry or restart.
+                staged_snapshot.restore(&state.db);
+                if let Ok(reopened) =
+                    crate::p2p::engine::IrohEngine::load_store(&state.db.resolve_blob_dir()).await
+                {
+                    *state.store.write().await = Some(reopened);
+                }
+                Err(sanitize_ipc_error("Launch updater", e))
             }
         }
     }
@@ -2916,7 +3223,10 @@ pub async fn install_app_update(_app: AppHandle, state: State<'_, AppState>) -> 
     #[cfg(target_os = "macos")]
     {
         let lower_installer = canonical_installer.to_string_lossy().to_lowercase();
-        if lower_installer.ends_with(".tar.gz") || lower_installer.ends_with(".tgz") {
+        let (mut launch_cmd, launch_label, in_place_replaced) = if lower_installer
+            .ends_with(".tar.gz")
+            || lower_installer.ends_with(".tgz")
+        {
             // SECURITY (AUDIT-24): Inspect tar archive entries before extracting:
             // 1. `tar -tvzf` detects symlink (`l`) and hardlink (`h`) entries.
             // 2. `tar -tzf` returns exact entry paths (preserving spaces) to reject absolute paths and `..`.
@@ -2924,12 +3234,12 @@ pub async fn install_app_update(_app: AppHandle, state: State<'_, AppState>) -> 
                 .arg("-tvzf")
                 .arg(&canonical_installer)
                 .output()
-                .map_err(|e| format!("Failed to inspect tar archive metadata: {e}"))?;
+                .map_err(|e| sanitize_ipc_error("Inspect update tar archive metadata", e))?;
             let names_out = std::process::Command::new("tar")
                 .arg("-tzf")
                 .arg(&canonical_installer)
                 .output()
-                .map_err(|e| format!("Failed to inspect tar archive entries: {e}"))?;
+                .map_err(|e| sanitize_ipc_error("Inspect update tar archive entries", e))?;
             if !verbose_out.status.success() || !names_out.status.success() {
                 clear_staged_update_settings(&state.db);
                 return Err("Refusing to extract corrupt or unreadable tar archive".to_string());
@@ -2950,10 +3260,9 @@ pub async fn install_app_update(_app: AppHandle, state: State<'_, AppState>) -> 
             if !status.success() {
                 return Err(format!("Failed to extract update archive (exit status: {status})"));
             }
-            std::process::Command::new("open")
-                .arg("/Applications/p2pstud.app")
-                .spawn()
-                .map_err(|e| sanitize_ipc_error("Relaunch updated application", e))?;
+            let mut cmd = std::process::Command::new("open");
+            cmd.arg("/Applications/p2pstud.app");
+            (cmd, "Relaunch updated application", true)
         } else if lower_installer.ends_with(".dmg") {
             // SECURITY (AUDIT-03): Avoid `sh -c` string interpolation and fixed `/tmp` mountpoint.
             let mount_dir = tempfile::TempDir::new()
@@ -3014,17 +3323,28 @@ pub async fn install_app_update(_app: AppHandle, state: State<'_, AppState>) -> 
                 .arg(mount_dir.path())
                 .status();
             install_res?;
-            std::process::Command::new("open")
-                .arg("/Applications/p2pstud.app")
-                .spawn()
-                .map_err(|e| sanitize_ipc_error("Relaunch updated application", e))?;
+            let mut cmd = std::process::Command::new("open");
+            cmd.arg("/Applications/p2pstud.app");
+            (cmd, "Relaunch updated application", true)
         } else {
-            std::process::Command::new("open")
-                .arg(&canonical_installer)
-                .spawn()
-                .map_err(|e| sanitize_ipc_error("Open update installer", e))?;
-        }
+            let mut cmd = std::process::Command::new("open");
+            cmd.arg(&canonical_installer);
+            (cmd, "Open update installer", false)
+        };
+
         clear_staged_update_settings(&state.db);
+        let _ = prepare_app_restart_impl(&state).await;
+        if let Err(e) = launch_cmd.spawn() {
+            if !in_place_replaced {
+                staged_snapshot.restore(&state.db);
+            }
+            if let Ok(reopened) =
+                crate::p2p::engine::IrohEngine::load_store(&state.db.resolve_blob_dir()).await
+            {
+                *state.store.write().await = Some(reopened);
+            }
+            return Err(sanitize_ipc_error(launch_label, e));
+        }
         std::process::exit(0);
     }
 
@@ -3035,7 +3355,9 @@ pub async fn install_app_update(_app: AppHandle, state: State<'_, AppState>) -> 
         validate_updater_exec_path(&canonical_installer.to_string_lossy())?;
         validate_updater_exec_path(&current_exe.to_string_lossy())?;
         let lower_installer = canonical_installer.to_string_lossy().to_lowercase();
-        if lower_installer.ends_with(".appimage") {
+        let (mut launch_cmd, launch_label, in_place_replaced) = if lower_installer
+            .ends_with(".appimage")
+        {
             std::fs::set_permissions(&canonical_installer, std::fs::Permissions::from_mode(0o700))
                 .map_err(|e| sanitize_ipc_error("Set update installer permissions", e))?;
             if let Some(appimage_env) = std::env::var_os("APPIMAGE").filter(|v| !v.is_empty()) {
@@ -3049,20 +3371,22 @@ pub async fn install_app_update(_app: AppHandle, state: State<'_, AppState>) -> 
                     "Set staged AppImage permissions",
                     "Replace running AppImage (directory may be read-only)",
                 )?;
-                std::process::Command::new(&target_appimage)
-                    .spawn()
-                    .map_err(|e| sanitize_ipc_error("Restart updated AppImage", e))?;
+                (
+                    std::process::Command::new(&target_appimage),
+                    "Restart updated AppImage",
+                    true,
+                )
             } else {
-                std::process::Command::new(&canonical_installer)
-                    .spawn()
-                    .map_err(|e| sanitize_ipc_error("Launch updated AppImage", e))?;
+                (
+                    std::process::Command::new(&canonical_installer),
+                    "Launch updated AppImage",
+                    false,
+                )
             }
         } else if lower_installer.ends_with(".deb") {
-            std::process::Command::new("pkexec")
-                .args(["dpkg", "-i"])
-                .arg(&canonical_installer)
-                .spawn()
-                .map_err(|e| sanitize_ipc_error("Launch DEB package installer", e))?;
+            let mut cmd = std::process::Command::new("pkexec");
+            cmd.args(["dpkg", "-i"]).arg(&canonical_installer);
+            (cmd, "Launch DEB package installer", false)
         } else {
             // Direct standalone binary replacement with owner-only executable permissions (0o700)
             std::fs::set_permissions(&canonical_installer, std::fs::Permissions::from_mode(0o700))
@@ -3075,11 +3399,26 @@ pub async fn install_app_update(_app: AppHandle, state: State<'_, AppState>) -> 
                 "Set staged binary permissions",
                 "Replace running binary (directory may be read-only)",
             )?;
-            std::process::Command::new(&current_exe)
-                .spawn()
-                .map_err(|e| sanitize_ipc_error("Restart updated executable", e))?;
-        }
+            (
+                std::process::Command::new(&current_exe),
+                "Restart updated executable",
+                true,
+            )
+        };
+
         clear_staged_update_settings(&state.db);
+        let _ = prepare_app_restart_impl(&state).await;
+        if let Err(e) = launch_cmd.spawn() {
+            if !in_place_replaced {
+                staged_snapshot.restore(&state.db);
+            }
+            if let Ok(reopened) =
+                crate::p2p::engine::IrohEngine::load_store(&state.db.resolve_blob_dir()).await
+            {
+                *state.store.write().await = Some(reopened);
+            }
+            return Err(sanitize_ipc_error(launch_label, e));
+        }
         std::process::exit(0);
     }
 
@@ -3116,9 +3455,9 @@ pub async fn confirm_app_exit(
     if install_update {
         install_app_update(app, state).await?;
     } else {
-        // Flush SQLite WAL and use Tauri's clean shutdown path so tray icon and WebView2
-        // child processes are torn down cleanly without leaving zombie processes.
-        let _ = state.db.checkpoint_wal();
+        // Shut down IrohEngine/FsStore and flush SQLite WAL before Tauri's clean shutdown path
+        // so blobs.db locks, tray icon, and WebView2 child processes tear down cleanly.
+        let _ = prepare_app_restart_impl(&state).await;
         app.exit(0);
     }
     Ok(())
@@ -5496,7 +5835,13 @@ mod tests {
         assert!(msi_script.contains("Stop-Process -Id ([int]$env:P2PSTUD_PID)"));
         assert!(msi_script.contains("Get-FileHash -LiteralPath $env:P2PSTUD_INSTALLER -Algorithm SHA256"));
         assert!(msi_script.contains("$h -ne $env:P2PSTUD_EXPECTED_SHA256"));
-        assert!(msi_script.contains("Start-Process -FilePath 'msiexec.exe' -ArgumentList '/i', $msiArg, '/quiet', '/norestart' -Wait -PassThru"));
+        assert!(msi_script.contains(
+            "$msiExe = [System.IO.Path]::Combine([System.Environment]::SystemDirectory, 'msiexec.exe');"
+        ));
+        assert!(msi_script.contains(
+            "Start-Process -FilePath $msiExe -ArgumentList '/i', $msiArg, '/quiet', '/norestart' -Wait -PassThru"
+        ));
+        assert!(!msi_script.contains("-FilePath 'msiexec.exe'"));
         assert!(!msi_script.contains(msi_path));
         assert!(!msi_script.contains("p2pstud_1.2.3_x64"));
 
@@ -6529,6 +6874,276 @@ p2pstud.app/Contents/Resources/App Icon.icns";
                 .expect("read setting after checkpoint")
                 .as_deref(),
             Some("/tmp/test-cache-dir")
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_retryable_passphrase_preserves_original_approval_timestamp_and_ttl() {
+        let (src_state, src_dir) = AppState::new_for_test().await;
+        let _src_key = crate::p2p::identity::load_or_create_secret_key(&src_state.data_dir).unwrap();
+        let backup_zip = src_dir.path().join("ttl_preserve_backup.zip");
+        let backup_zip_str = backup_zip.to_string_lossy().to_string();
+
+        src_state.approve_path_for(crate::ApprovalPurpose::WriteBackupExport, &backup_zip_str);
+        export_app_backup_with_identity_impl(
+            &src_state,
+            backup_zip_str.clone(),
+            Some("strong-passphrase-for-ttl-test".to_string()),
+        )
+        .await
+        .expect("encrypted export should succeed");
+
+        let (dst_state, _dst_dir) = AppState::new_for_test().await;
+
+        // 1. Seed a ReadBackupRestore approval with a timestamp 60s in the past (still within 120s TTL).
+        let original_approved_at = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(60))
+            .expect("instant subtraction");
+        dst_state.approve_path_for_at(
+            crate::ApprovalPurpose::ReadBackupRestore,
+            &backup_zip_str,
+            original_approved_at,
+        );
+
+        let err = restore_app_backup_with_options_impl(
+            &dst_state,
+            dst_state.data_dir.clone(),
+            backup_zip_str.clone(),
+            Some("wrong-passphrase-attempt".to_string()),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.contains("incorrect passphrase"),
+            "expected wrong passphrase error, got: {err}"
+        );
+
+        // Re-approved path must preserve the exact original timestamp rather than extending TTL.
+        let reapproved_at = dst_state
+            .consume_approved_path_with_timestamp(
+                crate::ApprovalPurpose::ReadBackupRestore,
+                &backup_zip_str,
+            )
+            .expect("retryable passphrase failure should preserve remaining TTL approval");
+        assert_eq!(
+            reapproved_at, original_approved_at,
+            "retryable passphrase failure must preserve original approved_at timestamp"
+        );
+
+        // 2. An already-expired ReadBackupRestore timestamp must never be extended or resurrected.
+        let expired = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(180))
+            .expect("instant subtraction");
+        dst_state.reapprove_path_for_at(
+            crate::ApprovalPurpose::ReadBackupRestore,
+            &backup_zip_str,
+            expired,
+        );
+        assert!(
+            !dst_state.is_path_approved_for(
+                crate::ApprovalPurpose::ReadBackupRestore,
+                &backup_zip_str
+            ),
+            "expired ReadBackupRestore approval must never be resurrected"
+        );
+    }
+
+    #[tokio::test]
+    async fn export_folder_zip_fails_loudly_and_removes_zip_when_cloud_only_files_unavailable() {
+        let (state, dir) = AppState::new_for_test().await;
+        let store = state.store.read().await.as_ref().unwrap().clone();
+
+        // 1. Folder containing ONLY cloud-only (uncached) files must fail loudly and remove empty ZIP.
+        let cloud_hash_1 = blake3::hash(b"cloud-only-slides-1").to_hex().to_string();
+        crate::storage::blob_tracker::upsert_blob(
+            &state.db,
+            &cloud_hash_1,
+            Some("cloud_course/week1/slides.pdf"),
+            4096,
+            false,
+            None,
+        )
+        .unwrap();
+
+        let zip_all_cloud = dir.path().join("all_cloud.zip");
+        let zip_all_cloud_str = zip_all_cloud.to_string_lossy().to_string();
+        state.approve_path_for(crate::ApprovalPurpose::WriteFolderExport, &zip_all_cloud_str);
+        let err = export_folder_zip_impl(
+            &state,
+            "cloud_course".to_string(),
+            zip_all_cloud_str,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.contains("cloud-only file(s) could not be downloaded")
+                && err.contains("week1/slides.pdf"),
+            "expected clear cloud-only failure listing missing file, got: {err}"
+        );
+        assert!(
+            !zip_all_cloud.exists(),
+            "incomplete/empty ZIP must be removed when cloud-only files are unavailable"
+        );
+
+        // 2. Mixed folder (1 cached + 1 cloud-only) must also fail loudly and remove partial ZIP.
+        let cached_bytes = b"locally cached notes";
+        let cached_tag = store
+            .blobs()
+            .add_bytes(bytes::Bytes::from_static(cached_bytes))
+            .await
+            .unwrap();
+        let cached_hash = cached_tag.hash.to_hex().to_string();
+        crate::storage::blob_tracker::upsert_blob(
+            &state.db,
+            &cached_hash,
+            Some("mixed_course/local.txt"),
+            cached_bytes.len() as u64,
+            false,
+            None,
+        )
+        .unwrap();
+        let cloud_hash_2 = blake3::hash(b"cloud-only-notes-2").to_hex().to_string();
+        crate::storage::blob_tracker::upsert_blob(
+            &state.db,
+            &cloud_hash_2,
+            Some("mixed_course/missing.pdf"),
+            8192,
+            false,
+            None,
+        )
+        .unwrap();
+
+        let zip_mixed = dir.path().join("mixed_cloud.zip");
+        let zip_mixed_str = zip_mixed.to_string_lossy().to_string();
+        state.approve_path_for(crate::ApprovalPurpose::WriteFolderExport, &zip_mixed_str);
+        let mixed_err = export_folder_zip_impl(
+            &state,
+            "mixed_course".to_string(),
+            zip_mixed_str,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            mixed_err.contains("1 cloud-only file(s)") && mixed_err.contains("missing.pdf"),
+            "expected partial-export cloud-only failure, got: {mixed_err}"
+        );
+        assert!(
+            !zip_mixed.exists(),
+            "partial ZIP must be removed when any cloud-only file cannot be downloaded"
+        );
+
+        // Exporting a folder containing only a valid locally cached 0-byte file must succeed
+        // and include the 0-byte entry rather than failing with "no exportable files".
+        let empty_tag = store
+            .blobs()
+            .add_bytes(bytes::Bytes::new())
+            .await
+            .unwrap();
+        let empty_hash = empty_tag.hash.to_hex().to_string();
+        crate::storage::blob_tracker::upsert_blob(
+            &state.db,
+            &empty_hash,
+            Some("empty_notes/blank.md"),
+            0,
+            false,
+            None,
+        )
+        .unwrap();
+        let zip_empty_note = dir.path().join("empty_notes.zip");
+        let zip_empty_note_str = zip_empty_note.to_string_lossy().to_string();
+        state.approve_path_for(crate::ApprovalPurpose::WriteFolderExport, &zip_empty_note_str);
+        export_folder_zip_impl(
+            &state,
+            "empty_notes".to_string(),
+            zip_empty_note_str,
+            None,
+            None,
+        )
+        .await
+        .expect("0-byte locally cached file must export cleanly into ZIP");
+        let archive_file = std::fs::File::open(&zip_empty_note).unwrap();
+        let mut archive = zip::ZipArchive::new(archive_file).unwrap();
+        assert_eq!(archive.len(), 1);
+        let entry = archive.by_index(0).unwrap();
+        assert_eq!(entry.name().unwrap(), "blank.md");
+        assert_eq!(entry.size(), 0);
+    }
+
+    #[tokio::test]
+    async fn streaming_hash_errors_sanitize_paths_and_staged_update_snapshot_restores_on_failure() {
+        let missing = Path::new(r"C:\Users\secret_alice\AppData\Local\p2pstud\nonexistent.msi");
+        let sha_err = sha256_file_streaming(missing).unwrap_err();
+        assert!(!sha_err.contains("secret_alice"), "raw username leaked: {sha_err}");
+        assert!(!sha_err.contains("nonexistent.msi"), "raw filename leaked: {sha_err}");
+        assert!(sha_err.contains("Check application logs for details."));
+
+        let b3_err = hash_file_streaming(missing).unwrap_err();
+        assert!(!b3_err.contains("secret_alice"), "raw username leaked: {b3_err}");
+        assert!(!b3_err.contains("nonexistent.msi"), "raw filename leaked: {b3_err}");
+        assert!(b3_err.contains("Check application logs for details."));
+
+        // Verify StagedUpdateSnapshot round-trips all 5 staged update keys after clear.
+        let (state, _dir) = AppState::new_for_test().await;
+        state
+            .db
+            .update_global_updater_settings(&[
+                ("update_pending", Some("true")),
+                ("update_installer_path", Some("/updates/p2pstud.msi")),
+                ("update_installer_hash", Some("blake3hash")),
+                ("update_installer_sig", Some("ed25519sig")),
+                ("update_installer_sha256", Some("SHA256HEX")),
+            ])
+            .unwrap();
+
+        let snapshot = StagedUpdateSnapshot::capture(&state.db);
+        clear_staged_update_settings(&state.db);
+        assert_eq!(
+            state.db.get_setting("update_pending").unwrap().as_deref(),
+            Some("false")
+        );
+        assert!(state.db.get_setting("update_installer_path").unwrap().is_none());
+
+        snapshot.restore(&state.db);
+        assert_eq!(
+            state.db.get_setting("update_pending").unwrap().as_deref(),
+            Some("true")
+        );
+        assert_eq!(
+            state
+                .db
+                .get_setting("update_installer_path")
+                .unwrap()
+                .as_deref(),
+            Some("/updates/p2pstud.msi")
+        );
+        assert_eq!(
+            state
+                .db
+                .get_setting("update_installer_hash")
+                .unwrap()
+                .as_deref(),
+            Some("blake3hash")
+        );
+        assert_eq!(
+            state
+                .db
+                .get_setting("update_installer_sig")
+                .unwrap()
+                .as_deref(),
+            Some("ed25519sig")
+        );
+        assert_eq!(
+            state
+                .db
+                .get_setting("update_installer_sha256")
+                .unwrap()
+                .as_deref(),
+            Some("SHA256HEX")
         );
     }
 }

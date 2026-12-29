@@ -988,8 +988,9 @@ pub(crate) fn validate_cache_directory_path(raw: &str) -> Result<std::path::Path
                 );
             }
             Err(e) => {
-                return Err(format!(
-                    "Unable to resolve cache directory ancestor path: {e}"
+                return Err(sanitize_ipc_error(
+                    "Resolve cache directory ancestor path",
+                    e,
                 ));
             }
         };

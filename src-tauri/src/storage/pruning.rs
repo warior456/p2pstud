@@ -39,60 +39,74 @@ pub fn prune_expired_remote_tombstones(db: &Database, now: i64) -> Result<usize>
 /// Run a single lifecycle pruning pass.
 /// Returns the list of purged blob hashes.
 pub async fn run_lifecycle_pruning_pass(
-    db: &Database,
+    db: &Arc<Database>,
     engine: Option<&IrohEngine>,
 ) -> Result<Vec<String>> {
+    let start_gen = db.network_generation();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs() as i64;
 
-    // Step A: Update last_any_seed_seen_at for any active blobs
-    {
-        let conn = db.lock();
-        let _ = conn.execute(
-            "UPDATE local_blobs SET last_any_seed_seen_at = ?1
-             WHERE hash IN (
-                 SELECT DISTINCT hash FROM file_seeds WHERE last_seen_at > ?1 - 3600
-             )",
-            rusqlite::params![now],
-        );
-    }
+    type PruningCandidates = (std::path::PathBuf, Vec<(String, Option<String>)>);
 
-    // Step B: Identify dead files (0 seeds for >= 2 years, UNPINNED only)
-    let dead_candidates: Vec<(String, Option<String>)> = {
-        let conn = db.lock();
-        let mut stmt = conn.prepare(
-            "SELECT hash, name FROM local_blobs
-             WHERE is_pinned = 0
-               AND (
-                 last_any_seed_seen_at < ?1 - ?2
-                 OR (last_any_seed_seen_at IS NULL AND catalog_first_seen_at < ?1 - ?2)
-               )",
-        )?;
-        let rows = stmt.query_map(rusqlite::params![now, TWO_YEARS_SECS], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
-        })?;
-        let mut list = Vec::new();
-        for row in rows {
-            list.push(row?);
-        }
-        list
+    // Step A & B: Refresh last_any_seed_seen_at, snapshot blob_dir, and identify dead unpinned files
+    // under `start_gen` so a concurrent workspace switch never mixes catalogs.
+    let Some(init_res) = db.run_for_generation(
+        start_gen,
+        || -> Result<PruningCandidates> {
+            let dead_candidates = {
+                let conn = db.lock();
+                let _ = conn.execute(
+                    "UPDATE local_blobs SET last_any_seed_seen_at = ?1
+                     WHERE hash IN (
+                         SELECT DISTINCT hash FROM file_seeds WHERE last_seen_at > ?1 - 3600
+                     )",
+                    rusqlite::params![now],
+                );
+
+                let mut stmt = conn.prepare(
+                    "SELECT hash, name FROM local_blobs
+                     WHERE is_pinned = 0
+                       AND (
+                         last_any_seed_seen_at < ?1 - ?2
+                         OR (last_any_seed_seen_at IS NULL AND catalog_first_seen_at < ?1 - ?2)
+                       )",
+                )?;
+                let rows = stmt.query_map(rusqlite::params![now, TWO_YEARS_SECS], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                })?;
+                let mut list = Vec::new();
+                for row in rows {
+                    list.push(row?);
+                }
+                list
+            };
+            let blob_dir = db.resolve_blob_dir();
+            Ok((blob_dir, dead_candidates))
+        },
+    ) else {
+        return Ok(Vec::new());
     };
+    let (blob_dir, dead_candidates) = init_res?;
 
     let mut purged = Vec::new();
     for (hash_str, name) in dead_candidates {
+        if db.network_generation() != start_gen {
+            return Ok(purged);
+        }
         tracing::info!(hash = %hash_str, name = ?name, "Pruning dead file — 0 seeds for 2+ years");
 
-        // Double check pin status for absolute safety
-        let is_pinned: bool = {
-            let conn = db.lock();
+        // Double check pin status for absolute safety under `start_gen`
+        let Some(is_pinned) = db.with_conn_for_gen(start_gen, |conn| {
             conn.query_row(
                 "SELECT is_pinned FROM local_blobs WHERE hash = ?1",
                 rusqlite::params![&hash_str],
                 |r| r.get::<_, i64>(0).map(|v| v != 0),
             )
             .unwrap_or(false)
+        }) else {
+            return Ok(purged);
         };
 
         if is_pinned {
@@ -100,31 +114,48 @@ pub async fn run_lifecycle_pruning_pass(
         }
 
         // Check whether any other workspace references this hash before purging shared FsStore bytes (HIGH-1)
-        let referenced_elsewhere = db.is_hash_referenced_in_other_workspaces(&hash_str);
+        let db_check = Arc::clone(db);
+        let hash_check = hash_str.clone();
+        let referenced_elsewhere = tokio::task::spawn_blocking(move || {
+            db_check.is_hash_referenced_in_other_workspaces(&hash_check)
+        })
+        .await
+        .unwrap_or(true);
 
-        if !referenced_elsewhere {
-            // Delete from local blob store tags if present
-            if let Some(eng) = engine {
-                let _ = eng.store.tags().delete(hash_str.as_bytes()).await;
-                if let Some(n) = &name {
-                    let _ = eng.store.tags().delete(n.as_bytes()).await;
-                }
-            }
-
-            // Physically remove files (.data, .obao4, etc.) from disk on a blocking thread
-            let blob_dir = db.resolve_blob_dir();
-            let hash_owned = hash_str.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                crate::storage::path_utils::delete_blob_files_from_disk(&blob_dir, &hash_owned);
-            })
-            .await;
+        if db.network_generation() != start_gen {
+            return Ok(purged);
         }
 
-        // Delete from SQLite
-        if delete_blob(db, &hash_str).is_ok() {
+        // Delete from SQLite first (guarded by `start_gen`) so a concurrent workspace switch
+        // never removes shared FsStore tags or disk files for the wrong workspace.
+        let Some(del_res) = db.run_for_generation(start_gen, || delete_blob(db, &hash_str)) else {
+            return Ok(purged);
+        };
+        if del_res.is_ok() {
+            if !referenced_elsewhere {
+                // Delete from local blob store tags if present
+                if let Some(eng) = engine {
+                    let _ = eng.store.tags().delete(hash_str.as_bytes()).await;
+                    if let Some(n) = &name {
+                        let _ = eng.store.tags().delete(n.as_bytes()).await;
+                    }
+                }
+
+                // Physically remove files (.data, .obao4, etc.) from disk on a blocking thread
+                let del_dir = blob_dir.clone();
+                let hash_owned = hash_str.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::storage::path_utils::delete_blob_files_from_disk(&del_dir, &hash_owned);
+                })
+                .await;
+            }
+
             purged.push(hash_str.clone());
 
-            // Broadcast deletion to peers if engine is running
+            // Broadcast deletion to peers if engine is running and active workspace is unchanged
+            if db.network_generation() != start_gen {
+                return Ok(purged);
+            }
             if let Some(eng) = engine {
                 let our_id = eng.node_id().to_string();
                 broadcast_catalog_event_with_db(
@@ -142,7 +173,10 @@ pub async fn run_lifecycle_pruning_pass(
     }
 
     // Step C: Prune expired remote deletion tombstones while preserving local-origin tombstones
-    let _ = prune_expired_remote_tombstones(db, now)?;
+    if let Some(res) = db.run_for_generation(start_gen, || prune_expired_remote_tombstones(db, now))
+    {
+        let _ = res?;
+    }
 
     Ok(purged)
 }

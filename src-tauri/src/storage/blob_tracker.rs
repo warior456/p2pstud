@@ -38,6 +38,12 @@ pub const MAX_REMOTE_TOMBSTONES_TOTAL: i64 = 5000;
 /// Rolling time window (in seconds) during which quarantine reports remain active (1 hour).
 pub const QUARANTINE_REPORT_WINDOW_SECS: i64 = 3600;
 
+/// Duration (in seconds) of an emergency quarantine (7 days).
+pub const QUARANTINE_DURATION_SECS: i64 = 7 * 86_400;
+
+/// Minimum number of post-quarantine clear upvotes required before a quarantine can be cleared.
+pub const QUARANTINE_CLEAR_MIN_VOTES: i64 = 5;
+
 /// Maximum active quarantine reports stored per catalog hash.
 pub const MAX_QUARANTINE_REPORTS_PER_HASH: i64 = 128;
 
@@ -930,10 +936,21 @@ pub fn remove_keep_vote(db: &Database, hash: &str, voter_node_id: &str) -> Resul
 pub fn record_peer_seed(db: &Database, hash: &str, peer_node_id: &str) -> Result<()> {
     let hash = hash.to_ascii_lowercase();
     let conn = db.lock();
+    // SECURITY (F-06): Never insert seed rows for hashes absent from `local_blobs`
+    // to prevent unbounded orphan table flooding from rejected catalog entries.
+    let blob_exists: bool = conn
+        .prepare_cached("SELECT 1 FROM local_blobs WHERE hash = ?1 LIMIT 1")?
+        .query_row(params![&hash], |_| Ok(true))
+        .optional()?
+        .unwrap_or(false);
+    if !blob_exists {
+        return Ok(());
+    }
+
     let last_seen: Option<i64> = conn
         .query_row(
             "SELECT last_seen_at FROM file_seeds WHERE hash = ?1 AND peer_node_id = ?2",
-            params![hash, peer_node_id],
+            params![&hash, peer_node_id],
             |r| r.get(0),
         )
         .optional()?;
@@ -948,7 +965,7 @@ pub fn record_peer_seed(db: &Database, hash: &str, peer_node_id: &str) -> Result
 
     conn.execute(
         "INSERT OR REPLACE INTO file_seeds(hash, peer_node_id, last_seen_at) VALUES(?1, ?2, ?3)",
-        params![hash, peer_node_id, now],
+        params![&hash, peer_node_id, now],
     )?;
     Ok(())
 }
@@ -1301,6 +1318,7 @@ fn upsert_blob_on_conn(conn: &rusqlite::Connection, p: UpsertBlobParams<'_>) -> 
              name             = COALESCE(excluded.name, local_blobs.name),
              size_bytes       = excluded.size_bytes,
              last_accessed_at = excluded.last_accessed_at,
+             is_pinned        = MAX(local_blobs.is_pinned, excluded.is_pinned),
              owner_node_id    = COALESCE(local_blobs.owner_node_id, excluded.owner_node_id),
              written_at       = CASE
                                     WHEN excluded.written_at > 0 THEN excluded.written_at
@@ -1544,9 +1562,7 @@ pub fn ingest_remote_catalog_batch(
             let owner_node_id = rec.owner_node_id.as_deref();
 
             // 1. Remote catalog upsert (mirrors upsert_remote_catalog_blob).
-            // Path collisions skip only the upsert for this record, matching
-            // `let _ = upsert_remote_catalog_blob(...)` in sync handlers so later
-            // vote and seed updates still run.
+            // Path collisions skip the upsert for this record.
             upsert_blob_on_conn(
                 &tx,
                 UpsertBlobParams {
@@ -1562,6 +1578,18 @@ pub fn ingest_remote_catalog_batch(
                     is_bulk_quota: true,
                 },
             )?;
+
+            // SECURITY (F-06): Skip vote and peer-seed writes whenever the blob was
+            // rejected (blocked, tombstoned, path collision, invalid owner, or uncached cap)
+            // and is absent from `local_blobs`, preventing orphan table flooding.
+            let blob_exists: bool = tx
+                .prepare_cached("SELECT 1 FROM local_blobs WHERE hash = ?1 LIMIT 1")?
+                .query_row(params![hash], |_| Ok(true))
+                .optional()?
+                .unwrap_or(false);
+            if !blob_exists {
+                continue;
+            }
 
             // 2. Canonical vote attribution + deletion schedule evaluation + peer seed update
             if let (Some(peer_id), Some(canon_voter)) = (sender_peer_id, canon_sender.as_deref()) {
@@ -2528,38 +2556,50 @@ fn rate_file_with_limits(
         }
     }
 
-    // Check if quarantined file can be cleared by >= 80% clear votes
-    let is_quar: bool = tx
-        .query_row(
-            "SELECT is_quarantined FROM local_blobs WHERE hash = ?1",
-            params![hash],
-            |r| r.get::<_, Option<i64>>(0).map(|v| v.unwrap_or(0) != 0),
-        )
-        .unwrap_or(false);
-
-    if is_quar {
-        let clear_votes: i64 = tx
+    // Only evaluate quarantine clearance on an upvote (+1), counting strictly post-quarantine
+    // upvotes with a minimum quorum against all triggering reports for the full 7-day duration.
+    if rating == 1 {
+        let quar_info: Option<(i64, Option<i64>)> = tx
             .query_row(
-                "SELECT COUNT(*) FROM file_ratings WHERE hash = ?1 AND rating = 1",
+                "SELECT COALESCE(is_quarantined, 0), quarantine_expires_at FROM local_blobs WHERE hash = ?1",
                 params![hash],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .unwrap_or(0);
+            .optional()?;
 
-        let report_votes: i64 = tx
-            .query_row(
-                "SELECT COUNT(*) FROM quarantine_reports WHERE hash = ?1 AND reported_at > (?2 - ?3)",
-                params![hash, now, QUARANTINE_REPORT_WINDOW_SECS],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
+        if let Some((is_quar, Some(expires_at))) = quar_info {
+            if is_quar != 0 && expires_at > now {
+                let quarantined_at = expires_at.saturating_sub(QUARANTINE_DURATION_SECS);
+                let report_window_start =
+                    quarantined_at.saturating_sub(QUARANTINE_REPORT_WINDOW_SECS);
 
-        let total = clear_votes + report_votes;
-        if total > 0 && (clear_votes as f64 / total as f64) >= 0.80 {
-            let _ = tx.execute(
-                "UPDATE local_blobs SET is_quarantined = 0, quarantine_expires_at = NULL WHERE hash = ?1",
-                params![hash],
-            );
+                let clear_votes: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM file_ratings WHERE hash = ?1 AND rating = 1 AND voted_at >= ?2",
+                        params![hash, quarantined_at],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+
+                let report_votes: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM quarantine_reports WHERE hash = ?1 AND reported_at >= ?2",
+                        params![hash, report_window_start],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+
+                let total = clear_votes + report_votes;
+                if clear_votes >= QUARANTINE_CLEAR_MIN_VOTES
+                    && total > 0
+                    && (clear_votes as f64 / total as f64) >= 0.80
+                {
+                    let _ = tx.execute(
+                        "UPDATE local_blobs SET is_quarantined = 0, quarantine_expires_at = NULL WHERE hash = ?1",
+                        params![hash],
+                    );
+                }
+            }
         }
     }
     tx.commit()?;
@@ -2693,10 +2733,21 @@ fn report_dangerous_with_limits(
     let conn = db.lock();
     let tx = conn.unchecked_transaction()?;
 
-    // Prune expired quarantine reports before checking caps and inserting.
+    // Prune expired (>1h) quarantine reports for non-quarantined files, while retaining
+    // triggering reports for actively quarantined hashes for the full 7-day quarantine duration
+    // so clearance ratio evaluation cannot be bypassed after 61 minutes.
     tx.execute(
-        "DELETE FROM quarantine_reports WHERE reported_at <= (?1 - ?2)",
-        params![now, QUARANTINE_REPORT_WINDOW_SECS],
+        "DELETE FROM quarantine_reports
+         WHERE reported_at <= (?1 - ?2)
+           AND NOT EXISTS (
+               SELECT 1 FROM local_blobs b
+               WHERE b.hash = quarantine_reports.hash
+                 AND b.is_quarantined = 1
+                 AND b.quarantine_expires_at IS NOT NULL
+                 AND b.quarantine_expires_at > ?1
+                 AND quarantine_reports.reported_at >= (b.quarantine_expires_at - ?3 - ?2)
+           )",
+        params![now, QUARANTINE_REPORT_WINDOW_SECS, QUARANTINE_DURATION_SECS],
     )?;
 
     let already_exists: bool = tx
@@ -2821,7 +2872,7 @@ fn report_dangerous_with_limits(
     let required_threshold = 5 + keep_votes;
 
     let is_quarantined = if count >= required_threshold {
-        let expires_at = now + 604800; // 7 days
+        let expires_at = now + QUARANTINE_DURATION_SECS; // 7 days
         tx.execute(
             "UPDATE local_blobs SET is_quarantined = 1, quarantine_expires_at = ?1 WHERE hash = ?2",
             params![expires_at, hash],
@@ -3179,10 +3230,10 @@ pub fn delete_virtual_folder_recursive(
 
         for row in rows.flatten() {
             let (hash, name, owner_id) = row;
-            // Never allow a client to erase catalog entries uploaded by other peers.
-            // Rows without an owner are legacy local uploads and remain deletable.
+            // Never allow a client to erase catalog entries uploaded by other peers or
+            // unowned/legacy NULL rows (TRACK-6 fail-closed ownership, matching delete_file_impl).
             let owned_by_us = match owner_id.as_deref() {
-                None | Some("") => true,
+                None | Some("") => false,
                 Some(owner) => our_node_id
                     .map(|our_id| crate::storage::db::is_matching_node_id(owner, our_id))
                     .unwrap_or(false),
@@ -3797,14 +3848,15 @@ mod tests {
         assert!(!after_delete.contains(&"CS50/Lectures/Week1".to_string()));
         assert!(after_delete.contains(&"CS50/Lectures".to_string()));
 
-        // Place a file inside CS50/Lectures
-        upsert_blob(&db, "f_hash", Some("CS50/Lectures/slide.pdf"), 200, false, None).unwrap();
+        // Place an owned file inside CS50/Lectures
+        upsert_blob(&db, "f_hash", Some("CS50/Lectures/slide.pdf"), 200, false, Some("my_node")).unwrap();
 
         // Attempting to delete CS50/Lectures should now fail because it's non-empty
         assert!(delete_virtual_folder(&db, "CS50/Lectures").is_err());
 
-        // But recursive deletion succeeds, removes files and folder, and issues tombstones for owned files
-        let (deleted, tombstones) = delete_virtual_folder_recursive(&db, "CS50", None, None).unwrap();
+        // But recursive deletion succeeds for owned files, removes files and folder, and issues tombstones when keyed
+        let (deleted, tombstones) =
+            delete_virtual_folder_recursive(&db, "CS50", Some("my_node"), None).unwrap();
         assert_eq!(deleted.len(), 1);
         assert_eq!(deleted[0], "f_hash");
         assert!(tombstones.is_empty()); // No key passed
@@ -6369,29 +6421,42 @@ mod tests {
         let hash = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
         upsert_blob(&db, hash, Some("cleared.pdf"), 100, false, None).unwrap();
 
-        let expired_ts = now_unix() - QUARANTINE_REPORT_WINDOW_SECS - 30;
+        let now = now_unix();
+        let quarantined_at = now - 60;
+        let expires_at = quarantined_at + QUARANTINE_DURATION_SECS;
+        // Reports predating the quarantine trigger window (older than quarantined_at - 1h)
+        let ancient_ts = quarantined_at - QUARANTINE_REPORT_WINDOW_SECS - 30;
         {
             let conn = db.lock();
             conn.execute(
                 "UPDATE local_blobs SET is_quarantined = 1, quarantine_expires_at = ?1 WHERE hash = ?2",
-                params![now_unix() + 86400, hash],
+                params![expires_at, hash],
             )
             .unwrap();
             for i in 0..5 {
                 conn.execute(
                     "INSERT INTO quarantine_reports(hash, reporter_node_id, reported_at, reason)
-                     VALUES(?1, ?2, ?3, 'old report')",
-                    params![hash, format!("old_rep_{i}"), expired_ts],
+                     VALUES(?1, ?2, ?3, 'ancient report')",
+                    params![hash, format!("old_rep_{i}"), ancient_ts],
                 )
                 .unwrap();
             }
         }
 
-        // With 0 active reports, a single upvote achieves 1 / (1 + 0) = 100% >= 80% and clears quarantine
-        rate_file(&db, hash, "clear_voter_1", 1).unwrap();
+        // Below quorum (< 5 post-quarantine upvotes) must NOT clear quarantine even with 0 triggering reports
+        for i in 1..QUARANTINE_CLEAR_MIN_VOTES {
+            rate_file(&db, hash, &format!("clear_voter_{i}"), 1).unwrap();
+            assert!(
+                is_quarantined(&db, hash).unwrap(),
+                "fewer than {QUARANTINE_CLEAR_MIN_VOTES} post-quarantine upvotes must not clear quarantine"
+            );
+        }
+
+        // Reaching quorum (5 post-quarantine upvotes) with 0 triggering reports clears quarantine (5/5 = 100% >= 80%)
+        rate_file(&db, hash, "clear_voter_quorum", 1).unwrap();
         assert!(
             !is_quarantined(&db, hash).unwrap(),
-            "expired quarantine reports must not block clearance"
+            "ancient reports predating quarantine window must not block quorum clearance"
         );
     }
 
@@ -6690,7 +6755,7 @@ mod tests {
 
         // 5. Name collision policy:
         //    - single-record upsert returns Err
-        //    - batched upsert skips only the colliding upsert and still records votes/seeds
+        //    - batched upsert skips the colliding upsert AND does not insert orphan votes/seeds (F-06)
         let single_err = upsert_remote_catalog_blob(
             &db_single,
             hash_collide,
@@ -6726,13 +6791,13 @@ mod tests {
         );
         assert_eq!(
             get_delete_votes(&db_batch, hash_collide).unwrap().len(),
-            1,
-            "Vote attribution must still run when batch upsert skips on path collision"
+            0,
+            "Rejected/colliding batch upsert must not insert orphan delete votes"
         );
         assert_eq!(
             get_seed_count(&db_batch, hash_collide, None, false).unwrap(),
-            1,
-            "Peer seed update must still run when batch upsert skips on path collision"
+            0,
+            "Rejected/colliding batch upsert must not insert orphan peer seeds"
         );
     }
 
@@ -6788,5 +6853,208 @@ mod tests {
         let entries = list_sync_catalog_entries(&db, &voter_a, 10).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].hash, hash);
+    }
+
+    #[test]
+    fn quarantine_clearance_blocks_61min_bypass_and_pre_quarantine_upvotes_and_requires_quorum() {
+        let (_dir, db) = make_db();
+        let hash = "3000000000000000000000000000000000000000000000000000000000000001";
+        let other_hash = "3000000000000000000000000000000000000000000000000000000000000002";
+        upsert_blob(&db, hash, Some("malware.pdf"), 1024, false, Some("uploader")).unwrap();
+        upsert_blob(&db, other_hash, Some("other.pdf"), 512, false, Some("other")).unwrap();
+
+        let now = now_unix();
+        // Simulate quarantine triggered 61 minutes ago (3660s ago, still active for ~7 days)
+        let quarantined_at = now - (QUARANTINE_REPORT_WINDOW_SECS + 60);
+        let expires_at = quarantined_at + QUARANTINE_DURATION_SECS;
+
+        {
+            let conn = db.lock();
+            // Seed 30 pre-quarantine upvotes (voted_at < quarantined_at)
+            for i in 0..30 {
+                conn.execute(
+                    "INSERT INTO file_ratings(hash, voter_node_id, rating, voted_at)
+                     VALUES(?1, ?2, 1, ?3)",
+                    params![hash, format!("pre_voter_{i}"), quarantined_at - 120],
+                )
+                .unwrap();
+            }
+            // Seed the 5 triggering reports from 61 minutes ago
+            for i in 0..5 {
+                conn.execute(
+                    "INSERT INTO quarantine_reports(hash, reporter_node_id, reported_at, reason)
+                     VALUES(?1, ?2, ?3, 'malware')",
+                    params![hash, format!("trigger_rep_{i}"), quarantined_at],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "UPDATE local_blobs SET is_quarantined = 1, quarantine_expires_at = ?1 WHERE hash = ?2",
+                params![expires_at, hash],
+            )
+            .unwrap();
+        }
+
+        // Reporting another file after 61 minutes must NOT prune triggering reports of actively quarantined `hash`
+        report_dangerous(&db, other_hash, "unrelated_reporter", Some("spam")).unwrap();
+        let retained_reports: i64 = db
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM quarantine_reports WHERE hash = ?1",
+                params![hash],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            retained_reports, 5,
+            "triggering reports for an actively quarantined file must not be pruned after 61 minutes"
+        );
+
+        // (a) A downvote (-1) or a single upvote (+1) 61 minutes later must NOT clear quarantine,
+        // and (b) the 30 pre-quarantine upvotes must NOT count toward clearing quarantine.
+        rate_file(&db, hash, "downvoter_1", -1).unwrap();
+        assert!(
+            is_quarantined(&db, hash).unwrap(),
+            "downvote must never clear an active quarantine"
+        );
+
+        rate_file(&db, hash, "post_voter_1", 1).unwrap();
+        assert!(
+            is_quarantined(&db, hash).unwrap(),
+            "single post-quarantine upvote (even with 30 pre-quarantine upvotes) must not clear quarantine"
+        );
+
+        // 19 post-quarantine upvotes vs 5 reports -> 19 / 24 = 79.17% < 80% -> still quarantined
+        for i in 2..=19 {
+            rate_file(&db, hash, &format!("post_voter_{i}"), 1).unwrap();
+        }
+        assert!(
+            is_quarantined(&db, hash).unwrap(),
+            "19/24 (79.17%) post-quarantine upvotes must not clear quarantine"
+        );
+
+        // (c) 20th post-quarantine upvote vs 5 reports -> 20 / 25 = 80.0% >= 80% with quorum >= 5 -> clears!
+        rate_file(&db, hash, "post_voter_20", 1).unwrap();
+        assert!(
+            !is_quarantined(&db, hash).unwrap(),
+            "20/25 (80%) post-quarantine upvotes with quorum >= 5 must clear quarantine"
+        );
+    }
+
+    #[test]
+    fn f06_rejected_batch_entries_and_record_peer_seed_do_not_pollute_metadata_tables() {
+        let (_dir, db) = make_db();
+        let owner_sk = iroh::SecretKey::generate();
+        let owner_id = owner_sk.public().to_string();
+        let sender_id = iroh::SecretKey::generate().public().to_string();
+
+        let h_blocked = "4000000000000000000000000000000000000000000000000000000000000001";
+        let h_tombstoned = "4000000000000000000000000000000000000000000000000000000000000002";
+        let h_existing = "4000000000000000000000000000000000000000000000000000000000000003";
+        let h_colliding = "4000000000000000000000000000000000000000000000000000000000000004";
+        let h_absent = "4000000000000000000000000000000000000000000000000000000000000005";
+
+        block_blob(&db, h_blocked, Some("blocked")).unwrap();
+        let tomb = DeletionTombstone::create_signed(
+            h_tombstoned.to_string(),
+            owner_id.clone(),
+            now_unix() - 10,
+            &owner_sk,
+        );
+        assert!(record_deletion_tombstone_local(&db, &tomb).unwrap());
+        upsert_blob(&db, h_existing, Some("taken/path.pdf"), 128, false, Some(&owner_id)).unwrap();
+
+        // Batch ingest rejected records (blocked, tombstoned, path collision) carrying votes & is_cached=true
+        let rejected_records = vec![
+            BlobRecord {
+                hash: h_blocked.to_string(),
+                name: Some("blocked.pdf".to_string()),
+                size_bytes: 128,
+                owner_node_id: Some(sender_id.clone()),
+                delete_votes: vec![sender_id.clone()],
+                keep_votes: vec![sender_id.clone()],
+                is_cached: true,
+                ..Default::default()
+            },
+            BlobRecord {
+                hash: h_tombstoned.to_string(),
+                name: Some("tombstoned.pdf".to_string()),
+                size_bytes: 128,
+                owner_node_id: Some(sender_id.clone()),
+                delete_votes: vec![sender_id.clone()],
+                keep_votes: vec![sender_id.clone()],
+                is_cached: true,
+                ..Default::default()
+            },
+            BlobRecord {
+                hash: h_colliding.to_string(),
+                name: Some("taken/path.pdf".to_string()),
+                size_bytes: 128,
+                owner_node_id: Some(sender_id.clone()),
+                delete_votes: vec![sender_id.clone()],
+                keep_votes: vec![sender_id.clone()],
+                is_cached: true,
+                ..Default::default()
+            },
+        ];
+        ingest_remote_catalog_batch(&db, rejected_records, Some(&sender_id)).unwrap();
+
+        // Direct record_peer_seed on an absent hash must be ignored
+        record_peer_seed(&db, h_absent, &sender_id).unwrap();
+
+        for h in [h_blocked, h_tombstoned, h_colliding, h_absent] {
+            assert!(get_blob(&db, h).unwrap().is_none());
+            assert!(get_delete_votes(&db, h).unwrap().is_empty());
+            assert!(get_keep_votes(&db, h).unwrap().is_empty());
+            assert_eq!(get_seed_count(&db, h, None, false).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn upsert_blob_preserves_and_upgrades_is_pinned() {
+        let (_dir, db) = make_db();
+        let owner_id = iroh::SecretKey::generate().public().to_string();
+        let hash = "5000000000000000000000000000000000000000000000000000000000000001";
+
+        // Insert unpinned blob
+        upsert_blob(&db, hash, Some("slides.pdf"), 1024, false, Some(&owner_id)).unwrap();
+        assert!(!get_blob(&db, hash).unwrap().unwrap().is_pinned);
+
+        // Re-upserting with is_pinned = true must upgrade is_pinned to true
+        upsert_blob(&db, hash, Some("slides.pdf"), 1024, true, Some(&owner_id)).unwrap();
+        assert!(
+            get_blob(&db, hash).unwrap().unwrap().is_pinned,
+            "upsert_blob with is_pinned=true must upgrade existing unpinned blob"
+        );
+
+        // Re-upserting with is_pinned = false (or remote catalog sync update) must preserve is_pinned = true
+        upsert_blob(&db, hash, Some("slides_v2.pdf"), 2048, false, Some(&owner_id)).unwrap();
+        let rec = get_blob(&db, hash).unwrap().unwrap();
+        assert!(
+            rec.is_pinned,
+            "upsert_blob with is_pinned=false must not downgrade an already pinned blob"
+        );
+        assert_eq!(rec.name.as_deref(), Some("slides_v2.pdf"));
+        assert_eq!(rec.size_bytes, 2048);
+    }
+
+    #[test]
+    fn recursive_folder_delete_rejects_null_and_empty_owner_files() {
+        let (_dir, db) = make_db();
+        let our_id = iroh::SecretKey::generate().public().to_string();
+
+        // NULL owner row inside folder
+        upsert_blob(&db, "null_owner_hash", Some("LegacyNull/file.pdf"), 64, false, None).unwrap();
+        let err_null = delete_virtual_folder_recursive(&db, "LegacyNull", Some(&our_id), None)
+            .expect_err("NULL-owner files must be rejected fail-closed by delete_virtual_folder_recursive");
+        assert!(err_null.to_string().contains("other peers"));
+        assert!(get_blob(&db, "null_owner_hash").unwrap().is_some());
+
+        // Empty-string owner row inside folder
+        upsert_blob(&db, "empty_owner_hash", Some("LegacyEmpty/file.pdf"), 64, false, Some("")).unwrap();
+        let err_empty = delete_virtual_folder_recursive(&db, "LegacyEmpty", Some(&our_id), None)
+            .expect_err("empty-owner files must be rejected fail-closed by delete_virtual_folder_recursive");
+        assert!(err_empty.to_string().contains("other peers"));
+        assert!(get_blob(&db, "empty_owner_hash").unwrap().is_some());
     }
 }

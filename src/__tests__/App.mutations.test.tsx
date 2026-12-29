@@ -134,6 +134,55 @@ describe('App folder CRUD, batch mutations, voting, eviction, and file actions',
         });
       });
     });
+
+    it('deletes the current empty top-level and nested subfolder without double-prefixing its path', async () => {
+      const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
+      let folders = ['EmptyTop', 'CS101', 'CS101/EmptyWeek'];
+
+      const { invokeMock } = setupTauriMock({
+        nodeId: MY_NODE_ID,
+        files: [],
+        handlers: {
+          list_folders: () => folders,
+          delete_folder: (args) => {
+            const target = String(args?.folderPath ?? '');
+            folders = folders.filter((f) => f !== target && !f.startsWith(`${target}/`));
+            return undefined;
+          },
+        },
+      });
+
+      render(<App />);
+
+      // 1. Top-level empty folder: navigate in and click "Delete This Empty Folder"
+      fireEvent.click(await screen.findByRole('button', { name: 'EmptyTop' }));
+      fireEvent.click(await screen.findByRole('button', { name: /Delete This Empty Folder/i }));
+
+      await waitFor(() => {
+        expect(invokeMock).toHaveBeenCalledWith('delete_folder', {
+          folderPath: 'EmptyTop',
+          recursive: true,
+        });
+      });
+      // Returned to workspace root where CS101 is visible
+      expect(await screen.findByRole('button', { name: 'CS101' })).toBeInTheDocument();
+
+      // 2. Nested empty subfolder: navigate into CS101 -> EmptyWeek and delete
+      invokeMock.mockClear();
+      fireEvent.click(screen.getByRole('button', { name: 'CS101' }));
+      fireEvent.click(await screen.findByRole('button', { name: 'EmptyWeek' }));
+      fireEvent.click(await screen.findByRole('button', { name: /Delete This Empty Folder/i }));
+
+      await waitFor(() => {
+        expect(invokeMock).toHaveBeenCalledWith('delete_folder', {
+          folderPath: 'CS101/EmptyWeek',
+          recursive: true,
+        });
+      });
+      expect(confirmSpy).toHaveBeenCalled();
+      // Returned up one level to CS101 (now empty), NOT stuck in EmptyWeek
+      expect(await screen.findByText('This Folder is Empty')).toBeInTheDocument();
+    });
   });
 
   describe('handleBatchDelete and handleBatchMove', () => {

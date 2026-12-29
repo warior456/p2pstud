@@ -127,7 +127,11 @@ pub async fn run_eviction_pass_with_cache(
     engine: &IrohEngine,
     disk_size_cache: Option<&Arc<DiskSizeCache>>,
 ) -> Result<usize> {
-    let Some(quota) = quota_bytes(db)? else {
+    let start_gen = db.network_generation();
+    let Some(quota_res) = db.run_for_generation(start_gen, || quota_bytes(db)) else {
+        return Ok(0);
+    };
+    let Some(quota) = quota_res? else {
         tracing::debug!("Full-mirror mode — skipping eviction");
         return Ok(0);
     };
@@ -135,7 +139,9 @@ pub async fn run_eviction_pass_with_cache(
     let high_mark = (quota as f64 * EVICTION_HIGH_WATERMARK) as u64;
     let low_mark = (quota as f64 * EVICTION_LOW_WATERMARK) as u64;
 
-    let blob_dir = db.resolve_blob_dir();
+    let Some(blob_dir) = db.run_for_generation(start_gen, || db.resolve_blob_dir()) else {
+        return Ok(0);
+    };
     let scan_gen = disk_size_cache.map(|c| c.generation());
     let scan_dir = blob_dir.clone();
     let disk_bytes = tokio::task::spawn_blocking(move || {
@@ -143,7 +149,14 @@ pub async fn run_eviction_pass_with_cache(
     })
     .await
     .map_err(|e| anyhow::anyhow!("calculate_dir_size blocking task failed: {e}"))?;
-    let db_bytes = total_unpinned_bytes(db)?;
+
+    if db.network_generation() != start_gen {
+        return Ok(0);
+    }
+    let Some(db_bytes_res) = db.run_for_generation(start_gen, || total_unpinned_bytes(db)) else {
+        return Ok(0);
+    };
+    let db_bytes = db_bytes_res?;
 
     // If total disk usage exceeds high watermark, prune orphaned files on disk first.
     let mut orphans_freed = 0u64;
@@ -162,6 +175,9 @@ pub async fn run_eviction_pass_with_cache(
                 }
                 tracing::info!(freed, "Cleaned up orphaned blobs from disk during eviction");
             }
+        }
+        if db.network_generation() != start_gen {
+            return Ok(0);
         }
     }
 
@@ -199,8 +215,16 @@ pub async fn run_eviction_pass_with_cache(
     let emergency_mark = (quota as f64 * EVICTION_EMERGENCY_WATERMARK) as u64;
 
     while used > low_mark {
+        if db.network_generation() != start_gen {
+            return Ok(deleted);
+        }
         let relax_dwell = used >= emergency_mark;
-        let candidates = select_eviction_candidates_ext(db, Some(&my_node_id), now, relax_dwell)?;
+        let Some(candidates_res) = db.run_for_generation(start_gen, || {
+            select_eviction_candidates_ext(db, Some(&my_node_id), now, relax_dwell)
+        }) else {
+            return Ok(deleted);
+        };
+        let candidates = candidates_res?;
         if candidates.is_empty() {
             tracing::warn!(
                 used_bytes = used,
@@ -216,12 +240,20 @@ pub async fn run_eviction_pass_with_cache(
             if used <= low_mark {
                 break;
             }
+            if db.network_generation() != start_gen {
+                return Ok(deleted);
+            }
             let hash_str = &blob.hash;
 
             // Validate BLAKE3 hash from hex string.
             let Ok(_hash) = hash_str.parse::<iroh_blobs::Hash>() else {
                 tracing::warn!(hash = %hash_str, "invalid hash in DB, skipping eviction of this entry");
-                delete_blob(db, hash_str)?;
+                let Some(del_res) = db.run_for_generation(start_gen, || delete_blob(db, hash_str))
+                else {
+                    return Ok(deleted);
+                };
+                del_res?;
+                used = used.saturating_sub(blob.size_bytes);
                 progress = true;
                 continue;
             };
@@ -235,8 +267,17 @@ pub async fn run_eviction_pass_with_cache(
             .await
             .unwrap_or(true);
 
-            // Remove from our SQLite tracker.
-            delete_blob(db, hash_str)?;
+            if db.network_generation() != start_gen {
+                return Ok(deleted);
+            }
+
+            // Remove from our SQLite tracker (guarded by start_gen so a concurrent workspace
+            // switch can never delete a row from the newly active workspace).
+            let Some(del_res) = db.run_for_generation(start_gen, || delete_blob(db, hash_str))
+            else {
+                return Ok(deleted);
+            };
+            del_res?;
 
             if !referenced_elsewhere {
                 // Remove from iroh-blobs store tags (un-tag so data can be garbage collected).
@@ -265,6 +306,10 @@ pub async fn run_eviction_pass_with_cache(
         if !progress {
             break;
         }
+    }
+
+    if db.network_generation() != start_gen {
+        return Ok(deleted);
     }
 
     if let Some(cache) = disk_size_cache {
@@ -1026,9 +1071,10 @@ mod tests {
             .as_secs() as i64;
         let old_ts = now - 100_000;
 
-        // Invalid BLAKE3 hash row in SQLite (must be removed without crashing).
+        // Invalid BLAKE3 hash row in SQLite (150B; removing it drops used to 850B > 800B low_mark
+        // so valid_hash must still be evicted to bring usage below low_mark).
         let bad_hash = "not-a-valid-blake3-hash";
-        upsert_blob(&db, bad_hash, Some("corrupt.bin"), 400, false, None).unwrap();
+        upsert_blob(&db, bad_hash, Some("corrupt.bin"), 150, false, None).unwrap();
         {
             let conn = db.lock();
             conn.execute(
@@ -1042,14 +1088,14 @@ mod tests {
                 .unwrap();
         }
 
-        // Valid eligible unpinned blob (600B) -> total unpinned = 1000B > 900B high_mark.
+        // Valid eligible unpinned blob (850B) -> total unpinned = 1000B > 900B high_mark.
         let valid_hash = seed_eviction_blob(
             &db,
             &engine,
             &blob_dir,
             b"valid-evictable-payload",
             "valid.pdf",
-            600,
+            850,
             false,
             old_ts,
             old_ts - 100,
@@ -1141,6 +1187,76 @@ mod tests {
         assert!(blob_dir
             .join("data")
             .join(format!("{blob_hash}.data"))
+            .exists());
+    }
+
+    #[tokio::test]
+    async fn eviction_pass_invalid_hash_decrements_used_and_avoids_over_eviction() {
+        let dir = TempDir::new().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("p2pstud.db")).unwrap());
+        let blob_dir = db.resolve_blob_dir();
+        let store = IrohEngine::load_store(&blob_dir).await.expect("load store");
+        let engine = IrohEngine::start_for_test(dir.path(), db.clone(), store)
+            .await
+            .expect("start test engine");
+
+        // Quota = 1000B -> high_mark = 900B, low_mark = 800B.
+        db.set_setting("cache_limit_bytes", "1000").unwrap();
+        db.set_setting("full_mirror", "false").unwrap();
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let old_ts = now - 100_000;
+
+        // Invalid hash row of 400B + valid blob of 600B = 1000B (> 900B high_mark).
+        // Deleting the invalid row drops `used` to 600B <= 800B low_mark, so `valid_hash` must survive!
+        let bad_hash = "corrupt-invalid-hash-accounting";
+        upsert_blob(&db, bad_hash, Some("corrupt.bin"), 400, false, None).unwrap();
+        {
+            let conn = db.lock();
+            conn.execute(
+                "UPDATE local_blobs SET written_at = ?1, last_accessed_at = ?2 WHERE hash = ?3",
+                rusqlite::params![old_ts, old_ts - 500, bad_hash],
+            )
+            .unwrap();
+        }
+        for p in 1..=5 {
+            crate::storage::blob_tracker::record_peer_seed(&db, bad_hash, &format!("p{p}"))
+                .unwrap();
+        }
+
+        let valid_hash = seed_eviction_blob(
+            &db,
+            &engine,
+            &blob_dir,
+            b"valid-must-survive-payload",
+            "survive.pdf",
+            600,
+            false,
+            old_ts,
+            old_ts - 100,
+            3,
+        )
+        .await;
+
+        let deleted = run_eviction_pass_with_cache(&db, &engine, None)
+            .await
+            .expect("eviction pass");
+        assert_eq!(
+            deleted, 0,
+            "deleting invalid-hash row dropped usage below low_mark; valid blob must not be over-evicted"
+        );
+        assert!(crate::storage::blob_tracker::get_blob(&db, bad_hash)
+            .unwrap()
+            .is_none());
+        assert!(crate::storage::blob_tracker::get_blob(&db, &valid_hash)
+            .unwrap()
+            .is_some());
+        assert!(blob_dir
+            .join("data")
+            .join(format!("{valid_hash}.data"))
             .exists());
     }
 }

@@ -892,6 +892,34 @@ async fn run_rendezvous_cycle_for_workspace(
     store: &iroh_blobs::store::fs::FsStore,
 ) -> Result<()> {
     let servers = resolve_rendezvous_servers_for_workspace(ws_db);
+    run_rendezvous_cycle_against_servers(
+        client,
+        endpoint,
+        secret_key,
+        ws_db,
+        secret,
+        our_node_id,
+        our_ticket,
+        now,
+        store,
+        &servers,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_rendezvous_cycle_against_servers(
+    client: &reqwest::Client,
+    endpoint: &Endpoint,
+    secret_key: &SecretKey,
+    ws_db: &Arc<Database>,
+    secret: &str,
+    our_node_id: &str,
+    our_ticket: &str,
+    now: u64,
+    store: &iroh_blobs::store::fs::FsStore,
+    servers: &[String],
+) -> Result<()> {
     let secret_prep = secret.to_string();
     let node_id_prep = our_node_id.to_string();
     let ticket_prep = our_ticket.to_string();
@@ -914,7 +942,10 @@ async fn run_rendezvous_cycle_for_workspace(
     let mut seen_peers: HashSet<String> = HashSet::new();
     const MAX_DIALS_PER_CYCLE: usize = 6; // Rate limiter prevents dial storms (VULN-04)
 
-    for base in &servers {
+    let mut any_server_ok = false;
+    let mut last_err: Option<String> = None;
+
+    for base in servers {
         let base_url = base.trim().trim_end_matches('/');
         if base_url.is_empty() {
             continue;
@@ -933,8 +964,9 @@ async fn run_rendezvous_cycle_for_workspace(
             Ok(resp) if resp.status().is_success() => {
                 // 5. Poll for other active peers on the topic (within last 3 minutes)
                 let poll_url = format!("{base_url}/{topic}/json?since=3m&poll=1");
-                if let Ok(poll_resp) = client.get(&poll_url).send().await {
-                    if poll_resp.status().is_success() {
+                match client.get(&poll_url).send().await {
+                    Ok(poll_resp) if poll_resp.status().is_success() => {
+                        any_server_ok = true;
                         let text = read_response_text_capped(poll_resp, MAX_RENDEZVOUS_POLL_BYTES).await;
                         let secret_poll = secret.to_string();
                         let topic_poll = topic.clone();
@@ -991,20 +1023,51 @@ async fn run_rendezvous_cycle_for_workspace(
                             .await;
                         }
                     }
+                    Ok(poll_resp) => {
+                        let status = poll_resp.status();
+                        tracing::debug!(
+                            "Rendezvous server {} poll returned HTTP status {}, trying fallback...",
+                            base_url,
+                            status
+                        );
+                        last_err = Some(format!(
+                            "Rendezvous server {base_url} poll returned HTTP status {status}"
+                        ));
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            "Rendezvous server {} poll request failed ({}), trying fallback...",
+                            base_url,
+                            e
+                        );
+                        last_err = Some(format!("Rendezvous server {base_url} poll failed: {e}"));
+                    }
                 }
 
                 // If we already found connected peers for this workspace, one working server is sufficient
-                if get_active_peer_count(ws_db, our_node_id) > 0 {
+                if any_server_ok && get_active_peer_count(ws_db, our_node_id) > 0 {
                     break;
                 }
             }
             Ok(resp) => {
-                tracing::debug!("Rendezvous server {} returned HTTP status {}, trying fallback...", base_url, resp.status());
+                let status = resp.status();
+                tracing::debug!("Rendezvous server {} returned HTTP status {}, trying fallback...", base_url, status);
+                last_err = Some(format!(
+                    "Rendezvous server {base_url} publish returned HTTP status {status}"
+                ));
             }
             Err(e) => {
                 tracing::debug!("Rendezvous server {} request failed ({}), trying fallback...", base_url, e);
+                last_err = Some(format!("Rendezvous server {base_url} publish failed: {e}"));
             }
         }
+    }
+
+    if !any_server_ok {
+        return Err(anyhow::anyhow!(
+            "{}",
+            last_err.unwrap_or_else(|| "No reachable rendezvous servers configured".to_string())
+        ));
     }
 
     Ok(())
@@ -1843,5 +1906,111 @@ mod tests {
             resolve_rendezvous_servers_for_workspace(&ws_non_443),
             expected_defaults
         );
+    }
+
+    #[tokio::test]
+    async fn rendezvous_cycle_propagates_error_when_all_servers_fail_and_succeeds_on_fallback() {
+        use iroh::endpoint::presets;
+        use tempfile::TempDir;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn spawn_status_server(status_line: &'static str, max_requests: usize) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                for _ in 0..max_requests {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let response = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                }
+            });
+            format!("http://{addr}")
+        }
+
+        let dir = TempDir::new().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("rdv.db")).unwrap());
+        let store = iroh_blobs::store::fs::FsStore::load(dir.path().join("blobs"))
+            .await
+            .unwrap();
+        let sk = SecretKey::generate();
+        let ep = Endpoint::builder(presets::N0)
+            .secret_key(sk.clone())
+            .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
+            .relay_mode(iroh::RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+        let our_id = ep.id().to_string();
+        let our_ticket = iroh_tickets::endpoint::EndpointTicket::new(ep.addr()).to_string();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let client = build_rendezvous_http_client(Duration::from_secs(5)).unwrap();
+
+        // 1. All servers returning 429 / 503 must return Err so start_swarm_rendezvous backs off.
+        let srv_429 = spawn_status_server("429 Too Many Requests", 1).await;
+        let srv_503 = spawn_status_server("503 Service Unavailable", 1).await;
+        let err = run_rendezvous_cycle_against_servers(
+            &client,
+            &ep,
+            &sk,
+            &db,
+            "",
+            &our_id,
+            &our_ticket,
+            now,
+            &store,
+            &[srv_429, srv_503],
+        )
+        .await
+        .expect_err("all-failing rendezvous servers must return Err to trigger exponential backoff");
+        assert!(
+            err.to_string().contains("503"),
+            "error should report last server failure status, got: {err}"
+        );
+
+        // 2. Empty server list must return Err instead of silently succeeding.
+        assert!(
+            run_rendezvous_cycle_against_servers(
+                &client,
+                &ep,
+                &sk,
+                &db,
+                "",
+                &our_id,
+                &our_ticket,
+                now,
+                &store,
+                &[],
+            )
+            .await
+            .is_err()
+        );
+
+        // 3. Fallback server returning 200 OK for publish + poll succeeds despite earlier 503.
+        let srv_503_first = spawn_status_server("503 Service Unavailable", 1).await;
+        let srv_ok = spawn_status_server("200 OK", 2).await;
+        run_rendezvous_cycle_against_servers(
+            &client,
+            &ep,
+            &sk,
+            &db,
+            "",
+            &our_id,
+            &our_ticket,
+            now,
+            &store,
+            &[srv_503_first, srv_ok],
+        )
+        .await
+        .expect("fallback 200 OK server must complete rendezvous cycle");
     }
 }
