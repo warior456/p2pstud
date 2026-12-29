@@ -1800,10 +1800,50 @@ pub fn cleanup_stale_update_artifacts(db: &Database, data_dir: &Path) {
     }
 }
 
-/// Internal helper to check GitHub releases and stage update settings into SQLite.
-pub async fn check_and_stage_app_update(db: &Database, force: bool) -> Result<UpdateInfo, String> {
-    let current_version = env!("CARGO_PKG_VERSION").to_string();
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+enum UpdateTargetPlatform {
+    Windows,
+    MacOs,
+    Linux {
+        running_appimage: bool,
+        running_system_pkg: bool,
+    },
+    Unsupported,
+}
 
+fn current_update_target_platform() -> UpdateTargetPlatform {
+    #[cfg(target_os = "windows")]
+    {
+        UpdateTargetPlatform::Windows
+    }
+    #[cfg(target_os = "macos")]
+    {
+        UpdateTargetPlatform::MacOs
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let running_appimage = std::env::var_os("APPIMAGE")
+            .map(|v| !v.is_empty())
+            .unwrap_or(false);
+        let running_system_pkg = std::env::current_exe()
+            .ok()
+            .map(|p| p.starts_with("/usr/") || p.starts_with("/opt/"))
+            .unwrap_or(false);
+        UpdateTargetPlatform::Linux {
+            running_appimage,
+            running_system_pkg,
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        UpdateTargetPlatform::Unsupported
+    }
+}
+
+/// Inspect persisted pending-update state, discarding stale entries whose staged installer
+/// is missing or whose target version is no longer newer than `current_version`.
+fn resolve_pending_update_state(db: &Database, current_version: &str) -> Option<UpdateInfo> {
     let staged_path = db
         .get_setting("update_installer_path")
         .unwrap_or_default()
@@ -1820,20 +1860,19 @@ pub async fn check_and_stage_app_update(db: &Database, force: bool) -> Result<Up
     let pending_version = db
         .get_setting("update_target_version")
         .unwrap_or_default()
-        .unwrap_or_else(|| current_version.clone());
+        .unwrap_or_else(|| current_version.to_string());
 
     // A staged installer is only meaningful while its target release is still newer
     // than the running build. Otherwise the update was already installed (or is stale).
-    let pending = pending_raw && staged_exists && is_version_newer(&pending_version, &current_version);
+    let pending = pending_raw && staged_exists && is_version_newer(&pending_version, current_version);
     if pending_raw && !pending {
         tracing::info!("Discarding stale pending-update state");
         clear_staged_update_settings(db);
     }
-    let has_staged_installer = pending && staged_exists;
 
     if pending {
-        return Ok(UpdateInfo {
-            current_version: current_version.clone(),
+        Some(UpdateInfo {
+            current_version: current_version.to_string(),
             version: pending_version,
             notes: "Pending update ready to apply upon app restart".to_string(),
             download_size_bytes: db
@@ -1843,9 +1882,172 @@ pub async fn check_and_stage_app_update(db: &Database, force: bool) -> Result<Up
                 .unwrap_or(0),
             is_pending: true,
             update_available: true,
-            has_staged_installer,
-        });
+            has_staged_installer: true,
+        })
+    } else {
+        None
     }
+}
+
+/// Select the best matching release installer asset for the given platform and Linux runtime mode.
+fn select_release_asset_for_platform(
+    assets: &[GitHubAsset],
+    platform: UpdateTargetPlatform,
+) -> Option<GitHubAsset> {
+    match platform {
+        UpdateTargetPlatform::Windows => assets
+            .iter()
+            .find(|a| a.name.to_lowercase().ends_with("-setup.exe"))
+            .or_else(|| assets.iter().find(|a| a.name.to_lowercase().ends_with(".msi")))
+            .or_else(|| {
+                assets.iter().find(|a| {
+                    let name = a.name.to_lowercase();
+                    (name == "p2pstud-windows-x86_64.exe" || name == "p2pstud.exe")
+                        && !name.starts_with("anchor")
+                })
+            })
+            .or_else(|| {
+                assets.iter().find(|a| {
+                    let name = a.name.to_lowercase();
+                    name.ends_with(".exe") && !name.starts_with("anchor")
+                })
+            })
+            .cloned(),
+        UpdateTargetPlatform::MacOs => assets
+            .iter()
+            .find(|a| {
+                let name = a.name.to_lowercase();
+                name.starts_with("p2pstud") && name.ends_with(".dmg")
+            })
+            .or_else(|| {
+                assets.iter().find(|a| {
+                    let name = a.name.to_lowercase();
+                    name.starts_with("p2pstud")
+                        && (name.ends_with(".tar.gz") || name.ends_with(".tgz"))
+                })
+            })
+            .cloned(),
+        UpdateTargetPlatform::Linux {
+            running_appimage,
+            running_system_pkg,
+        } => {
+            let find_appimage = || {
+                assets.iter().find(|a| {
+                    let name = a.name.to_lowercase();
+                    name.starts_with("p2pstud") && name.ends_with(".appimage")
+                })
+            };
+            let find_deb = || {
+                assets.iter().find(|a| {
+                    let name = a.name.to_lowercase();
+                    name.starts_with("p2pstud") && name.ends_with(".deb")
+                })
+            };
+            let find_standalone = || {
+                assets.iter().find(|a| {
+                    let name = a.name.to_lowercase();
+                    (name == "p2pstud-linux-x86_64" || name == "p2pstud")
+                        && !name.starts_with("anchor")
+                })
+            };
+
+            if running_appimage {
+                find_appimage().or_else(find_standalone).or_else(find_deb)
+            } else if running_system_pkg {
+                find_deb().or_else(find_appimage).or_else(find_standalone)
+            } else {
+                find_standalone().or_else(find_appimage).or_else(find_deb)
+            }
+            .cloned()
+        }
+        UpdateTargetPlatform::Unsupported => None,
+    }
+}
+
+/// Parse a GitHub `/releases/tag/<tag>` web redirect URL into `(version, notes, fallback_asset)`.
+fn parse_web_redirect_fallback_release(
+    final_url: &str,
+    platform: UpdateTargetPlatform,
+) -> Option<(String, String, Option<GitHubAsset>)> {
+    let tag_part = final_url.split("/releases/tag/").nth(1)?;
+    let tag = tag_part.trim().trim_matches('/');
+    if tag.is_empty() {
+        return None;
+    }
+    let ver = tag.trim_start_matches('v').to_string();
+    if ver.is_empty() {
+        return None;
+    }
+
+    let asset = match platform {
+        UpdateTargetPlatform::Windows => Some((
+            format!("p2pstud_{ver}_x64-setup.exe"),
+            format!("https://github.com/warior456/p2pstud/releases/download/{tag}/p2pstud_{ver}_x64-setup.exe"),
+        )),
+        UpdateTargetPlatform::MacOs => Some((
+            format!("p2pstud_{ver}_aarch64.dmg"),
+            format!("https://github.com/warior456/p2pstud/releases/download/{tag}/p2pstud_{ver}_aarch64.dmg"),
+        )),
+        UpdateTargetPlatform::Linux { .. } => Some((
+            format!("p2pstud_{ver}_amd64.AppImage"),
+            format!("https://github.com/warior456/p2pstud/releases/download/{tag}/p2pstud_{ver}_amd64.AppImage"),
+        )),
+        UpdateTargetPlatform::Unsupported => None,
+    }
+    .map(|(asset_name, dl_url)| GitHubAsset {
+        name: asset_name,
+        size: 15 * 1024 * 1024,
+        browser_download_url: dl_url,
+    });
+
+    Some((ver, format!("New release {tag} available on GitHub."), asset))
+}
+
+/// Persist release download metadata into global updater state only when `remote_ver_str`
+/// is strictly newer than `current_version` and the matched asset has a validated URL and filename.
+fn stage_release_metadata_if_newer(
+    db: &Database,
+    current_version: &str,
+    remote_ver_str: &str,
+    matched_asset: Option<&GitHubAsset>,
+) -> bool {
+    let is_newer = is_version_newer(remote_ver_str, current_version);
+
+    // Only persist download metadata for an update we would actually install. Storing it
+    // for an older/equal release risks downloading the wrong installer later.
+    if is_newer {
+        if let Some(asset) = matched_asset {
+            match (
+                validate_update_download_url(&asset.browser_download_url),
+                sanitize_update_asset_name(&asset.name),
+            ) {
+                (Ok(_), Some(safe_name)) => {
+                    let size_str = asset.size.to_string();
+                    let _ = db.update_global_updater_settings(&[
+                        ("update_target_version", Some(remote_ver_str)),
+                        ("update_download_url", Some(&asset.browser_download_url)),
+                        ("update_asset_name", Some(&safe_name)),
+                        ("update_asset_size", Some(&size_str)),
+                    ]);
+                }
+                (Err(e), _) => tracing::warn!(error = %e, "Ignoring update asset with unsafe download URL"),
+                (_, None) => tracing::warn!(asset = %asset.name, "Ignoring update asset with unsafe file name"),
+            }
+        }
+    }
+
+    is_newer
+}
+
+/// Internal helper to check GitHub releases and stage update settings into SQLite.
+pub async fn check_and_stage_app_update(db: &Database, force: bool) -> Result<UpdateInfo, String> {
+    let current_version = env!("CARGO_PKG_VERSION").to_string();
+    let platform = current_update_target_platform();
+
+    if let Some(pending_info) = resolve_pending_update_state(db, &current_version) {
+        return Ok(pending_info);
+    }
+    let has_staged_installer = false;
 
     // Check if user dismissed updates for this session (ignored if manual check was forced)
     let dismissed = if force {
@@ -1917,107 +2119,14 @@ pub async fn check_and_stage_app_update(db: &Database, force: bool) -> Result<Up
         if !exceeded {
             if let Ok(release) = serde_json::from_slice::<GitHubRelease>(&body) {
                 let remote_ver = release.tag_name.trim().trim_start_matches('v').to_string();
-                let matched = {
-                    #[cfg(target_os = "windows")]
-                    {
-                        release
-                            .assets
-                            .iter()
-                            .find(|a| a.name.to_lowercase().ends_with("-setup.exe"))
-                            .or_else(|| {
-                                release
-                                    .assets
-                                    .iter()
-                                    .find(|a| a.name.to_lowercase().ends_with(".msi"))
-                            })
-                            .or_else(|| {
-                                release
-                                    .assets
-                                    .iter()
-                                    .find(|a| {
-                                        let name = a.name.to_lowercase();
-                                        (name == "p2pstud-windows-x86_64.exe" || name == "p2pstud.exe")
-                                            && !name.starts_with("anchor")
-                                    })
-                            })
-                            .or_else(|| {
-                                release.assets.iter().find(|a| {
-                                    let name = a.name.to_lowercase();
-                                    name.ends_with(".exe")
-                                        && !name.starts_with("anchor")
-                                })
-                            })
-                            .cloned()
-                    }
-                    #[cfg(target_os = "macos")]
-                    {
-                        release
-                            .assets
-                            .iter()
-                            .find(|a| {
-                                let name = a.name.to_lowercase();
-                                name.starts_with("p2pstud") && name.ends_with(".dmg")
-                            })
-                            .or_else(|| {
-                                release.assets.iter().find(|a| {
-                                    let name = a.name.to_lowercase();
-                                    name.starts_with("p2pstud")
-                                        && (name.ends_with(".tar.gz") || name.ends_with(".tgz"))
-                                })
-                            })
-                            .cloned()
-                    }
-                    #[cfg(target_os = "linux")]
-                    {
-                        let running_appimage = std::env::var_os("APPIMAGE")
-                            .map(|v| !v.is_empty())
-                            .unwrap_or(false);
-                        let running_system_pkg = std::env::current_exe()
-                            .ok()
-                            .map(|p| p.starts_with("/usr/") || p.starts_with("/opt/"))
-                            .unwrap_or(false);
-
-                        let find_appimage = || {
-                            release.assets.iter().find(|a| {
-                                let name = a.name.to_lowercase();
-                                name.starts_with("p2pstud") && name.ends_with(".appimage")
-                            })
-                        };
-                        let find_deb = || {
-                            release.assets.iter().find(|a| {
-                                let name = a.name.to_lowercase();
-                                name.starts_with("p2pstud") && name.ends_with(".deb")
-                            })
-                        };
-                        let find_standalone = || {
-                            release.assets.iter().find(|a| {
-                                let name = a.name.to_lowercase();
-                                (name == "p2pstud-linux-x86_64" || name == "p2pstud")
-                                    && !name.starts_with("anchor")
-                            })
-                        };
-
-                        if running_appimage {
-                            find_appimage()
-                                .or_else(find_standalone)
-                                .or_else(find_deb)
-                        } else if running_system_pkg {
-                            find_deb()
-                                .or_else(find_appimage)
-                                .or_else(find_standalone)
-                        } else {
-                            find_standalone()
-                                .or_else(find_appimage)
-                                .or_else(find_deb)
-                        }
-                        .cloned()
-                    }
-                    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-                    {
-                        None
-                    }
-                };
-                (remote_ver, release.body.unwrap_or_else(|| "New release available on GitHub.".to_string()), matched)
+                let matched = select_release_asset_for_platform(&release.assets, platform);
+                (
+                    remote_ver,
+                    release
+                        .body
+                        .unwrap_or_else(|| "New release available on GitHub.".to_string()),
+                    matched,
+                )
             } else {
                 (current_version.clone(), String::new(), None)
             }
@@ -2028,64 +2137,37 @@ pub async fn check_and_stage_app_update(db: &Database, force: bool) -> Result<Up
     } else {
         tracing::warn!(status = %resp.status(), "GitHub releases API returned non-success status, attempting web redirect fallback...");
         // Fallback when GitHub API is rate-limited (HTTP 403) or blocked: follow HTML redirect
-        if let Ok(redir_resp) = client.get("https://github.com/warior456/p2pstud/releases/latest").send().await {
-            let final_url = redir_resp.url().as_str();
-            if let Some(tag_part) = final_url.split("/releases/tag/").nth(1) {
-                let tag = tag_part.trim().trim_matches('/');
-                let ver = tag.trim_start_matches('v').to_string();
-
-                #[cfg(target_os = "windows")]
-                let (asset_name, dl_url) = (
-                    format!("p2pstud_{ver}_x64-setup.exe"),
-                    format!("https://github.com/warior456/p2pstud/releases/download/{tag}/p2pstud_{ver}_x64-setup.exe"),
-                );
-                #[cfg(target_os = "macos")]
-                let (asset_name, dl_url) = (
-                    format!("p2pstud_{ver}_aarch64.dmg"),
-                    format!("https://github.com/warior456/p2pstud/releases/download/{tag}/p2pstud_{ver}_aarch64.dmg"),
-                );
-                #[cfg(target_os = "linux")]
-                let (asset_name, dl_url) = (
-                    format!("p2pstud_{ver}_amd64.AppImage"),
-                    format!("https://github.com/warior456/p2pstud/releases/download/{tag}/p2pstud_{ver}_amd64.AppImage"),
-                );
-
-                let asset = Some(GitHubAsset {
-                    name: asset_name,
-                    size: 15 * 1024 * 1024,
-                    browser_download_url: dl_url,
-                });
-
-                (ver, format!("New release {tag} available on GitHub."), asset)
+        if let Ok(redir_resp) = client
+            .get("https://github.com/warior456/p2pstud/releases/latest")
+            .send()
+            .await
+        {
+            if let Some(parsed) =
+                parse_web_redirect_fallback_release(redir_resp.url().as_str(), platform)
+            {
+                parsed
             } else {
-                (current_version.clone(), format!("Update server returned status {}", resp.status()), None)
+                (
+                    current_version.clone(),
+                    format!("Update server returned status {}", resp.status()),
+                    None,
+                )
             }
         } else {
-            (current_version.clone(), format!("Update server returned status {}", resp.status()), None)
+            (
+                current_version.clone(),
+                format!("Update server returned status {}", resp.status()),
+                None,
+            )
         }
     };
 
-    let is_newer = is_version_newer(&remote_ver_str, &current_version);
-
-    // Only persist download metadata for an update we would actually install. Storing it
-    // for an older/equal release risks downloading the wrong installer later.
-    if is_newer {
-        if let Some(asset) = &matched_asset {
-            match (validate_update_download_url(&asset.browser_download_url), sanitize_update_asset_name(&asset.name)) {
-                (Ok(_), Some(safe_name)) => {
-                    let size_str = asset.size.to_string();
-                    let _ = db.update_global_updater_settings(&[
-                        ("update_target_version", Some(&remote_ver_str)),
-                        ("update_download_url", Some(&asset.browser_download_url)),
-                        ("update_asset_name", Some(&safe_name)),
-                        ("update_asset_size", Some(&size_str)),
-                    ]);
-                }
-                (Err(e), _) => tracing::warn!(error = %e, "Ignoring update asset with unsafe download URL"),
-                (_, None) => tracing::warn!(asset = %asset.name, "Ignoring update asset with unsafe file name"),
-            }
-        }
-    }
+    let is_newer = stage_release_metadata_if_newer(
+        db,
+        &current_version,
+        &remote_ver_str,
+        matched_asset.as_ref(),
+    );
 
     if is_newer && !dismissed {
         if let Some(asset) = matched_asset {
@@ -2131,23 +2213,9 @@ pub async fn download_app_update(app: AppHandle, state: State<'_, AppState>) -> 
     download_app_update_impl(&state, &data_dir, Some(&app)).await
 }
 
-pub(crate) async fn download_app_update_impl(
-    state: &AppState,
-    data_dir: &Path,
-    app: Option<&AppHandle>,
-) -> Result<String, String> {
-    // SECURITY (AUDIT-22): Check for pinned release-signing key BEFORE downloading the installer
-    // so unsigned builds fail fast without wasting bandwidth.
-    let Some(pubkey_str) = RELEASE_SIGNING_PUBKEY.filter(|s| !s.trim().is_empty()) else {
-        clear_staged_update_settings(&state.db);
-        return Err(
-            "In-app auto-update is disabled in this build because no pinned release-signing key (P2PSTUD_RELEASE_SIGNING_PUBKEY) is embedded. Please download the latest release manually from GitHub Releases."
-                .to_string(),
-        );
-    };
-
-    let download_url = state
-        .db
+/// Validate and resolve the staged update download URL and matching sanitized asset filename.
+fn resolve_download_target_from_settings(db: &Database) -> Result<(reqwest::Url, String), String> {
+    let download_url = db
         .get_setting("update_download_url")
         .map_err(|e| sanitize_ipc_error("Read update settings", e))?
         .ok_or_else(|| "No update download URL found. Please check for updates first.".to_string())?;
@@ -2155,8 +2223,7 @@ pub(crate) async fn download_app_update_impl(
     // Validate the stored URL before ever touching the network.
     let validated_url = validate_update_download_url(&download_url)?;
 
-    let raw_asset_name = state
-        .db
+    let raw_asset_name = db
         .get_setting("update_asset_name")
         .map_err(|e| sanitize_ipc_error("Read update settings", e))?
         .unwrap_or_else(|| "p2pstud-update-installer.exe".to_string());
@@ -2168,6 +2235,80 @@ pub(crate) async fn download_app_update_impl(
             "Stored update download URL filename does not match expected release asset name; please check for updates again."
                 .to_string(),
         );
+    }
+
+    Ok((validated_url, asset_name))
+}
+
+/// AsyncRead adapter bridging streamed HTTP chunks into `stage_verified_update_from_reader`
+/// while preserving backpressure and download error propagation.
+struct ChunkChannelReader {
+    rx: tokio::sync::mpsc::Receiver<Result<bytes::Bytes, String>>,
+    current: bytes::Bytes,
+}
+
+impl tokio::io::AsyncRead for ChunkChannelReader {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        while self.current.is_empty() {
+            match self.rx.poll_recv(cx) {
+                std::task::Poll::Ready(Some(Ok(chunk))) => self.current = chunk,
+                std::task::Poll::Ready(Some(Err(err))) => {
+                    return std::task::Poll::Ready(Err(std::io::Error::other(err)));
+                }
+                std::task::Poll::Ready(None) => return std::task::Poll::Ready(Ok(())),
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+            }
+        }
+        let n = self.current.len().min(buf.remaining());
+        buf.put_slice(&self.current.split_to(n));
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+struct UpdateStagingOptions<'a> {
+    asset_name: &'a str,
+    total_size: u64,
+    max_bytes: u64,
+    pubkey_override: Option<&'a str>,
+}
+
+/// Stream an update installer from an `AsyncRead` source into a private `.part` file,
+/// enforce `max_bytes`, hash BLAKE3 + SHA-256 inline, verify the Ed25519 release signature,
+/// atomically rename `.part` to the final installer path, and persist staged metadata.
+async fn stage_verified_update_from_reader<R, F, Fut>(
+    state: &AppState,
+    data_dir: &Path,
+    opts: UpdateStagingOptions<'_>,
+    mut reader: R,
+    app: Option<&AppHandle>,
+    fetch_sig: F,
+) -> Result<String, String>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<String, String>>,
+{
+    let Some(pubkey_str) = opts
+        .pubkey_override
+        .or(RELEASE_SIGNING_PUBKEY)
+        .filter(|s| !s.trim().is_empty())
+    else {
+        clear_staged_update_settings(&state.db);
+        return Err(
+            "In-app auto-update is disabled in this build because no pinned release-signing key (P2PSTUD_RELEASE_SIGNING_PUBKEY) is embedded. Please download the latest release manually from GitHub Releases."
+                .to_string(),
+        );
+    };
+
+    if opts.total_size > opts.max_bytes {
+        return Err(format!(
+            "Update installer size ({} bytes) exceeds maximum allowed limit ({} bytes)",
+            opts.total_size, opts.max_bytes
+        ));
     }
 
     let updates_dir = data_dir.join("updates");
@@ -2183,8 +2324,8 @@ pub(crate) async fn download_app_update_impl(
         let _ = tokio::fs::set_permissions(&updates_dir, std::fs::Permissions::from_mode(0o700)).await;
     }
 
-    let dest_path = updates_dir.join(&asset_name);
-    let staging_path = updates_dir.join(format!("{asset_name}.part"));
+    let dest_path = updates_dir.join(opts.asset_name);
+    let staging_path = updates_dir.join(format!("{}.part", opts.asset_name));
     if crate::storage::path_utils::is_symlink_or_junction(&dest_path)
         || crate::storage::path_utils::is_symlink_or_junction(&staging_path)
     {
@@ -2201,57 +2342,17 @@ pub(crate) async fn download_app_update_impl(
         }
     }
 
-    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
-        if attempt.previous().len() >= 5 {
-            return attempt.error("Too many redirects while downloading update");
-        }
-        if !validate_update_redirect_url(attempt.url()) {
-            let host = attempt.url().host_str().unwrap_or("<none>").to_string();
-            return attempt.error(format!(
-                "Refusing update redirect to untrusted URL: {host}"
-            ));
-        }
-        attempt.follow()
-    });
-
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(120))
-        .dns_resolver(std::sync::Arc::new(crate::p2p::rendezvous::SafeDnsResolver))
-        .redirect(redirect_policy)
-        .build()
-        .map_err(|e| sanitize_ipc_error("Initialize update HTTP client", e))?;
-
-    tracing::info!(url = %validated_url, dest = %dest_path.display(), "Downloading application update installer");
-
-    let mut resp = client
-        .get(validated_url.clone())
-        .header("User-Agent", "p2pstud")
-        .send()
-        .await
-        .map_err(|e| sanitize_ipc_error("Download update installer", e))?;
-
-    if !resp.status().is_success() {
-        return Err(format!("Download failed with HTTP status: {}", resp.status()));
-    }
-
-    let total_size = resp.content_length().unwrap_or(0);
-    if total_size > MAX_UPDATE_INSTALLER_BYTES {
-        return Err(format!(
-            "Update installer size ({total_size} bytes) exceeds maximum allowed limit ({MAX_UPDATE_INSTALLER_BYTES} bytes)"
-        ));
-    }
-    let mut downloaded: u64 = 0;
-
     // SECURITY (TRACK-7): Create a user-private staging file (`0o600` on Unix / current-user ACL
     // on Windows) and stream-hash BLAKE3 + SHA-256 inline while downloading, verifying the Ed25519
     // release signature BEFORE atomically renaming to `dest_path` (eliminates TOCTOU window).
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut dest_file = {
         #[cfg(unix)]
         {
-            let mut opts = tokio::fs::OpenOptions::new();
-            opts.create(true).truncate(true).write(true).mode(0o600);
-            opts.open(&staging_path)
+            let mut opts_open = tokio::fs::OpenOptions::new();
+            opts_open.create(true).truncate(true).write(true).mode(0o600);
+            opts_open
+                .open(&staging_path)
                 .await
                 .map_err(|e| sanitize_ipc_error("Create update staging file", e))?
         }
@@ -2280,6 +2381,7 @@ pub(crate) async fn download_app_update_impl(
 
     let mut blake3_hasher = blake3::Hasher::new();
     let mut sha256_hasher = Sha256Hasher::new();
+    let mut downloaded: u64 = 0;
     let mut last_progress_pct = 0.0;
 
     if let Some(app) = app {
@@ -2287,45 +2389,55 @@ pub(crate) async fn download_app_update_impl(
             "update-download-progress",
             UpdateDownloadProgress {
                 downloaded_bytes: 0,
-                total_bytes: total_size,
+                total_bytes: opts.total_size,
                 percentage: 0.0,
             },
         );
     }
 
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| sanitize_ipc_error("Download update chunk", e))?
-    {
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = match reader.read(&mut buf).await {
+            Ok(n) => n,
+            Err(e) => {
+                drop(dest_file);
+                let _ = tokio::fs::remove_file(&staging_path).await;
+                return Err(sanitize_ipc_error("Download update chunk", e));
+            }
+        };
+        if n == 0 {
+            break;
+        }
+        let chunk = &buf[..n];
         downloaded = downloaded.saturating_add(chunk.len() as u64);
         // SECURITY (AUDIT-53): Enforce hard maximum byte cap during streaming download
-        if downloaded > MAX_UPDATE_INSTALLER_BYTES {
+        if downloaded > opts.max_bytes {
             drop(dest_file);
             let _ = tokio::fs::remove_file(&staging_path).await;
             return Err("Update download aborted: exceeded 250 MB safety limit".to_string());
         }
-        blake3_hasher.update(&chunk);
-        sha256_hasher.update(&chunk);
-        dest_file
-            .write_all(&chunk)
-            .await
-            .map_err(|e| sanitize_ipc_error("Write update chunk", e))?;
+        blake3_hasher.update(chunk);
+        sha256_hasher.update(chunk);
+        if let Err(e) = dest_file.write_all(chunk).await {
+            drop(dest_file);
+            let _ = tokio::fs::remove_file(&staging_path).await;
+            return Err(sanitize_ipc_error("Write update chunk", e));
+        }
 
-        let pct = if total_size > 0 {
-            (downloaded as f64 / total_size as f64) * 100.0
+        let pct = if opts.total_size > 0 {
+            (downloaded as f64 / opts.total_size as f64) * 100.0
         } else {
             0.0
         };
 
-        if pct - last_progress_pct >= 1.0 || downloaded == total_size {
+        if pct - last_progress_pct >= 1.0 || downloaded == opts.total_size {
             last_progress_pct = pct;
             if let Some(app) = app {
                 let _ = app.emit(
                     "update-download-progress",
                     UpdateDownloadProgress {
                         downloaded_bytes: downloaded,
-                        total_bytes: total_size,
+                        total_bytes: opts.total_size,
                         percentage: pct,
                     },
                 );
@@ -2346,51 +2458,16 @@ pub(crate) async fn download_app_update_impl(
     let hash = blake3_hasher.finalize().to_hex().to_string();
     let sha256_hex = sha256_hasher.finalize_upper_hex();
 
-    // SECURITY (AUDIT-22): Require cryptographic Ed25519 release signature verification
-    // against the pinned publisher public key embedded in the binary (fail closed).
-    let sig_url_str = format!("{validated_url}.sig");
-    let sig_url = validate_update_download_url(&sig_url_str)?;
-    let sig_resp = match client
-        .get(sig_url)
-        .header("User-Agent", "p2pstud")
-        .send()
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            let _ = tokio::fs::remove_file(&staging_path).await;
-            clear_staged_update_settings(&state.db);
-            return Err(sanitize_ipc_error("Download release signature", e));
-        }
-    };
-    if !sig_resp.status().is_success() {
-        let _ = tokio::fs::remove_file(&staging_path).await;
-        clear_staged_update_settings(&state.db);
-        return Err(format!(
-            "Security restriction: Release signature (.sig) missing (HTTP {}). Refusing unsigned update.",
-            sig_resp.status()
-        ));
-    }
-    const MAX_SIG_BYTES: usize = 1024;
-    let sig_bytes = match read_response_bytes_capped(sig_resp, MAX_SIG_BYTES).await {
-        Ok(b) => b,
+    let sig_hex = match fetch_sig().await {
+        Ok(sig) => sig.trim().to_string(),
         Err(e) => {
             let _ = tokio::fs::remove_file(&staging_path).await;
             clear_staged_update_settings(&state.db);
             return Err(e);
         }
     };
-    let sig_text = match String::from_utf8(sig_bytes) {
-        Ok(t) => t,
-        Err(_) => {
-            let _ = tokio::fs::remove_file(&staging_path).await;
-            clear_staged_update_settings(&state.db);
-            return Err("Security verification failed: release signature is not valid UTF-8.".to_string());
-        }
-    };
-    let sig_hex = sig_text.trim().to_string();
 
-    if let Err(e) = verify_release_signature(&asset_name, &hash, &sig_hex, pubkey_str) {
+    if let Err(e) = verify_release_signature(opts.asset_name, &hash, &sig_hex, pubkey_str) {
         let _ = tokio::fs::remove_file(&staging_path).await;
         clear_staged_update_settings(&state.db);
         return Err(format!("Security verification failed: {e}"));
@@ -2417,6 +2494,122 @@ pub(crate) async fn download_app_update_impl(
 
     tracing::info!(dest = %dest_path.display(), hash = %hash, "Application update cryptographically verified and staged");
     Ok("Update downloaded and cryptographically verified. Ready to apply.".to_string())
+}
+
+pub(crate) async fn download_app_update_impl(
+    state: &AppState,
+    data_dir: &Path,
+    app: Option<&AppHandle>,
+) -> Result<String, String> {
+    // SECURITY (AUDIT-22): Check for pinned release-signing key BEFORE downloading the installer
+    // so unsigned builds fail fast without wasting bandwidth.
+    let Some(pubkey_str) = RELEASE_SIGNING_PUBKEY.filter(|s| !s.trim().is_empty()) else {
+        clear_staged_update_settings(&state.db);
+        return Err(
+            "In-app auto-update is disabled in this build because no pinned release-signing key (P2PSTUD_RELEASE_SIGNING_PUBKEY) is embedded. Please download the latest release manually from GitHub Releases."
+                .to_string(),
+        );
+    };
+
+    let (validated_url, asset_name) = resolve_download_target_from_settings(&state.db)?;
+
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("Too many redirects while downloading update");
+        }
+        if !validate_update_redirect_url(attempt.url()) {
+            let host = attempt.url().host_str().unwrap_or("<none>").to_string();
+            return attempt.error(format!(
+                "Refusing update redirect to untrusted URL: {host}"
+            ));
+        }
+        attempt.follow()
+    });
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(120))
+        .dns_resolver(std::sync::Arc::new(crate::p2p::rendezvous::SafeDnsResolver))
+        .redirect(redirect_policy)
+        .build()
+        .map_err(|e| sanitize_ipc_error("Initialize update HTTP client", e))?;
+
+    let dest_preview = data_dir.join("updates").join(&asset_name);
+    tracing::info!(url = %validated_url, dest = %dest_preview.display(), "Downloading application update installer");
+
+    let mut resp = client
+        .get(validated_url.clone())
+        .header("User-Agent", "p2pstud")
+        .send()
+        .await
+        .map_err(|e| sanitize_ipc_error("Download update installer", e))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("Download failed with HTTP status: {}", resp.status()));
+    }
+
+    let total_size = resp.content_length().unwrap_or(0);
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, String>>(4);
+    let feeder = tokio::spawn(async move {
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    if tx.send(Ok(chunk)).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    let _ = tx
+                        .send(Err(sanitize_ipc_error("Download update chunk", e)))
+                        .await;
+                    break;
+                }
+            }
+        }
+    });
+    let reader = ChunkChannelReader {
+        rx,
+        current: bytes::Bytes::new(),
+    };
+
+    let sig_url_str = format!("{validated_url}.sig");
+    let sig_url = validate_update_download_url(&sig_url_str)?;
+    let stage_res = stage_verified_update_from_reader(
+        state,
+        data_dir,
+        UpdateStagingOptions {
+            asset_name: &asset_name,
+            total_size,
+            max_bytes: MAX_UPDATE_INSTALLER_BYTES,
+            pubkey_override: Some(pubkey_str),
+        },
+        reader,
+        app,
+        || async move {
+            // SECURITY (AUDIT-22): Require cryptographic Ed25519 release signature verification
+            // against the pinned publisher public key embedded in the binary (fail closed).
+            let sig_resp = client
+                .get(sig_url)
+                .header("User-Agent", "p2pstud")
+                .send()
+                .await
+                .map_err(|e| sanitize_ipc_error("Download release signature", e))?;
+            if !sig_resp.status().is_success() {
+                return Err(format!(
+                    "Security restriction: Release signature (.sig) missing (HTTP {}). Refusing unsigned update.",
+                    sig_resp.status()
+                ));
+            }
+            const MAX_SIG_BYTES: usize = 1024;
+            let sig_bytes = read_response_bytes_capped(sig_resp, MAX_SIG_BYTES).await?;
+            String::from_utf8(sig_bytes).map_err(|_| {
+                "Security verification failed: release signature is not valid UTF-8.".to_string()
+            })
+        },
+    )
+    .await;
+    feeder.abort();
+    stage_res
 }
 
 /// Verify all pre-launch containment, pinned-key, BLAKE3 digest, and Ed25519 signature gates
@@ -2575,6 +2768,62 @@ fn build_windows_updater_script(installer_path: &str) -> String {
     script
 }
 
+/// Validate `tar -tvzf` and `tar -tzf` listings before extraction, rejecting symlinks,
+/// hardlinks, leading slashes, backslashes, and `..` traversal segments (AUDIT-24).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn validate_update_tar_listing(verbose_listing: &str, entry_names: &str) -> Result<(), String> {
+    for line in verbose_listing.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('l') || trimmed.starts_with('h') {
+            return Err("Security restriction: Update tar archive contains forbidden symlink/hardlink entry".to_string());
+        }
+    }
+    for entry_path in entry_names.lines() {
+        let trimmed = entry_path.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('/')
+            || trimmed.contains('\\')
+            || trimmed.split('/').any(|s| s == "..")
+        {
+            return Err("Security restriction: Update tar archive contains path traversal entry".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Atomically replace a running executable or AppImage by copying to a sibling temp file,
+/// applying `0o700` permissions on Unix, renaming into place, and cleaning up on failure.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn replace_binary_atomically_via_sibling(
+    source_installer: &Path,
+    target_path: &Path,
+    sibling_extension: &str,
+    stage_label: &str,
+    perm_label: &str,
+    replace_label: &str,
+) -> Result<(), String> {
+    let sibling_tmp = target_path.with_extension(sibling_extension);
+    std::fs::copy(source_installer, &sibling_tmp)
+        .map_err(|e| sanitize_ipc_error(stage_label, e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = std::fs::set_permissions(&sibling_tmp, std::fs::Permissions::from_mode(0o700)) {
+            let _ = std::fs::remove_file(&sibling_tmp);
+            return Err(sanitize_ipc_error(perm_label, e));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = perm_label;
+    if let Err(e) = std::fs::rename(&sibling_tmp, target_path) {
+        let _ = std::fs::remove_file(&sibling_tmp);
+        return Err(sanitize_ipc_error(replace_label, e));
+    }
+    Ok(())
+}
+
 /// Apply the pending update by spawning the installer and exiting the app.
 #[tauri::command]
 pub async fn install_app_update(_app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
@@ -2671,25 +2920,12 @@ pub async fn install_app_update(_app: AppHandle, state: State<'_, AppState>) -> 
                 clear_staged_update_settings(&state.db);
                 return Err("Refusing to extract corrupt or unreadable tar archive".to_string());
             }
-            for line in String::from_utf8_lossy(&verbose_out.stdout).lines() {
-                let trimmed = line.trim();
-                if trimmed.starts_with('l') || trimmed.starts_with('h') {
-                    clear_staged_update_settings(&state.db);
-                    return Err("Security restriction: Update tar archive contains forbidden symlink/hardlink entry".to_string());
-                }
-            }
-            for entry_path in String::from_utf8_lossy(&names_out.stdout).lines() {
-                let trimmed = entry_path.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if trimmed.starts_with('/')
-                    || trimmed.contains('\\')
-                    || trimmed.split('/').any(|s| s == "..")
-                {
-                    clear_staged_update_settings(&state.db);
-                    return Err("Security restriction: Update tar archive contains path traversal entry".to_string());
-                }
+            if let Err(e) = validate_update_tar_listing(
+                &String::from_utf8_lossy(&verbose_out.stdout),
+                &String::from_utf8_lossy(&names_out.stdout),
+            ) {
+                clear_staged_update_settings(&state.db);
+                return Err(e);
             }
             let status = std::process::Command::new("tar")
                 .arg("-xzf")
@@ -2791,17 +3027,14 @@ pub async fn install_app_update(_app: AppHandle, state: State<'_, AppState>) -> 
             if let Some(appimage_env) = std::env::var_os("APPIMAGE").filter(|v| !v.is_empty()) {
                 let target_appimage = PathBuf::from(appimage_env);
                 validate_updater_exec_path(&target_appimage.to_string_lossy())?;
-                let sibling_tmp = target_appimage.with_extension("AppImage.new");
-                std::fs::copy(&canonical_installer, &sibling_tmp)
-                    .map_err(|e| sanitize_ipc_error("Stage updated AppImage next to current AppImage", e))?;
-                if let Err(e) = std::fs::set_permissions(&sibling_tmp, std::fs::Permissions::from_mode(0o700)) {
-                    let _ = std::fs::remove_file(&sibling_tmp);
-                    return Err(sanitize_ipc_error("Set staged AppImage permissions", e));
-                }
-                if let Err(e) = std::fs::rename(&sibling_tmp, &target_appimage) {
-                    let _ = std::fs::remove_file(&sibling_tmp);
-                    return Err(sanitize_ipc_error("Replace running AppImage (directory may be read-only)", e));
-                }
+                replace_binary_atomically_via_sibling(
+                    &canonical_installer,
+                    &target_appimage,
+                    "AppImage.new",
+                    "Stage updated AppImage next to current AppImage",
+                    "Set staged AppImage permissions",
+                    "Replace running AppImage (directory may be read-only)",
+                )?;
                 std::process::Command::new(&target_appimage)
                     .spawn()
                     .map_err(|e| sanitize_ipc_error("Restart updated AppImage", e))?;
@@ -2820,17 +3053,14 @@ pub async fn install_app_update(_app: AppHandle, state: State<'_, AppState>) -> 
             // Direct standalone binary replacement with owner-only executable permissions (0o700)
             std::fs::set_permissions(&canonical_installer, std::fs::Permissions::from_mode(0o700))
                 .map_err(|e| sanitize_ipc_error("Set update binary permissions", e))?;
-            let sibling_tmp = current_exe.with_extension("new");
-            std::fs::copy(&canonical_installer, &sibling_tmp)
-                .map_err(|e| sanitize_ipc_error("Stage updated binary next to executable", e))?;
-            if let Err(e) = std::fs::set_permissions(&sibling_tmp, std::fs::Permissions::from_mode(0o700)) {
-                let _ = std::fs::remove_file(&sibling_tmp);
-                return Err(sanitize_ipc_error("Set staged binary permissions", e));
-            }
-            if let Err(e) = std::fs::rename(&sibling_tmp, &current_exe) {
-                let _ = std::fs::remove_file(&sibling_tmp);
-                return Err(sanitize_ipc_error("Replace running binary (directory may be read-only)", e));
-            }
+            replace_binary_atomically_via_sibling(
+                &canonical_installer,
+                &current_exe,
+                "new",
+                "Stage updated binary next to executable",
+                "Set staged binary permissions",
+                "Replace running binary (directory may be read-only)",
+            )?;
             std::process::Command::new(&current_exe)
                 .spawn()
                 .map_err(|e| sanitize_ipc_error("Restart updated executable", e))?;
@@ -5271,5 +5501,861 @@ mod tests {
         assert_eq!(nested_prefix, "physics/lab/");
         let nested_names: Vec<&str> = nested_blobs.iter().filter_map(|b| b.name.as_deref()).collect();
         assert_eq!(nested_names, vec!["physics/lab/report.pdf"]);
+    }
+
+    #[tokio::test]
+    async fn export_app_backup_scrubs_sensitive_settings_inside_exported_zip_while_preserving_live_state() {
+        let (state, dir) = AppState::new_for_test().await;
+
+        let workspace_secret = "super-secret-campus-passphrase-2026";
+        state.db.switch_network(workspace_secret).unwrap();
+
+        let sensitive_settings = [
+            ("network_secret", workspace_secret),
+            ("relay_url", "https://custom-relay.example/"),
+            ("rendezvous_url", "https://custom-rendezvous.example/"),
+            ("network_profile_override", "trusted"),
+            ("auto_host_public_files", "true"),
+        ];
+        for (k, v) in sensitive_settings {
+            state.db.set_setting(k, v).unwrap();
+        }
+
+        let safe_settings = [
+            ("cache_limit_bytes", "2147483648"),
+            ("warn_metered", "true"),
+            ("onboarding_complete", "true"),
+        ];
+        for (k, v) in safe_settings {
+            state.db.set_setting(k, v).unwrap();
+        }
+
+        let catalog_hash = "d".repeat(64);
+        crate::storage::blob_tracker::upsert_blob(
+            &state.db,
+            &catalog_hash,
+            Some("cs101/lecture1.pdf"),
+            4096,
+            true,
+            None,
+        )
+        .unwrap();
+
+        let backup_zip = dir.path().join("scrubbed_backup.zip");
+        let backup_zip_str = backup_zip.to_string_lossy().to_string();
+        state.approve_path_for(crate::ApprovalPurpose::WriteBackupExport, &backup_zip_str);
+        export_app_backup_impl(&state, backup_zip_str)
+            .await
+            .expect("backup export should succeed");
+
+        // Unpack `p2pstud.db` directly from the exported ZIP and inspect its tables.
+        let extracted_db_path = dir.path().join("extracted_p2pstud.db");
+        {
+            let zip_file = std::fs::File::open(&backup_zip).unwrap();
+            let mut archive = zip::ZipArchive::new(zip_file).unwrap();
+            let mut db_entry = archive.by_name("p2pstud.db").unwrap();
+            let mut db_bytes = Vec::new();
+            std::io::Read::read_to_end(&mut db_entry, &mut db_bytes).unwrap();
+            std::fs::write(&extracted_db_path, &db_bytes).unwrap();
+        }
+
+        let exported_conn = rusqlite::Connection::open(&extracted_db_path).unwrap();
+        for (key, _) in sensitive_settings {
+            let exported_val: Option<String> = exported_conn
+                .query_row(
+                    "SELECT value FROM settings WHERE key = ?1",
+                    rusqlite::params![key],
+                    |r| r.get(0),
+                )
+                .ok();
+            assert!(
+                exported_val.is_none(),
+                "exported p2pstud.db must scrub sensitive setting '{key}', found: {exported_val:?}"
+            );
+        }
+
+        for (key, expected) in safe_settings {
+            let exported_val: String = exported_conn
+                .query_row(
+                    "SELECT value FROM settings WHERE key = ?1",
+                    rusqlite::params![key],
+                    |r| r.get(0),
+                )
+                .unwrap_or_else(|e| panic!("safe setting '{key}' missing from exported DB: {e}"));
+            assert_eq!(exported_val, expected);
+        }
+
+        let exported_blob_path: String = exported_conn
+            .query_row(
+                "SELECT name FROM local_blobs WHERE hash = ?1",
+                rusqlite::params![catalog_hash],
+                |r| r.get(0),
+            )
+            .expect("catalog row must be preserved in exported p2pstud.db");
+        assert_eq!(exported_blob_path, "cs101/lecture1.pdf");
+
+        // Live workspace database must remain untouched after snapshot scrubbing.
+        for (key, expected) in sensitive_settings {
+            assert_eq!(
+                state.db.get_setting(key).unwrap().as_deref(),
+                Some(expected),
+                "live workspace setting '{key}' must remain intact after export"
+            );
+        }
+    }
+
+    #[test]
+    fn update_url_and_redirect_validators_enforce_scheme_host_path_and_query_rules() {
+        // Valid official download URLs
+        assert!(validate_update_download_url(
+            "https://github.com/warior456/p2pstud/releases/download/v0.3.2/p2pstud_0.3.2_amd64.AppImage"
+        )
+        .is_ok());
+
+        // Reject query parameters, fragments, credentials, traversal, non-HTTPS, and untrusted hosts/paths
+        for bad_download_url in [
+            "https://github.com/warior456/p2pstud/releases/download/v0.3.2/p2pstud.exe?token=abc",
+            "https://github.com/warior456/p2pstud/releases/download/v0.3.2/p2pstud.exe?",
+            "https://github.com/warior456/p2pstud/releases/download/v0.3.2/p2pstud.exe#section",
+            "https://github.com/warior456/p2pstud/releases/download/v0.3.2/p2pstud.exe#",
+            "https://github.com/warior456/p2pstud/releases/download/v0.3.2/p2pstud.exe?a=1#b",
+            "https://user:pass@github.com/warior456/p2pstud/releases/download/v0.3.2/p2pstud.exe",
+            "https://user@github.com/warior456/p2pstud/releases/download/v0.3.2/p2pstud.exe",
+            "https://github.com/warior456/p2pstud/releases/download/v0.3.2/../../../../evil/repo/releases/download/v1/p2pstud.exe",
+            "http://github.com/warior456/p2pstud/releases/download/v0.3.2/p2pstud.exe",
+            "ftp://github.com/warior456/p2pstud/releases/download/v0.3.2/p2pstud.exe",
+            "file:///tmp/p2pstud.exe",
+            "https://objects.githubusercontent.com/github-production-release-asset/123/p2pstud.exe",
+            "https://evil.example/warior456/p2pstud/releases/download/v0.3.2/p2pstud.exe",
+            "https://github.com/warior456/p2pstud/archive/refs/tags/v0.3.2.zip",
+            "https://github.com/otheruser/p2pstud/releases/download/v0.3.2/p2pstud.exe",
+        ] {
+            assert!(
+                validate_update_download_url(bad_download_url).is_err(),
+                "validate_update_download_url must reject: {bad_download_url}"
+            );
+        }
+
+        // validate_update_redirect_url: allow official repo download path and GitHub CDN release-asset hosts
+        for allowed_redirect in [
+            "https://github.com/warior456/p2pstud/releases/download/v0.3.2/p2pstud.AppImage",
+            "https://objects.githubusercontent.com/github-production-release-asset-2e65be/12345/asset?X-Amz-Signature=deadbeef",
+            "https://release-assets.githubusercontent.com/github-production-release-asset/12345/asset",
+        ] {
+            let parsed = reqwest::Url::parse(allowed_redirect).unwrap();
+            assert!(
+                validate_update_redirect_url(&parsed),
+                "validate_update_redirect_url must allow: {allowed_redirect}"
+            );
+        }
+
+        for blocked_redirect in [
+            "http://objects.githubusercontent.com/github-production-release-asset/12345/asset",
+            "http://release-assets.githubusercontent.com/github-production-release-asset/12345/asset",
+            "http://github.com/warior456/p2pstud/releases/download/v0.3.2/p2pstud.AppImage",
+            "https://github.com/attacker/p2pstud/releases/download/v0.3.2/p2pstud.AppImage",
+            "https://github.com/warior456/p2pstud/releases/tag/v0.3.2",
+            "https://raw.githubusercontent.com/warior456/p2pstud/main/p2pstud.AppImage",
+            "https://evil.example/p2pstud.AppImage",
+        ] {
+            let parsed = reqwest::Url::parse(blocked_redirect).unwrap();
+            assert!(
+                !validate_update_redirect_url(&parsed),
+                "validate_update_redirect_url must reject: {blocked_redirect}"
+            );
+        }
+
+        // validate_update_check_redirect_url: allow GitHub API & release pages, reject untrusted/non-HTTPS/traversal
+        for allowed_check in [
+            "https://api.github.com/repos/warior456/p2pstud/releases/latest",
+            "https://api.github.com/repos/warior456/p2pstud/releases/999",
+            "https://github.com/warior456/p2pstud/releases/latest",
+            "https://github.com/warior456/p2pstud/releases/tag/v0.3.2",
+        ] {
+            let parsed = reqwest::Url::parse(allowed_check).unwrap();
+            assert!(
+                validate_update_check_redirect_url(&parsed),
+                "validate_update_check_redirect_url must allow: {allowed_check}"
+            );
+        }
+
+        for blocked_check in [
+            "http://api.github.com/repos/warior456/p2pstud/releases/latest",
+            "http://github.com/warior456/p2pstud/releases/tag/v0.3.2",
+            "https://api.github.com/repos/warior456/p2pstud/releases/../contents",
+            "https://github.com/warior456/p2pstud/releases/../../other",
+            "https://objects.githubusercontent.com/repos/warior456/p2pstud/releases/latest",
+            "https://api.github.com/repos/attacker/p2pstud/releases/latest",
+            "https://github.com/warior456/p2pstud/archive/v0.3.2.zip",
+        ] {
+            let parsed = reqwest::Url::parse(blocked_check).unwrap();
+            assert!(
+                !validate_update_check_redirect_url(&parsed),
+                "validate_update_check_redirect_url must reject: {blocked_check}"
+            );
+        }
+    }
+
+    #[test]
+    fn select_release_asset_for_platform_covers_windows_macos_and_linux_matrices() {
+        let mk = |name: &str| GitHubAsset {
+            name: name.to_string(),
+            size: 1024,
+            browser_download_url: format!(
+                "https://github.com/warior456/p2pstud/releases/download/v0.3.3/{name}"
+            ),
+        };
+
+        // Windows priority: -setup.exe > .msi > p2pstud-windows-x86_64.exe / p2pstud.exe > other .exe (never anchor*)
+        let win_all = vec![
+            mk("anchor-windows-x86_64.exe"),
+            mk("p2pstud-custom.exe"),
+            mk("p2pstud-windows-x86_64.exe"),
+            mk("p2pstud_0.3.3_x64_en-US.msi"),
+            mk("p2pstud_0.3.3_x64-setup.exe"),
+        ];
+        assert_eq!(
+            select_release_asset_for_platform(&win_all, UpdateTargetPlatform::Windows)
+                .unwrap()
+                .name,
+            "p2pstud_0.3.3_x64-setup.exe"
+        );
+        assert_eq!(
+            select_release_asset_for_platform(&win_all[..4], UpdateTargetPlatform::Windows)
+                .unwrap()
+                .name,
+            "p2pstud_0.3.3_x64_en-US.msi"
+        );
+        assert_eq!(
+            select_release_asset_for_platform(&win_all[..3], UpdateTargetPlatform::Windows)
+                .unwrap()
+                .name,
+            "p2pstud-windows-x86_64.exe"
+        );
+        assert_eq!(
+            select_release_asset_for_platform(&win_all[..2], UpdateTargetPlatform::Windows)
+                .unwrap()
+                .name,
+            "p2pstud-custom.exe"
+        );
+        assert!(
+            select_release_asset_for_platform(&win_all[..1], UpdateTargetPlatform::Windows)
+                .is_none(),
+            "anchor.exe must never be selected as a desktop update"
+        );
+
+        // macOS priority: p2pstud*.dmg > p2pstud*.tar.gz / .tgz
+        let mac_all = vec![
+            mk("anchor-macos.tar.gz"),
+            mk("p2pstud_0.3.3_aarch64.app.tar.gz"),
+            mk("p2pstud_0.3.3_aarch64.dmg"),
+        ];
+        assert_eq!(
+            select_release_asset_for_platform(&mac_all, UpdateTargetPlatform::MacOs)
+                .unwrap()
+                .name,
+            "p2pstud_0.3.3_aarch64.dmg"
+        );
+        assert_eq!(
+            select_release_asset_for_platform(&mac_all[..2], UpdateTargetPlatform::MacOs)
+                .unwrap()
+                .name,
+            "p2pstud_0.3.3_aarch64.app.tar.gz"
+        );
+        assert_eq!(
+            select_release_asset_for_platform(&[mk("p2pstud_0.3.3.tgz")], UpdateTargetPlatform::MacOs)
+                .unwrap()
+                .name,
+            "p2pstud_0.3.3.tgz"
+        );
+        assert!(select_release_asset_for_platform(&mac_all[..1], UpdateTargetPlatform::MacOs).is_none());
+
+        // Linux priority matrix across AppImage, system package (/usr/ or /opt/), and standalone binary
+        let linux_all = vec![
+            mk("anchor-linux-x86_64"),
+            mk("p2pstud_0.3.3_amd64.deb"),
+            mk("p2pstud_0.3.3_amd64.AppImage"),
+            mk("p2pstud-linux-x86_64"),
+        ];
+
+        // 1. Running AppImage: AppImage > standalone > .deb
+        let appimage_mode = UpdateTargetPlatform::Linux {
+            running_appimage: true,
+            running_system_pkg: false,
+        };
+        assert_eq!(
+            select_release_asset_for_platform(&linux_all, appimage_mode)
+                .unwrap()
+                .name,
+            "p2pstud_0.3.3_amd64.AppImage"
+        );
+        assert_eq!(
+            select_release_asset_for_platform(
+                &[mk("p2pstud_0.3.3_amd64.deb"), mk("p2pstud-linux-x86_64")],
+                appimage_mode
+            )
+            .unwrap()
+            .name,
+            "p2pstud-linux-x86_64"
+        );
+        assert_eq!(
+            select_release_asset_for_platform(&[mk("p2pstud_0.3.3_amd64.deb")], appimage_mode)
+                .unwrap()
+                .name,
+            "p2pstud_0.3.3_amd64.deb"
+        );
+
+        // 2. Running system package (/usr/ or /opt/): .deb > AppImage > standalone
+        let syspkg_mode = UpdateTargetPlatform::Linux {
+            running_appimage: false,
+            running_system_pkg: true,
+        };
+        assert_eq!(
+            select_release_asset_for_platform(&linux_all, syspkg_mode)
+                .unwrap()
+                .name,
+            "p2pstud_0.3.3_amd64.deb"
+        );
+        assert_eq!(
+            select_release_asset_for_platform(
+                &[mk("p2pstud_0.3.3_amd64.AppImage"), mk("p2pstud-linux-x86_64")],
+                syspkg_mode
+            )
+            .unwrap()
+            .name,
+            "p2pstud_0.3.3_amd64.AppImage"
+        );
+        assert_eq!(
+            select_release_asset_for_platform(&[mk("p2pstud")], syspkg_mode)
+                .unwrap()
+                .name,
+            "p2pstud"
+        );
+
+        // 3. Standalone Linux binary: standalone > AppImage > .deb
+        let standalone_mode = UpdateTargetPlatform::Linux {
+            running_appimage: false,
+            running_system_pkg: false,
+        };
+        assert_eq!(
+            select_release_asset_for_platform(&linux_all, standalone_mode)
+                .unwrap()
+                .name,
+            "p2pstud-linux-x86_64"
+        );
+        assert_eq!(
+            select_release_asset_for_platform(
+                &[mk("p2pstud_0.3.3_amd64.deb"), mk("p2pstud_0.3.3_amd64.AppImage")],
+                standalone_mode
+            )
+            .unwrap()
+            .name,
+            "p2pstud_0.3.3_amd64.AppImage"
+        );
+        assert_eq!(
+            select_release_asset_for_platform(&[mk("p2pstud_0.3.3_amd64.deb")], standalone_mode)
+                .unwrap()
+                .name,
+            "p2pstud_0.3.3_amd64.deb"
+        );
+        assert!(select_release_asset_for_platform(&linux_all[..1], standalone_mode).is_none());
+
+        // Unsupported OS returns None
+        assert!(select_release_asset_for_platform(&win_all, UpdateTargetPlatform::Unsupported).is_none());
+    }
+
+    #[test]
+    fn parse_web_redirect_fallback_and_pending_staging_helpers_work_across_platforms() {
+        // 1. Web redirect fallback URL parsing across Windows, macOS, Linux, and invalid URLs
+        let redirect_url = "https://github.com/warior456/p2pstud/releases/tag/v0.4.0/";
+        let (ver_w, notes_w, asset_w) =
+            parse_web_redirect_fallback_release(redirect_url, UpdateTargetPlatform::Windows)
+                .unwrap();
+        assert_eq!(ver_w, "0.4.0");
+        assert!(notes_w.contains("v0.4.0"));
+        let asset_w = asset_w.unwrap();
+        assert_eq!(asset_w.name, "p2pstud_0.4.0_x64-setup.exe");
+        assert!(validate_update_download_url(&asset_w.browser_download_url).is_ok());
+
+        let (ver_m, _, asset_m) =
+            parse_web_redirect_fallback_release(redirect_url, UpdateTargetPlatform::MacOs).unwrap();
+        assert_eq!(ver_m, "0.4.0");
+        let asset_m = asset_m.unwrap();
+        assert_eq!(asset_m.name, "p2pstud_0.4.0_aarch64.dmg");
+        assert!(validate_update_download_url(&asset_m.browser_download_url).is_ok());
+
+        let (ver_l, _, asset_l) = parse_web_redirect_fallback_release(
+            redirect_url,
+            UpdateTargetPlatform::Linux {
+                running_appimage: false,
+                running_system_pkg: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(ver_l, "0.4.0");
+        let asset_l = asset_l.unwrap();
+        assert_eq!(asset_l.name, "p2pstud_0.4.0_amd64.AppImage");
+        assert!(validate_update_download_url(&asset_l.browser_download_url).is_ok());
+
+        let (_, _, asset_u) =
+            parse_web_redirect_fallback_release(redirect_url, UpdateTargetPlatform::Unsupported)
+                .unwrap();
+        assert!(asset_u.is_none());
+
+        assert!(parse_web_redirect_fallback_release(
+            "https://github.com/warior456/p2pstud/releases/latest",
+            UpdateTargetPlatform::Windows
+        )
+        .is_none());
+        assert!(parse_web_redirect_fallback_release(
+            "https://github.com/warior456/p2pstud/releases/tag/",
+            UpdateTargetPlatform::Windows
+        )
+        .is_none());
+
+        // 2. Stale pending-update clearing vs valid pending state
+        let dir = TempDir::new().unwrap();
+        let db = Database::open(&dir.path().join("pending.db")).unwrap();
+        let staged_file = dir.path().join("p2pstud_0.4.0_amd64.AppImage");
+        std::fs::write(&staged_file, b"installer-bytes").unwrap();
+
+        db.update_global_updater_settings(&[
+            ("update_pending", Some("true")),
+            ("update_target_version", Some("0.4.0")),
+            ("update_installer_path", Some(&staged_file.to_string_lossy())),
+            ("update_asset_size", Some("12345")),
+        ])
+        .unwrap();
+
+        let pending_info = resolve_pending_update_state(&db, "0.3.2")
+            .expect("newer existing staged installer should be reported pending");
+        assert!(pending_info.is_pending);
+        assert!(pending_info.update_available);
+        assert!(pending_info.has_staged_installer);
+        assert_eq!(pending_info.version, "0.4.0");
+        assert_eq!(pending_info.download_size_bytes, 12345);
+
+        // Already upgraded to 0.4.0 -> stale pending state must be discarded
+        assert!(resolve_pending_update_state(&db, "0.4.0").is_none());
+        assert_eq!(
+            db.get_setting("update_pending").unwrap().as_deref(),
+            Some("false")
+        );
+        assert!(db.get_setting("update_installer_path").unwrap().is_none());
+
+        // Pending flag with missing file -> stale pending state must be discarded
+        db.update_global_updater_settings(&[
+            ("update_pending", Some("true")),
+            ("update_target_version", Some("0.5.0")),
+            (
+                "update_installer_path",
+                Some(&dir.path().join("missing.AppImage").to_string_lossy()),
+            ),
+        ])
+        .unwrap();
+        assert!(resolve_pending_update_state(&db, "0.4.0").is_none());
+        assert_eq!(
+            db.get_setting("update_pending").unwrap().as_deref(),
+            Some("false")
+        );
+        assert!(db.get_setting("update_installer_path").unwrap().is_none());
+
+        // 3. Release metadata staging
+        let good_asset = GitHubAsset {
+            name: "p2pstud_0.5.0_amd64.AppImage".to_string(),
+            size: 98_765,
+            browser_download_url:
+                "https://github.com/warior456/p2pstud/releases/download/v0.5.0/p2pstud_0.5.0_amd64.AppImage"
+                    .to_string(),
+        };
+        assert!(!stage_release_metadata_if_newer(
+            &db,
+            "0.5.0",
+            "0.5.0",
+            Some(&good_asset)
+        ));
+        assert!(db.get_setting("update_download_url").unwrap().is_none());
+
+        assert!(stage_release_metadata_if_newer(
+            &db,
+            "0.3.2",
+            "0.5.0",
+            Some(&good_asset)
+        ));
+        assert_eq!(
+            db.get_setting("update_target_version").unwrap().as_deref(),
+            Some("0.5.0")
+        );
+        assert_eq!(
+            db.get_setting("update_download_url").unwrap().as_deref(),
+            Some(good_asset.browser_download_url.as_str())
+        );
+        assert_eq!(
+            db.get_setting("update_asset_name").unwrap().as_deref(),
+            Some("p2pstud_0.5.0_amd64.AppImage")
+        );
+        assert_eq!(
+            db.get_setting("update_asset_size").unwrap().as_deref(),
+            Some("98765")
+        );
+
+        // Unsafe URL or unsafe filename must not overwrite already-staged valid metadata
+        let bad_url_asset = GitHubAsset {
+            name: "p2pstud_0.6.0_amd64.AppImage".to_string(),
+            size: 55_555,
+            browser_download_url: "https://evil.example/p2pstud_0.6.0_amd64.AppImage".to_string(),
+        };
+        assert!(stage_release_metadata_if_newer(
+            &db,
+            "0.3.2",
+            "0.6.0",
+            Some(&bad_url_asset)
+        ));
+        assert_eq!(
+            db.get_setting("update_target_version").unwrap().as_deref(),
+            Some("0.5.0")
+        );
+
+        let bad_name_asset = GitHubAsset {
+            name: "evil$(id).AppImage".to_string(),
+            size: 55_555,
+            browser_download_url:
+                "https://github.com/warior456/p2pstud/releases/download/v0.6.0/p2pstud_0.6.0_amd64.AppImage"
+                    .to_string(),
+        };
+        assert!(stage_release_metadata_if_newer(
+            &db,
+            "0.3.2",
+            "0.6.0",
+            Some(&bad_name_asset)
+        ));
+        assert_eq!(
+            db.get_setting("update_target_version").unwrap().as_deref(),
+            Some("0.5.0")
+        );
+    }
+
+    #[tokio::test]
+    async fn download_staging_pipeline_verifies_ed25519_hashes_enforces_cap_and_cleans_up_on_failure() {
+        let (state, _dir) = AppState::new_for_test().await;
+        let data_dir = state.data_dir.clone();
+        let updates_dir = data_dir.join("updates");
+
+        // 1. URL-to-filename matching in resolve_download_target_from_settings
+        assert!(resolve_download_target_from_settings(&state.db)
+            .unwrap_err()
+            .contains("No update download URL"));
+
+        state
+            .db
+            .update_global_updater_settings(&[
+                (
+                    "update_download_url",
+                    Some("https://github.com/warior456/p2pstud/releases/download/v0.4.0/other_asset.AppImage"),
+                ),
+                ("update_asset_name", Some("p2pstud_0.4.0_amd64.AppImage")),
+            ])
+            .unwrap();
+        let mismatch_err = resolve_download_target_from_settings(&state.db).unwrap_err();
+        assert!(
+            mismatch_err.contains("does not match expected release asset name"),
+            "expected filename mismatch error, got: {mismatch_err}"
+        );
+
+        state
+            .db
+            .update_global_updater_settings(&[(
+                "update_download_url",
+                Some("https://github.com/warior456/p2pstud/releases/download/v0.4.0/p2pstud_0.4.0_amd64.AppImage"),
+            )])
+            .unwrap();
+        let (resolved_url, resolved_name) =
+            resolve_download_target_from_settings(&state.db).unwrap();
+        assert_eq!(resolved_name, "p2pstud_0.4.0_amd64.AppImage");
+        assert!(resolved_url.path().ends_with("/p2pstud_0.4.0_amd64.AppImage"));
+
+        // Generate a real Ed25519 release signing key pair
+        let signing_key = iroh::SecretKey::generate();
+        let pubkey_str = signing_key.public().to_string();
+        let asset_name = "p2pstud_0.4.0_amd64.AppImage";
+        let payload: Vec<u8> = (0..12_000).map(|i| ((i * 31) % 251) as u8).collect();
+        let expected_b3 = blake3::hash(&payload).to_hex().to_string();
+        let sig_payload = format!("p2pstud-release-v1:{asset_name}:{expected_b3}");
+        let valid_sig_hex = hex::encode(signing_key.sign(sig_payload.as_bytes()).to_bytes());
+
+        // Seed a stale file in updates/ to confirm cleanup before staging
+        std::fs::create_dir_all(&updates_dir).unwrap();
+        let stale_file = updates_dir.join("stale_old_installer.AppImage");
+        std::fs::write(&stale_file, b"old").unwrap();
+
+        // 2. Happy path: inline BLAKE3 + SHA-256 hashing, Ed25519 verification, atomic .part rename
+        let msg = stage_verified_update_from_reader(
+            &state,
+            &data_dir,
+            UpdateStagingOptions {
+                asset_name,
+                total_size: payload.len() as u64,
+                max_bytes: 64 * 1024,
+                pubkey_override: Some(&pubkey_str),
+            },
+            payload.as_slice(),
+            None,
+            || {
+                let sig = valid_sig_hex.clone();
+                async move { Ok(sig) }
+            },
+        )
+        .await
+        .expect("valid signed update stream should stage cleanly");
+        assert!(msg.contains("cryptographically verified"), "got: {msg}");
+
+        let final_path = updates_dir.join(asset_name);
+        let part_path = updates_dir.join(format!("{asset_name}.part"));
+        assert!(final_path.is_file(), "final installer file must exist");
+        assert!(!part_path.exists(), ".part file must be atomically renamed away");
+        assert!(!stale_file.exists(), "stale installer in updates/ must be removed");
+        assert_eq!(std::fs::read(&final_path).unwrap(), payload);
+
+        let expected_sha256 = sha256_file_streaming(&final_path).unwrap();
+        assert_eq!(
+            state.db.get_setting("update_installer_hash").unwrap().as_deref(),
+            Some(expected_b3.as_str())
+        );
+        assert_eq!(
+            state.db.get_setting("update_installer_sha256").unwrap().as_deref(),
+            Some(expected_sha256.as_str())
+        );
+        assert_eq!(
+            state.db.get_setting("update_installer_sig").unwrap().as_deref(),
+            Some(valid_sig_hex.as_str())
+        );
+        assert_eq!(
+            state.db.get_setting("update_pending").unwrap().as_deref(),
+            Some("true")
+        );
+
+        // 3. Streaming byte-cap abort deletes .part file
+        let oversized = vec![0xABu8; 4096];
+        let cap_err = stage_verified_update_from_reader(
+            &state,
+            &data_dir,
+            UpdateStagingOptions {
+                asset_name,
+                total_size: 0, // unknown content-length so streaming check enforces cap
+                max_bytes: 1024,
+                pubkey_override: Some(&pubkey_str),
+            },
+            oversized.as_slice(),
+            None,
+            || async { Ok(valid_sig_hex.clone()) },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            cap_err.contains("aborted") && cap_err.contains("limit"),
+            "expected byte-cap abort error, got: {cap_err}"
+        );
+        assert!(!part_path.exists(), ".part file must be deleted on byte-cap abort");
+
+        // 4. Tampered bytes with original signature fail verification, delete .part, and clear staged settings
+        let mut tampered = payload.clone();
+        tampered[42] ^= 0xFF;
+        let tamper_err = stage_verified_update_from_reader(
+            &state,
+            &data_dir,
+            UpdateStagingOptions {
+                asset_name,
+                total_size: tampered.len() as u64,
+                max_bytes: 64 * 1024,
+                pubkey_override: Some(&pubkey_str),
+            },
+            tampered.as_slice(),
+            None,
+            || {
+                let sig = valid_sig_hex.clone();
+                async move { Ok(sig) }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            tamper_err.contains("Security verification failed"),
+            "expected signature verification error for tampered bytes, got: {tamper_err}"
+        );
+        assert!(!part_path.exists(), ".part file must be deleted on tampered bytes");
+        assert!(!final_path.exists(), "final installer must not exist after failed verification");
+        assert_eq!(
+            state.db.get_setting("update_pending").unwrap().as_deref(),
+            Some("false")
+        );
+        assert!(state.db.get_setting("update_installer_path").unwrap().is_none());
+
+        // 5. Invalid signature from wrong signing key fails verification and cleans up .part
+        let wrong_key = iroh::SecretKey::generate();
+        let bad_sig_hex = hex::encode(wrong_key.sign(sig_payload.as_bytes()).to_bytes());
+        let bad_sig_err = stage_verified_update_from_reader(
+            &state,
+            &data_dir,
+            UpdateStagingOptions {
+                asset_name,
+                total_size: payload.len() as u64,
+                max_bytes: 64 * 1024,
+                pubkey_override: Some(&pubkey_str),
+            },
+            payload.as_slice(),
+            None,
+            || async move { Ok(bad_sig_hex) },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            bad_sig_err.contains("Security verification failed"),
+            "expected signature verification error for wrong key, got: {bad_sig_err}"
+        );
+        assert!(!part_path.exists(), ".part file must be deleted on bad signature");
+
+        // 6. Signature fetch failure cleans up .part and clears staged settings
+        let fetch_err = stage_verified_update_from_reader(
+            &state,
+            &data_dir,
+            UpdateStagingOptions {
+                asset_name,
+                total_size: payload.len() as u64,
+                max_bytes: 64 * 1024,
+                pubkey_override: Some(&pubkey_str),
+            },
+            payload.as_slice(),
+            None,
+            || async {
+                Err("Security restriction: Release signature (.sig) missing (HTTP 404). Refusing unsigned update.".to_string())
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(fetch_err.contains(".sig"), "got: {fetch_err}");
+        assert!(!part_path.exists(), ".part file must be deleted on missing .sig");
+    }
+
+    #[test]
+    fn install_update_helpers_validate_tar_listings_and_replace_linux_siblings_atomically() {
+        // 1. macOS tar listing validation
+        let safe_verbose = "\
+drwxr-xr-x 0/0               0 2026-01-01 00:00 p2pstud.app/
+-rwxr-xr-x 0/0           12345 2026-01-01 00:00 p2pstud.app/Contents/MacOS/p2pstud
+-rw-r--r-- 0/0             512 2026-01-01 00:00 p2pstud.app/Contents/Resources/App Icon.icns";
+        let safe_names = "\
+p2pstud.app/
+p2pstud.app/Contents/MacOS/p2pstud
+p2pstud.app/Contents/Resources/App Icon.icns";
+        assert!(validate_update_tar_listing(safe_verbose, safe_names).is_ok());
+
+        // Reject symlinks (`l`) and hardlinks (`h`)
+        let symlink_verbose = "lrwxr-xr-x 0/0 0 2026-01-01 00:00 p2pstud.app/link -> /etc/passwd";
+        assert!(validate_update_tar_listing(symlink_verbose, safe_names)
+            .unwrap_err()
+            .contains("symlink/hardlink"));
+
+        let hardlink_verbose = "hrw-r--r-- 0/0 0 2026-01-01 00:00 p2pstud.app/hlink link to /etc/passwd";
+        assert!(validate_update_tar_listing(hardlink_verbose, safe_names)
+            .unwrap_err()
+            .contains("symlink/hardlink"));
+
+        // Reject leading slashes, backslashes, and `..` traversal segments
+        for bad_entry in [
+            "/Applications/p2pstud.app/evil",
+            "p2pstud.app\\..\\evil",
+            "../evil",
+            "p2pstud.app/Contents/../../evil",
+            "..",
+        ] {
+            let err = validate_update_tar_listing(safe_verbose, bad_entry).unwrap_err();
+            assert!(
+                err.contains("path traversal"),
+                "expected path traversal rejection for {bad_entry:?}, got: {err}"
+            );
+        }
+
+        // 2. Linux atomic sibling replacement in a TempDir
+        let dir = TempDir::new().unwrap();
+        let new_installer = dir.path().join("staged_p2pstud.AppImage");
+        std::fs::write(&new_installer, b"new-appimage-v0.4.0").unwrap();
+
+        let target_appimage = dir.path().join("p2pstud.AppImage");
+        std::fs::write(&target_appimage, b"old-appimage-v0.3.2").unwrap();
+
+        replace_binary_atomically_via_sibling(
+            &new_installer,
+            &target_appimage,
+            "AppImage.new",
+            "Stage updated AppImage next to current AppImage",
+            "Set staged AppImage permissions",
+            "Replace running AppImage (directory may be read-only)",
+        )
+        .expect("atomic AppImage sibling replacement should succeed");
+
+        assert_eq!(std::fs::read(&target_appimage).unwrap(), b"new-appimage-v0.4.0");
+        assert!(
+            !target_appimage.with_extension("AppImage.new").exists(),
+            ".AppImage.new sibling temp file must be renamed away"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&target_appimage)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode, 0o700,
+                "replaced AppImage must have 0o700 permissions, got {mode:#o}"
+            );
+        }
+
+        // Standalone binary sibling replacement (`.new`)
+        let target_bin = dir.path().join("p2pstud");
+        std::fs::write(&target_bin, b"old-binary").unwrap();
+        replace_binary_atomically_via_sibling(
+            &new_installer,
+            &target_bin,
+            "new",
+            "Stage updated binary next to executable",
+            "Set staged binary permissions",
+            "Replace running binary (directory may be read-only)",
+        )
+        .expect("atomic standalone binary replacement should succeed");
+        assert_eq!(std::fs::read(&target_bin).unwrap(), b"new-appimage-v0.4.0");
+        assert!(!target_bin.with_extension("new").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&target_bin)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+
+        // Rename error cleans up `.new` sibling file (renaming a file over a directory fails)
+        let target_dir = dir.path().join("unreplaceable_target");
+        std::fs::create_dir(&target_dir).unwrap();
+        let rename_err = replace_binary_atomically_via_sibling(
+            &new_installer,
+            &target_dir,
+            "new",
+            "Stage updated binary next to executable",
+            "Set staged binary permissions",
+            "Replace running binary (directory may be read-only)",
+        )
+        .unwrap_err();
+        assert!(
+            rename_err.contains("Replace running binary"),
+            "expected replace error, got: {rename_err}"
+        );
+        assert!(
+            !target_dir.with_extension("new").exists(),
+            ".new sibling file must be removed when atomic rename fails"
+        );
     }
 }
