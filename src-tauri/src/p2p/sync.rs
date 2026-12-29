@@ -1244,12 +1244,13 @@ impl CatalogSyncHandler {
                 };
                 self.db.run_for_generation(self.expected_gen, || {
                     if let Ok(clean) = crate::storage::path_utils::sanitize_virtual_path(&path) {
-                        if let Err(e) = crate::storage::blob_tracker::create_virtual_folder_with_limits(
+                        if let Err(e) = crate::storage::blob_tracker::create_remote_virtual_folder_with_limits(
                             &self.db,
                             &clean,
-                            Some(peer_id),
-                            Some(MAX_VIRTUAL_FOLDERS),
-                            Some(MAX_VIRTUAL_FOLDERS_PER_PEER),
+                            peer_id,
+                            Some(&self.our_node_id),
+                            MAX_VIRTUAL_FOLDERS,
+                            MAX_VIRTUAL_FOLDERS_PER_PEER,
                         ) {
                             tracing::warn!(
                                 path = %clean,
@@ -6206,8 +6207,38 @@ mod tests {
             498
         );
 
-        // A 5-segment path from a fresh peer would bring total to 503 > 500 and must be rejected atomically
+        // 5a. Fair-share Sybil eviction: 498 empty remote folders from Sybil peers must NOT
+        //     block a fresh legitimate peer from creating a 5-segment path — 3 empty Sybil
+        //     folders are evicted atomically while total stays capped at 500.
         handler
+            .handle_message(
+                SyncMessage::FolderCreated {
+                    path: "LegitCourse/L2/L3/L4/L5".to_string(),
+                },
+                Some(&peer_b),
+            )
+            .await
+            .unwrap();
+        let after_evict = crate::storage::blob_tracker::list_virtual_folders(&db).unwrap();
+        assert_eq!(
+            after_evict.len(),
+            500,
+            "global 500-folder cap must be preserved via fair-share empty remote eviction"
+        );
+        assert!(
+            after_evict.contains(&"LegitCourse/L2/L3/L4/L5".to_string()),
+            "legitimate peer folder sync must succeed despite Sybil empty-folder flooding"
+        );
+
+        // 5b. Atomic rejection when slots are occupied by non-evictable local folders:
+        let dir2 = TempDir::new().unwrap();
+        let db2 = Arc::new(Database::open(&dir2.path().join("test2.db")).unwrap());
+        let handler2 = CatalogSyncHandler::new(db2.clone(), None, "local_node".to_string());
+        for i in 0..498 {
+            crate::storage::blob_tracker::create_virtual_folder(&db2, &format!("Local_{i:03}"))
+                .unwrap();
+        }
+        handler2
             .handle_message(
                 SyncMessage::FolderCreated {
                     path: "Overflow/L2/L3/L4/L5".to_string(),
@@ -6216,11 +6247,11 @@ mod tests {
             )
             .await
             .unwrap();
-        let final_folders = crate::storage::blob_tracker::list_virtual_folders(&db).unwrap();
+        let final_folders = crate::storage::blob_tracker::list_virtual_folders(&db2).unwrap();
         assert_eq!(
             final_folders.len(),
             498,
-            "multi-segment FolderCreated exceeding 500 global cap must be rejected atomically"
+            "multi-segment FolderCreated exceeding 500 non-evictable local folders must fail atomically"
         );
         assert!(!final_folders.contains(&"Overflow".to_string()));
     }

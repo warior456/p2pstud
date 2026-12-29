@@ -13,8 +13,11 @@ use tokio::sync::RwLock;
 use crate::p2p::engine::IrohEngine;
 use crate::p2p::sync::{broadcast_catalog_event_with_db, SyncMessage};
 use crate::storage::path_utils::DiskSizeCache;
-use crate::storage::blob_tracker::delete_blob;
-use crate::storage::db::Database;
+use crate::storage::blob_tracker::{
+    delete_blob, prune_expired_seeding_receipts, prune_stale_empty_remote_virtual_folders,
+    prune_stale_file_seeds, prune_stale_peer_versions,
+};
+use crate::storage::db::{sweep_orphaned_blob_metadata_in_conn, Database};
 
 pub const TWO_YEARS_SECS: i64 = 63_072_000;
 pub const FIVE_YEARS_SECS: i64 = 157_766_400;
@@ -172,10 +175,23 @@ pub async fn run_lifecycle_pruning_pass(
         }
     }
 
-    // Step C: Prune expired remote deletion tombstones while preserving local-origin tombstones
-    if let Some(res) = db.run_for_generation(start_gen, || prune_expired_remote_tombstones(db, now))
-    {
-        let _ = res?;
+    // Step C: Prune expired remote deletion tombstones, expired seeding receipts, stale
+    // peer_versions, stale file_seeds, stale empty remote virtual folders, and sweep any
+    // orphaned sync metadata rows (SQLite DoS defense).
+    let local_node_id = engine.map(|e| e.node_id().to_string());
+    if let Some(res) = db.run_for_generation(start_gen, || -> Result<()> {
+        let _ = prune_expired_remote_tombstones(db, now)?;
+        let _ = prune_expired_seeding_receipts(db, now)?;
+        let _ = prune_stale_peer_versions(db, now)?;
+        let _ = prune_stale_file_seeds(db, now)?;
+        let _ = prune_stale_empty_remote_virtual_folders(db, now, local_node_id.as_deref())?;
+        {
+            let conn = db.lock();
+            sweep_orphaned_blob_metadata_in_conn(&conn)?;
+        }
+        Ok(())
+    }) {
+        res?;
     }
 
     Ok(purged)
@@ -480,6 +496,82 @@ mod tests {
             is_blob_tombstoned(&db, &expired_local_hash).unwrap(),
             "Expired local-origin tombstone must never be pruned"
         );
+    }
+
+    #[tokio::test]
+    async fn test_pruning_sweeps_orphaned_metadata_and_expires_receipts_versions_seeds_and_remote_folders() {
+        use crate::storage::blob_tracker::{
+            create_virtual_folder, create_virtual_folder_with_limits, list_virtual_folders,
+            EMPTY_REMOTE_FOLDER_TTL_SECS, PEER_VERSION_ACTIVE_WINDOW_SECS,
+            SEEDING_RECEIPT_TTL_SECS, STALE_FILE_SEED_TTL_SECS,
+        };
+
+        let (_dir, db) = make_test_db();
+        let now = current_unix_secs();
+        let alive_hash = iroh_blobs::Hash::new(b"alive-pruning-meta").to_hex().to_string();
+        let orphan_hash = iroh_blobs::Hash::new(b"orphan-pruning-meta").to_hex().to_string();
+        let remote_peer = iroh::SecretKey::generate().public().to_string();
+
+        upsert_blob(&db, &alive_hash, Some("KeepDir/doc.pdf"), 512, false, Some(&remote_peer)).unwrap();
+        create_virtual_folder(&db, "LocalEmpty").unwrap();
+        create_virtual_folder_with_limits(&db, "RemoteStaleEmpty/Nested", Some(&remote_peer), None, None).unwrap();
+        create_virtual_folder_with_limits(&db, "KeepDir", Some(&remote_peer), None, None).unwrap();
+
+        {
+            let conn = db.lock();
+            // Backdate remote empty folder tree past EMPTY_REMOTE_FOLDER_TTL_SECS (and local empty too).
+            let old_folder_ts = now - EMPTY_REMOTE_FOLDER_TTL_SECS - 3600;
+            conn.execute("UPDATE virtual_folders SET created_at = ?1", rusqlite::params![old_folder_ts]).unwrap();
+
+            // Orphaned seeding_receipts & catalog_entry_senders for non-existent hash.
+            conn.execute(
+                "INSERT INTO seeding_receipts(hash, seeder_node_id, recipient_node_id, bytes_transferred, issued_at, signature)
+                 VALUES(?1, 's1', 'r1', 100, ?2, 'sig_orphan')",
+                rusqlite::params![&orphan_hash, now],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO catalog_entry_senders(hash, sender_peer_id)
+                 VALUES(?1, 's1')",
+                rusqlite::params![&orphan_hash],
+            ).unwrap();
+
+            // Expired seeding receipt for alive hash.
+            conn.execute(
+                "INSERT INTO seeding_receipts(hash, seeder_node_id, recipient_node_id, bytes_transferred, issued_at, signature)
+                 VALUES(?1, 's1', 'r2', 100, ?2, 'sig_old')",
+                rusqlite::params![&alive_hash, now - SEEDING_RECEIPT_TTL_SECS - 3600],
+            ).unwrap();
+
+            // Stale peer_versions & stale file_seeds.
+            conn.execute(
+                "INSERT INTO peer_versions(node_id, app_version, last_seen_at) VALUES('old_peer', '0.3.0', ?1)",
+                rusqlite::params![now - PEER_VERSION_ACTIVE_WINDOW_SECS - 3600],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO file_seeds(hash, peer_node_id, last_seen_at) VALUES(?1, 'old_seeder', ?2)",
+                rusqlite::params![&alive_hash, now - STALE_FILE_SEED_TTL_SECS - 3600],
+            ).unwrap();
+        }
+
+        run_lifecycle_pruning_pass(&db, None).await.unwrap();
+
+        let conn = db.lock();
+        let receipts_left: i64 = conn.query_row("SELECT COUNT(*) FROM seeding_receipts", [], |r| r.get(0)).unwrap();
+        let senders_left: i64 = conn.query_row("SELECT COUNT(*) FROM catalog_entry_senders WHERE hash = ?1", rusqlite::params![&orphan_hash], |r| r.get(0)).unwrap();
+        let versions_left: i64 = conn.query_row("SELECT COUNT(*) FROM peer_versions", [], |r| r.get(0)).unwrap();
+        let seeds_left: i64 = conn.query_row("SELECT COUNT(*) FROM file_seeds", [], |r| r.get(0)).unwrap();
+        drop(conn);
+
+        assert_eq!(receipts_left, 0, "orphaned and expired seeding_receipts must be pruned");
+        assert_eq!(senders_left, 0, "orphaned catalog_entry_senders must be swept");
+        assert_eq!(versions_left, 0, "stale peer_versions must be pruned");
+        assert_eq!(seeds_left, 0, "stale file_seeds must be pruned");
+
+        let folders = list_virtual_folders(&db).unwrap();
+        assert!(folders.contains(&"LocalEmpty".to_string()), "local empty folder must be preserved");
+        assert!(folders.contains(&"KeepDir".to_string()), "non-empty remote folder must be preserved");
+        assert!(!folders.contains(&"RemoteStaleEmpty".to_string()), "stale empty remote folder tree must be pruned");
+        assert!(!folders.contains(&"RemoteStaleEmpty/Nested".to_string()));
     }
 }
 

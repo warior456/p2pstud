@@ -8,7 +8,7 @@ use crate::p2p::engine::IrohEngine;
 use crate::p2p::sync::{broadcast_catalog_event_with_db, SyncMessage};
 use crate::storage::db::Database;
 use crate::storage::blob_tracker::{
-    cast_delete_vote, cast_keep_vote, get_blob, get_seed_count,
+    cast_delete_vote_local, cast_keep_vote_local, get_blob, get_seed_count,
     list_all_blobs_filtered_for_node, record_peer_seed, remove_delete_vote, remove_keep_vote,
     rename_blob, set_pinned, touch_blob, upsert_blob, BlobRecord, DeletionTombstone,
 };
@@ -805,15 +805,20 @@ pub(crate) fn decode_ipc_header_value(raw: &str) -> Result<String, String> {
 }
 
 /// Maximum byte size accepted via raw binary IPC fallback commands (`upload_file_bytes`,
-/// `import_zip_bytes`) before rejecting to prevent unbounded memory cloning in the backend.
+/// `import_zip_bytes`) before rejecting to prevent unbounded memory consumption in the backend.
 /// Larger files should use native file dialogs or native window drag-and-drop (streamed from disk).
 pub(crate) const MAX_RAW_IPC_UPLOAD_BYTES: usize = 512 * 1024 * 1024;
 
-pub(crate) fn extract_raw_ipc_body_bounded(
-    body: &tauri::ipc::InvokeBody,
+/// Chunk size used when asynchronously spooling a borrowed raw IPC payload to a temporary file
+/// without cloning the payload buffer on the heap.
+const RAW_IPC_SPOOL_CHUNK_BYTES: usize = 256 * 1024;
+
+/// Zero-copy bounded extraction of a raw binary IPC body slice.
+pub(crate) fn extract_raw_ipc_body_bounded<'a>(
+    body: &'a tauri::ipc::InvokeBody,
     max_bytes: usize,
     command_name: &str,
-) -> Result<Vec<u8>, String> {
+) -> Result<&'a [u8], String> {
     match body {
         tauri::ipc::InvokeBody::Raw(bytes) => {
             if bytes.len() > max_bytes {
@@ -822,7 +827,7 @@ pub(crate) fn extract_raw_ipc_body_bounded(
                     max_bytes / (1024 * 1024)
                 ));
             }
-            Ok(bytes.clone())
+            Ok(bytes.as_slice())
         }
         tauri::ipc::InvokeBody::Json(_) => {
             Err(format!("Expected raw binary IPC body for {command_name}"))
@@ -830,10 +835,10 @@ pub(crate) fn extract_raw_ipc_body_bounded(
     }
 }
 
-pub(crate) fn extract_upload_file_bytes_request(
+pub(crate) fn extract_upload_file_bytes_request<'a>(
     headers: &tauri::http::HeaderMap,
-    body: &tauri::ipc::InvokeBody,
-) -> Result<(String, Vec<u8>), String> {
+    body: &'a tauri::ipc::InvokeBody,
+) -> Result<(String, &'a [u8]), String> {
     let raw_name = headers
         .get("x-file-name")
         .ok_or_else(|| "Missing required 'x-file-name' IPC header".to_string())?
@@ -847,10 +852,10 @@ pub(crate) fn extract_upload_file_bytes_request(
     Ok((name, data))
 }
 
-pub(crate) fn extract_import_zip_bytes_request(
+pub(crate) fn extract_import_zip_bytes_request<'a>(
     headers: &tauri::http::HeaderMap,
-    body: &tauri::ipc::InvokeBody,
-) -> Result<(Vec<u8>, Option<String>), String> {
+    body: &'a tauri::ipc::InvokeBody,
+) -> Result<(&'a [u8], Option<String>), String> {
     let target_folder = match headers.get("x-target-folder") {
         Some(val) => {
             let raw = val
@@ -867,6 +872,75 @@ pub(crate) fn extract_import_zip_bytes_request(
     };
     let data = extract_raw_ipc_body_bounded(body, MAX_RAW_IPC_UPLOAD_BYTES, "import_zip_bytes")?;
     Ok((data, target_folder))
+}
+
+/// Spool a borrowed raw IPC payload slice directly into an OS-private `NamedTempFile` in bounded
+/// async chunks without cloning the payload on the heap.
+async fn spool_raw_ipc_slice_to_tempfile(
+    bytes: &[u8],
+    context: &str,
+) -> Result<tempfile::NamedTempFile, String> {
+    use tokio::io::AsyncWriteExt;
+
+    let tmp = tokio::task::spawn_blocking(tempfile::NamedTempFile::new)
+        .await
+        .map_err(|e| sanitize_ipc_error(context, e))?
+        .map_err(|e| sanitize_ipc_error(context, e))?;
+    let std_file = tmp
+        .reopen()
+        .map_err(|e| sanitize_ipc_error(context, e))?;
+    let mut async_file = tokio::fs::File::from_std(std_file);
+    for chunk in bytes.chunks(RAW_IPC_SPOOL_CHUNK_BYTES) {
+        async_file
+            .write_all(chunk)
+            .await
+            .map_err(|e| sanitize_ipc_error(context, e))?;
+    }
+    async_file
+        .flush()
+        .await
+        .map_err(|e| sanitize_ipc_error(context, e))?;
+    Ok(tmp)
+}
+
+enum StagedRawUpload {
+    TempFile {
+        file: tempfile::NamedTempFile,
+        size_bytes: u64,
+    },
+    StrippedImage(Vec<u8>),
+}
+
+/// Stage a borrowed raw upload payload without double-buffering non-image payloads.
+/// Images are metadata-stripped directly from the borrowed slice; non-images are spooled
+/// directly to a temporary file so the caller can drop `tauri::ipc::Request` before blob ingest.
+async fn stage_raw_upload_slice(raw_bytes: &[u8]) -> Result<StagedRawUpload, String> {
+    if crate::storage::metadata_stripper::is_strippable_image_magic(raw_bytes) {
+        let size_bytes = raw_bytes.len() as u64;
+        if size_bytes > crate::storage::metadata_stripper::MAX_STRIPPABLE_IMAGE_BYTES {
+            return Err("Image exceeds 100 MB metadata-stripping safety limit.".to_string());
+        }
+        // Privacy guard (AUDIT-36): strictly strip EXIF/GPS/text metadata directly from borrowed slice.
+        let stripped = crate::storage::metadata_stripper::strip_metadata_strict(raw_bytes)?;
+        Ok(StagedRawUpload::StrippedImage(stripped))
+    } else {
+        let size_bytes = raw_bytes.len() as u64;
+        let file =
+            spool_raw_ipc_slice_to_tempfile(raw_bytes, "Stage raw binary upload").await?;
+        Ok(StagedRawUpload::TempFile { file, size_bytes })
+    }
+}
+
+/// Consume `tauri::ipc::Request` into a staged upload and drop the IPC payload buffer BEFORE
+/// `FsStore` ingestion begins.
+async fn stage_upload_file_bytes_request(
+    request: tauri::ipc::Request<'_>,
+) -> Result<(String, StagedRawUpload), String> {
+    let (name, raw_bytes) = extract_upload_file_bytes_request(request.headers(), request.body())?;
+    let clean_name = crate::storage::path_utils::sanitize_virtual_path(&name)
+        .map_err(|e| format!("Invalid filename: {e}"))?;
+    let staged = stage_raw_upload_slice(raw_bytes).await?;
+    Ok((clean_name, staged))
 }
 
 /// Toggle whether OS-level window drag-and-drop is currently permitted to approve dropped paths.
@@ -889,22 +963,33 @@ pub async fn upload_file_bytes(
     request: tauri::ipc::Request<'_>,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
-    let (name, data) = extract_upload_file_bytes_request(request.headers(), request.body())?;
-    upload_file_bytes_impl(Some(&app), name, data, &state).await
+    let (clean_name, staged) = stage_upload_file_bytes_request(request).await?;
+    upload_staged_raw_bytes_impl(Some(&app), clean_name, staged, &state).await
 }
 
+#[cfg(test)]
 async fn upload_file_bytes_impl(
     app: Option<&AppHandle>,
     name: String,
-    data: Vec<u8>,
+    data: impl AsRef<[u8]>,
     state: &AppState,
 ) -> Result<String, String> {
     let clean_name = crate::storage::path_utils::sanitize_virtual_path(&name)
         .map_err(|e| format!("Invalid filename: {e}"))?;
+    let staged = stage_raw_upload_slice(data.as_ref()).await?;
+    upload_staged_raw_bytes_impl(app, clean_name, staged, state).await
+}
 
-    // Privacy guard (AUDIT-36): strictly strip EXIF/GPS/text metadata (fail closed on malformed images)
-    let data = crate::storage::metadata_stripper::strip_metadata_strict(&data)?;
-    let size_bytes = data.len() as u64;
+async fn upload_staged_raw_bytes_impl(
+    app: Option<&AppHandle>,
+    clean_name: String,
+    staged: StagedRawUpload,
+    state: &AppState,
+) -> Result<String, String> {
+    let size_bytes = match &staged {
+        StagedRawUpload::TempFile { size_bytes, .. } => *size_bytes,
+        StagedRawUpload::StrippedImage(bytes) => bytes.len() as u64,
+    };
 
     let (hash, owner_node_id, final_size) = upload_single_file(
         app,
@@ -914,12 +999,33 @@ async fn upload_file_bytes_impl(
         false,
         "blob import failed",
         |store| async move {
-            store
-                .blobs()
-                .add_bytes(bytes::Bytes::from(data))
-                .await
-                .map(|tag_info| (tag_info, size_bytes))
-                .map_err(|e| UploadIngestError::Store { message: e.to_string(), total_bytes: size_bytes })
+            match staged {
+                StagedRawUpload::TempFile { file, size_bytes } => {
+                    let res = store
+                        .blobs()
+                        .add_path(file.path())
+                        .await
+                        .map(|tag_info| (tag_info, size_bytes))
+                        .map_err(|e| UploadIngestError::Store {
+                            message: e.to_string(),
+                            total_bytes: size_bytes,
+                        });
+                    drop(file);
+                    res
+                }
+                StagedRawUpload::StrippedImage(data) => {
+                    let len = data.len() as u64;
+                    store
+                        .blobs()
+                        .add_bytes(bytes::Bytes::from(data))
+                        .await
+                        .map(|tag_info| (tag_info, len))
+                        .map_err(|e| UploadIngestError::Store {
+                            message: e.to_string(),
+                            total_bytes: len,
+                        })
+                }
+            }
         },
     )
     .await?;
@@ -1024,7 +1130,7 @@ async fn vote_delete_file_impl(
 
     let (my_node_id, engine, _) = resolve_identity_context(state).await?;
 
-    let votes = cast_delete_vote(&state.db, &hash, &my_node_id)
+    let votes = cast_delete_vote_local(&state.db, &hash, &my_node_id)
         .map_err(|e| sanitize_ipc_error("Record delete vote", e))?;
 
     // Broadcast vote to all connected swarm peers
@@ -1096,7 +1202,7 @@ async fn vote_keep_file_impl(
 
     let (my_node_id, engine, _) = resolve_identity_context(state).await?;
 
-    let votes = cast_keep_vote(&state.db, &hash, &my_node_id)
+    let votes = cast_keep_vote_local(&state.db, &hash, &my_node_id)
         .map_err(|e| sanitize_ipc_error("Record keep vote", e))?;
 
     // Broadcast keep vote to all connected swarm peers
@@ -3079,33 +3185,61 @@ pub async fn import_zip_archive_internal<R: std::io::Read + std::io::Seek + Send
     Ok(summary)
 }
 
-/// Unpack and import in-memory ZIP archive bytes via raw binary IPC (`tauri::ipc::Request`)
+/// Consume `tauri::ipc::Request` into a spooled temporary ZIP file and drop the IPC payload
+/// buffer BEFORE `ZipArchive` parsing and extraction begin.
+async fn stage_import_zip_bytes_request(
+    request: tauri::ipc::Request<'_>,
+) -> Result<(tempfile::NamedTempFile, Option<String>), String> {
+    let (raw_bytes, target_folder) =
+        extract_import_zip_bytes_request(request.headers(), request.body())?;
+    let tmp = spool_raw_ipc_slice_to_tempfile(raw_bytes, "Stage raw ZIP upload").await?;
+    Ok((tmp, target_folder))
+}
+
+/// Unpack and import raw binary IPC ZIP archive bytes (`tauri::ipc::Request`)
 /// with an optional percent-encoded `x-target-folder` header.
+/// Spools the raw payload to a temporary file and drops the IPC request before unpacking
+/// so peak RAM stays bounded without double-buffering the archive.
 #[tauri::command]
 pub async fn import_zip_bytes(
     app: AppHandle,
     request: tauri::ipc::Request<'_>,
     state: State<'_, AppState>,
 ) -> Result<ZipImportSummary, String> {
-    let (data, target_folder) =
-        extract_import_zip_bytes_request(request.headers(), request.body())?;
-    import_zip_bytes_impl(Some(&app), data, target_folder, &state).await
+    let (tmp, target_folder) = stage_import_zip_bytes_request(request).await?;
+    import_zip_tempfile_impl(Some(&app), tmp, target_folder, &state).await
 }
 
+#[cfg(test)]
 async fn import_zip_bytes_impl(
     app: Option<&AppHandle>,
-    data: Vec<u8>,
+    data: impl AsRef<[u8]>,
     target_folder: Option<String>,
     state: &AppState,
 ) -> Result<ZipImportSummary, String> {
+    let tmp = spool_raw_ipc_slice_to_tempfile(data.as_ref(), "Stage raw ZIP upload").await?;
+    import_zip_tempfile_impl(app, tmp, target_folder, state).await
+}
+
+async fn import_zip_tempfile_impl(
+    app: Option<&AppHandle>,
+    tmp: tempfile::NamedTempFile,
+    target_folder: Option<String>,
+    state: &AppState,
+) -> Result<ZipImportSummary, String> {
+    let file = tmp
+        .reopen()
+        .map_err(|e| sanitize_ipc_error("Reopen staged ZIP archive", e))?;
     let archive = tokio::task::spawn_blocking(move || {
-        let cursor = std::io::Cursor::new(data);
-        zip::ZipArchive::new(cursor)
+        let reader = std::io::BufReader::new(file);
+        zip::ZipArchive::new(reader)
             .map_err(|e| sanitize_ipc_error("Open invalid zip archive", e))
     })
     .await
     .map_err(|e| sanitize_ipc_error("Open ZIP archive", e))??;
-    import_zip_archive_internal(archive, "Archive.zip", target_folder, state, app).await
+    let res = import_zip_archive_internal(archive, "Archive.zip", target_folder, state, app).await;
+    drop(tmp);
+    res
 }
 
 /// Import a local ZIP archive file directly from disk via streaming BufReader (supports multi-GB ZIPs).
@@ -3314,7 +3448,7 @@ async fn batch_delete_files_impl(
             }
         } else {
             // Community voting delete
-            if cast_delete_vote(&state.db, &hash, &my_id).is_ok() {
+            if cast_delete_vote_local(&state.db, &hash, &my_id).is_ok() {
                 broadcast_catalog_event_opt(
                     &engine,
                     &state.db,
@@ -4758,6 +4892,8 @@ mod tests {
     #[tokio::test]
     async fn uppercase_hash_ipc_requests_respect_lowercase_quarantine_and_blocklist() {
         let (state, dir) = AppState::new_for_test().await;
+        // Private workspace enforces community quarantine quorum (open swarm downgrades to badges only).
+        state.db.switch_network("private-uppercase-quarantine-test").unwrap();
         let downloads = dir.path().join("downloads");
         let cache = dir.path().join("cache");
         std::fs::create_dir_all(&downloads).unwrap();

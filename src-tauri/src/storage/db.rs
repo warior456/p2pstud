@@ -985,7 +985,8 @@ pub fn canonicalize_node_ids_in_conn(conn: &Connection) -> Result<()> {
 }
 
 /// Remove orphaned rows in `quarantine_reports`, `file_ratings`, `file_delete_votes`,
-/// `file_keep_votes`, and `file_seeds` whose `hash` is no longer present in `local_blobs`.
+/// `file_keep_votes`, `file_seeds`, `seeding_receipts`, and `catalog_entry_senders`
+/// whose `hash` is no longer present in `local_blobs`.
 pub fn sweep_orphaned_blob_metadata_in_conn(conn: &Connection) -> Result<()> {
     conn.execute(
         "DELETE FROM quarantine_reports WHERE hash NOT IN (SELECT hash FROM local_blobs)",
@@ -1005,6 +1006,14 @@ pub fn sweep_orphaned_blob_metadata_in_conn(conn: &Connection) -> Result<()> {
     )?;
     conn.execute(
         "DELETE FROM file_seeds WHERE hash NOT IN (SELECT hash FROM local_blobs)",
+        [],
+    )?;
+    conn.execute(
+        "DELETE FROM seeding_receipts WHERE hash NOT IN (SELECT hash FROM local_blobs)",
+        [],
+    )?;
+    conn.execute(
+        "DELETE FROM catalog_entry_senders WHERE hash NOT IN (SELECT hash FROM local_blobs)",
         [],
     )?;
     Ok(())
@@ -1938,6 +1947,16 @@ impl Database {
     /// Return the currently active network secret passphrase.
     pub fn active_network_secret(&self) -> String {
         self.active_network_secret.lock().unwrap().clone()
+    }
+
+    /// Return `true` when this database handle is attached to the unauthenticated open swarm
+    /// (empty network secret). Authenticated private workspaces return `false`.
+    pub fn is_open_swarm(&self) -> bool {
+        self.active_network_secret
+            .lock()
+            .unwrap()
+            .trim()
+            .is_empty()
     }
 
     /// Resolve the database path for a given network secret (AUDIT-53: unified precedence with `Database::open`).

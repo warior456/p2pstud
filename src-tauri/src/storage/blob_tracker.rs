@@ -729,6 +729,33 @@ pub fn now_unix() -> i64 {
         .as_secs() as i64
 }
 
+/// Maximum number of community delete or keep votes tracked per blob hash (SQLite DoS defense).
+pub const MAX_VOTES_PER_HASH: i64 = 128;
+/// Maximum global rows permitted in `file_delete_votes` or `file_keep_votes`.
+pub const MAX_VOTES_GLOBAL: i64 = 20_000;
+/// Maximum number of active seeders tracked per blob hash in `file_seeds`.
+pub const MAX_SEEDS_PER_HASH: i64 = 128;
+/// Maximum global rows permitted in `file_seeds`.
+pub const MAX_SEEDS_GLOBAL: i64 = 50_000;
+/// Seed entries older than 1 hour are considered stale and evicted first when `file_seeds` hits cap.
+const ACTIVE_FILE_SEED_PRUNE_WINDOW_SECS: i64 = 3600;
+/// Retention window for historical `file_seeds` rows during lifecycle pruning (7 days).
+pub const STALE_FILE_SEED_TTL_SECS: i64 = 7 * 86_400;
+/// Maximum verified bilateral seeding receipts stored per blob hash.
+pub const MAX_SEEDING_RECEIPTS_PER_HASH: i64 = 64;
+/// Maximum verified bilateral seeding receipts stored per seeder node.
+pub const MAX_SEEDING_RECEIPTS_PER_SEEDER: i64 = 512;
+/// Maximum global rows permitted in `seeding_receipts`.
+pub const MAX_SEEDING_RECEIPTS_GLOBAL: i64 = 10_000;
+/// Retention window for `seeding_receipts` matching sync receipt validity (14 days).
+pub const SEEDING_RECEIPT_TTL_SECS: i64 = 14 * 86_400;
+/// Active window for `peer_versions` entries (30 minutes).
+pub const PEER_VERSION_ACTIVE_WINDOW_SECS: i64 = 1800;
+/// Maximum global rows permitted in `peer_versions`.
+pub const MAX_PEER_VERSIONS_ROWS: i64 = 1024;
+/// Retention window for stale empty remote virtual folders during lifecycle pruning (7 days).
+pub const EMPTY_REMOTE_FOLDER_TTL_SECS: i64 = 7 * 86_400;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VoteKind {
     Delete,
@@ -736,10 +763,28 @@ enum VoteKind {
 }
 
 impl VoteKind {
+    fn table_name(self) -> &'static str {
+        match self {
+            Self::Delete => "file_delete_votes",
+            Self::Keep => "file_keep_votes",
+        }
+    }
+
     fn select_voters_sql(self) -> &'static str {
         match self {
             Self::Delete => "SELECT voter_node_id FROM file_delete_votes WHERE hash = ?1",
             Self::Keep => "SELECT voter_node_id FROM file_keep_votes WHERE hash = ?1",
+        }
+    }
+
+    fn exists_voter_sql(self) -> &'static str {
+        match self {
+            Self::Delete => {
+                "SELECT 1 FROM file_delete_votes WHERE hash = ?1 AND voter_node_id = ?2 LIMIT 1"
+            }
+            Self::Keep => {
+                "SELECT 1 FROM file_keep_votes WHERE hash = ?1 AND voter_node_id = ?2 LIMIT 1"
+            }
         }
     }
 
@@ -767,12 +812,139 @@ impl VoteKind {
             Self::Keep => "SELECT COUNT(*) FROM file_keep_votes WHERE hash = ?1",
         }
     }
+
+    fn global_count_sql(self) -> &'static str {
+        match self {
+            Self::Delete => "SELECT COUNT(*) FROM file_delete_votes",
+            Self::Keep => "SELECT COUNT(*) FROM file_keep_votes",
+        }
+    }
+
+    fn evict_per_hash_sql(self) -> &'static str {
+        match self {
+            Self::Delete => {
+                "DELETE FROM file_delete_votes WHERE rowid IN (
+                     SELECT rowid FROM file_delete_votes
+                     WHERE hash = ?1 AND voter_node_id != ?2
+                     ORDER BY voted_at ASC, rowid ASC
+                     LIMIT ?3
+                 )"
+            }
+            Self::Keep => {
+                "DELETE FROM file_keep_votes WHERE rowid IN (
+                     SELECT rowid FROM file_keep_votes
+                     WHERE hash = ?1 AND voter_node_id != ?2
+                     ORDER BY voted_at ASC, rowid ASC
+                     LIMIT ?3
+                 )"
+            }
+        }
+    }
+
+    fn evict_global_sql(self) -> &'static str {
+        match self {
+            Self::Delete => {
+                "DELETE FROM file_delete_votes WHERE rowid IN (
+                     SELECT rowid FROM file_delete_votes
+                     WHERE voter_node_id != ?1
+                     ORDER BY voted_at ASC, rowid ASC
+                     LIMIT ?2
+                 )"
+            }
+            Self::Keep => {
+                "DELETE FROM file_keep_votes WHERE rowid IN (
+                     SELECT rowid FROM file_keep_votes
+                     WHERE voter_node_id != ?1
+                     ORDER BY voted_at ASC, rowid ASC
+                     LIMIT ?2
+                 )"
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VoteMutation {
     Cast,
     Remove,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_vote_bounded_tx(
+    tx: &rusqlite::Transaction<'_>,
+    hash: &str,
+    canon_voter: &str,
+    now: i64,
+    kind: VoteKind,
+    max_per_hash: i64,
+    max_global: i64,
+    is_local: bool,
+) -> Result<bool> {
+    // Prevent orphaned votes for blobs absent from `local_blobs`.
+    let blob_exists: bool = tx
+        .prepare_cached("SELECT 1 FROM local_blobs WHERE hash = ?1 LIMIT 1")?
+        .query_row(params![hash], |_| Ok(true))
+        .optional()?
+        .unwrap_or(false);
+    if !blob_exists {
+        return Ok(false);
+    }
+
+    let already_exists: bool = tx
+        .prepare_cached(kind.exists_voter_sql())?
+        .query_row(params![hash, canon_voter], |_| Ok(true))
+        .optional()?
+        .unwrap_or(false);
+    if already_exists {
+        return Ok(true);
+    }
+
+    let hash_count: i64 = tx
+        .prepare_cached(kind.count_sql())?
+        .query_row(params![hash], |r| r.get(0))?;
+    if hash_count >= max_per_hash {
+        if !is_local {
+            tracing::debug!(
+                table = kind.table_name(),
+                hash = %hash,
+                cap = max_per_hash,
+                "Per-hash vote cap reached; dropping remote vote"
+            );
+            return Ok(false);
+        }
+        let to_evict = (hash_count - max_per_hash + 1).max(1);
+        let evicted = tx
+            .prepare_cached(kind.evict_per_hash_sql())?
+            .execute(params![hash, canon_voter, to_evict])? as i64;
+        if hash_count - evicted >= max_per_hash {
+            return Ok(false);
+        }
+    }
+
+    let global_count: i64 = tx
+        .prepare_cached(kind.global_count_sql())?
+        .query_row([], |r| r.get(0))?;
+    if global_count >= max_global {
+        if !is_local {
+            tracing::debug!(
+                table = kind.table_name(),
+                cap = max_global,
+                "Global vote cap reached; dropping remote vote"
+            );
+            return Ok(false);
+        }
+        let to_evict = (global_count - max_global + 1).max(1);
+        let evicted = tx
+            .prepare_cached(kind.evict_global_sql())?
+            .execute(params![canon_voter, to_evict])? as i64;
+        if global_count - evicted >= max_global {
+            return Ok(false);
+        }
+    }
+
+    tx.prepare_cached(kind.insert_sql())?
+        .execute(params![hash, canon_voter, now])?;
+    Ok(true)
 }
 
 fn list_votes(db: &Database, hash: &str, kind: VoteKind) -> Result<Vec<String>> {
@@ -787,6 +959,53 @@ fn list_votes(db: &Database, hash: &str, kind: VoteKind) -> Result<Vec<String>> 
     Ok(votes)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn mutate_vote_with_limits(
+    db: &Database,
+    hash: &str,
+    voter_node_id: &str,
+    kind: VoteKind,
+    mutation: VoteMutation,
+    max_per_hash: i64,
+    max_global: i64,
+    is_local: bool,
+) -> Result<usize> {
+    let hash = hash.to_ascii_lowercase();
+    let hash = hash.as_str();
+    let canon_voter = canonical_governance_voter_id(voter_node_id, None);
+    let is_open_swarm = db.is_open_swarm();
+    let now = now_unix();
+    let count = {
+        let mut conn = db.lock();
+        let tx = conn.transaction()?;
+        match mutation {
+            VoteMutation::Cast => {
+                let _ = insert_vote_bounded_tx(
+                    &tx,
+                    hash,
+                    &canon_voter,
+                    now,
+                    kind,
+                    max_per_hash,
+                    max_global,
+                    is_local,
+                )?;
+            }
+            VoteMutation::Remove => {
+                tx.prepare_cached(kind.delete_sql())?
+                    .execute(params![hash, canon_voter])?;
+            }
+        }
+        let _ = evaluate_deletion_schedule_tx(&tx, hash, now, is_open_swarm);
+        let count: i64 = tx
+            .prepare_cached(kind.count_sql())?
+            .query_row(params![hash], |r| r.get(0))?;
+        tx.commit()?;
+        count
+    };
+    Ok(count.max(0) as usize)
+}
+
 fn mutate_vote(
     db: &Database,
     hash: &str,
@@ -794,24 +1013,16 @@ fn mutate_vote(
     kind: VoteKind,
     mutation: VoteMutation,
 ) -> Result<usize> {
-    let hash = hash.to_ascii_lowercase();
-    let hash = hash.as_str();
-    let canon_voter = canonical_governance_voter_id(voter_node_id, None);
-    {
-        let conn = db.lock();
-        match mutation {
-            VoteMutation::Cast => {
-                conn.execute(kind.insert_sql(), params![hash, canon_voter, now_unix()])?;
-            }
-            VoteMutation::Remove => {
-                conn.execute(kind.delete_sql(), params![hash, canon_voter])?;
-            }
-        }
-    }
-    let _ = evaluate_deletion_schedule(db, hash);
-    let conn = db.lock();
-    let count: i64 = conn.query_row(kind.count_sql(), params![hash], |r| r.get(0))?;
-    Ok(count as usize)
+    mutate_vote_with_limits(
+        db,
+        hash,
+        voter_node_id,
+        kind,
+        mutation,
+        MAX_VOTES_PER_HASH,
+        MAX_VOTES_GLOBAL,
+        false,
+    )
 }
 
 /// Retrieve all voter Node IDs who marked this file for deletion.
@@ -825,79 +1036,26 @@ pub fn get_keep_votes(db: &Database, hash: &str) -> Result<Vec<String>> {
 }
 
 /// Evaluates community delete and keep votes for a blob.
-/// If Delete Quorum >= 3 AND Delete / (Delete + Keep) >= 86%:
+///
+/// **Open-swarm anti-Sybil policy:** On the unauthenticated open swarm (`db.is_open_swarm()`),
+/// remote delete votes are downgraded to local warning badges only and NEVER auto-schedule or
+/// purge unpinned files (any stale `deletion_scheduled_at` is cleared and `Safe` is returned).
+///
+/// **Private-swarm quorum enforcement:** On authenticated private swarms, if Delete Quorum >= 3
+/// AND Delete / (Delete + Keep) >= 86%:
 ///   - Schedules deletion grace period (24 hours) if not yet scheduled.
 ///   - If grace period has elapsed, purges the blob and returns `ExpiredAndDeleted`.
 ///
-/// If votes drop below 86% or quorum:
+/// If votes drop below 86% or quorum (or the blob is pinned):
 ///   - Clears any scheduled deletion (cancels grace period) and returns `Safe`.
 pub fn evaluate_deletion_schedule(db: &Database, hash: &str) -> Result<DeletionScheduleStatus> {
-    let hash = hash.to_ascii_lowercase();
-    let hash = hash.as_str();
-    let d_votes = get_delete_votes(db, hash)?.len();
-    let k_votes = get_keep_votes(db, hash)?.len();
-    let total_votes = d_votes + k_votes;
-
-    let (scheduled_at, is_pinned): (Option<i64>, bool) = {
-        let conn = db.lock();
-        conn.query_row(
-            "SELECT deletion_scheduled_at, is_pinned FROM local_blobs WHERE hash = ?1",
-            params![hash],
-            |r| Ok((r.get(0)?, r.get::<_, i64>(1).unwrap_or(0) == 1)),
-        )
-        .unwrap_or((None, false))
-    };
-
-    // Anti-Censorship & Public Safety: Pinned / locally protected files must NEVER
-    // be purged by external peer votes.
-    if is_pinned {
-        if scheduled_at.is_some() {
-            let conn = db.lock();
-            let _ = conn.execute(
-                "UPDATE local_blobs SET deletion_scheduled_at = NULL WHERE hash = ?1",
-                params![hash],
-            );
-        }
-        return Ok(DeletionScheduleStatus::Safe);
-    }
-
-    let ratio = if total_votes > 0 {
-        d_votes as f64 / total_votes as f64
-    } else {
-        0.0
-    };
-
+    let is_open_swarm = db.is_open_swarm();
     let now = now_unix();
-    if d_votes >= DELETE_VOTE_QUORUM && ratio >= DELETE_VOTE_RATIO_THRESHOLD {
-        match scheduled_at {
-            Some(sched) => {
-                if now >= sched {
-                    delete_blob(db, hash)?;
-                    Ok(DeletionScheduleStatus::ExpiredAndDeleted)
-                } else {
-                    Ok(DeletionScheduleStatus::Scheduled(sched))
-                }
-            }
-            None => {
-                let sched = now + DELETION_GRACE_PERIOD_SECS;
-                let conn = db.lock();
-                let _ = conn.execute(
-                    "UPDATE local_blobs SET deletion_scheduled_at = ?1 WHERE hash = ?2",
-                    params![sched, hash],
-                );
-                Ok(DeletionScheduleStatus::Scheduled(sched))
-            }
-        }
-    } else {
-        if scheduled_at.is_some() {
-            let conn = db.lock();
-            let _ = conn.execute(
-                "UPDATE local_blobs SET deletion_scheduled_at = NULL WHERE hash = ?1",
-                params![hash],
-            );
-        }
-        Ok(DeletionScheduleStatus::Safe)
-    }
+    let mut conn = db.lock();
+    let tx = conn.transaction()?;
+    let status = evaluate_deletion_schedule_tx(&tx, hash, now, is_open_swarm)?;
+    tx.commit()?;
+    Ok(status)
 }
 
 /// Canonical governance voter identity key.
@@ -917,6 +1075,21 @@ pub fn cast_delete_vote(db: &Database, hash: &str, voter_node_id: &str) -> Resul
     mutate_vote(db, hash, voter_node_id, VoteKind::Delete, VoteMutation::Cast)
 }
 
+/// Local-user variant of `cast_delete_vote` that prioritizes the local user's vote when remote
+/// peers have filled `file_delete_votes` to capacity.
+pub fn cast_delete_vote_local(db: &Database, hash: &str, voter_node_id: &str) -> Result<usize> {
+    mutate_vote_with_limits(
+        db,
+        hash,
+        voter_node_id,
+        VoteKind::Delete,
+        VoteMutation::Cast,
+        MAX_VOTES_PER_HASH,
+        MAX_VOTES_GLOBAL,
+        true,
+    )
+}
+
 /// Retract a delete vote. Automatically recalculates deletion schedule.
 pub fn remove_delete_vote(db: &Database, hash: &str, voter_node_id: &str) -> Result<usize> {
     mutate_vote(db, hash, voter_node_id, VoteKind::Delete, VoteMutation::Remove)
@@ -927,47 +1100,149 @@ pub fn cast_keep_vote(db: &Database, hash: &str, voter_node_id: &str) -> Result<
     mutate_vote(db, hash, voter_node_id, VoteKind::Keep, VoteMutation::Cast)
 }
 
+/// Local-user variant of `cast_keep_vote` that prioritizes the local user's vote when remote
+/// peers have filled `file_keep_votes` to capacity.
+pub fn cast_keep_vote_local(db: &Database, hash: &str, voter_node_id: &str) -> Result<usize> {
+    mutate_vote_with_limits(
+        db,
+        hash,
+        voter_node_id,
+        VoteKind::Keep,
+        VoteMutation::Cast,
+        MAX_VOTES_PER_HASH,
+        MAX_VOTES_GLOBAL,
+        true,
+    )
+}
+
 /// Retract a keep vote. Automatically recalculates deletion schedule.
 pub fn remove_keep_vote(db: &Database, hash: &str, voter_node_id: &str) -> Result<usize> {
     mutate_vote(db, hash, voter_node_id, VoteKind::Keep, VoteMutation::Remove)
 }
 
-/// Record that a peer node holds / is actively seeding a blob.
-pub fn record_peer_seed(db: &Database, hash: &str, peer_node_id: &str) -> Result<()> {
-    let hash = hash.to_ascii_lowercase();
-    let conn = db.lock();
+fn upsert_peer_seed_bounded_tx(
+    tx: &rusqlite::Transaction<'_>,
+    hash: &str,
+    peer_node_id: &str,
+    now: i64,
+    max_per_hash: i64,
+    max_global: i64,
+) -> Result<()> {
     // SECURITY (F-06): Never insert seed rows for hashes absent from `local_blobs`
     // to prevent unbounded orphan table flooding from rejected catalog entries.
-    let blob_exists: bool = conn
+    let blob_exists: bool = tx
         .prepare_cached("SELECT 1 FROM local_blobs WHERE hash = ?1 LIMIT 1")?
-        .query_row(params![&hash], |_| Ok(true))
+        .query_row(params![hash], |_| Ok(true))
         .optional()?
         .unwrap_or(false);
     if !blob_exists {
         return Ok(());
     }
 
-    let last_seen: Option<i64> = conn
-        .query_row(
-            "SELECT last_seen_at FROM file_seeds WHERE hash = ?1 AND peer_node_id = ?2",
-            params![&hash, peer_node_id],
-            |r| r.get(0),
-        )
+    let last_seen: Option<i64> = tx
+        .prepare_cached("SELECT last_seen_at FROM file_seeds WHERE hash = ?1 AND peer_node_id = ?2")?
+        .query_row(params![hash, peer_node_id], |r| r.get(0))
         .optional()?;
 
-    let now = now_unix();
     if let Some(prev) = last_seen {
         if now - prev < 180 {
             // Already updated recently: avoid continuous WAL writes during sync cycles
             return Ok(());
         }
+        tx.prepare_cached(
+            "UPDATE file_seeds SET last_seen_at = ?3 WHERE hash = ?1 AND peer_node_id = ?2",
+        )?
+        .execute(params![hash, peer_node_id, now])?;
+        return Ok(());
     }
 
-    conn.execute(
+    let stale_cutoff = now.saturating_sub(ACTIVE_FILE_SEED_PRUNE_WINDOW_SECS);
+    let mut hash_count: i64 = tx
+        .prepare_cached("SELECT COUNT(*) FROM file_seeds WHERE hash = ?1")?
+        .query_row(params![hash], |r| r.get(0))?;
+    if hash_count >= max_per_hash {
+        let _ = tx
+            .prepare_cached("DELETE FROM file_seeds WHERE hash = ?1 AND last_seen_at < ?2")?
+            .execute(params![hash, stale_cutoff]);
+        hash_count = tx
+            .prepare_cached("SELECT COUNT(*) FROM file_seeds WHERE hash = ?1")?
+            .query_row(params![hash], |r| r.get(0))?;
+        if hash_count >= max_per_hash {
+            let to_evict = (hash_count - max_per_hash + 1).max(1);
+            let _ = tx
+                .prepare_cached(
+                    "DELETE FROM file_seeds WHERE rowid IN (
+                         SELECT rowid FROM file_seeds
+                         WHERE hash = ?1
+                         ORDER BY last_seen_at ASC, rowid ASC
+                         LIMIT ?2
+                     )",
+                )?
+                .execute(params![hash, to_evict]);
+        }
+    }
+
+    let mut global_count: i64 = tx
+        .prepare_cached("SELECT COUNT(*) FROM file_seeds")?
+        .query_row([], |r| r.get(0))?;
+    if global_count >= max_global {
+        let _ = tx
+            .prepare_cached("DELETE FROM file_seeds WHERE last_seen_at < ?1")?
+            .execute(params![stale_cutoff]);
+        global_count = tx
+            .prepare_cached("SELECT COUNT(*) FROM file_seeds")?
+            .query_row([], |r| r.get(0))?;
+        if global_count >= max_global {
+            let to_evict = (global_count - max_global + 1).max(1);
+            let _ = tx
+                .prepare_cached(
+                    "DELETE FROM file_seeds WHERE rowid IN (
+                         SELECT rowid FROM file_seeds
+                         ORDER BY last_seen_at ASC, rowid ASC
+                         LIMIT ?1
+                     )",
+                )?
+                .execute(params![to_evict]);
+        }
+    }
+
+    tx.prepare_cached(
         "INSERT OR REPLACE INTO file_seeds(hash, peer_node_id, last_seen_at) VALUES(?1, ?2, ?3)",
-        params![&hash, peer_node_id, now],
-    )?;
+    )?
+    .execute(params![hash, peer_node_id, now])?;
     Ok(())
+}
+
+/// Record that a peer node holds / is actively seeding a blob (bounded per-hash and globally).
+pub fn record_peer_seed(db: &Database, hash: &str, peer_node_id: &str) -> Result<()> {
+    record_peer_seed_with_limits(db, hash, peer_node_id, MAX_SEEDS_PER_HASH, MAX_SEEDS_GLOBAL)
+}
+
+fn record_peer_seed_with_limits(
+    db: &Database,
+    hash: &str,
+    peer_node_id: &str,
+    max_per_hash: i64,
+    max_global: i64,
+) -> Result<()> {
+    let hash = hash.to_ascii_lowercase();
+    let now = now_unix();
+    let mut conn = db.lock();
+    let tx = conn.transaction()?;
+    upsert_peer_seed_bounded_tx(&tx, &hash, peer_node_id, now, max_per_hash, max_global)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Prune historical `file_seeds` rows older than [`STALE_FILE_SEED_TTL_SECS`].
+pub fn prune_stale_file_seeds(db: &Database, now: i64) -> Result<usize> {
+    let cutoff = now.saturating_sub(STALE_FILE_SEED_TTL_SECS);
+    let conn = db.lock();
+    let deleted = conn.execute(
+        "DELETE FROM file_seeds WHERE last_seen_at < ?1",
+        params![cutoff],
+    )?;
+    Ok(deleted)
 }
 
 /// Remove a peer seed entry (e.g. if peer evicted or deleted the file).
@@ -1084,7 +1359,22 @@ fn check_and_consume_sender_uncached_quota(
         map.retain(|_, (started, _)| now.saturating_sub(*started) < SENDER_CATALOG_WINDOW_SECS);
     }
     if !map.contains_key(canon_sender) && map.len() >= MAX_TRACKED_CATALOG_SENDERS {
-        return false;
+        // Re-prune expired windows before falling back to LRU/under-quota eviction so 4,096
+        // single-request ephemeral peers cannot lock out new legitimate peers for an hour.
+        map.retain(|_, (started, _)| now.saturating_sub(*started) < SENDER_CATALOG_WINDOW_SECS);
+        if map.len() >= MAX_TRACKED_CATALOG_SENDERS {
+            // Prefer evicting the oldest under-quota peer (tie-broken by lowest count) so active
+            // rate-limited abusers retain their hourly quota ban; fall back to oldest overall.
+            let victim = map
+                .iter()
+                .filter(|(_, (_, count))| *count < MAX_BULK_UNCACHED_PER_SENDER_PER_HOUR)
+                .min_by_key(|(_, (started, count))| (*started, *count))
+                .or_else(|| map.iter().min_by_key(|(_, (started, count))| (*started, *count)))
+                .map(|(k, _)| k.clone());
+            if let Some(evict_key) = victim {
+                map.remove(&evict_key);
+            }
+        }
     }
     let entry = map.entry(canon_sender.to_string()).or_insert((now, 0));
     if now.saturating_sub(entry.0) >= SENDER_CATALOG_WINDOW_SECS {
@@ -1403,6 +1693,9 @@ fn delete_blob_tx(tx: &rusqlite::Transaction<'_>, hash: &str) -> Result<()> {
         .prepare_cached("DELETE FROM file_ratings WHERE hash = ?1")?
         .execute(params![hash]);
     let _ = tx
+        .prepare_cached("DELETE FROM seeding_receipts WHERE hash = ?1")?
+        .execute(params![hash]);
+    let _ = tx
         .prepare_cached("DELETE FROM catalog_entry_senders WHERE hash = ?1")?
         .execute(params![hash]);
     tx.prepare_cached("DELETE FROM local_blobs WHERE hash = ?1")?
@@ -1414,9 +1707,30 @@ fn evaluate_deletion_schedule_tx(
     tx: &rusqlite::Transaction<'_>,
     hash: &str,
     now: i64,
+    is_open_swarm: bool,
 ) -> Result<DeletionScheduleStatus> {
     let hash = hash.to_ascii_lowercase();
     let hash = hash.as_str();
+    let (scheduled_at, is_pinned): (Option<i64>, bool) = tx
+        .prepare_cached("SELECT deletion_scheduled_at, is_pinned FROM local_blobs WHERE hash = ?1")?
+        .query_row(params![hash], |r| {
+            Ok((r.get(0)?, r.get::<_, i64>(1).unwrap_or(0) == 1))
+        })
+        .unwrap_or((None, false));
+
+    // Anti-Sybil & Anti-Censorship Policy:
+    // 1. Pinned / locally protected files must NEVER be purged by external peer votes.
+    // 2. On the unauthenticated open swarm, remote delete votes are downgraded to local
+    //    warning badges only and never auto-schedule or auto-purge unpinned files.
+    if is_pinned || is_open_swarm {
+        if scheduled_at.is_some() {
+            let _ = tx
+                .prepare_cached("UPDATE local_blobs SET deletion_scheduled_at = NULL WHERE hash = ?1")?
+                .execute(params![hash]);
+        }
+        return Ok(DeletionScheduleStatus::Safe);
+    }
+
     let d_votes: i64 = tx
         .prepare_cached("SELECT COUNT(*) FROM file_delete_votes WHERE hash = ?1")?
         .query_row(params![hash], |r| r.get(0))?;
@@ -1426,24 +1740,6 @@ fn evaluate_deletion_schedule_tx(
     let d_votes = d_votes.max(0) as usize;
     let k_votes = k_votes.max(0) as usize;
     let total_votes = d_votes + k_votes;
-
-    let (scheduled_at, is_pinned): (Option<i64>, bool) = tx
-        .prepare_cached("SELECT deletion_scheduled_at, is_pinned FROM local_blobs WHERE hash = ?1")?
-        .query_row(params![hash], |r| {
-            Ok((r.get(0)?, r.get::<_, i64>(1).unwrap_or(0) == 1))
-        })
-        .unwrap_or((None, false));
-
-    // Anti-Censorship & Public Safety: Pinned / locally protected files must NEVER
-    // be purged by external peer votes.
-    if is_pinned {
-        if scheduled_at.is_some() {
-            let _ = tx
-                .prepare_cached("UPDATE local_blobs SET deletion_scheduled_at = NULL WHERE hash = ?1")?
-                .execute(params![hash]);
-        }
-        return Ok(DeletionScheduleStatus::Safe);
-    }
 
     let ratio = if total_votes > 0 {
         d_votes as f64 / total_votes as f64
@@ -1549,6 +1845,7 @@ pub fn ingest_remote_catalog_batch(
 
     for chunk in prepared.chunks(SYNC_BATCH_CHUNK_SIZE) {
         let now = now_unix();
+        let is_open_swarm = db.is_open_swarm();
         let mut conn = db.lock();
         if db.network_generation() != expected_network_gen {
             tracing::warn!("Aborting catalog batch ingestion: active network switched mid-sync");
@@ -1591,38 +1888,45 @@ pub fn ingest_remote_catalog_batch(
                 continue;
             }
 
-            // 2. Canonical vote attribution + deletion schedule evaluation + peer seed update
+            // 2. Canonical vote attribution + deletion schedule evaluation + bounded peer seed update
             if let (Some(peer_id), Some(canon_voter)) = (sender_peer_id, canon_sender.as_deref()) {
                 if rec.has_delete_vote {
-                    tx.prepare_cached(
-                        "INSERT OR IGNORE INTO file_delete_votes(hash, voter_node_id, voted_at) VALUES(?1, ?2, ?3)",
-                    )?
-                    .execute(params![hash, canon_voter, now])?;
-                    let _ = evaluate_deletion_schedule_tx(&tx, hash, now);
+                    let _ = insert_vote_bounded_tx(
+                        &tx,
+                        hash,
+                        canon_voter,
+                        now,
+                        VoteKind::Delete,
+                        MAX_VOTES_PER_HASH,
+                        MAX_VOTES_GLOBAL,
+                        false,
+                    )?;
+                    let _ = evaluate_deletion_schedule_tx(&tx, hash, now, is_open_swarm);
                 }
 
                 if rec.has_keep_vote {
-                    tx.prepare_cached(
-                        "INSERT OR IGNORE INTO file_keep_votes(hash, voter_node_id, voted_at) VALUES(?1, ?2, ?3)",
-                    )?
-                    .execute(params![hash, canon_voter, now])?;
-                    let _ = evaluate_deletion_schedule_tx(&tx, hash, now);
+                    let _ = insert_vote_bounded_tx(
+                        &tx,
+                        hash,
+                        canon_voter,
+                        now,
+                        VoteKind::Keep,
+                        MAX_VOTES_PER_HASH,
+                        MAX_VOTES_GLOBAL,
+                        false,
+                    )?;
+                    let _ = evaluate_deletion_schedule_tx(&tx, hash, now, is_open_swarm);
                 }
 
                 if rec.is_cached {
-                    let last_seen: Option<i64> = tx
-                        .prepare_cached(
-                            "SELECT last_seen_at FROM file_seeds WHERE hash = ?1 AND peer_node_id = ?2",
-                        )?
-                        .query_row(params![hash, peer_id], |r| r.get(0))
-                        .optional()?;
-                    let recently_updated = last_seen.map(|prev| now - prev < 180).unwrap_or(false);
-                    if !recently_updated {
-                        tx.prepare_cached(
-                            "INSERT OR REPLACE INTO file_seeds(hash, peer_node_id, last_seen_at) VALUES(?1, ?2, ?3)",
-                        )?
-                        .execute(params![hash, peer_id, now])?;
-                    }
+                    upsert_peer_seed_bounded_tx(
+                        &tx,
+                        hash,
+                        peer_id,
+                        now,
+                        MAX_SEEDS_PER_HASH,
+                        MAX_SEEDS_GLOBAL,
+                    )?;
                 } else {
                     tx.prepare_cached(
                         "DELETE FROM file_seeds WHERE hash = ?1 AND peer_node_id = ?2",
@@ -1918,7 +2222,7 @@ pub fn set_pinned(db: &Database, hash: &str, pinned: bool) -> Result<()> {
 }
 
 /// Delete a blob record and all its associated delete votes, keep votes, seed records,
-/// quarantine reports, and file ratings.
+/// quarantine reports, file ratings, seeding receipts, and sender provenance rows.
 pub fn delete_blob(db: &Database, hash: &str) -> Result<()> {
     let hash = hash.to_ascii_lowercase();
     let conn = db.lock();
@@ -1927,6 +2231,7 @@ pub fn delete_blob(db: &Database, hash: &str) -> Result<()> {
     let _ = conn.execute("DELETE FROM file_seeds WHERE hash = ?1", params![hash]);
     let _ = conn.execute("DELETE FROM quarantine_reports WHERE hash = ?1", params![hash]);
     let _ = conn.execute("DELETE FROM file_ratings WHERE hash = ?1", params![hash]);
+    let _ = conn.execute("DELETE FROM seeding_receipts WHERE hash = ?1", params![hash]);
     let _ = conn.execute("DELETE FROM catalog_entry_senders WHERE hash = ?1", params![hash]);
     conn.execute("DELETE FROM local_blobs WHERE hash = ?1", params![hash])?;
     Ok(())
@@ -2730,6 +3035,7 @@ fn report_dangerous_with_limits(
         }
     });
     let now = now_unix();
+    let is_open_swarm = db.is_open_swarm();
     let conn = db.lock();
     let tx = conn.unchecked_transaction()?;
 
@@ -2843,7 +3149,11 @@ fn report_dangerous_with_limits(
         |r| r.get(0),
     )?;
 
-    // SECURITY (AUDIT-04): Locally pinned files are immune to remote quarantine lockout.
+    // SECURITY (AUDIT-04 & Open-Swarm Anti-Sybil Policy):
+    // 1. Locally pinned files are immune to remote quarantine lockout.
+    // 2. On the unauthenticated open swarm, quarantine reports are recorded for local
+    //    warning badges (`Flagged (N)`) only and NEVER automatically set `is_quarantined = 1`
+    //    from unauthenticated peer consensus. Full quorum enforcement applies on private swarms.
     let is_pinned: bool = tx
         .query_row(
             "SELECT is_pinned FROM local_blobs WHERE hash = ?1",
@@ -2851,7 +3161,7 @@ fn report_dangerous_with_limits(
             |r| r.get::<_, i64>(0).map(|v| v != 0),
         )
         .unwrap_or(false);
-    if is_pinned {
+    if is_pinned || is_open_swarm {
         tx.commit()?;
         return Ok(QuarantineStatus {
             is_quarantined: false,
@@ -3006,6 +3316,51 @@ pub fn create_virtual_folder_with_limits(
     max_total: Option<usize>,
     max_per_peer: Option<usize>,
 ) -> Result<()> {
+    create_virtual_folder_internal(
+        db,
+        virtual_path,
+        owner_node_id,
+        None,
+        max_total,
+        max_per_peer,
+        false,
+    )
+}
+
+/// Remote-sync variant of `create_virtual_folder_with_limits` that defends against Sybil peers
+/// exhausting the global virtual-folder cap (`MAX_VIRTUAL_FOLDERS`): when the global cap would
+/// be exceeded by a peer within its per-peer quota, atomically evicts empty remote leaf folders
+/// (prioritizing the largest remote empty-folder hoarders, then oldest) while strictly
+/// protecting local folders (`owner_node_id IS NULL` or `protected_local_owner`), the
+/// requester's own folders, and any folder containing files.
+pub fn create_remote_virtual_folder_with_limits(
+    db: &Database,
+    virtual_path: &str,
+    owner_node_id: &str,
+    protected_local_owner: Option<&str>,
+    max_total: usize,
+    max_per_peer: usize,
+) -> Result<()> {
+    create_virtual_folder_internal(
+        db,
+        virtual_path,
+        Some(owner_node_id),
+        protected_local_owner,
+        Some(max_total),
+        Some(max_per_peer),
+        true,
+    )
+}
+
+fn create_virtual_folder_internal(
+    db: &Database,
+    virtual_path: &str,
+    owner_node_id: Option<&str>,
+    protected_local_owner: Option<&str>,
+    max_total: Option<usize>,
+    max_per_peer: Option<usize>,
+    evict_empty_remote_if_full: bool,
+) -> Result<()> {
     let clean = crate::storage::path_utils::sanitize_virtual_path(virtual_path)?;
     let parts: Vec<&str> = clean.split('/').filter(|s| !s.is_empty()).collect();
     if parts.is_empty() {
@@ -3013,6 +3368,10 @@ pub fn create_virtual_folder_with_limits(
     }
 
     let canonical_owner: Option<String> = owner_node_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(crate::storage::db::to_canonical_node_id);
+    let canonical_protected_local: Option<String> = protected_local_owner
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(crate::storage::db::to_canonical_node_id);
@@ -3055,20 +3414,8 @@ pub fn create_virtual_folder_with_limits(
         return Ok(());
     }
 
-    if let Some(total_cap) = max_total {
-        let current_total: usize = tx
-            .query_row("SELECT COUNT(*) FROM virtual_folders", [], |r| {
-                r.get::<_, i64>(0)
-            })?
-            .max(0) as usize;
-        if current_total.saturating_add(missing_prefixes.len()) > total_cap {
-            anyhow::bail!(
-                "Virtual folder global limit ({total_cap}) would be exceeded (current={current_total}, adding={})",
-                missing_prefixes.len()
-            );
-        }
-    }
-
+    // Enforce per-peer quota BEFORE any global eviction so an over-quota peer cannot trigger
+    // eviction of other peers' folders.
     if let (Some(peer_cap), Some(owner)) = (max_per_peer, canonical_owner.as_deref()) {
         let current_peer_count: usize = tx
             .query_row(
@@ -3085,6 +3432,66 @@ pub fn create_virtual_folder_with_limits(
         }
     }
 
+    if let Some(total_cap) = max_total {
+        let mut current_total: usize = tx
+            .query_row("SELECT COUNT(*) FROM virtual_folders", [], |r| {
+                r.get::<_, i64>(0)
+            })?
+            .max(0) as usize;
+        if current_total.saturating_add(missing_prefixes.len()) > total_cap {
+            if evict_empty_remote_if_full {
+                let needed = current_total
+                    .saturating_add(missing_prefixes.len())
+                    .saturating_sub(total_cap);
+                let requester = canonical_owner.as_deref().unwrap_or("");
+                let protected = canonical_protected_local.as_deref().unwrap_or("");
+                let mut evicted_total = 0usize;
+                for _ in 0..needed {
+                    let victim_rowid: Option<i64> = tx
+                        .query_row(
+                            "SELECT vf.rowid
+                             FROM virtual_folders vf
+                             WHERE vf.owner_node_id IS NOT NULL
+                               AND vf.owner_node_id != ?1
+                               AND (?2 = '' OR vf.owner_node_id != ?2)
+                               AND NOT EXISTS (
+                                   SELECT 1 FROM local_blobs b
+                                   WHERE b.name = vf.path
+                                      OR (b.name >= vf.path || '/' AND b.name < vf.path || '0')
+                               )
+                               AND NOT EXISTS (
+                                   SELECT 1 FROM virtual_folders child
+                                   WHERE child.path >= vf.path || '/' AND child.path < vf.path || '0'
+                               )
+                             ORDER BY
+                               (SELECT COUNT(*) FROM virtual_folders o WHERE o.owner_node_id = vf.owner_node_id) DESC,
+                               vf.created_at ASC,
+                               vf.rowid ASC
+                             LIMIT 1",
+                            params![requester, protected],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    let Some(rowid) = victim_rowid else {
+                        break;
+                    };
+                    let deleted = tx.execute(
+                        "DELETE FROM virtual_folders WHERE rowid = ?1",
+                        params![rowid],
+                    )?;
+                    evicted_total += deleted;
+                }
+                current_total = current_total.saturating_sub(evicted_total);
+            }
+            if current_total.saturating_add(missing_prefixes.len()) > total_cap {
+                anyhow::bail!(
+                    "Virtual folder global limit ({total_cap}) would be exceeded (current={current_total}, adding={})",
+                    missing_prefixes.len()
+                );
+            }
+        }
+    }
+
     {
         let mut insert_stmt = tx.prepare(
             "INSERT OR IGNORE INTO virtual_folders (path, created_at, owner_node_id) VALUES (?1, ?2, ?3)",
@@ -3096,6 +3503,49 @@ pub fn create_virtual_folder_with_limits(
 
     tx.commit()?;
     Ok(())
+}
+
+/// Prune empty remote virtual folders older than [`EMPTY_REMOTE_FOLDER_TTL_SECS`] (leaf-first to
+/// fixed point), strictly preserving local folders (`owner_node_id IS NULL` or `local_node_id`)
+/// and any folder containing files.
+pub fn prune_stale_empty_remote_virtual_folders(
+    db: &Database,
+    now: i64,
+    local_node_id: Option<&str>,
+) -> Result<usize> {
+    let cutoff = now.saturating_sub(EMPTY_REMOTE_FOLDER_TTL_SECS);
+    let canonical_local = local_node_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(crate::storage::db::to_canonical_node_id)
+        .unwrap_or_default();
+    let mut conn = db.lock();
+    let tx = conn.transaction()?;
+    let mut total_deleted = 0usize;
+    loop {
+        let deleted = tx.execute(
+            "DELETE FROM virtual_folders
+             WHERE owner_node_id IS NOT NULL
+               AND (?1 = '' OR owner_node_id != ?1)
+               AND created_at < ?2
+               AND NOT EXISTS (
+                   SELECT 1 FROM local_blobs b
+                   WHERE b.name = virtual_folders.path
+                      OR (b.name >= virtual_folders.path || '/' AND b.name < virtual_folders.path || '0')
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM virtual_folders child
+                   WHERE child.path >= virtual_folders.path || '/' AND child.path < virtual_folders.path || '0'
+               )",
+            params![canonical_local, cutoff],
+        )?;
+        if deleted == 0 {
+            break;
+        }
+        total_deleted += deleted;
+    }
+    tx.commit()?;
+    Ok(total_deleted)
 }
 
 /// List all explicitly persisted virtual folders.
@@ -3277,22 +3727,27 @@ pub fn delete_virtual_folder_recursive(
         let _ = record_deletion_tombstone_local(db, t);
     }
 
-    // Now delete from local_blobs, file_seeds, and virtual_folders using case-sensitive BINARY range bounds
-    let conn = db.lock();
-    conn.execute(
+    // Now delete from local_blobs, associated metadata tables, and virtual_folders atomically
+    let mut conn = db.lock();
+    let tx = conn.transaction()?;
+    tx.execute(
         "DELETE FROM local_blobs WHERE name = ?1 OR (name >= ?2 AND name < ?3)",
         params![exact_match, prefix_start, prefix_end],
     )?;
     for hash in &deleted_hashes {
-        let _ = conn.execute("DELETE FROM file_seeds WHERE hash = ?1", params![hash]);
-        let _ = conn.execute("DELETE FROM quarantine_reports WHERE hash = ?1", params![hash]);
-        let _ = conn.execute("DELETE FROM file_ratings WHERE hash = ?1", params![hash]);
-        let _ = conn.execute("DELETE FROM catalog_entry_senders WHERE hash = ?1", params![hash]);
+        let _ = tx.execute("DELETE FROM file_delete_votes WHERE hash = ?1", params![hash]);
+        let _ = tx.execute("DELETE FROM file_keep_votes WHERE hash = ?1", params![hash]);
+        let _ = tx.execute("DELETE FROM file_seeds WHERE hash = ?1", params![hash]);
+        let _ = tx.execute("DELETE FROM quarantine_reports WHERE hash = ?1", params![hash]);
+        let _ = tx.execute("DELETE FROM file_ratings WHERE hash = ?1", params![hash]);
+        let _ = tx.execute("DELETE FROM seeding_receipts WHERE hash = ?1", params![hash]);
+        let _ = tx.execute("DELETE FROM catalog_entry_senders WHERE hash = ?1", params![hash]);
     }
-    conn.execute(
+    tx.execute(
         "DELETE FROM virtual_folders WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
         params![exact_match, prefix_start, prefix_end],
     )?;
+    tx.commit()?;
 
     Ok((deleted_hashes, tombstones))
 }
@@ -3423,8 +3878,36 @@ pub fn store_seeding_receipt(
     issued_at: i64,
     signature: &str,
 ) -> Result<()> {
+    store_seeding_receipt_with_limits(
+        db,
+        hash,
+        seeder_node_id,
+        recipient_node_id,
+        bytes_transferred,
+        issued_at,
+        signature,
+        MAX_SEEDING_RECEIPTS_PER_HASH,
+        MAX_SEEDING_RECEIPTS_PER_SEEDER,
+        MAX_SEEDING_RECEIPTS_GLOBAL,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn store_seeding_receipt_with_limits(
+    db: &Database,
+    hash: &str,
+    seeder_node_id: &str,
+    recipient_node_id: &str,
+    bytes_transferred: u64,
+    issued_at: i64,
+    signature: &str,
+    max_per_hash: i64,
+    max_per_seeder: i64,
+    max_global: i64,
+) -> Result<()> {
     // AUDIT-18, TRACK-6: Canonicalize node IDs + signature hex, reject self-dealing,
-    // and deduplicate per (hash, seeder, recipient) to prevent colluding receipt flooding.
+    // deduplicate per (hash, seeder, recipient), reject orphans, prune expired receipts,
+    // and enforce per-hash, per-seeder, and global row caps against ephemeral recipient floods.
     if crate::storage::db::is_matching_node_id(seeder_node_id, recipient_node_id) {
         return Ok(());
     }
@@ -3432,26 +3915,94 @@ pub fn store_seeding_receipt(
     let canonical_seeder = crate::storage::db::to_canonical_node_id(seeder_node_id);
     let canonical_recipient = crate::storage::db::to_canonical_node_id(recipient_node_id);
     let canonical_sig = signature.trim().to_ascii_lowercase();
-    let conn = db.lock();
-    let already_recorded: bool = conn
-        .query_row(
+    let now = now_unix();
+    let expiry_cutoff = now.saturating_sub(SEEDING_RECEIPT_TTL_SECS);
+    if issued_at < expiry_cutoff {
+        return Ok(());
+    }
+
+    let mut conn = db.lock();
+    let tx = conn.transaction()?;
+
+    // Reject orphaned receipts for blobs absent from `local_blobs`.
+    let blob_exists: bool = tx
+        .prepare_cached("SELECT 1 FROM local_blobs WHERE hash = ?1 LIMIT 1")?
+        .query_row(params![&hash], |_| Ok(true))
+        .optional()?
+        .unwrap_or(false);
+    if !blob_exists {
+        tx.commit()?;
+        return Ok(());
+    }
+
+    // Prune expired receipts before evaluating caps.
+    let _ = tx
+        .prepare_cached("DELETE FROM seeding_receipts WHERE issued_at < ?1")?
+        .execute(params![expiry_cutoff]);
+
+    let already_recorded: bool = tx
+        .prepare_cached(
             "SELECT 1 FROM seeding_receipts
              WHERE hash = ?1 AND seeder_node_id = ?2 AND recipient_node_id = ?3
              LIMIT 1",
-            params![hash, canonical_seeder, canonical_recipient],
-            |_| Ok(true),
-        )
+        )?
+        .query_row(params![&hash, &canonical_seeder, &canonical_recipient], |_| Ok(true))
         .optional()?
         .unwrap_or(false);
     if already_recorded {
+        tx.commit()?;
         return Ok(());
     }
-    conn.execute(
+
+    let hash_count: i64 = tx
+        .prepare_cached("SELECT COUNT(*) FROM seeding_receipts WHERE hash = ?1")?
+        .query_row(params![&hash], |r| r.get(0))?;
+    if hash_count >= max_per_hash {
+        tx.commit()?;
+        return Ok(());
+    }
+
+    let seeder_count: i64 = tx
+        .prepare_cached("SELECT COUNT(*) FROM seeding_receipts WHERE seeder_node_id = ?1")?
+        .query_row(params![&canonical_seeder], |r| r.get(0))?;
+    if seeder_count >= max_per_seeder {
+        tx.commit()?;
+        return Ok(());
+    }
+
+    let global_count: i64 = tx
+        .prepare_cached("SELECT COUNT(*) FROM seeding_receipts")?
+        .query_row([], |r| r.get(0))?;
+    if global_count >= max_global {
+        tx.commit()?;
+        return Ok(());
+    }
+
+    tx.prepare_cached(
         "INSERT OR IGNORE INTO seeding_receipts(hash, seeder_node_id, recipient_node_id, bytes_transferred, issued_at, signature)
          VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
-        params![hash, canonical_seeder, canonical_recipient, bytes_transferred as i64, issued_at, canonical_sig],
-    )?;
+    )?
+    .execute(params![
+        &hash,
+        &canonical_seeder,
+        &canonical_recipient,
+        bytes_transferred as i64,
+        issued_at,
+        &canonical_sig
+    ])?;
+    tx.commit()?;
     Ok(())
+}
+
+/// Prune expired bilateral seeding receipts older than [`SEEDING_RECEIPT_TTL_SECS`].
+pub fn prune_expired_seeding_receipts(db: &Database, now: i64) -> Result<usize> {
+    let cutoff = now.saturating_sub(SEEDING_RECEIPT_TTL_SECS);
+    let conn = db.lock();
+    let deleted = conn.execute(
+        "DELETE FROM seeding_receipts WHERE issued_at < ?1",
+        params![cutoff],
+    )?;
+    Ok(deleted)
 }
 
 pub fn count_verified_receipts_for_seeder(
@@ -3484,33 +4035,86 @@ pub struct SwarmVersionInfo {
     pub peer_versions: Vec<String>,
 }
 
-/// Record or update an announced application version for a swarm peer.
+/// Record or update an announced application version for a swarm peer (bounded to
+/// [`MAX_PEER_VERSIONS_ROWS`] with stale-entry pruning and oldest-entry eviction).
 pub fn record_peer_version(db: &Database, node_id: &str, app_version: &str) -> Result<()> {
+    record_peer_version_with_limit(db, node_id, app_version, MAX_PEER_VERSIONS_ROWS)
+}
+
+fn record_peer_version_with_limit(
+    db: &Database,
+    node_id: &str,
+    app_version: &str,
+    max_rows: i64,
+) -> Result<()> {
+    let canonical_node = crate::storage::db::to_canonical_node_id(node_id);
     let now = now_unix();
-    let conn = db.lock();
-    let existing: Option<(String, i64)> = conn
+    let mut conn = db.lock();
+    let tx = conn.transaction()?;
+    let existing: Option<(String, i64)> = tx
         .query_row(
             "SELECT app_version, last_seen_at FROM peer_versions WHERE node_id = ?1",
-            params![node_id],
+            params![&canonical_node],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
 
     if let Some((ref ver, last_seen)) = existing {
         if ver == app_version && now - last_seen < 60 {
+            tx.commit()?;
             return Ok(());
+        }
+        tx.execute(
+            "UPDATE peer_versions SET app_version = ?2, last_seen_at = ?3 WHERE node_id = ?1",
+            params![&canonical_node, app_version, now],
+        )?;
+        tx.commit()?;
+        return Ok(());
+    }
+
+    let mut total_rows: i64 =
+        tx.query_row("SELECT COUNT(*) FROM peer_versions", [], |r| r.get(0))?;
+    if total_rows >= max_rows {
+        let stale_cutoff = now.saturating_sub(PEER_VERSION_ACTIVE_WINDOW_SECS);
+        let _ = tx.execute(
+            "DELETE FROM peer_versions WHERE last_seen_at < ?1",
+            params![stale_cutoff],
+        );
+        total_rows = tx.query_row("SELECT COUNT(*) FROM peer_versions", [], |r| r.get(0))?;
+        if total_rows >= max_rows {
+            let to_evict = (total_rows - max_rows + 1).max(1);
+            let _ = tx.execute(
+                "DELETE FROM peer_versions WHERE rowid IN (
+                     SELECT rowid FROM peer_versions
+                     ORDER BY last_seen_at ASC, rowid ASC
+                     LIMIT ?1
+                 )",
+                params![to_evict],
+            );
         }
     }
 
-    conn.execute(
+    tx.execute(
         "INSERT INTO peer_versions (node_id, app_version, last_seen_at)
          VALUES (?1, ?2, ?3)
          ON CONFLICT(node_id) DO UPDATE SET
              app_version  = excluded.app_version,
              last_seen_at = excluded.last_seen_at",
-        params![node_id, app_version, now],
+        params![&canonical_node, app_version, now],
     )?;
+    tx.commit()?;
     Ok(())
+}
+
+/// Prune stale `peer_versions` entries older than [`PEER_VERSION_ACTIVE_WINDOW_SECS`].
+pub fn prune_stale_peer_versions(db: &Database, now: i64) -> Result<usize> {
+    let cutoff = now.saturating_sub(PEER_VERSION_ACTIVE_WINDOW_SECS);
+    let conn = db.lock();
+    let deleted = conn.execute(
+        "DELETE FROM peer_versions WHERE last_seen_at < ?1",
+        params![cutoff],
+    )?;
+    Ok(deleted)
 }
 
 /// Retrieve all active peer versions (seen in the last 30 minutes).
@@ -3697,6 +4301,8 @@ mod tests {
     #[test]
     fn keep_votes_and_grace_period_evaluation() {
         let (_dir, db) = make_db();
+        // Private swarm enforces community deletion grace periods (open swarm downgrades to warning badges).
+        db.switch_network("private-quorum-test").unwrap();
         upsert_blob(&db, "target_vote", Some("document.pdf"), 500, false, Some("creator")).unwrap();
 
         // 1 delete vote: under quorum of 3 -> Safe
@@ -3766,6 +4372,8 @@ mod tests {
     #[test]
     fn ratings_and_stars_and_quarantine() {
         let (_dir, db) = make_db();
+        // Private swarm enforces 5-report quarantine quorum (open swarm downgrades to warning badges).
+        db.switch_network("private-quarantine-test").unwrap();
         upsert_blob(&db, "hash_q", Some("suspicious.pdf"), 500, false, None).unwrap();
 
         // Stars
@@ -3920,9 +4528,11 @@ mod tests {
             .unwrap();
         assert_eq!(remaining, 0);
 
-        // Seeding receipts
-        store_seeding_receipt(&db, "receipt_blob", "seeder_1", "recipient_2", 5000, 1000, "sig123").unwrap();
-        let count = count_verified_receipts_for_seeder(&db, "seeder_1", 500).unwrap();
+        // Seeding receipts (must reference an existing blob and recent timestamp within 14d TTL)
+        let now = now_unix();
+        upsert_blob(&db, "receipt_blob", Some("seeded.pdf"), 5000, false, Some("seeder_1")).unwrap();
+        store_seeding_receipt(&db, "receipt_blob", "seeder_1", "recipient_2", 5000, now, "sig123").unwrap();
+        let count = count_verified_receipts_for_seeder(&db, "seeder_1", now - 500).unwrap();
         assert_eq!(count, 1);
     }
 
@@ -5632,6 +6242,8 @@ mod tests {
         assert!(!record_deletion_tombstone_local(&db, &upper_tombstone).unwrap());
 
         // 3. Quarantine, non-owner overwrite protection, votes, seeds, ratings, stars, and receipts
+        // Switch to private swarm so 5-report quarantine quorum is enforced for this test.
+        db.switch_network("private-uppercase-policy-test").unwrap();
         let file_lower = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
         let file_upper = file_lower.to_ascii_uppercase();
         upsert_blob(&db, file_lower, Some("Course/notes.pdf"), 256, false, Some(&owner_id)).unwrap();
@@ -7056,5 +7668,211 @@ mod tests {
             .expect_err("empty-owner files must be rejected fail-closed by delete_virtual_folder_recursive");
         assert!(err_empty.to_string().contains("other peers"));
         assert!(get_blob(&db, "empty_owner_hash").unwrap().is_some());
+    }
+
+    #[test]
+    fn open_swarm_downgrades_delete_and_quarantine_votes_to_warning_badges_only() {
+        let (_dir, db) = make_db();
+        assert!(db.is_open_swarm());
+
+        let hash = "6000000000000000000000000000000000000000000000000000000000000001";
+        upsert_blob(&db, hash, Some("open_notes.pdf"), 1024, false, Some("uploader")).unwrap();
+
+        // 5 ephemeral delete votes on open swarm record badges but NEVER schedule or purge deletion.
+        for i in 0..5 {
+            cast_delete_vote(&db, hash, &format!("sybil_del_{i}")).unwrap();
+        }
+        let rec = get_blob(&db, hash).unwrap().unwrap();
+        assert_eq!(rec.delete_votes.len(), 5);
+        assert_eq!(rec.deletion_scheduled_at, None);
+        assert!(matches!(
+            evaluate_deletion_schedule(&db, hash).unwrap(),
+            DeletionScheduleStatus::Safe
+        ));
+
+        // Even if deletion_scheduled_at was somehow backdated, open-swarm evaluation clears it.
+        {
+            let conn = db.lock();
+            conn.execute(
+                "UPDATE local_blobs SET deletion_scheduled_at = 1 WHERE hash = ?1",
+                params![hash],
+            )
+            .unwrap();
+        }
+        assert!(matches!(
+            evaluate_deletion_schedule(&db, hash).unwrap(),
+            DeletionScheduleStatus::Safe
+        ));
+        assert!(get_blob(&db, hash).unwrap().unwrap().deletion_scheduled_at.is_none());
+
+        // 6 ephemeral quarantine reports on open swarm record warning badges (`report_count == 6`)
+        // without setting `is_quarantined = 1`.
+        for i in 0..6 {
+            let status = report_dangerous(&db, hash, &format!("sybil_rep_{i}"), Some("spam")).unwrap();
+            assert!(!status.is_quarantined);
+            assert_eq!(status.report_count, (i + 1) as u32);
+        }
+        assert!(!is_quarantined(&db, hash).unwrap());
+        let q_info = get_quarantine_info(&db, hash).unwrap();
+        assert!(!q_info.is_quarantined);
+        assert_eq!(q_info.report_count, 6);
+    }
+
+    #[test]
+    fn remote_virtual_folder_sybil_eviction_protects_local_and_nonempty_folders() {
+        let (_dir, db) = make_db();
+        let local_id = iroh::SecretKey::generate().public().to_string();
+        let sybil_hog = iroh::SecretKey::generate().public().to_string();
+        let small_peer = iroh::SecretKey::generate().public().to_string();
+        let legit_peer = iroh::SecretKey::generate().public().to_string();
+
+        // 1 local folder + 1 non-empty remote folder + 1 small peer empty folder + 3 sybil hog empty folders = 6
+        create_virtual_folder_with_limits(&db, "LocalMine", Some(&local_id), None, None).unwrap();
+        create_virtual_folder_with_limits(&db, "HasFile", Some(&sybil_hog), None, None).unwrap();
+        upsert_blob(&db, "blob_in_folder", Some("HasFile/doc.pdf"), 128, false, Some(&sybil_hog)).unwrap();
+        create_virtual_folder_with_limits(&db, "SmallPeerDir", Some(&small_peer), None, None).unwrap();
+        create_virtual_folder_with_limits(&db, "Sybil1", Some(&sybil_hog), None, None).unwrap();
+        create_virtual_folder_with_limits(&db, "Sybil2", Some(&sybil_hog), None, None).unwrap();
+        create_virtual_folder_with_limits(&db, "Sybil3", Some(&sybil_hog), None, None).unwrap();
+        assert_eq!(list_virtual_folders(&db).unwrap().len(), 6);
+
+        // Global cap = 6; legit_peer creates a 2-segment folder -> must evict 2 of sybil_hog's empty folders first.
+        create_remote_virtual_folder_with_limits(
+            &db,
+            "Legit/Week1",
+            &legit_peer,
+            Some(&local_id),
+            6,
+            5,
+        )
+        .unwrap();
+
+        let folders = list_virtual_folders(&db).unwrap();
+        assert_eq!(folders.len(), 6);
+        assert!(folders.contains(&"LocalMine".to_string()), "local folder must never be evicted");
+        assert!(folders.contains(&"HasFile".to_string()), "non-empty folder must never be evicted");
+        assert!(folders.contains(&"SmallPeerDir".to_string()), "smaller peer must be preserved over hog");
+        assert!(folders.contains(&"Legit".to_string()));
+        assert!(folders.contains(&"Legit/Week1".to_string()));
+    }
+
+    #[test]
+    fn sender_uncached_quota_map_evicts_under_quota_sybils_without_blocking_new_peers() {
+        let mut map = std::collections::HashMap::new();
+        let now = 10_000i64;
+
+        // Fill map with 1 saturated abuser (at bulk cap) and MAX_TRACKED_CATALOG_SENDERS - 1 single-request Sybils.
+        map.insert("abuser".to_string(), (now - 100, MAX_BULK_UNCACHED_PER_SENDER_PER_HOUR));
+        for i in 0..(MAX_TRACKED_CATALOG_SENDERS - 1) {
+            map.insert(format!("sybil_{i}"), (now - 50 + (i as i64 % 20), 1));
+        }
+        assert_eq!(map.len(), MAX_TRACKED_CATALOG_SENDERS);
+
+        // A new legitimate peer MUST be allowed by evicting an oldest under-quota Sybil.
+        assert!(
+            check_and_consume_sender_uncached_quota(&mut map, "legit_peer", now, true),
+            "new peer must not be locked out when 4096 under-quota Sybils fill sender map"
+        );
+        assert_eq!(map.len(), MAX_TRACKED_CATALOG_SENDERS);
+        assert!(map.contains_key("legit_peer"));
+        // Saturated abuser MUST keep its hourly ban and not be evicted.
+        assert!(map.contains_key("abuser"));
+        assert!(!check_and_consume_sender_uncached_quota(&mut map, "abuser", now, true));
+    }
+
+    #[test]
+    fn seeding_receipts_enforces_caps_and_orphan_and_expiry_rejection() {
+        let (_dir, db) = make_db();
+        let now = now_unix();
+        let h1 = "7000000000000000000000000000000000000000000000000000000000000001";
+        let h2 = "7000000000000000000000000000000000000000000000000000000000000002";
+        upsert_blob(&db, h1, Some("a.pdf"), 100, false, Some("seeder_a")).unwrap();
+        upsert_blob(&db, h2, Some("b.pdf"), 100, false, Some("seeder_a")).unwrap();
+
+        // Orphan hash is rejected.
+        store_seeding_receipt_with_limits(&db, "missing_hash", "seeder_a", "recip_0", 100, now, "sig0", 2, 3, 4).unwrap();
+        // Expired receipt (>14d) is rejected.
+        store_seeding_receipt_with_limits(&db, h1, "seeder_a", "recip_exp", 100, now - SEEDING_RECEIPT_TTL_SECS - 10, "sig_exp", 2, 3, 4).unwrap();
+
+        // Per-hash cap = 2: 3rd ephemeral recipient for h1 is dropped.
+        store_seeding_receipt_with_limits(&db, h1, "seeder_a", "recip_1", 100, now, "sig1", 2, 3, 4).unwrap();
+        store_seeding_receipt_with_limits(&db, h1, "seeder_a", "recip_2", 100, now, "sig2", 2, 3, 4).unwrap();
+        store_seeding_receipt_with_limits(&db, h1, "seeder_a", "recip_3", 100, now, "sig3", 2, 3, 4).unwrap();
+        assert_eq!(count_verified_receipts_for_seeder(&db, "seeder_a", now - 60).unwrap(), 2);
+
+        // Per-seeder cap = 3 across h1 + h2: 4th receipt for seeder_a on h2 is dropped.
+        store_seeding_receipt_with_limits(&db, h2, "seeder_a", "recip_4", 100, now, "sig4", 2, 3, 4).unwrap();
+        store_seeding_receipt_with_limits(&db, h2, "seeder_a", "recip_5", 100, now, "sig5", 2, 3, 4).unwrap();
+        assert_eq!(count_verified_receipts_for_seeder(&db, "seeder_a", now - 60).unwrap(), 3);
+
+        // Global cap = 4: seeder_b gets 1 slot on h2, then 5th global receipt is dropped.
+        store_seeding_receipt_with_limits(&db, h2, "seeder_b", "recip_6", 100, now, "sig6", 2, 3, 4).unwrap();
+        store_seeding_receipt_with_limits(&db, h2, "seeder_c", "recip_7", 100, now, "sig7", 2, 3, 4).unwrap();
+        let total: i64 = db.lock().query_row("SELECT COUNT(*) FROM seeding_receipts", [], |r| r.get(0)).unwrap();
+        assert_eq!(total, 4);
+
+        // delete_blob cleans seeding_receipts for deleted hash.
+        delete_blob(&db, h1).unwrap();
+        let h1_left: i64 = db.lock().query_row("SELECT COUNT(*) FROM seeding_receipts WHERE hash = ?1", params![h1], |r| r.get(0)).unwrap();
+        assert_eq!(h1_left, 0);
+    }
+
+    #[test]
+    fn peer_versions_enforces_row_cap_and_prunes_stale_entries() {
+        let (_dir, db) = make_db();
+        let now = now_unix();
+
+        // Insert 2 stale rows and 1 active row directly.
+        {
+            let conn = db.lock();
+            conn.execute("INSERT INTO peer_versions(node_id, app_version, last_seen_at) VALUES('stale_1', '0.3.1', ?1)", params![now - PEER_VERSION_ACTIVE_WINDOW_SECS - 100]).unwrap();
+            conn.execute("INSERT INTO peer_versions(node_id, app_version, last_seen_at) VALUES('stale_2', '0.3.1', ?1)", params![now - PEER_VERSION_ACTIVE_WINDOW_SECS - 50]).unwrap();
+            conn.execute("INSERT INTO peer_versions(node_id, app_version, last_seen_at) VALUES('active_1', '0.3.2', ?1)", params![now - 10]).unwrap();
+        }
+
+        // Max rows = 3 -> inserting active_2 prunes stale_1 & stale_2 first, preserving active_1.
+        record_peer_version_with_limit(&db, "active_2", "0.3.2", 3).unwrap();
+        record_peer_version_with_limit(&db, "active_3", "0.3.2", 3).unwrap();
+        record_peer_version_with_limit(&db, "active_4", "0.3.2", 3).unwrap();
+
+        let count: i64 = db.lock().query_row("SELECT COUNT(*) FROM peer_versions", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 3, "peer_versions must never exceed row cap");
+    }
+
+    #[test]
+    fn votes_seeds_caps_and_recursive_folder_delete_cleanup() {
+        let (_dir, db) = make_db();
+        let owner = iroh::SecretKey::generate().public().to_string();
+        let h1 = "8000000000000000000000000000000000000000000000000000000000000001";
+        let h2 = "8000000000000000000000000000000000000000000000000000000000000002";
+        upsert_blob(&db, h1, Some("Course/file1.pdf"), 128, false, Some(&owner)).unwrap();
+        upsert_blob(&db, h2, Some("Other/file2.pdf"), 128, false, Some(&owner)).unwrap();
+
+        // Delete vote cap (max_per_hash = 2, max_global = 3): remote 3rd vote dropped, local vote evicts oldest.
+        assert_eq!(mutate_vote_with_limits(&db, h1, "v1", VoteKind::Delete, VoteMutation::Cast, 2, 3, false).unwrap(), 1);
+        assert_eq!(mutate_vote_with_limits(&db, h1, "v2", VoteKind::Delete, VoteMutation::Cast, 2, 3, false).unwrap(), 2);
+        assert_eq!(mutate_vote_with_limits(&db, h1, "v3", VoteKind::Delete, VoteMutation::Cast, 2, 3, false).unwrap(), 2);
+        assert_eq!(mutate_vote_with_limits(&db, h1, "local_voter", VoteKind::Delete, VoteMutation::Cast, 2, 3, true).unwrap(), 2);
+        assert!(get_delete_votes(&db, h1).unwrap().contains(&"local_voter".to_string()));
+
+        // Seed cap (max_per_hash = 2, max_global = 3): bounded per hash and globally.
+        record_peer_seed_with_limits(&db, h1, "s1", 2, 3).unwrap();
+        record_peer_seed_with_limits(&db, h1, "s2", 2, 3).unwrap();
+        record_peer_seed_with_limits(&db, h1, "s3", 2, 3).unwrap();
+        let h1_seeds: i64 = db.lock().query_row("SELECT COUNT(*) FROM file_seeds WHERE hash = ?1", params![h1], |r| r.get(0)).unwrap();
+        assert_eq!(h1_seeds, 2);
+
+        // Attach keep vote + seeding receipt to h1, then delete folder recursively and assert ALL metadata rows are gone.
+        cast_keep_vote(&db, h1, "k1").unwrap();
+        store_seeding_receipt(&db, h1, &owner, "recip_x", 128, now_unix(), "sigx").unwrap();
+        let (deleted_hashes, _) = delete_virtual_folder_recursive(&db, "Course", Some(&owner), None).unwrap();
+        assert_eq!(deleted_hashes, vec![h1.to_string()]);
+        let conn = db.lock();
+        for table in ["file_delete_votes", "file_keep_votes", "file_seeds", "seeding_receipts"] {
+            let left: i64 = conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table} WHERE hash = ?1"), params![h1], |r| r.get(0))
+                .unwrap();
+            assert_eq!(left, 0, "delete_virtual_folder_recursive must purge {table}");
+        }
     }
 }

@@ -34,6 +34,14 @@ const MAX_GET_MANY_HASHES: usize = 256;
 /// long-lived connections cannot hold concurrency permits indefinitely.
 const OPEN_SWARM_MAX_CONN_LIFETIME: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
+/// Maximum simultaneous incoming `iroh_blobs` connections permitted per remote peer so a single
+/// peer cannot exhaust the global 256-permit `blobs_conn_semaphore`.
+const MAX_BLOBS_CONCURRENT_CONNS_PER_PEER: usize = 4;
+
+/// Maximum idle duration (no QUIC stream frames sent or received) on an incoming `iroh_blobs`
+/// connection before closing it and releasing its concurrency permits.
+const BLOB_CONN_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Maximum number of tracked `connection_id -> EndpointId` entries in `build_authorized_blobs_protocol`.
 const MAX_TRACKED_BLOB_CONNECTIONS: usize = 1024;
 
@@ -128,6 +136,18 @@ fn blobs_auth_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
 fn blobs_conn_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
     static SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
     SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(256)))
+}
+
+/// Shared per-peer concurrent connection tracker for incoming desktop `GuardedBlobsProtocol`
+/// connections (prevents a single peer from exhausting `blobs_conn_semaphore`).
+fn blobs_peer_conn_tracker() -> &'static Arc<crate::p2p::sync::PeerConcurrencyTracker> {
+    static TRACKER: std::sync::OnceLock<Arc<crate::p2p::sync::PeerConcurrencyTracker>> =
+        std::sync::OnceLock::new();
+    TRACKER.get_or_init(|| {
+        Arc::new(crate::p2p::sync::PeerConcurrencyTracker::new(
+            MAX_BLOBS_CONCURRENT_CONNS_PER_PEER,
+        ))
+    })
 }
 
 /// Pre-warm Argon2id private-swarm auth keys off Tokio worker threads for all enabled workspaces (HIGH-4).
@@ -452,7 +472,9 @@ pub struct GuardedBlobsProtocol {
     battery_pause_override: Option<bool>,
     shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
     conn_semaphore: Arc<tokio::sync::Semaphore>,
+    peer_conns: Arc<crate::p2p::sync::PeerConcurrencyTracker>,
     open_swarm_max_conn_lifetime: std::time::Duration,
+    idle_timeout: std::time::Duration,
 }
 
 impl GuardedBlobsProtocol {
@@ -473,7 +495,9 @@ impl GuardedBlobsProtocol {
             battery_pause_override: None,
             shutdown_rx: None,
             conn_semaphore: blobs_conn_semaphore().clone(),
+            peer_conns: blobs_peer_conn_tracker().clone(),
             open_swarm_max_conn_lifetime: OPEN_SWARM_MAX_CONN_LIFETIME,
+            idle_timeout: BLOB_CONN_IDLE_TIMEOUT,
         }
     }
 
@@ -493,7 +517,9 @@ impl GuardedBlobsProtocol {
             battery_pause_override: None,
             shutdown_rx: None,
             conn_semaphore: blobs_conn_semaphore().clone(),
+            peer_conns: blobs_peer_conn_tracker().clone(),
             open_swarm_max_conn_lifetime: OPEN_SWARM_MAX_CONN_LIFETIME,
+            idle_timeout: BLOB_CONN_IDLE_TIMEOUT,
         }
     }
 
@@ -514,11 +540,26 @@ impl GuardedBlobsProtocol {
     }
 
     #[cfg(test)]
+    fn with_peer_conns(
+        mut self,
+        peer_conns: Arc<crate::p2p::sync::PeerConcurrencyTracker>,
+    ) -> Self {
+        self.peer_conns = peer_conns;
+        self
+    }
+
+    #[cfg(test)]
     fn with_open_swarm_max_conn_lifetime(
         mut self,
         max_lifetime: std::time::Duration,
     ) -> Self {
         self.open_swarm_max_conn_lifetime = max_lifetime;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_idle_timeout(mut self, idle_timeout: std::time::Duration) -> Self {
+        self.idle_timeout = idle_timeout;
         self
     }
 }
@@ -533,6 +574,12 @@ impl ProtocolHandler for GuardedBlobsProtocol {
             if this.db.network_generation() != this.expected_gen {
                 connection.close(4u32.into(), b"network_switched");
                 return Ok(());
+            }
+            if let Some(ref shutdown_rx) = this.shutdown_rx {
+                if *shutdown_rx.borrow() {
+                    connection.close(4u32.into(), b"network_switched");
+                    return Ok(());
+                }
             }
             let paused_on_battery = match this.battery_pause_override {
                 Some(p) => p,
@@ -550,11 +597,6 @@ impl ProtocolHandler for GuardedBlobsProtocol {
                 return Ok(());
             }
             let remote_id = connection.remote_id();
-            let Ok(_conn_permit) = this.conn_semaphore.clone().try_acquire_owned() else {
-                tracing::warn!(remote = %remote_id, "Global incoming blob connection cap reached; rejecting connection");
-                connection.close(3u32.into(), b"busy");
-                return Ok(());
-            };
             let remaining_auth_ttl = if !this.private_swarm_ids.is_empty() {
                 let peer_swarms = crate::p2p::sync::authenticated_swarms_for_peer(
                     remote_id,
@@ -587,17 +629,27 @@ impl ProtocolHandler for GuardedBlobsProtocol {
                 connection.close(3u32.into(), b"rate_limited");
                 return Ok(());
             }
-            if let Some(ref shutdown_rx) = this.shutdown_rx {
-                if *shutdown_rx.borrow() {
-                    connection.close(4u32.into(), b"network_switched");
-                    return Ok(());
-                }
-            }
+            // Enforce per-peer concurrent connection cap BEFORE acquiring the global semaphore
+            // so a single peer opening idle connections cannot exhaust all 256 global permits.
+            let Some(_peer_conn_guard) = this.peer_conns.try_acquire(remote_id) else {
+                tracing::warn!(
+                    remote = %remote_id,
+                    "Per-peer incoming blob connection limit reached; rejecting connection"
+                );
+                connection.close(3u32.into(), b"rate_limited");
+                return Ok(());
+            };
+            let Ok(_conn_permit) = this.conn_semaphore.clone().try_acquire_owned() else {
+                tracing::warn!(remote = %remote_id, "Global incoming blob connection cap reached; rejecting connection");
+                connection.close(3u32.into(), b"busy");
+                return Ok(());
+            };
 
-            // SECURITY (AUDIT-27, F-08): Enforce both network-switch shutdown AND credential TTL
-            // expiry on long-lived multiplexed QUIC connections so expired peers cannot keep
-            // issuing new GetRequest bi-streams indefinitely.
+            // SECURITY (AUDIT-27, F-08): Enforce network-switch shutdown, per-connection idle
+            // timeout, AND credential TTL / max lifetime expiry on multiplexed QUIC connections
+            // so idle or expired peers cannot hold concurrency permits indefinitely.
             let conn_for_close = connection.clone();
+            let conn_for_idle = connection.clone();
             let shutdown_fut = async move {
                 if let Some(mut rx) = this.shutdown_rx {
                     loop {
@@ -614,12 +666,45 @@ impl ProtocolHandler for GuardedBlobsProtocol {
                 None => (this.open_swarm_max_conn_lifetime, false),
             };
             let ttl_fut = tokio::time::sleep(conn_ttl);
+            let idle_timeout = this.idle_timeout;
+            let idle_fut = async move {
+                let check_interval = (idle_timeout / 4).clamp(
+                    std::time::Duration::from_millis(25),
+                    std::time::Duration::from_secs(10),
+                );
+                let mut last_stream_frames = {
+                    let s = conn_for_idle.stats();
+                    s.frame_rx.stream.saturating_add(s.frame_tx.stream)
+                };
+                let mut last_activity = tokio::time::Instant::now();
+                loop {
+                    tokio::time::sleep(check_interval).await;
+                    let s = conn_for_idle.stats();
+                    let cur_stream_frames = s.frame_rx.stream.saturating_add(s.frame_tx.stream);
+                    if cur_stream_frames != last_stream_frames {
+                        last_stream_frames = cur_stream_frames;
+                        last_activity = tokio::time::Instant::now();
+                    } else if last_activity.elapsed() >= idle_timeout {
+                        break;
+                    }
+                }
+            };
 
             let mut inner_fut = std::pin::pin!(this.inner.accept(connection));
             tokio::select! {
                 res = &mut inner_fut => res,
                 _ = shutdown_fut => {
                     conn_for_close.close(4u32.into(), b"network_switched");
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(250),
+                        &mut inner_fut,
+                    )
+                    .await;
+                    Ok(())
+                }
+                _ = idle_fut => {
+                    tracing::info!(remote = %remote_id, "Closing idle blob connection after timeout");
+                    conn_for_close.close(5u32.into(), b"idle_timeout");
                     let _ = tokio::time::timeout(
                         std::time::Duration::from_millis(250),
                         &mut inner_fut,
@@ -1892,6 +1977,140 @@ mod tests {
 
         assert_eq!(endpoint.id(), expected_id);
         endpoint.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn guarded_blobs_per_peer_cap_prevents_single_peer_exhausting_global_permits() -> Result<()> {
+        let dir = TempDir::new()?;
+        let db = Arc::new(Database::open(&dir.path().join("p2pstud.db"))?);
+        let store = BlobStore::load(dir.path().join("blobs")).await?;
+        let payload: &[u8] = b"per-peer blob concurrency defense payload";
+        let tag = store.blobs().add_bytes(payload.to_vec()).await?;
+        let hash_hex = tag.hash.to_hex().to_string();
+        upsert_blob(&db, &hash_hex, Some("course/per_peer.txt"), payload.len() as u64, false, None)?;
+
+        let expected_gen = db.network_generation();
+        let scopes = vec![AuthorizedWorkspaceScope {
+            db: db.clone(),
+            swarm_id: db.swarm_id(),
+            is_open: true,
+        }];
+        let blobs = build_authorized_blobs_protocol_with_limits(
+            &store,
+            db.clone(),
+            scopes,
+            expected_gen,
+            Arc::new(tokio::sync::Semaphore::new(16)),
+            Arc::new(crate::p2p::sync::PeerRateLimiter::new(64, Duration::from_secs(10))),
+        );
+        let conn_sem = Arc::new(tokio::sync::Semaphore::new(4));
+        let peer_conns = Arc::new(crate::p2p::sync::PeerConcurrencyTracker::new(2));
+        let guarded = GuardedBlobsProtocol::new_multi(blobs, db, expected_gen, true, Vec::new())
+            .with_battery_pause_override(false)
+            .with_conn_semaphore(conn_sem.clone())
+            .with_peer_conns(peer_conns)
+            .with_open_swarm_max_conn_lifetime(Duration::from_secs(60))
+            .with_idle_timeout(Duration::from_secs(60));
+
+        let server_ep = bind_minimal_loopback_endpoint(SecretKey::generate()).await?;
+        let _router = Router::builder(server_ep.clone())
+            .accept(iroh_blobs::ALPN, guarded)
+            .spawn();
+        let server_addr = server_ep.addr();
+
+        let peer_a = bind_minimal_loopback_endpoint(SecretKey::generate()).await?;
+        let peer_b = bind_minimal_loopback_endpoint(SecretKey::generate()).await?;
+
+        // Peer A opens 2 concurrent connections (at its per-peer cap of 2).
+        let c1 = timeout(TEST_TIMEOUT, peer_a.connect(server_addr.clone(), iroh_blobs::ALPN)).await??;
+        let b1 = timeout(TEST_TIMEOUT, iroh_blobs::get::request::get_blob(c1.clone(), tag.hash).bytes()).await??;
+        assert_eq!(&b1[..], payload);
+
+        let c2 = timeout(TEST_TIMEOUT, peer_a.connect(server_addr.clone(), iroh_blobs::ALPN)).await??;
+        let b2 = timeout(TEST_TIMEOUT, iroh_blobs::get::request::get_blob(c2.clone(), tag.hash).bytes()).await??;
+        assert_eq!(&b2[..], payload);
+
+        // Peer A's 3rd concurrent connection MUST be rejected while 2 global permits remain free.
+        assert_eq!(conn_sem.available_permits(), 2);
+        assert!(
+            try_fetch_blob(&peer_a, server_addr.clone(), tag.hash)
+                .await
+                .is_err(),
+            "3rd simultaneous blob connection from same peer must be rejected by per-peer cap"
+        );
+
+        // Peer B MUST still succeed using the remaining global permits.
+        let b_peer = try_fetch_blob(&peer_b, server_addr, tag.hash).await?;
+        assert_eq!(&b_peer[..], payload);
+
+        c1.close(0u32.into(), b"done");
+        c2.close(0u32.into(), b"done");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn guarded_blobs_closes_idle_connection_after_idle_timeout() -> Result<()> {
+        let dir = TempDir::new()?;
+        let db = Arc::new(Database::open(&dir.path().join("p2pstud.db"))?);
+        let store = BlobStore::load(dir.path().join("blobs")).await?;
+        let payload: &[u8] = b"idle blob timeout defense payload";
+        let tag = store.blobs().add_bytes(payload.to_vec()).await?;
+        let hash_hex = tag.hash.to_hex().to_string();
+        upsert_blob(&db, &hash_hex, Some("course/idle.txt"), payload.len() as u64, false, None)?;
+
+        let expected_gen = db.network_generation();
+        let scopes = vec![AuthorizedWorkspaceScope {
+            db: db.clone(),
+            swarm_id: db.swarm_id(),
+            is_open: true,
+        }];
+        let blobs = build_authorized_blobs_protocol_with_limits(
+            &store,
+            db.clone(),
+            scopes,
+            expected_gen,
+            Arc::new(tokio::sync::Semaphore::new(16)),
+            Arc::new(crate::p2p::sync::PeerRateLimiter::new(64, Duration::from_secs(10))),
+        );
+        let conn_sem = Arc::new(tokio::sync::Semaphore::new(2));
+        let peer_conns = Arc::new(crate::p2p::sync::PeerConcurrencyTracker::new(2));
+        let guarded = GuardedBlobsProtocol::new_multi(blobs, db, expected_gen, true, Vec::new())
+            .with_battery_pause_override(false)
+            .with_conn_semaphore(conn_sem.clone())
+            .with_peer_conns(peer_conns.clone())
+            .with_open_swarm_max_conn_lifetime(Duration::from_secs(60))
+            .with_idle_timeout(Duration::from_millis(200));
+
+        let server_ep = bind_minimal_loopback_endpoint(SecretKey::generate()).await?;
+        let _router = Router::builder(server_ep.clone())
+            .accept(iroh_blobs::ALPN, guarded)
+            .spawn();
+        let server_addr = server_ep.addr();
+
+        let idle_peer = bind_minimal_loopback_endpoint(SecretKey::generate()).await?;
+        let idle_conn = timeout(
+            TEST_TIMEOUT,
+            idle_peer.connect(server_addr.clone(), iroh_blobs::ALPN),
+        )
+        .await??;
+
+        // Wait for the server to close the silent idle connection after 200ms idle timeout.
+        let closed_reason = timeout(Duration::from_secs(3), idle_conn.closed()).await?;
+        let reason_str = format!("{closed_reason:?}");
+        assert!(
+            reason_str.contains("idle_timeout") || reason_str.contains("ApplicationClosed"),
+            "idle blob connection should be closed by idle_timeout, got: {reason_str}"
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while (conn_sem.available_permits() < 2 || peer_conns.active_count(idle_peer.id()) > 0)
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(conn_sem.available_permits(), 2);
+        assert_eq!(peer_conns.active_count(idle_peer.id()), 0);
         Ok(())
     }
 }

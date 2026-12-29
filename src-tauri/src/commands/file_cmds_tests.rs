@@ -1149,7 +1149,9 @@ async fn raw_binary_import_zip_bytes_and_native_drop_import_zip_file_match_hashe
 
 #[test]
 fn extract_raw_ipc_body_bounded_rejects_oversized_payload_before_cloning() {
-    let body = tauri::ipc::InvokeBody::Raw(vec![0xAB; 17]);
+    let raw_vec = vec![0xAB; 17];
+    let raw_ptr = raw_vec.as_ptr();
+    let body = tauri::ipc::InvokeBody::Raw(raw_vec);
     let err = extract_raw_ipc_body_bounded(&body, 16, "upload_file_bytes").unwrap_err();
     assert!(
         err.contains("exceeds") && err.contains("upload_file_bytes"),
@@ -1159,5 +1161,28 @@ fn extract_raw_ipc_body_bounded_rejects_oversized_payload_before_cloning() {
     let ok = extract_raw_ipc_body_bounded(&body, 17, "upload_file_bytes")
         .expect("payload at exact limit should succeed");
     assert_eq!(ok.len(), 17);
+    assert_eq!(
+        ok.as_ptr(),
+        raw_ptr,
+        "extract_raw_ipc_body_bounded must return a zero-copy borrow of the raw IPC buffer"
+    );
+}
+
+#[tokio::test]
+async fn stage_raw_upload_slice_spools_non_images_to_tempfile_without_heap_duplication() {
+    let payload = vec![0x42u8; 512 * 1024 + 17];
+    let staged = stage_raw_upload_slice(&payload)
+        .await
+        .expect("non-image payload should stage to tempfile");
+    match staged {
+        StagedRawUpload::TempFile { file, size_bytes } => {
+            assert_eq!(size_bytes, payload.len() as u64);
+            let on_disk = std::fs::read(file.path()).expect("read staged tempfile");
+            assert_eq!(on_disk, payload);
+        }
+        StagedRawUpload::StrippedImage(_) => {
+            panic!("non-image payload must spool to TempFile, not in-memory StrippedImage");
+        }
+    }
 }
 
