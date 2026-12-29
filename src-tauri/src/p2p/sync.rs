@@ -26,7 +26,6 @@ pub const DEFAULT_SYNC_ALPN: &[u8] = b"/p2pstud/sync/1";
 /// Constant private-swarm sync ALPN (F-01): leaks zero passphrase-derived bits in cleartext TLS ClientHello.
 /// Private swarm isolation is enforced cryptographically via Argon2id-keyed `SwarmAuthChallenge`.
 pub const PRIVATE_SYNC_ALPN: &[u8] = b"/p2pstud/sync/2";
-pub const SYNC_ALPN: &[u8] = b"/p2pstud/sync/1";
 pub const SYNC_BATCH_LIMIT: usize = 500;
 /// Maximum lifetime of an authenticated private-swarm peer session before re-authentication is required (F-08).
 pub const SWARM_AUTH_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
@@ -439,7 +438,8 @@ pub fn verify_swarm_auth_mac_with_key(
 
 /// Compute a keyed-BLAKE3 MAC bound to `role` ("client" | "server"), canonical client/server IDs,
 /// and the per-handshake nonce.
-pub fn compute_swarm_auth_mac(
+#[cfg(test)]
+fn compute_swarm_auth_mac(
     secret: &str,
     role: &str,
     client_id: &str,
@@ -451,7 +451,8 @@ pub fn compute_swarm_auth_mac(
 }
 
 /// Constant-time verification of a private-swarm authentication MAC.
-pub fn verify_swarm_auth_mac(
+#[cfg(test)]
+fn verify_swarm_auth_mac(
     secret: &str,
     role: &str,
     client_id: &str,
@@ -570,7 +571,8 @@ pub fn get_network_domain(db: &Database) -> String {
     "/p2pstud/sync/1".to_string()
 }
 
-pub fn create_receipt_payload(
+#[cfg(test)]
+fn create_receipt_payload(
     hash: &str,
     seeder: &str,
     recipient: &str,
@@ -1932,7 +1934,8 @@ pub fn record_authenticated_swarm_peer_for_gen(
     record_authenticated_swarm_peer_for_swarm(peer_id, db.swarm_id(), expected_gen, db);
 }
 
-pub fn record_authenticated_swarm_peer(peer_id: iroh::EndpointId) {
+#[cfg(test)]
+fn record_authenticated_swarm_peer(peer_id: iroh::EndpointId) {
     insert_authenticated_swarm_peer_for_swarm_at(
         peer_id,
         DEFAULT_SWARM_ID,
@@ -2042,11 +2045,6 @@ pub(crate) fn peer_blob_stream_rate_limiter() -> &'static Arc<PeerRateLimiter> {
     LIMITER.get_or_init(|| Arc::new(PeerRateLimiter::new(120, std::time::Duration::from_secs(10))))
 }
 
-/// Rate limit incoming multiplexed blob streams per peer.
-pub fn check_peer_blob_stream_rate_limit(peer_id: iroh::EndpointId) -> bool {
-    peer_blob_stream_rate_limiter().check(peer_id)
-}
-
 fn register_active_peer_in_swarm_gen(
     entries: &mut Vec<ActivePeerEntry>,
     peer_id: iroh::EndpointId,
@@ -2137,22 +2135,13 @@ pub fn register_active_peer_for_gen(peer_id: iroh::EndpointId, expected_gen: u64
     register_active_peer_for_swarm(peer_id, db.swarm_id(), expected_gen, db);
 }
 
-pub fn register_verified_active_peer_for_gen(
-    peer_id: iroh::EndpointId,
-    expected_gen: u64,
-    db: &Database,
-) {
-    let swarm_id = db.swarm_id();
-    db.run_for_generation(expected_gen, || {
-        register_active_peer_with_tier_swarm_gen(peer_id, swarm_id, expected_gen, true);
-    });
-}
-
-pub fn register_active_peer(peer_id: iroh::EndpointId) {
+#[cfg(test)]
+fn register_active_peer(peer_id: iroh::EndpointId) {
     register_active_peer_with_tier_swarm_gen(peer_id, DEFAULT_SWARM_ID, 0, false);
 }
 
-pub fn register_verified_active_peer(peer_id: iroh::EndpointId) {
+#[cfg(test)]
+fn register_verified_active_peer(peer_id: iroh::EndpointId) {
     register_active_peer_with_tier_swarm_gen(peer_id, DEFAULT_SWARM_ID, 0, true);
 }
 
@@ -2393,7 +2382,8 @@ pub fn record_peer_synced_for_gen(peer_id: iroh::EndpointId, expected_gen: u64, 
 }
 
 /// Record that a catalog sync with `peer_id` completed successfully right now.
-pub fn record_peer_synced(peer_id: iroh::EndpointId) {
+#[cfg(test)]
+fn record_peer_synced(peer_id: iroh::EndpointId) {
     let now = std::time::Instant::now();
     let mut lock = peer_sync_states()
         .lock()
@@ -2419,7 +2409,8 @@ pub fn is_peer_sync_due_for_swarm(
 }
 
 /// Fast non-mutating check whether a peer is currently eligible for a background sync.
-pub fn is_peer_sync_due(peer_id: iroh::EndpointId, cooldown: std::time::Duration) -> bool {
+#[cfg(test)]
+fn is_peer_sync_due(peer_id: iroh::EndpointId, cooldown: std::time::Duration) -> bool {
     is_peer_sync_due_for_swarm(peer_id, DEFAULT_SWARM_ID, cooldown)
 }
 
@@ -2497,7 +2488,8 @@ pub fn authenticated_swarms_for_peer(
 /// Return the remaining authentication TTL if `peer_id` cryptographically authenticated
 /// in `active_gen` within `SWARM_AUTH_TTL`, or `None` if unauthenticated, wrong generation,
 /// or expired (F-03, F-08). Never falls back to `ACTIVE_SWARM_PEERS`.
-pub fn authenticated_swarm_peer_remaining_ttl(
+#[cfg(test)]
+fn authenticated_swarm_peer_remaining_ttl(
     peer_id: iroh::EndpointId,
     active_gen: u64,
 ) -> Option<std::time::Duration> {
@@ -2515,13 +2507,15 @@ pub fn authenticated_swarm_peer_remaining_ttl(
 }
 
 /// Check whether `peer_id` has cryptographically authenticated for `active_gen` within `SWARM_AUTH_TTL` (F-03, F-08).
-pub fn is_authenticated_swarm_peer_for_gen(peer_id: iroh::EndpointId, active_gen: u64) -> bool {
+#[cfg(test)]
+fn is_authenticated_swarm_peer_for_gen(peer_id: iroh::EndpointId, active_gen: u64) -> bool {
     authenticated_swarm_peer_remaining_ttl(peer_id, active_gen).is_some()
 }
 
 /// Check whether `peer_id` is present in `authenticated_swarm_peers` within `SWARM_AUTH_TTL`.
 /// SECURITY (F-03, F-08): Never falls back to `ACTIVE_SWARM_PEERS`.
-pub fn is_authenticated_swarm_peer(peer_id: iroh::EndpointId) -> bool {
+#[cfg(test)]
+fn is_authenticated_swarm_peer(peer_id: iroh::EndpointId) -> bool {
     let Ok(lock) = authenticated_swarm_peers().read() else {
         return false;
     };
@@ -2886,7 +2880,8 @@ pub async fn sync_catalog_with_peers_if_due(
 }
 
 /// Populate `is_cached` on each catalog record using bounded-parallel `store.blobs().status()` calls.
-pub async fn populate_records_is_cached(
+#[cfg(test)]
+async fn populate_records_is_cached(
     store: &iroh_blobs::store::fs::FsStore,
     records: &mut [BlobRecord],
 ) {
@@ -3294,12 +3289,6 @@ fn build_broadcast_peer_addr(
         }
     }
     peer_addr
-}
-
-/// Broadcast a catalog mutation event to all actively connected swarm peers.
-pub async fn broadcast_catalog_event(endpoint: &Endpoint, alpn: &[u8], msg: SyncMessage) {
-    // Dropping the returned JoinHandles detaches the spawned tasks so production callers remain non-blocking.
-    let _ = broadcast_catalog_event_inner(endpoint, None, None, None, alpn, msg).await;
 }
 
 /// Broadcast a catalog mutation event to peers of the workspace represented by `db`, deriving

@@ -26,7 +26,6 @@ use crate::p2p::sync::{
 use crate::storage::db::{Database, SwarmId};
 
 pub type NodeId = EndpointId;
-pub type NodeAddr = EndpointAddr;
 
 /// Maximum number of hashes accepted in a single `GetManyRequest` to bound SQLite work.
 const MAX_GET_MANY_HASHES: usize = 256;
@@ -508,12 +507,14 @@ impl GuardedBlobsProtocol {
         self
     }
 
-    pub fn with_conn_semaphore(mut self, conn_semaphore: Arc<tokio::sync::Semaphore>) -> Self {
+    #[cfg(test)]
+    fn with_conn_semaphore(mut self, conn_semaphore: Arc<tokio::sync::Semaphore>) -> Self {
         self.conn_semaphore = conn_semaphore;
         self
     }
 
-    pub fn with_open_swarm_max_conn_lifetime(
+    #[cfg(test)]
+    fn with_open_swarm_max_conn_lifetime(
         mut self,
         max_lifetime: std::time::Duration,
     ) -> Self {
@@ -777,7 +778,8 @@ impl IrohEngine {
     /// Pre-warms Argon2id auth keys off async worker threads (HIGH-4) and shuts down the
     /// previous `Router` before spawning the replacement to eliminate dual-router `accept()`
     /// competition when background tasks still hold cloned `IrohEngine` handles (HIGH-6).
-    pub async fn update_network_alpn(&mut self, db: Arc<Database>) {
+    #[cfg(test)]
+    pub(crate) async fn update_network_alpn(&mut self, db: Arc<Database>) {
         let precomputed = prewarm_enabled_workspace_keys(&db).await;
         self.update_network_alpn_with_keys(db, &precomputed).await;
     }
