@@ -5,17 +5,17 @@ import {
   ShieldCheck,
   Zap,
   FolderOpen,
-  Trash2,
+  Trash,
   Power,
   Laptop,
   Database as DatabaseIcon,
   Sparkles,
-  ShieldAlert,
+  ShieldExclamationPoint,
   RotateCcw,
 } from 'lucide-react';
 import { StorageStats, BlockedFileRecord } from '../../types';
 import { formatGigabytes } from '../../utils/formatters';
-import { FormField, StatusBanner } from '../ui';
+import { FormField, RestartRequiredBanner, StatusBanner } from '../ui';
 import { useAutoSaveSetting } from '../../hooks/useAutoSaveSetting';
 import { SaveStatusPill, combineSaveStatuses } from './SaveStatusPill';
 
@@ -267,7 +267,7 @@ export const CacheAllocationCard: React.FC<StorageCardProps> = ({ stats, onStats
           onClick={handlePurgeCache}
           className="px-3 py-2 bg-red-50 hover:bg-red-100 text-red-700 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
         >
-          <Trash2 className="w-3.5 h-3.5 text-red-600" />
+          <Trash className="w-3.5 h-3.5 text-red-600" />
           Purge Unpinned Cache
         </button>
       </div>
@@ -380,18 +380,18 @@ export const CacheLocationCard: React.FC = () => {
             </div>
           )}
         </FormField>
-        <StatusBanner
-          urgency={cacheDirFeedback?.isError ? 'assertive' : 'polite'}
-          visible={Boolean(cacheDirFeedback)}
-          keepMounted
-          className={`p-2 rounded text-[11px] font-medium ${
-            cacheDirFeedback?.isError
-              ? 'bg-red-50 text-red-700 border border-red-200'
-              : 'bg-emerald-50 text-emerald-800 border border-emerald-200'
-          }`}
-        >
-          {cacheDirFeedback?.msg}
-        </StatusBanner>
+        {cacheDirFeedback && !cacheDirFeedback.isError ? (
+          <RestartRequiredBanner message={cacheDirFeedback.msg} />
+        ) : (
+          <StatusBanner
+            urgency="assertive"
+            visible={Boolean(cacheDirFeedback?.isError)}
+            keepMounted
+            className="p-2 rounded text-[11px] font-medium bg-red-50 text-red-700 border border-red-200"
+          >
+            {cacheDirFeedback?.msg}
+          </StatusBanner>
+        )}
       </div>
     </div>
   );
@@ -518,7 +518,7 @@ export const BlockedContentCard: React.FC = () => {
     <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-xs space-y-3">
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2">
-          <ShieldAlert className="w-4 h-4 text-red-600" />
+          <ShieldExclamationPoint className="w-4 h-4 text-red-600" />
           <h3 className="text-sm font-bold text-slate-900">Locally Blocked Content</h3>
         </div>
         <span className="text-[10px] font-mono bg-red-50 text-red-700 border border-red-200 px-2 py-0.5 rounded">

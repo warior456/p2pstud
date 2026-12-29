@@ -363,7 +363,8 @@ describe('NetworkSettings workflows', () => {
 
     // Connect without relay URL
     const peerOneId = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
-    await user.type(peerInput, peerOneId);
+    await user.click(peerInput);
+    await user.paste(peerOneId);
     await user.click(connectBtn);
 
     await waitFor(() => {
@@ -380,8 +381,10 @@ describe('NetworkSettings workflows', () => {
 
     // Connect with explicit relay URL
     const peerTwoId = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
-    await user.type(peerInput, peerTwoId);
-    await user.type(relayInput, 'https://custom-relay.example/');
+    await user.click(peerInput);
+    await user.paste(peerTwoId);
+    await user.click(relayInput);
+    await user.paste('https://custom-relay.example/');
     await user.click(connectBtn);
 
     await waitFor(() => {

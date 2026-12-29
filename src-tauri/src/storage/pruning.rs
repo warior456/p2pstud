@@ -17,6 +17,7 @@ use crate::storage::blob_tracker::delete_blob;
 use crate::storage::db::Database;
 
 pub const TWO_YEARS_SECS: i64 = 63_072_000;
+pub const FIVE_YEARS_SECS: i64 = 157_766_400;
 /// Retention window for remote (non-local-origin) deletion tombstones (90 days).
 pub const REMOTE_TOMBSTONE_TTL_SECS: i64 = 90 * 86_400;
 

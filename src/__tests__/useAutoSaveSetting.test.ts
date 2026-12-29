@@ -374,4 +374,102 @@ describe('useAutoSaveSetting', () => {
     second.unmount();
     expect(onSaveResolved).toHaveBeenCalledTimes(1);
   });
+
+  it('cancelPending clears pending debounced saves, prevents onSave after timer elapses, and skips unmount flush', async () => {
+    vi.useFakeTimers();
+    const onSave = vi.fn().mockResolvedValue(undefined);
+
+    const { result, unmount } = renderHook(() =>
+      useAutoSaveSetting<number>({
+        initialValue: 5,
+        onSave,
+        debounceMs: 300,
+      })
+    );
+
+    act(() => {
+      result.current.setValue(20);
+    });
+    expect(result.current.value).toBe(20);
+    expect(result.current.status).toBe('saving');
+    expect(result.current.isSaving).toBe(true);
+    expect(onSave).not.toHaveBeenCalled();
+
+    act(() => {
+      vi.advanceTimersByTime(150);
+      result.current.cancelPending();
+    });
+
+    expect(result.current.status).toBe('idle');
+    expect(result.current.isSaving).toBe(false);
+
+    await act(async () => {
+      vi.advanceTimersByTime(500);
+      await Promise.resolve();
+    });
+    expect(onSave).not.toHaveBeenCalled();
+    expect(result.current.status).toBe('idle');
+
+    // Unmounting after cancelPending must not flush the cancelled value
+    unmount();
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it('cancelPending drops in-flight completion and rejection updates and resets status from saving to idle', async () => {
+    const first = createDeferred<void>();
+    const second = createDeferred<void>();
+    const onSave = vi
+      .fn()
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise);
+
+    const { result } = renderHook(() =>
+      useAutoSaveSetting<string>({
+        initialValue: 'initial',
+        onSave,
+      })
+    );
+
+    // 1. In-flight save cancelled before resolution
+    act(() => {
+      result.current.setValue('first-draft');
+    });
+    expect(result.current.status).toBe('saving');
+    expect(onSave).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      result.current.cancelPending();
+    });
+    expect(result.current.status).toBe('idle');
+    expect(result.current.isSaving).toBe(false);
+
+    await act(async () => {
+      first.resolve();
+      await first.promise;
+    });
+    // Late resolution must be dropped (status remains idle, not saved)
+    expect(result.current.status).toBe('idle');
+    expect(result.current.error).toBeNull();
+
+    // 2. In-flight save cancelled before rejection
+    act(() => {
+      result.current.setValue('second-draft');
+    });
+    expect(result.current.status).toBe('saving');
+    expect(onSave).toHaveBeenCalledTimes(2);
+
+    act(() => {
+      result.current.cancelPending();
+    });
+    expect(result.current.status).toBe('idle');
+
+    await act(async () => {
+      second.reject(new Error('Cancelled IPC failed'));
+      await Promise.resolve();
+    });
+    // Late rejection must be dropped (no error status, no rollback)
+    expect(result.current.status).toBe('idle');
+    expect(result.current.error).toBeNull();
+    expect(result.current.value).toBe('second-draft');
+  });
 });

@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useId } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { ShieldAlert, ShieldX, Copy, Check, X, AlertTriangle, AlertOctagon, Info } from 'lucide-react';
+import { ShieldExclamationPoint, ShieldX, Copy, Check, X, TriangleExclamationPoint, OctagonExclamationPoint, Info } from 'lucide-react';
 import { FileEntry, QuarantineInfo } from '../../types';
 import { FormField, IconButton } from '../ui';
 import { ModalDialog } from './ModalDialog';
@@ -92,9 +92,9 @@ export const SecurityDetailsModal: React.FC<SecurityDetailsModalProps> = ({
               }`}
             >
               {isQuarantined ? (
-                <ShieldAlert className="w-5 h-5 text-red-600" aria-hidden="true" />
+                <ShieldExclamationPoint className="w-5 h-5 text-red-600" aria-hidden="true" />
               ) : (
-                <AlertTriangle className="w-5 h-5 text-amber-600" aria-hidden="true" />
+                <TriangleExclamationPoint className="w-5 h-5 text-amber-600" aria-hidden="true" />
               )}
             </div>
             <div>
@@ -136,7 +136,7 @@ export const SecurityDetailsModal: React.FC<SecurityDetailsModalProps> = ({
           {isQuarantined ? (
             <div className="p-4 bg-red-50 border border-red-200 rounded-xl space-y-2">
               <div className="flex items-center gap-2 text-xs font-bold text-red-900">
-                <AlertOctagon className="w-4 h-4 text-red-600 shrink-0" aria-hidden="true" />
+                <OctagonExclamationPoint className="w-4 h-4 text-red-600 shrink-0" aria-hidden="true" />
                 <span>Strict Security Lockout Active</span>
               </div>
               <p className="text-xs text-red-700 leading-relaxed">
@@ -147,7 +147,7 @@ export const SecurityDetailsModal: React.FC<SecurityDetailsModalProps> = ({
           ) : (
             <div className="p-4 bg-amber-50 border border-amber-200 rounded-xl space-y-2">
               <div className="flex items-center gap-2 text-xs font-bold text-amber-900">
-                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" aria-hidden="true" />
+                <TriangleExclamationPoint className="w-4 h-4 text-amber-600 shrink-0" aria-hidden="true" />
                 <span>Early Warning Flag ({reportCount} / 5 reports)</span>
               </div>
               <p className="text-xs text-amber-700 leading-relaxed">

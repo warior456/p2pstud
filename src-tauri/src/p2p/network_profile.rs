@@ -16,7 +16,6 @@ use crate::storage::db::Database;
 
 pub const MAX_CAMPUS_BACKGROUND_BPS: u64 = 512 * 1024; // 512 KB/s
 pub const MAX_LECTURE_BACKGROUND_BPS: u64 = 128 * 1024; // 128 KB/s
-pub const LEDBAT_RTT_THRESHOLD_MS: u64 = 150;
 
 static CACHED_SSID: RwLock<Option<(Option<String>, Instant)>> = RwLock::new(None);
 const CACHE_TTL_SECS: u64 = 60;
@@ -304,14 +303,6 @@ pub fn resolve_network_profile(
     // Default to Campus (conservative stealth mode) if SSID cannot be determined
     set_campus_stealth_flag(true);
     (NetworkProfile::Campus, None)
-}
-
-/// Check what discovery flags are permitted for a given profile.
-pub fn is_discovery_allowed(profile: NetworkProfile) -> (bool, bool) {
-    match profile {
-        NetworkProfile::Campus => (false, false), // DHT disabled, mDNS disabled
-        NetworkProfile::Trusted => (true, true),  // DHT enabled, mDNS enabled
-    }
 }
 
 /// Check if the host operating system is currently running on battery power (discharging).
@@ -787,22 +778,33 @@ mod tests {
     }
 
     #[test]
-    fn test_eduroam_stealth_disables_dht_and_mdns() {
+    fn test_eduroam_stealth_activates_campus_stealth_flag() {
+        let _sync_guard = crate::p2p::sync::global_sync_state_test_lock().blocking_lock();
         let (_dir, db) = make_test_db();
         // Eduroam is pre-seeded as 'campus' in migration 0007
-        let profile = get_rule_for_ssid(&db, "eduroam").unwrap();
-        assert_eq!(profile, Some(NetworkProfile::Campus));
+        let rule = get_rule_for_ssid(&db, "eduroam").unwrap();
+        assert_eq!(rule, Some(NetworkProfile::Campus));
 
-        let (dht, mdns) = is_discovery_allowed(profile.unwrap());
-        assert!(!dht, "DHT must be disabled in campus stealth mode");
-        assert!(!mdns, "mDNS must be disabled in campus stealth mode");
+        let (profile, _) = resolve_network_profile(&db, Some("eduroam"));
+        assert_eq!(profile, NetworkProfile::Campus);
+        assert!(
+            is_campus_stealth_active(),
+            "eduroam must activate campus stealth mode (suppressing LAN broadcasts and direct UDP)"
+        );
     }
 
     #[test]
-    fn test_trusted_profile_enables_discovery() {
-        let (dht, mdns) = is_discovery_allowed(NetworkProfile::Trusted);
-        assert!(dht, "DHT must be enabled in trusted mode");
-        assert!(mdns, "mDNS must be enabled in trusted mode");
+    fn test_trusted_profile_clears_campus_stealth_flag() {
+        let _sync_guard = crate::p2p::sync::global_sync_state_test_lock().blocking_lock();
+        let (_dir, db) = make_test_db();
+        save_ssid_rule(&db, "MyHomeFiber_5G", "trusted").unwrap();
+
+        let (profile, _) = resolve_network_profile(&db, Some("MyHomeFiber_5G"));
+        assert_eq!(profile, NetworkProfile::Trusted);
+        assert!(
+            !is_campus_stealth_active(),
+            "explicitly trusted SSID must clear campus stealth mode"
+        );
     }
 
     #[test]
