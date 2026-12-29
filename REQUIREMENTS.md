@@ -47,7 +47,7 @@
 | R2.13 | **Anchor-Based Rendezvous**: Add an authenticated peer-introducer endpoint in `anchor.rs` (Iroh QUIC/443 or HTTPS) to remove public `ntfy` dependency, 4096-byte payload caps, and public spam | Should | 📋 Planned |
 | R2.14 | **Invite Links / QR Codes**: Bundle swarm passphrase + 1–2 online peer/anchor tickets for zero-config private study-group onboarding (paired with PEX) | Should | 📋 Planned |
 | R2.15 | **Optional Mainline DHT (BEP 44 / `pkarr`) Discovery**: Zero-server global fallback strictly for **Trusted networks only** (disabled on Campus stealth) | Could | 📋 Planned |
-| R2.16 | **Align `is_discovery_allowed` Policy (`network_profile.rs`)**: Either wire `is_discovery_allowed` into `IrohEngine::start` / `lan_discovery` or remove the dead DHT/mDNS stub so policy matches actual runtime behavior | Should | 📋 Planned |
+| R2.16 | **Align `is_discovery_allowed` Policy (`network_profile.rs`)**: Either wire `is_discovery_allowed` into `IrohEngine::start` / `lan_discovery` or remove the dead DHT/mDNS stub so policy matches actual runtime behavior | Should | ✅ |
 | R2.17 | **Argon2id `derive_sync_alpn` (`sync.rs`)**: Replace single-round BLAKE3 ALPN derivation with the cached Argon2id master key from `rendezvous.rs` (coordinate as a protocol bump) | Should | 📋 Planned |
 
 ---
