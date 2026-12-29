@@ -6477,6 +6477,24 @@ p2pstud.app/Contents/Resources/App Icon.icns";
     }
 
     #[tokio::test]
+    async fn reapprove_path_for_at_never_extends_expired_ttl() {
+        let (state, dir) = AppState::new_for_test().await;
+        let path = dir.path().join("expired_export.zip");
+        let path_str = path.to_string_lossy().to_string();
+
+        // Simulate an approval timestamp already past the 120s F-10 TTL window.
+        let expired = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(180))
+            .expect("instant subtraction");
+        state.reapprove_path_for_at(crate::ApprovalPurpose::WriteBackupExport, &path_str, expired);
+
+        assert!(
+            !state.is_path_approved_for(crate::ApprovalPurpose::WriteBackupExport, &path_str),
+            "re-approval must never resurrect or extend an expired F-10 path approval"
+        );
+    }
+
+    #[tokio::test]
     async fn prepare_app_restart_releases_store_lock_and_checkpoints_sqlite_wal() {
         let (state, _dir) = AppState::new_for_test().await;
         let blob_dir = state.data_dir.join("blobs");

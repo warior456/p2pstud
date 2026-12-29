@@ -301,6 +301,10 @@ pub struct NativeFileDropPayload {
     pub rejected: Vec<String>,
 }
 
+/// Maximum number of OS-dropped files approved in a single drag-and-drop batch so a
+/// giant drop cannot evict earlier entries from `AppState::approved_paths` (`MAX_APPROVED_PATHS`).
+const MAX_DROPPED_FILES_PER_BATCH: usize = 256;
+
 /// Inspect OS-dropped filesystem paths on the Rust backend, register regular files in
 /// `AppState`'s AUDIT-09 / F-10 allowlist, and reject directories or non-regular files
 /// with clear user-facing error descriptions.
@@ -311,7 +315,15 @@ pub(crate) fn process_dropped_paths(
     let mut files = Vec::new();
     let mut rejected = Vec::new();
 
-    for path in paths {
+    if paths.len() > MAX_DROPPED_FILES_PER_BATCH {
+        rejected.push(format!(
+            "Dropped {} items (limit is {} per batch; extra items were skipped)",
+            paths.len(),
+            MAX_DROPPED_FILES_PER_BATCH
+        ));
+    }
+
+    for path in paths.iter().take(MAX_DROPPED_FILES_PER_BATCH) {
         let display_name = path
             .file_name()
             .and_then(|n| n.to_str())
