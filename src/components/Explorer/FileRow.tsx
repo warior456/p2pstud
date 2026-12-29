@@ -3,17 +3,17 @@ import {
   Folder, 
   FileText, 
   Cloud, 
-  ArrowUpCircle, 
+  CircleArrowUp, 
   Pin, 
-  Loader2, 
-  MoreVertical,
+  LoaderCircle, 
+  EllipsisVertical,
   Download,
   Eye,
   Copy,
   Check,
-  Trash2,
+  Trash,
   HardDriveDownload,
-  AlertTriangle,
+  TriangleExclamationPoint,
   User,
   Vote,
   Sprout,
@@ -23,7 +23,7 @@ import {
   Star,
   ThumbsUp,
   ThumbsDown,
-  ShieldAlert,
+  ShieldExclamationPoint,
   Archive,
   Ban
 } from 'lucide-react';
@@ -243,7 +243,7 @@ export const FileRow: React.FC<FileRowProps> = React.memo(({
       case 'cached':
         return (
           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-medium bg-blue-50 text-blue-700">
-            <ArrowUpCircle className="w-3.5 h-3.5 text-blue-500" />
+            <CircleArrowUp className="w-3.5 h-3.5 text-blue-500" />
             Seeding
           </span>
         );
@@ -257,7 +257,7 @@ export const FileRow: React.FC<FileRowProps> = React.memo(({
       case 'downloading':
         return (
           <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium bg-orange-50 text-orange-700 border border-orange-200/70 whitespace-nowrap">
-            <Loader2
+            <LoaderCircle
               className="w-3.5 h-3.5 text-orange-500 animate-spin motion-reduce:animate-none"
               aria-hidden="true"
             />
@@ -293,7 +293,7 @@ export const FileRow: React.FC<FileRowProps> = React.memo(({
       menuItems.push({
         id: 'delete-folder',
         label: 'Delete Folder',
-        icon: <Trash2 className="w-3.5 h-3.5 text-red-600" />,
+        icon: <Trash className="w-3.5 h-3.5 text-red-600" />,
         className: 'hover:bg-red-50 text-red-600 font-medium cursor-pointer',
         restoreFocus: false,
         onSelect: () => onDeleteFolder(file.name),
@@ -402,7 +402,7 @@ export const FileRow: React.FC<FileRowProps> = React.memo(({
     menuItems.push({
       id: 'inspect-security',
       label: 'View Threat Details',
-      icon: <ShieldAlert className="w-3.5 h-3.5 text-amber-600" />,
+      icon: <ShieldExclamationPoint className="w-3.5 h-3.5 text-amber-600" />,
       className: 'hover:bg-amber-50 text-amber-800 font-medium',
       restoreFocus: false,
       onSelect: () => onInspectSecurity(file),
@@ -413,7 +413,7 @@ export const FileRow: React.FC<FileRowProps> = React.memo(({
     menuItems.push({
       id: 'report-dangerous',
       label: 'Report Dangerous / Malicious',
-      icon: <ShieldAlert className="w-3.5 h-3.5 text-red-600" />,
+      icon: <ShieldExclamationPoint className="w-3.5 h-3.5 text-red-600" />,
       className: 'hover:bg-red-50 text-red-600',
       onSelect: () => {
         const reason = window.prompt(
@@ -451,7 +451,7 @@ export const FileRow: React.FC<FileRowProps> = React.memo(({
       menuItems.push({
         id: 'delete-my-file',
         label: 'Delete My File',
-        icon: <Trash2 className="w-3.5 h-3.5 text-red-600" />,
+        icon: <Trash className="w-3.5 h-3.5 text-red-600" />,
         className: 'hover:bg-red-50 text-red-600 font-medium',
         restoreFocus: false,
         onSelect: () => {
@@ -589,7 +589,7 @@ export const FileRow: React.FC<FileRowProps> = React.memo(({
         {file.is_dir ? (
           <Folder className="w-5 h-5 text-blue-500 fill-blue-50 shrink-0" />
         ) : file.is_quarantined ? (
-          <ShieldAlert className="w-5 h-5 text-red-600 shrink-0 animate-pulse motion-reduce:animate-none" />
+          <ShieldExclamationPoint className="w-5 h-5 text-red-600 shrink-0 animate-pulse motion-reduce:animate-none" />
         ) : (
           <FileText className="w-5 h-5 text-fg-icon shrink-0" />
         )}
@@ -616,7 +616,7 @@ export const FileRow: React.FC<FileRowProps> = React.memo(({
                 className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-red-100 text-red-800 border border-red-300 hover:bg-red-200 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500 focus-visible:ring-inset"
                 title={`Quarantined by community security reports (${file.quarantine_report_count || 5}+ reports). Click to inspect threat details.`}
               >
-                <ShieldAlert className="w-3 h-3 text-red-600" />
+                <ShieldExclamationPoint className="w-3 h-3 text-red-600" />
                 ⛔ Quarantined ({file.quarantine_report_count || 5} reports)
               </button>
             ) : (file.quarantine_report_count || 0) > 0 ? (
@@ -630,7 +630,7 @@ export const FileRow: React.FC<FileRowProps> = React.memo(({
                 className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-semibold bg-amber-100 text-amber-800 border border-amber-300 hover:bg-amber-200 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 focus-visible:ring-inset"
                 title={`Reported as suspicious by ${file.quarantine_report_count} peer(s). Click to inspect threat details.`}
               >
-                <ShieldAlert className="w-3 h-3 text-amber-600" />
+                <ShieldExclamationPoint className="w-3 h-3 text-amber-600" />
                 ⚠️ Flagged ({file.quarantine_report_count})
               </button>
             ) : null}
@@ -648,7 +648,7 @@ export const FileRow: React.FC<FileRowProps> = React.memo(({
                 className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-100 text-amber-800 border border-amber-300"
                 title={`${deleteVotes.length} delete vote(s), ${keepVotes.length} keep vote(s). Delete consensus: ${deleteRatio}%. Deletion requires >= 3 delete votes and >= 86% ratio.`}
               >
-                <AlertTriangle className="w-3 h-3 text-amber-600" />
+                <TriangleExclamationPoint className="w-3 h-3 text-amber-600" />
                 {deleteVotes.length}🗑️ {keepVotes.length > 0 ? `| ${keepVotes.length}🛡️` : ''} ({deleteRatio}%)
               </span>
             ) : null}
@@ -824,7 +824,7 @@ export const FileRow: React.FC<FileRowProps> = React.memo(({
           open={menuOpen}
           onOpenChange={setMenuOpen}
           triggerLabel={`Actions for ${file.name}`}
-          triggerIcon={<MoreVertical className="w-4 h-4" />}
+          triggerIcon={<EllipsisVertical className="w-4 h-4" />}
           triggerClassName="inline-flex items-center justify-center min-w-6 min-h-6 p-1 rounded hover:bg-gray-200 text-gray-400 hover:text-gray-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-1"
         />
       </div>

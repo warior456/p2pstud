@@ -2,12 +2,12 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import * as pdfjsLib from 'pdfjs-dist';
 import 'pdfjs-dist/web/pdf_viewer.css';
 import {
-  AlertTriangle,
+  TriangleExclamationPoint,
   ChevronLeft,
   ChevronRight,
   Download,
   ExternalLink,
-  Loader2,
+  LoaderCircle,
   PanelLeft,
   RefreshCw,
   ZoomIn,
@@ -755,7 +755,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
               aria-live="polite"
               className="my-auto flex flex-col items-center gap-2 text-fg-muted"
             >
-              <Loader2 className="w-8 h-8 animate-spin text-blue-600" aria-hidden="true" />
+              <LoaderCircle className="w-8 h-8 animate-spin text-blue-600" aria-hidden="true" />
               <p className="text-sm">
                 {isLoading ? 'Loading PDF from the swarm...' : 'Rendering PDF slides...'}
               </p>
@@ -766,7 +766,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
             <div role="alert" className="my-auto w-full flex items-center justify-center">
               <div className="max-w-md w-full bg-white border border-red-200 rounded-xl shadow-sm p-6 text-center space-y-4">
                 <div className="mx-auto w-10 h-10 rounded-full bg-red-50 flex items-center justify-center">
-                  <AlertTriangle className="w-5 h-5 text-red-600" aria-hidden="true" />
+                  <TriangleExclamationPoint className="w-5 h-5 text-red-600" aria-hidden="true" />
                 </div>
                 <div className="space-y-1.5">
                   <h2 className="text-sm font-semibold text-gray-900">

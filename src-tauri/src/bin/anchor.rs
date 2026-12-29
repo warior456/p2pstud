@@ -1350,7 +1350,11 @@ mod tests {
         )
         .await?;
         assert!(
-            p2pstud_lib::p2p::sync::is_authenticated_swarm_peer(anchor_id),
+            p2pstud_lib::p2p::sync::is_authenticated_swarm_peer_for_swarm(
+                anchor_id,
+                peer_db.swarm_id(),
+                peer_db.network_generation(),
+            ),
             "ensure_private_swarm_auth must authenticate with anchor"
         );
 

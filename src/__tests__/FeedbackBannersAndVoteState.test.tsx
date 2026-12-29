@@ -1,7 +1,17 @@
-import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, within, act } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import App from '../App';
 import { setupTauriMock, MockBlobRecord } from './test-utils/tauriMock';
+
+function createDeferred<T = void>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
 
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: vi.fn(),
@@ -61,6 +71,8 @@ describe('Unified feedback banners, catalog retry, optimistic rollback, and pers
 
     const alert = await screen.findByRole('alert');
     expect(alert).toHaveTextContent(/Could not load workspace files/i);
+    // FileTree suppresses the empty-workspace placeholder while hasLoadError is true
+    expect(screen.queryByText(/Shared Workspace is Empty/i)).not.toBeInTheDocument();
     const retryButton = within(alert).getByRole('button', { name: 'Retry' });
 
     shouldFail = false;
@@ -262,6 +274,255 @@ describe('Unified feedback banners, catalog retry, optimistic rollback, and pers
 
     const alert = await screen.findByRole('alert');
     expect(alert).toHaveTextContent('Could not copy hash for "algorithms-summary.pdf" to clipboard.');
+
+    warnSpy.mockRestore();
+  });
+
+  it('preserves newer optimistic pin state when an earlier overlapping pin_file request rejects late', async () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const pin1 = createDeferred<void>();
+    const unpin1 = createDeferred<void>();
+    const pin2 = createDeferred<void>();
+    const pinQueue = [pin1, pin2];
+    const unpinQueue = [unpin1];
+
+    setupTauriMock({
+      nodeId: MY_NODE_ID,
+      files: [BASE_FILE],
+      handlers: {
+        pin_file: () => pinQueue.shift()?.promise ?? Promise.resolve(),
+        unpin_file: () => unpinQueue.shift()?.promise ?? Promise.resolve(),
+      },
+    });
+
+    render(<App />);
+    expect(await screen.findByText('algorithms-summary.pdf')).toBeInTheDocument();
+    expect(screen.getByText('Seeding')).toBeInTheDocument();
+
+    // Overlapping pin -> unpin -> pin on algorithms-summary.pdf (starts Seeding)
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for algorithms-summary.pdf' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /Keep Offline \(Pin\)/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Pinned')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for algorithms-summary.pdf' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /Unpin from Offline/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Seeding')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for algorithms-summary.pdf' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /Keep Offline \(Pin\)/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Pinned')).toBeInTheDocument();
+    });
+
+    // Reject the stale first pin_file -> must NOT roll back the newer Pinned state
+    await act(async () => {
+      pin1.reject(new Error('Stale pin timeout'));
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(/Could not pin "algorithms-summary\.pdf"/i);
+    });
+    expect(screen.getByText('Pinned')).toBeInTheDocument();
+    expect(screen.queryByText('Seeding')).not.toBeInTheDocument();
+
+    await act(async () => {
+      unpin1.resolve();
+      pin2.resolve();
+      await Promise.resolve();
+    });
+
+    errSpy.mockRestore();
+  });
+
+  it('preserves newer optimistic unpin state when an earlier overlapping unpin_file request rejects late', async () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const unpin1 = createDeferred<void>();
+    const pin1 = createDeferred<void>();
+    const unpin2 = createDeferred<void>();
+    const unpinQueue = [unpin1, unpin2];
+    const pinQueue = [pin1];
+
+    const pinnedFile: MockBlobRecord = {
+      ...BASE_FILE,
+      hash: '4'.repeat(64),
+      name: 'pinned-notes.pdf',
+      is_pinned: true,
+    };
+
+    setupTauriMock({
+      nodeId: MY_NODE_ID,
+      files: [pinnedFile],
+      handlers: {
+        unpin_file: () => unpinQueue.shift()?.promise ?? Promise.resolve(),
+        pin_file: () => pinQueue.shift()?.promise ?? Promise.resolve(),
+      },
+    });
+
+    render(<App />);
+    expect(await screen.findByText('pinned-notes.pdf')).toBeInTheDocument();
+    expect(screen.getByText('Pinned')).toBeInTheDocument();
+
+    // Overlapping unpin -> pin -> unpin on pinned-notes.pdf (starts Pinned)
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for pinned-notes.pdf' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /Unpin from Offline/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Seeding')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for pinned-notes.pdf' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /Keep Offline \(Pin\)/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Pinned')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for pinned-notes.pdf' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /Unpin from Offline/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Seeding')).toBeInTheDocument();
+    });
+
+    // Reject the stale first unpin_file -> must NOT roll back the newer Seeding state
+    await act(async () => {
+      unpin1.reject(new Error('Stale unpin timeout'));
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(/Could not unpin "pinned-notes\.pdf"/i);
+    });
+    expect(screen.getByText('Seeding')).toBeInTheDocument();
+    expect(screen.queryByText('Pinned')).not.toBeInTheDocument();
+
+    await act(async () => {
+      pin1.resolve();
+      unpin2.resolve();
+      await Promise.resolve();
+    });
+
+    errSpy.mockRestore();
+  });
+
+  it('preserves newer optimistic rating when an earlier overlapping rate_file request rejects late', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const rate1 = createDeferred<void>();
+    const rate2 = createDeferred<void>();
+    const rateQueue = [rate1, rate2];
+    let persistedRating: -1 | 0 | 1 = 0;
+    let persistedNet = 2;
+
+    setupTauriMock({
+      nodeId: MY_NODE_ID,
+      files: [BASE_FILE],
+      handlers: {
+        list_files: () => [
+          {
+            ...BASE_FILE,
+            user_rating: persistedRating,
+            net_rating: persistedNet,
+          },
+        ],
+        rate_file: () => rateQueue.shift()?.promise ?? Promise.resolve(),
+      },
+    });
+
+    render(<App />);
+    const upBtn = await screen.findByRole('button', { name: /Rate algorithms-summary\.pdf helpful \(\+1\)/i });
+    const downBtn = screen.getByRole('button', { name: /Rate algorithms-summary\.pdf low quality \(-1\)/i });
+
+    // First click votes +1 (optimistically +3)
+    fireEvent.click(upBtn);
+    expect(await screen.findByRole('button', { name: /Remove helpful rating for algorithms-summary\.pdf/i })).toHaveAttribute(
+      'aria-pressed',
+      'true'
+    );
+    expect(screen.getByText('+3')).toBeInTheDocument();
+
+    // Second click votes -1 while first is still in flight (optimistically +1)
+    fireEvent.click(downBtn);
+    const activeDownBtn = await screen.findByRole('button', {
+      name: /Remove low quality rating for algorithms-summary\.pdf/i,
+    });
+    expect(activeDownBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByText('+1')).toBeInTheDocument();
+
+    // Reject the earlier +1 request -> must NOT roll back the newer -1 optimistic state
+    await act(async () => {
+      rate1.reject(new Error('Stale vote failure'));
+      await Promise.resolve();
+    });
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(/Could not update rating for "algorithms-summary\.pdf"/i);
+    expect(
+      screen.getByRole('button', { name: /Remove low quality rating for algorithms-summary\.pdf/i })
+    ).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByText('+1')).toBeInTheDocument();
+
+    // Resolve second request cleanly
+    persistedRating = -1;
+    persistedNet = 1;
+    await act(async () => {
+      rate2.resolve();
+      await Promise.resolve();
+    });
+
+    warnSpy.mockRestore();
+  });
+
+  it('preserves newer optimistic star state when an earlier overlapping toggle_star request rejects late', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const star1 = createDeferred<void>();
+    const star2 = createDeferred<void>();
+    const star3 = createDeferred<void>();
+    const starQueue = [star1, star2, star3];
+    let persistedStarred = false;
+
+    setupTauriMock({
+      nodeId: MY_NODE_ID,
+      files: [BASE_FILE],
+      handlers: {
+        list_files: () => [{ ...BASE_FILE, is_starred: persistedStarred }],
+        toggle_star: () => starQueue.shift()?.promise ?? Promise.resolve(),
+      },
+    });
+
+    render(<App />);
+    const starBtn = await screen.findByRole('button', { name: /Star algorithms-summary\.pdf/i });
+
+    // 1. Star -> optimistically starred (previousStarred = false)
+    fireEvent.click(starBtn);
+    const unstarBtn = await screen.findByRole('button', { name: /Remove star from algorithms-summary\.pdf/i });
+
+    // 2. Unstar -> optimistically unstarred
+    fireEvent.click(unstarBtn);
+    const reStarBtn = await screen.findByRole('button', { name: /Star algorithms-summary\.pdf/i });
+
+    // 3. Star again -> optimistically starred
+    fireEvent.click(reStarBtn);
+    expect(await screen.findByRole('button', { name: /Remove star from algorithms-summary\.pdf/i })).toBeInTheDocument();
+
+    // Reject the stale first toggle_star -> must NOT roll back to unstarred
+    await act(async () => {
+      star1.reject(new Error('Stale star failure'));
+      await Promise.resolve();
+    });
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(/Could not update favorite status for "algorithms-summary\.pdf"/i);
+    expect(screen.getByRole('button', { name: /Remove star from algorithms-summary\.pdf/i })).toBeInTheDocument();
+
+    // Resolve remaining in-flight promises cleanly
+    persistedStarred = true;
+    await act(async () => {
+      star2.resolve();
+      star3.resolve();
+      await Promise.resolve();
+    });
 
     warnSpy.mockRestore();
   });

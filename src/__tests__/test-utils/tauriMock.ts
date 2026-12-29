@@ -34,7 +34,10 @@ export interface MockBlobRecord {
   is_starred?: boolean;
 }
 
-type InvokeHandler = (args?: Record<string, unknown>) => unknown | Promise<unknown>;
+type InvokeHandler = (
+  args?: any,
+  options?: { headers?: HeadersInit }
+) => unknown | Promise<unknown>;
 
 export interface TauriMockOptions {
   files?: MockBlobRecord[];
@@ -134,17 +137,21 @@ export function setupTauriMock(options: TauriMockOptions = {}) {
     };
   });
 
-  vi.mocked(invoke).mockImplementation(async (cmd, rawArgs) => {
+  vi.mocked(invoke).mockImplementation(async (cmd, rawArgs, invokeOptions) => {
     const command = String(cmd);
-    const args = (rawArgs ?? {}) as Record<string, unknown>;
+    const isBinaryBody =
+      ArrayBuffer.isView(rawArgs) ||
+      Object.prototype.toString.call(rawArgs) === '[object ArrayBuffer]';
+    const args = isBinaryBody ? rawArgs : ((rawArgs ?? {}) as Record<string, unknown>);
 
     if (options.handlers && command in options.handlers) {
-      return await options.handlers[command](args);
+      return await options.handlers[command](args, invokeOptions);
     }
 
+    const objArgs = (isBinaryBody ? {} : args) as Record<string, unknown>;
     switch (command) {
       case 'get_setting': {
-        const key = String(args.key ?? '');
+        const key = String(objArgs.key ?? '');
         return key in settingsMap ? settingsMap[key] : null;
       }
       case 'list_files':

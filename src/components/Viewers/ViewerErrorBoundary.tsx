@@ -1,5 +1,5 @@
 import React from 'react';
-import { AlertTriangle, RefreshCw } from 'lucide-react';
+import { TriangleExclamationPoint, RefreshCw } from 'lucide-react';
 
 interface ViewerErrorBoundaryProps {
   viewerName: string;
@@ -55,7 +55,7 @@ export class ViewerErrorBoundary extends React.Component<
         >
           <div className="max-w-md w-full bg-white border border-red-200 rounded-xl shadow-sm p-6 text-center space-y-4">
             <div className="mx-auto w-10 h-10 rounded-full bg-red-50 flex items-center justify-center">
-              <AlertTriangle className="w-5 h-5 text-red-600" />
+              <TriangleExclamationPoint className="w-5 h-5 text-red-600" />
             </div>
             <div className="space-y-1">
               <h2 className="text-sm font-semibold text-gray-900">

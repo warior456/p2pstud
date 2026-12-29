@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { WifiOff, AlertTriangle, RefreshCw } from 'lucide-react';
+import { WifiOff, TriangleExclamationPoint, RefreshCw } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import { StatusBanner } from './ui';
 
@@ -96,7 +96,7 @@ export function OfflineBanner({
     >
       <div className="flex items-center gap-2.5 font-medium min-w-0">
         {showErrorTone ? (
-          <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+          <TriangleExclamationPoint className="w-4 h-4 text-rose-600 shrink-0" />
         ) : (
           <WifiOff className="w-4 h-4 text-amber-600 shrink-0" />
         )}

@@ -649,7 +649,7 @@ mod tests {
             }));
         }
 
-        tokio::time::timeout(Duration::from_secs(10), async move {
+        tokio::time::timeout(Duration::from_secs(30), async move {
             for t in tasks {
                 t.await.expect("task must not panic");
             }

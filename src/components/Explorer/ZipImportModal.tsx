@@ -1,5 +1,5 @@
 import React, { useId } from 'react';
-import { FileArchive, AlertTriangle, FolderInput, Upload, X, ShieldAlert } from 'lucide-react';
+import { FileArchive, TriangleExclamationPoint, FolderInput, Upload, X, ShieldExclamationPoint } from 'lucide-react';
 import { formatBytes } from '../../utils/formatters';
 import { IconButton } from '../ui';
 import { ModalDialog } from '../Modals/ModalDialog';
@@ -95,14 +95,14 @@ export const ZipImportModal: React.FC<ZipImportModalProps> = ({
 
           {/* Security & Swarm Notice Warning */}
           <div className="bg-amber-50/80 border border-amber-200 rounded-xl p-3.5 flex items-start gap-3">
-            <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" aria-hidden="true" />
+            <TriangleExclamationPoint className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" aria-hidden="true" />
             <div className="space-y-1 text-xs text-amber-900 leading-relaxed">
               <span className="font-bold block">Important Security Notice</span>
               <p className="text-[11px] text-amber-800">
                 Unpacking will extract all internal files and subfolders into the shared workspace and distribute them across connected peers.
               </p>
               <div className="flex items-center gap-1.5 pt-1 text-[11px] text-amber-700 font-medium">
-                <ShieldAlert className="w-3.5 h-3.5 text-amber-600 shrink-0" aria-hidden="true" />
+                <ShieldExclamationPoint className="w-3.5 h-3.5 text-amber-600 shrink-0" aria-hidden="true" />
                 <span>Executable scripts (.exe, .bat, .sh) are quarantined for peer safety.</span>
               </div>
             </div>

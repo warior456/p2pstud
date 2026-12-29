@@ -1,5 +1,5 @@
 import React from 'react';
-import { AlertCircle, Loader2 } from 'lucide-react';
+import { CircleExclamationPoint, LoaderCircle } from 'lucide-react';
 import { StatusBanner } from '../ui';
 import type { AutoSaveStatus } from '../../hooks/useAutoSaveSetting';
 
@@ -40,7 +40,7 @@ export const SaveStatusPill: React.FC<SaveStatusPillProps> = ({
     >
       {status === 'saving' && (
         <>
-          <Loader2 className="w-3 h-3 animate-spin shrink-0" aria-hidden="true" />
+          <LoaderCircle className="w-3 h-3 animate-spin shrink-0" aria-hidden="true" />
           <span>{savingLabel}</span>
         </>
       )}
@@ -52,7 +52,7 @@ export const SaveStatusPill: React.FC<SaveStatusPillProps> = ({
       )}
       {status === 'error' && (
         <>
-          <AlertCircle className="w-3 h-3 text-red-600 shrink-0" aria-hidden="true" />
+          <CircleExclamationPoint className="w-3 h-3 text-red-600 shrink-0" aria-hidden="true" />
           <span>{error || 'Failed to save setting'}</span>
         </>
       )}

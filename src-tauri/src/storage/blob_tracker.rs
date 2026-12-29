@@ -723,11 +723,56 @@ pub fn now_unix() -> i64 {
         .as_secs() as i64
 }
 
-/// Retrieve all voter Node IDs who marked this file for deletion.
-pub fn get_delete_votes(db: &Database, hash: &str) -> Result<Vec<String>> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VoteKind {
+    Delete,
+    Keep,
+}
+
+impl VoteKind {
+    fn select_voters_sql(self) -> &'static str {
+        match self {
+            Self::Delete => "SELECT voter_node_id FROM file_delete_votes WHERE hash = ?1",
+            Self::Keep => "SELECT voter_node_id FROM file_keep_votes WHERE hash = ?1",
+        }
+    }
+
+    fn insert_sql(self) -> &'static str {
+        match self {
+            Self::Delete => {
+                "INSERT OR IGNORE INTO file_delete_votes(hash, voter_node_id, voted_at) VALUES(?1, ?2, ?3)"
+            }
+            Self::Keep => {
+                "INSERT OR IGNORE INTO file_keep_votes(hash, voter_node_id, voted_at) VALUES(?1, ?2, ?3)"
+            }
+        }
+    }
+
+    fn delete_sql(self) -> &'static str {
+        match self {
+            Self::Delete => "DELETE FROM file_delete_votes WHERE hash = ?1 AND voter_node_id = ?2",
+            Self::Keep => "DELETE FROM file_keep_votes WHERE hash = ?1 AND voter_node_id = ?2",
+        }
+    }
+
+    fn count_sql(self) -> &'static str {
+        match self {
+            Self::Delete => "SELECT COUNT(*) FROM file_delete_votes WHERE hash = ?1",
+            Self::Keep => "SELECT COUNT(*) FROM file_keep_votes WHERE hash = ?1",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VoteMutation {
+    Cast,
+    Remove,
+}
+
+fn list_votes(db: &Database, hash: &str, kind: VoteKind) -> Result<Vec<String>> {
     let hash = hash.to_ascii_lowercase();
     let conn = db.lock();
-    let mut stmt = conn.prepare("SELECT voter_node_id FROM file_delete_votes WHERE hash = ?1")?;
+    let mut stmt = conn.prepare(kind.select_voters_sql())?;
     let rows = stmt.query_map(params![hash], |r| r.get(0))?;
     let mut votes = Vec::new();
     for v in rows {
@@ -736,17 +781,41 @@ pub fn get_delete_votes(db: &Database, hash: &str) -> Result<Vec<String>> {
     Ok(votes)
 }
 
+fn mutate_vote(
+    db: &Database,
+    hash: &str,
+    voter_node_id: &str,
+    kind: VoteKind,
+    mutation: VoteMutation,
+) -> Result<usize> {
+    let hash = hash.to_ascii_lowercase();
+    let hash = hash.as_str();
+    let canon_voter = canonical_governance_voter_id(voter_node_id, None);
+    {
+        let conn = db.lock();
+        match mutation {
+            VoteMutation::Cast => {
+                conn.execute(kind.insert_sql(), params![hash, canon_voter, now_unix()])?;
+            }
+            VoteMutation::Remove => {
+                conn.execute(kind.delete_sql(), params![hash, canon_voter])?;
+            }
+        }
+    }
+    let _ = evaluate_deletion_schedule(db, hash);
+    let conn = db.lock();
+    let count: i64 = conn.query_row(kind.count_sql(), params![hash], |r| r.get(0))?;
+    Ok(count as usize)
+}
+
+/// Retrieve all voter Node IDs who marked this file for deletion.
+pub fn get_delete_votes(db: &Database, hash: &str) -> Result<Vec<String>> {
+    list_votes(db, hash, VoteKind::Delete)
+}
+
 /// Retrieve all voter Node IDs who voted to KEEP/DEFEND this file against deletion.
 pub fn get_keep_votes(db: &Database, hash: &str) -> Result<Vec<String>> {
-    let hash = hash.to_ascii_lowercase();
-    let conn = db.lock();
-    let mut stmt = conn.prepare("SELECT voter_node_id FROM file_keep_votes WHERE hash = ?1")?;
-    let rows = stmt.query_map(params![hash], |r| r.get(0))?;
-    let mut votes = Vec::new();
-    for v in rows {
-        votes.push(v?);
-    }
-    Ok(votes)
+    list_votes(db, hash, VoteKind::Keep)
 }
 
 /// Evaluates community delete and keep votes for a blob.
@@ -839,90 +908,22 @@ pub fn canonical_governance_voter_id(voter_node_id: &str, email_hash: Option<&st
 
 /// Cast a vote to delete a file. Automatically triggers schedule evaluation.
 pub fn cast_delete_vote(db: &Database, hash: &str, voter_node_id: &str) -> Result<usize> {
-    let hash = hash.to_ascii_lowercase();
-    let hash = hash.as_str();
-    let canon_voter = canonical_governance_voter_id(voter_node_id, None);
-    {
-        let conn = db.lock();
-        conn.execute(
-            "INSERT OR IGNORE INTO file_delete_votes(hash, voter_node_id, voted_at) VALUES(?1, ?2, ?3)",
-            params![hash, canon_voter, now_unix()],
-        )?;
-    }
-    let _ = evaluate_deletion_schedule(db, hash);
-    let conn = db.lock();
-    let count: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM file_delete_votes WHERE hash = ?1",
-        params![hash],
-        |r| r.get(0),
-    )?;
-    Ok(count as usize)
+    mutate_vote(db, hash, voter_node_id, VoteKind::Delete, VoteMutation::Cast)
 }
 
 /// Retract a delete vote. Automatically recalculates deletion schedule.
 pub fn remove_delete_vote(db: &Database, hash: &str, voter_node_id: &str) -> Result<usize> {
-    let hash = hash.to_ascii_lowercase();
-    let hash = hash.as_str();
-    let canon_voter = canonical_governance_voter_id(voter_node_id, None);
-    {
-        let conn = db.lock();
-        conn.execute(
-            "DELETE FROM file_delete_votes WHERE hash = ?1 AND voter_node_id = ?2",
-            params![hash, canon_voter],
-        )?;
-    }
-    let _ = evaluate_deletion_schedule(db, hash);
-    let conn = db.lock();
-    let count: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM file_delete_votes WHERE hash = ?1",
-        params![hash],
-        |r| r.get(0),
-    )?;
-    Ok(count as usize)
+    mutate_vote(db, hash, voter_node_id, VoteKind::Delete, VoteMutation::Remove)
 }
 
 /// Cast a vote to KEEP / DEFEND a file against deletion. Automatically triggers schedule evaluation.
 pub fn cast_keep_vote(db: &Database, hash: &str, voter_node_id: &str) -> Result<usize> {
-    let hash = hash.to_ascii_lowercase();
-    let hash = hash.as_str();
-    let canon_voter = canonical_governance_voter_id(voter_node_id, None);
-    {
-        let conn = db.lock();
-        conn.execute(
-            "INSERT OR IGNORE INTO file_keep_votes(hash, voter_node_id, voted_at) VALUES(?1, ?2, ?3)",
-            params![hash, canon_voter, now_unix()],
-        )?;
-    }
-    let _ = evaluate_deletion_schedule(db, hash);
-    let conn = db.lock();
-    let count: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM file_keep_votes WHERE hash = ?1",
-        params![hash],
-        |r| r.get(0),
-    )?;
-    Ok(count as usize)
+    mutate_vote(db, hash, voter_node_id, VoteKind::Keep, VoteMutation::Cast)
 }
 
 /// Retract a keep vote. Automatically recalculates deletion schedule.
 pub fn remove_keep_vote(db: &Database, hash: &str, voter_node_id: &str) -> Result<usize> {
-    let hash = hash.to_ascii_lowercase();
-    let hash = hash.as_str();
-    let canon_voter = canonical_governance_voter_id(voter_node_id, None);
-    {
-        let conn = db.lock();
-        conn.execute(
-            "DELETE FROM file_keep_votes WHERE hash = ?1 AND voter_node_id = ?2",
-            params![hash, canon_voter],
-        )?;
-    }
-    let _ = evaluate_deletion_schedule(db, hash);
-    let conn = db.lock();
-    let count: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM file_keep_votes WHERE hash = ?1",
-        params![hash],
-        |r| r.get(0),
-    )?;
-    Ok(count as usize)
+    mutate_vote(db, hash, voter_node_id, VoteKind::Keep, VoteMutation::Remove)
 }
 
 /// Record that a peer node holds / is actively seeding a blob.
@@ -1091,6 +1092,246 @@ fn allow_sender_uncached_insert(canon_sender: &str, now: i64, is_bulk: bool) -> 
     check_and_consume_sender_uncached_quota(&mut guard, canon_sender, now, is_bulk)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NameCollisionPolicy {
+    Error,
+    Skip,
+}
+
+struct UpsertBlobParams<'a> {
+    hash: &'a str,
+    name: Option<&'a str>,
+    size_bytes: u64,
+    is_pinned: bool,
+    owner_node_id: Option<&'a str>,
+    locally_present: bool,
+    sender_peer_id: Option<&'a str>,
+    now: i64,
+    collision_policy: NameCollisionPolicy,
+    is_bulk_quota: bool,
+}
+
+/// Execute all blocklist, tombstone, collision, AUDIT-05, AUDIT-29, quota, and upsert SQL
+/// checks on an existing SQLite connection or transaction using cached prepared statements.
+fn upsert_blob_on_conn(conn: &rusqlite::Connection, p: UpsertBlobParams<'_>) -> Result<()> {
+    let hash = p.hash;
+
+    // If this file has been locally blocked by the user, ignore all upsert attempts
+    let is_blocked: bool = conn
+        .prepare_cached("SELECT 1 FROM blocked_blobs WHERE hash = ?1 LIMIT 1")?
+        .query_row(params![hash], |_| Ok(true))
+        .optional()?
+        .unwrap_or(false);
+    if is_blocked {
+        tracing::debug!(hash = %hash, "Skipping upsert for locally blocked blob");
+        return Ok(());
+    }
+
+    // SECURITY (TRACK-6): Never purge signed deletion tombstones during catalog upserts.
+    // Intentional local re-uploads clear tombstones explicitly via `remove_deletion_tombstone`.
+    let is_tombstoned: bool = conn
+        .prepare_cached("SELECT 1 FROM deleted_blobs WHERE hash = ?1 LIMIT 1")?
+        .query_row(params![hash], |_| Ok(true))
+        .optional()?
+        .unwrap_or(false);
+    if is_tombstoned {
+        tracing::debug!(hash = %hash, "Skipping upsert for tombstoned (deleted) blob");
+        return Ok(());
+    }
+
+    // Check if the virtual path is already taken by a different hash (uses idx_local_blobs_name)
+    if let Some(target_name) = p.name {
+        let existing_hash: Option<String> = conn
+            .prepare_cached("SELECT hash FROM local_blobs WHERE name = ?1 LIMIT 1")?
+            .query_row(params![target_name], |r| r.get(0))
+            .optional()?;
+
+        if let Some(existing) = existing_hash {
+            if existing != hash {
+                match p.collision_policy {
+                    NameCollisionPolicy::Error => {
+                        anyhow::bail!(
+                            "Path already occupied by a different file. Delete the existing file first."
+                        );
+                    }
+                    NameCollisionPolicy::Skip => return Ok(()),
+                }
+            }
+        }
+    }
+
+    // Performance optimization: Check if blob already exists with identical attributes.
+    // If unchanged, skip writing to disk to avoid continuous WAL churning during peer catalog sync.
+    // (name, size_bytes, is_pinned, owner_node_id, written_at)
+    type BlobSnapshot = (Option<String>, i64, i64, Option<String>, Option<i64>);
+    let existing_info: Option<BlobSnapshot> = conn
+        .prepare_cached(
+            "SELECT name, size_bytes, is_pinned, owner_node_id, written_at FROM local_blobs WHERE hash = ?1",
+        )?
+        .query_row(params![hash], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .optional()?;
+
+    let is_new_record = existing_info.is_none();
+    if let Some((existing_name, existing_size, existing_pinned, existing_owner, existing_written)) =
+        existing_info
+    {
+        // SECURITY (AUDIT-05): For remote catalog sync writes, never allow a non-owner peer
+        // to rename an existing blob, corrupt its size_bytes, or claim a NULL owner_node_id.
+        if !p.locally_present {
+            let sender_is_existing_owner = match (p.sender_peer_id, existing_owner.as_deref()) {
+                (Some(s), Some(eo)) => crate::storage::db::is_matching_node_id(s, eo),
+                _ => false,
+            };
+            if !sender_is_existing_owner {
+                return Ok(());
+            }
+        }
+
+        let name_matches = match (p.name, existing_name.as_deref()) {
+            (None, _) => true,
+            (Some(n), Some(en)) => n == en,
+            (Some(_), None) => false,
+        };
+        let owner_matches = match (p.owner_node_id, existing_owner.as_deref()) {
+            (None, _) => true,
+            (Some(o), Some(eo)) => crate::storage::db::is_matching_node_id(o, eo),
+            (Some(_), None) => false,
+        };
+        let pinned_matches = !p.is_pinned || (existing_pinned != 0);
+        let size_matches = existing_size == p.size_bytes as i64;
+        // A local write must always clear the "catalog-only" state.
+        let presence_matches = !p.locally_present || existing_written.map(|w| w > 0).unwrap_or(false);
+
+        if name_matches && owner_matches && pinned_matches && size_matches && presence_matches {
+            // Already completely synchronized and identical. Skip SQLite write.
+            return Ok(());
+        }
+    }
+
+    let (bound_owner, bound_sender): (Option<String>, Option<String>) = if p.locally_present {
+        (p.owner_node_id.map(str::to_string), None)
+    } else if is_new_record {
+        let Some((effective_owner, effective_sender)) =
+            resolve_remote_owner_and_sender(p.owner_node_id, p.sender_peer_id)
+        else {
+            tracing::warn!(
+                hash = %hash,
+                "Rejected remote catalog insert: missing or invalid effective owner PublicKey"
+            );
+            return Ok(());
+        };
+
+        // SECURITY: Cap global, per-owner, and per-sender uncached catalog inserts to prevent
+        // catalog flooding, ownerless NULL bypasses, and forged-owner exhaustion.
+        let total_uncached: i64 = conn
+            .prepare_cached(
+                "SELECT COUNT(*) FROM local_blobs WHERE written_at IS NULL OR written_at = 0",
+            )?
+            .query_row([], |r| r.get(0))
+            .unwrap_or(0);
+        if total_uncached >= MAX_UNCACHED_TOTAL {
+            tracing::warn!(
+                total_uncached,
+                "Rejected remote catalog insert: global uncached cap reached"
+            );
+            return Ok(());
+        }
+
+        // Per-owner uncached insert cap (AUDIT-29)
+        let owner_uncached: i64 = conn
+            .prepare_cached(
+                "SELECT COUNT(*) FROM local_blobs WHERE LOWER(TRIM(owner_node_id)) = ?1 AND (written_at IS NULL OR written_at = 0)",
+            )?
+            .query_row(params![&effective_owner], |r| r.get(0))
+            .unwrap_or(0);
+        if owner_uncached >= MAX_UNCACHED_PER_OWNER {
+            tracing::warn!(
+                owner = %effective_owner,
+                "Rejected remote catalog insert: per-owner uncached cap reached"
+            );
+            return Ok(());
+        }
+
+        // Per-sender uncached insert cap (bounds relayed/forged-owner flooding)
+        let sender_uncached: i64 = conn
+            .prepare_cached(
+                "SELECT COUNT(*) FROM catalog_entry_senders s
+                 JOIN local_blobs b ON b.hash = s.hash
+                 WHERE s.sender_peer_id = ?1 AND (b.written_at IS NULL OR b.written_at = 0)",
+            )?
+            .query_row(params![&effective_sender], |r| r.get(0))
+            .unwrap_or(0);
+        if sender_uncached >= MAX_UNCACHED_PER_SENDER {
+            tracing::warn!(
+                sender = %effective_sender,
+                "Rejected remote catalog insert: per-sender uncached cap reached"
+            );
+            return Ok(());
+        }
+
+        if !allow_sender_uncached_insert(&effective_sender, p.now, p.is_bulk_quota) {
+            tracing::warn!(
+                sender = %effective_sender,
+                "Rejected remote catalog insert: per-sender hourly uncached quota reached"
+            );
+            return Ok(());
+        }
+
+        (Some(effective_owner), Some(effective_sender))
+    } else {
+        match resolve_remote_owner_and_sender(p.owner_node_id, p.sender_peer_id) {
+            Some((effective_owner, effective_sender)) => {
+                (Some(effective_owner), Some(effective_sender))
+            }
+            None => (
+                p.owner_node_id.map(str::to_string),
+                p.sender_peer_id.map(str::to_string),
+            ),
+        }
+    };
+
+    let written_at = if p.locally_present { p.now } else { 0 };
+
+    conn.prepare_cached(
+        "INSERT INTO local_blobs(hash, name, size_bytes, last_accessed_at, is_pinned, owner_node_id, written_at, catalog_first_seen_at)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(hash) DO UPDATE SET
+             name             = COALESCE(excluded.name, local_blobs.name),
+             size_bytes       = excluded.size_bytes,
+             last_accessed_at = excluded.last_accessed_at,
+             owner_node_id    = COALESCE(local_blobs.owner_node_id, excluded.owner_node_id),
+             written_at       = CASE
+                                    WHEN excluded.written_at > 0 THEN excluded.written_at
+                                    ELSE local_blobs.written_at
+                                END",
+    )?
+    .execute(params![
+        hash,
+        p.name,
+        p.size_bytes as i64,
+        p.now,
+        p.is_pinned as i64,
+        bound_owner.as_deref(),
+        written_at,
+        p.now,
+    ])?;
+
+    if p.locally_present {
+        let _ = conn
+            .prepare_cached("DELETE FROM catalog_entry_senders WHERE hash = ?1")?
+            .execute(params![hash]);
+    } else if let Some(sender) = bound_sender.as_deref() {
+        let _ = conn
+            .prepare_cached(
+                "INSERT OR IGNORE INTO catalog_entry_senders(hash, sender_peer_id) VALUES(?1, ?2)",
+            )?
+            .execute(params![hash, sender]);
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn upsert_blob_internal(
     db: &Database,
@@ -1103,203 +1344,23 @@ fn upsert_blob_internal(
     sender_peer_id: Option<&str>,
 ) -> Result<()> {
     let hash = hash.to_ascii_lowercase();
-    let hash = hash.as_str();
-    // If this file has been locally blocked by the user, ignore all upsert attempts
-    if is_blob_blocked(db, hash)? {
-        tracing::debug!(hash = %hash, "Skipping upsert for locally blocked blob");
-        return Ok(());
-    }
-
-    // SECURITY (TRACK-6): Never purge signed deletion tombstones during catalog upserts.
-    // Intentional local re-uploads clear tombstones explicitly via `remove_deletion_tombstone`.
-    if is_blob_tombstoned(db, hash)? {
-        tracing::debug!(hash = %hash, "Skipping upsert for tombstoned (deleted) blob");
-        return Ok(());
-    }
-
     let now = now_unix();
     let conn = db.lock();
-
-    // Check if the virtual path is already taken by a different hash
-    if let Some(target_name) = name {
-        let existing_hash: Option<String> = conn
-            .query_row(
-                "SELECT hash FROM local_blobs WHERE name = ?1 LIMIT 1",
-                params![target_name],
-                |r| r.get(0),
-            )
-            .optional()?;
-
-        if let Some(existing) = existing_hash {
-            if existing != hash {
-                anyhow::bail!("Path already occupied by a different file. Delete the existing file first.");
-            }
-        }
-    }
-
-    // Performance optimization: Check if blob already exists with identical attributes.
-    // If unchanged, skip writing to disk to avoid continuous WAL churning during peer catalog sync.
-    // (name, size_bytes, is_pinned, owner_node_id, written_at)
-    type BlobSnapshot = (Option<String>, i64, i64, Option<String>, Option<i64>);
-    let existing_info: Option<BlobSnapshot> = conn
-        .query_row(
-            "SELECT name, size_bytes, is_pinned, owner_node_id, written_at FROM local_blobs WHERE hash = ?1",
-            params![hash],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        )
-        .optional()?;
-
-    let is_new_record = existing_info.is_none();
-    if let Some((existing_name, existing_size, existing_pinned, existing_owner, existing_written)) = existing_info {
-        // SECURITY (AUDIT-05): For remote catalog sync writes, never allow a non-owner peer
-        // to rename an existing blob, corrupt its size_bytes, or claim a NULL owner_node_id.
-        if !locally_present {
-            let sender_is_existing_owner = match (sender_peer_id, existing_owner.as_deref()) {
-                (Some(s), Some(eo)) => crate::storage::db::is_matching_node_id(s, eo),
-                _ => false,
-            };
-            if !sender_is_existing_owner {
-                return Ok(());
-            }
-        }
-
-        let name_matches = match (name, existing_name.as_deref()) {
-            (None, _) => true,
-            (Some(n), Some(en)) => n == en,
-            (Some(_), None) => false,
-        };
-        let owner_matches = match (owner_node_id, existing_owner.as_deref()) {
-            (None, _) => true,
-            (Some(o), Some(eo)) => crate::storage::db::is_matching_node_id(o, eo),
-            (Some(_), None) => false,
-        };
-        let pinned_matches = !is_pinned || (existing_pinned != 0);
-        let size_matches = existing_size == size_bytes as i64;
-        // A local write must always clear the "catalog-only" state.
-        let presence_matches = !locally_present
-            || existing_written.map(|w| w > 0).unwrap_or(false);
-
-        if name_matches && owner_matches && pinned_matches && size_matches && presence_matches {
-            // Already completely synchronized and identical. Skip SQLite write.
-            return Ok(());
-        }
-    }
-
-    let (bound_owner, bound_sender): (Option<String>, Option<String>) = if locally_present {
-        (owner_node_id.map(str::to_string), None)
-    } else if is_new_record {
-        let Some((effective_owner, effective_sender)) =
-            resolve_remote_owner_and_sender(owner_node_id, sender_peer_id)
-        else {
-            tracing::warn!(
-                hash = %hash,
-                "Rejected remote catalog insert: missing or invalid effective owner PublicKey"
-            );
-            return Ok(());
-        };
-
-        // SECURITY: Cap global, per-owner, and per-sender uncached catalog inserts to prevent
-        // catalog flooding, ownerless NULL bypasses, and forged-owner exhaustion.
-        let total_uncached: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM local_blobs WHERE written_at IS NULL OR written_at = 0",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        if total_uncached >= MAX_UNCACHED_TOTAL {
-            tracing::warn!(
-                total_uncached,
-                "Rejected remote catalog insert: global uncached cap reached"
-            );
-            return Ok(());
-        }
-
-        let owner_uncached: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM local_blobs WHERE LOWER(TRIM(owner_node_id)) = ?1 AND (written_at IS NULL OR written_at = 0)",
-                params![&effective_owner],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        if owner_uncached >= MAX_UNCACHED_PER_OWNER {
-            tracing::warn!(
-                owner = %effective_owner,
-                "Rejected remote catalog insert: per-owner uncached cap reached"
-            );
-            return Ok(());
-        }
-
-        let sender_uncached: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM catalog_entry_senders s
-                 JOIN local_blobs b ON b.hash = s.hash
-                 WHERE s.sender_peer_id = ?1 AND (b.written_at IS NULL OR b.written_at = 0)",
-                params![&effective_sender],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        if sender_uncached >= MAX_UNCACHED_PER_SENDER {
-            tracing::warn!(
-                sender = %effective_sender,
-                "Rejected remote catalog insert: per-sender uncached cap reached"
-            );
-            return Ok(());
-        }
-
-        if !allow_sender_uncached_insert(&effective_sender, now, false) {
-            tracing::warn!(
-                sender = %effective_sender,
-                "Rejected remote catalog insert: per-sender hourly uncached quota reached"
-            );
-            return Ok(());
-        }
-
-        (Some(effective_owner), Some(effective_sender))
-    } else {
-        match resolve_remote_owner_and_sender(owner_node_id, sender_peer_id) {
-            Some((effective_owner, effective_sender)) => (Some(effective_owner), Some(effective_sender)),
-            None => (owner_node_id.map(str::to_string), sender_peer_id.map(str::to_string)),
-        }
-    };
-
-    let written_at = if locally_present { now } else { 0 };
-
-    conn.execute(
-        "INSERT INTO local_blobs(hash, name, size_bytes, last_accessed_at, is_pinned, owner_node_id, written_at, catalog_first_seen_at)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-         ON CONFLICT(hash) DO UPDATE SET
-             name             = COALESCE(excluded.name, local_blobs.name),
-             size_bytes       = excluded.size_bytes,
-             last_accessed_at = excluded.last_accessed_at,
-             owner_node_id    = COALESCE(local_blobs.owner_node_id, excluded.owner_node_id),
-             written_at       = CASE
-                                    WHEN excluded.written_at > 0 THEN excluded.written_at
-                                    ELSE local_blobs.written_at
-                                END",
-        params![
-            hash,
+    upsert_blob_on_conn(
+        &conn,
+        UpsertBlobParams {
+            hash: hash.as_str(),
             name,
-            size_bytes as i64,
+            size_bytes,
+            is_pinned,
+            owner_node_id,
+            locally_present,
+            sender_peer_id,
             now,
-            is_pinned as i64,
-            bound_owner.as_deref(),
-            written_at,
-            now,
-        ],
-    )?;
-    if locally_present {
-        let _ = conn.execute(
-            "DELETE FROM catalog_entry_senders WHERE hash = ?1",
-            params![hash],
-        );
-    } else if let Some(sender) = bound_sender.as_deref() {
-        let _ = conn.execute(
-            "INSERT OR IGNORE INTO catalog_entry_senders(hash, sender_peer_id) VALUES(?1, ?2)",
-            params![hash, sender],
-        );
-    }
-    Ok(())
+            collision_policy: NameCollisionPolicy::Error,
+            is_bulk_quota: false,
+        },
+    )
 }
 
 /// Maximum number of sync records committed per SQLite transaction so UI reads/writes
@@ -1468,8 +1529,6 @@ pub fn ingest_remote_catalog_batch(
         return Ok(());
     }
 
-    type BlobSnapshot = (Option<String>, i64, i64, Option<String>, Option<i64>);
-
     for chunk in prepared.chunks(SYNC_BATCH_CHUNK_SIZE) {
         let now = now_unix();
         let mut conn = db.lock();
@@ -1485,188 +1544,24 @@ pub fn ingest_remote_catalog_batch(
             let owner_node_id = rec.owner_node_id.as_deref();
 
             // 1. Remote catalog upsert (mirrors upsert_remote_catalog_blob).
-            // Errors such as path collisions skip only the upsert for this record,
-            // matching `let _ = upsert_remote_catalog_blob(...)` in sync handlers.
-            let upsert_binding: Option<(Option<String>, Option<String>)> = 'upsert_guard: {
-                // Blocklist check
-                let is_blocked: bool = tx
-                    .prepare_cached("SELECT 1 FROM blocked_blobs WHERE hash = ?1 LIMIT 1")?
-                    .query_row(params![hash], |_| Ok(true))
-                    .optional()?
-                    .unwrap_or(false);
-                if is_blocked {
-                    tracing::debug!(hash = %hash, "Skipping upsert for locally blocked blob");
-                    break 'upsert_guard None;
-                }
-
-                // SECURITY (TRACK-6): Never allow remote catalog sync to purge a verified tombstone.
-                let is_tombstoned: bool = tx
-                    .prepare_cached("SELECT 1 FROM deleted_blobs WHERE hash = ?1 LIMIT 1")?
-                    .query_row(params![hash], |_| Ok(true))
-                    .optional()?
-                    .unwrap_or(false);
-                if is_tombstoned {
-                    tracing::debug!(hash = %hash, "Skipping remote catalog upsert for tombstoned blob");
-                    break 'upsert_guard None;
-                }
-
-                // Name-collision check (uses idx_local_blobs_name)
-                if let Some(target_name) = name {
-                    let existing_hash: Option<String> = tx
-                        .prepare_cached("SELECT hash FROM local_blobs WHERE name = ?1 LIMIT 1")?
-                        .query_row(params![target_name], |r| r.get(0))
-                        .optional()?;
-                    if let Some(existing) = existing_hash {
-                        if existing != hash {
-                            break 'upsert_guard None;
-                        }
-                    }
-                }
-
-                // Existing blob snapshot & non-owner overwrite protection (AUDIT-05)
-                let existing_info: Option<BlobSnapshot> = tx
-                    .prepare_cached(
-                        "SELECT name, size_bytes, is_pinned, owner_node_id, written_at FROM local_blobs WHERE hash = ?1",
-                    )?
-                    .query_row(params![hash], |r| {
-                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-                    })
-                    .optional()?;
-
-                if let Some((existing_name, existing_size, _existing_pinned, existing_owner, _existing_written)) =
-                    existing_info
-                {
-                    let sender_is_existing_owner = match (sender_peer_id, existing_owner.as_deref()) {
-                        (Some(s), Some(eo)) => crate::storage::db::is_matching_node_id(s, eo),
-                        _ => false,
-                    };
-                    if !sender_is_existing_owner {
-                        break 'upsert_guard None;
-                    }
-
-                    let name_matches = match (name, existing_name.as_deref()) {
-                        (None, _) => true,
-                        (Some(n), Some(en)) => n == en,
-                        (Some(_), None) => false,
-                    };
-                    let owner_matches = match (owner_node_id, existing_owner.as_deref()) {
-                        (None, _) => true,
-                        (Some(o), Some(eo)) => crate::storage::db::is_matching_node_id(o, eo),
-                        (Some(_), None) => false,
-                    };
-                    let size_matches = existing_size == rec.capped_size as i64;
-                    if name_matches && owner_matches && size_matches {
-                        break 'upsert_guard None;
-                    }
-
-                    let bound = match resolve_remote_owner_and_sender(owner_node_id, sender_peer_id) {
-                        Some((eo, es)) => (Some(eo), Some(es)),
-                        None => (owner_node_id.map(str::to_string), sender_peer_id.map(str::to_string)),
-                    };
-                    break 'upsert_guard Some(bound);
-                }
-
-                // New remote uncached insert: validate effective owner & sender PublicKeys
-                let Some((effective_owner, effective_sender)) =
-                    resolve_remote_owner_and_sender(owner_node_id, sender_peer_id)
-                else {
-                    tracing::warn!(
-                        hash = %hash,
-                        "Rejected remote catalog insert: missing or invalid effective owner PublicKey"
-                    );
-                    break 'upsert_guard None;
-                };
-
-                // Global uncached insert cap
-                let total_uncached: i64 = tx
-                    .prepare_cached(
-                        "SELECT COUNT(*) FROM local_blobs WHERE written_at IS NULL OR written_at = 0",
-                    )?
-                    .query_row([], |r| r.get(0))
-                    .unwrap_or(0);
-                if total_uncached >= MAX_UNCACHED_TOTAL {
-                    tracing::warn!(
-                        total_uncached,
-                        "Rejected remote catalog insert: global uncached cap reached"
-                    );
-                    break 'upsert_guard None;
-                }
-
-                // Per-owner uncached insert cap (AUDIT-29)
-                let owner_uncached: i64 = tx
-                    .prepare_cached(
-                        "SELECT COUNT(*) FROM local_blobs WHERE LOWER(TRIM(owner_node_id)) = ?1 AND (written_at IS NULL OR written_at = 0)",
-                    )?
-                    .query_row(params![&effective_owner], |r| r.get(0))
-                    .unwrap_or(0);
-                if owner_uncached >= MAX_UNCACHED_PER_OWNER {
-                    tracing::warn!(
-                        owner = %effective_owner,
-                        "Rejected remote catalog insert: per-owner uncached cap reached"
-                    );
-                    break 'upsert_guard None;
-                }
-
-                // Per-sender uncached insert cap (bounds relayed/forged-owner flooding)
-                let sender_uncached: i64 = tx
-                    .prepare_cached(
-                        "SELECT COUNT(*) FROM catalog_entry_senders s
-                         JOIN local_blobs b ON b.hash = s.hash
-                         WHERE s.sender_peer_id = ?1 AND (b.written_at IS NULL OR b.written_at = 0)",
-                    )?
-                    .query_row(params![&effective_sender], |r| r.get(0))
-                    .unwrap_or(0);
-                if sender_uncached >= MAX_UNCACHED_PER_SENDER {
-                    tracing::warn!(
-                        sender = %effective_sender,
-                        "Rejected remote catalog insert: per-sender uncached cap reached"
-                    );
-                    break 'upsert_guard None;
-                }
-
-                if !allow_sender_uncached_insert(&effective_sender, now, true) {
-                    tracing::warn!(
-                        sender = %effective_sender,
-                        "Rejected remote catalog insert: per-sender hourly uncached quota reached"
-                    );
-                    break 'upsert_guard None;
-                }
-
-                Some((Some(effective_owner), Some(effective_sender)))
-            };
-
-            if let Some((bound_owner, bound_sender)) = upsert_binding {
-                tx.prepare_cached(
-                    "INSERT INTO local_blobs(hash, name, size_bytes, last_accessed_at, is_pinned, owner_node_id, written_at, catalog_first_seen_at)
-                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                     ON CONFLICT(hash) DO UPDATE SET
-                         name             = COALESCE(excluded.name, local_blobs.name),
-                         size_bytes       = excluded.size_bytes,
-                         last_accessed_at = excluded.last_accessed_at,
-                         owner_node_id    = COALESCE(local_blobs.owner_node_id, excluded.owner_node_id),
-                         written_at       = CASE
-                                                WHEN excluded.written_at > 0 THEN excluded.written_at
-                                                ELSE local_blobs.written_at
-                                            END",
-                )?
-                .execute(params![
+            // Path collisions skip only the upsert for this record, matching
+            // `let _ = upsert_remote_catalog_blob(...)` in sync handlers so later
+            // vote and seed updates still run.
+            upsert_blob_on_conn(
+                &tx,
+                UpsertBlobParams {
                     hash,
                     name,
-                    rec.capped_size as i64,
+                    size_bytes: rec.capped_size,
+                    is_pinned: false,
+                    owner_node_id,
+                    locally_present: false,
+                    sender_peer_id,
                     now,
-                    0i64,
-                    bound_owner.as_deref(),
-                    0i64,
-                    now,
-                ])?;
-                if let Some(sender) = bound_sender.as_deref() {
-                    let _ = tx
-                        .prepare_cached(
-                            "INSERT OR IGNORE INTO catalog_entry_senders(hash, sender_peer_id) VALUES(?1, ?2)",
-                        )?
-                        .execute(params![hash, sender]);
-                }
-            }
+                    collision_policy: NameCollisionPolicy::Skip,
+                    is_bulk_quota: true,
+                },
+            )?;
 
             // 2. Canonical vote attribution + deletion schedule evaluation + peer seed update
             if let (Some(peer_id), Some(canon_voter)) = (sender_peer_id, canon_sender.as_deref()) {
@@ -2397,6 +2292,16 @@ pub fn list_all_blobs_filtered(db: &Database, include_quarantined: bool) -> Resu
     list_all_blobs_filtered_for_node(db, include_quarantined, None)
 }
 
+/// Auto-expire any quarantines that have exceeded their duration (7 days).
+fn expire_stale_quarantines(conn: &rusqlite::Connection, now: i64) {
+    let _ = conn.execute(
+        "UPDATE local_blobs
+         SET is_quarantined = 0, quarantine_expires_at = NULL
+         WHERE is_quarantined = 1 AND quarantine_expires_at IS NOT NULL AND quarantine_expires_at <= ?1",
+        params![now],
+    );
+}
+
 /// Return blobs in the database, with option to include quarantined items and exclude
 /// `local_node_id` from active remote seed counts, all inside a single database lock acquisition.
 pub fn list_all_blobs_filtered_for_node(
@@ -2407,13 +2312,7 @@ pub fn list_all_blobs_filtered_for_node(
     let now = now_unix();
     let conn = db.lock();
 
-    // Auto-expire any quarantines that have exceeded their duration (7 days)
-    let _ = conn.execute(
-        "UPDATE local_blobs
-         SET is_quarantined = 0, quarantine_expires_at = NULL
-         WHERE is_quarantined = 1 AND quarantine_expires_at IS NOT NULL AND quarantine_expires_at <= ?1",
-        params![now],
-    );
+    expire_stale_quarantines(&conn, now);
 
     let mut records = {
         let quarantine_filter = if include_quarantined {
@@ -2450,13 +2349,7 @@ pub fn list_sync_catalog_entries(
     let canon_node_id = crate::storage::db::to_canonical_node_id(our_node_id);
     let conn = db.lock();
 
-    // Auto-expire any quarantines that have exceeded their duration (7 days)
-    let _ = conn.execute(
-        "UPDATE local_blobs
-         SET is_quarantined = 0, quarantine_expires_at = NULL
-         WHERE is_quarantined = 1 AND quarantine_expires_at IS NOT NULL AND quarantine_expires_at <= ?1",
-        params![now],
-    );
+    expire_stale_quarantines(&conn, now);
 
     let mut stmt = conn.prepare(
         "SELECT b.hash, b.name, b.size_bytes, b.owner_node_id,
@@ -2695,10 +2588,7 @@ pub fn get_file_ratings(db: &Database, hash: &str) -> Result<(usize, usize, i64)
     Ok((upvotes as usize, downvotes as usize, net))
 }
 
-/// Toggle bookmark / star state for a file (stored locally, not synced to peers).
-pub fn toggle_star(db: &Database, hash: &str) -> Result<bool> {
-    let hash = hash.to_ascii_lowercase();
-    let conn = db.lock();
+fn is_starred_on_conn(conn: &rusqlite::Connection, hash: &str) -> Result<bool> {
     let exists: bool = conn
         .query_row(
             "SELECT 1 FROM file_stars WHERE hash = ?1",
@@ -2707,6 +2597,14 @@ pub fn toggle_star(db: &Database, hash: &str) -> Result<bool> {
         )
         .optional()?
         .unwrap_or(false);
+    Ok(exists)
+}
+
+/// Toggle bookmark / star state for a file (stored locally, not synced to peers).
+pub fn toggle_star(db: &Database, hash: &str) -> Result<bool> {
+    let hash = hash.to_ascii_lowercase();
+    let conn = db.lock();
+    let exists = is_starred_on_conn(&conn, &hash)?;
 
     if exists {
         conn.execute("DELETE FROM file_stars WHERE hash = ?1", params![hash])?;
@@ -2724,15 +2622,7 @@ pub fn toggle_star(db: &Database, hash: &str) -> Result<bool> {
 pub fn is_starred(db: &Database, hash: &str) -> Result<bool> {
     let hash = hash.to_ascii_lowercase();
     let conn = db.lock();
-    let exists: bool = conn
-        .query_row(
-            "SELECT 1 FROM file_stars WHERE hash = ?1",
-            params![hash],
-            |_| Ok(true),
-        )
-        .optional()?
-        .unwrap_or(false);
-    Ok(exists)
+    is_starred_on_conn(&conn, &hash)
 }
 
 /// Report a file as dangerous. Triggers emergency quarantine if quorum of reports arrives in 1 hour.
@@ -2958,12 +2848,7 @@ pub fn is_quarantined(db: &Database, hash: &str) -> Result<bool> {
     let hash = hash.to_ascii_lowercase();
     let now = now_unix();
     let conn = db.lock();
-    // Auto-expire quarantine if duration has passed
-    let _ = conn.execute(
-        "UPDATE local_blobs SET is_quarantined = 0, quarantine_expires_at = NULL
-         WHERE is_quarantined = 1 AND quarantine_expires_at IS NOT NULL AND quarantine_expires_at <= ?1",
-        params![now],
-    );
+    expire_stale_quarantines(&conn, now);
     let is_quar: bool = conn
         .query_row(
             "SELECT is_quarantined FROM local_blobs WHERE hash = ?1",
@@ -6654,5 +6539,254 @@ mod tests {
         let record: BlobRecord = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(record.hash, "a111111111111111111111111111111111111111111111111111111111111111");
         assert_eq!(record.user_rating, None);
+    }
+
+    #[test]
+    fn single_and_batched_remote_upserts_enforce_identical_guards_and_collision_policy() {
+        let (_dir1, db_single) = make_db();
+        let (_dir2, db_batch) = make_db();
+
+        let owner_id = iroh::SecretKey::generate().public().to_string();
+        let attacker_id = iroh::SecretKey::generate().public().to_string();
+
+        let hash_ok = "1000000000000000000000000000000000000000000000000000000000000001";
+        let hash_blocked = "1000000000000000000000000000000000000000000000000000000000000002";
+        let hash_collide = "1000000000000000000000000000000000000000000000000000000000000003";
+
+        // 1. Blocked blob is skipped in both single and batch paths.
+        {
+            let conn = db_single.lock();
+            conn.execute(
+                "INSERT INTO blocked_blobs(hash, blocked_at) VALUES(?1, ?2)",
+                params![hash_blocked, now_unix()],
+            )
+            .unwrap();
+        }
+        {
+            let conn = db_batch.lock();
+            conn.execute(
+                "INSERT INTO blocked_blobs(hash, blocked_at) VALUES(?1, ?2)",
+                params![hash_blocked, now_unix()],
+            )
+            .unwrap();
+        }
+
+        upsert_remote_catalog_blob(
+            &db_single,
+            hash_blocked,
+            Some("blocked.pdf"),
+            1024,
+            Some(&owner_id),
+            Some(&owner_id),
+        )
+        .unwrap();
+        ingest_remote_catalog_batch(
+            &db_batch,
+            vec![BlobRecord {
+                hash: hash_blocked.to_string(),
+                name: Some("blocked.pdf".to_string()),
+                size_bytes: 1024,
+                owner_node_id: Some(owner_id.clone()),
+                ..Default::default()
+            }],
+            Some(&owner_id),
+        )
+        .unwrap();
+        assert!(get_blob(&db_single, hash_blocked).unwrap().is_none());
+        assert!(get_blob(&db_batch, hash_blocked).unwrap().is_none());
+
+        // 2. Initial remote insert succeeds identically in both paths.
+        upsert_remote_catalog_blob(
+            &db_single,
+            hash_ok,
+            Some("course/lecture1.pdf"),
+            2048,
+            Some(&owner_id),
+            Some(&owner_id),
+        )
+        .unwrap();
+        ingest_remote_catalog_batch(
+            &db_batch,
+            vec![BlobRecord {
+                hash: hash_ok.to_string(),
+                name: Some("course/lecture1.pdf".to_string()),
+                size_bytes: 2048,
+                owner_node_id: Some(owner_id.clone()),
+                ..Default::default()
+            }],
+            Some(&owner_id),
+        )
+        .unwrap();
+
+        let rec_single = get_blob(&db_single, hash_ok).unwrap().unwrap();
+        let rec_batch = get_blob(&db_batch, hash_ok).unwrap().unwrap();
+        assert_eq!(rec_single.name, rec_batch.name);
+        assert_eq!(rec_single.size_bytes, rec_batch.size_bytes);
+        assert_eq!(rec_single.owner_node_id, rec_batch.owner_node_id);
+
+        // 3. AUDIT-05: Non-owner peer cannot overwrite existing metadata in either path.
+        upsert_remote_catalog_blob(
+            &db_single,
+            hash_ok,
+            Some("course/hijacked.pdf"),
+            9999,
+            Some(&attacker_id),
+            Some(&attacker_id),
+        )
+        .unwrap();
+        ingest_remote_catalog_batch(
+            &db_batch,
+            vec![BlobRecord {
+                hash: hash_ok.to_string(),
+                name: Some("course/hijacked.pdf".to_string()),
+                size_bytes: 9999,
+                owner_node_id: Some(attacker_id.clone()),
+                ..Default::default()
+            }],
+            Some(&attacker_id),
+        )
+        .unwrap();
+        assert_eq!(
+            get_blob(&db_single, hash_ok).unwrap().unwrap().name.as_deref(),
+            Some("course/lecture1.pdf")
+        );
+        assert_eq!(
+            get_blob(&db_batch, hash_ok).unwrap().unwrap().name.as_deref(),
+            Some("course/lecture1.pdf")
+        );
+
+        // 4. Genuine owner can update metadata in both paths.
+        upsert_remote_catalog_blob(
+            &db_single,
+            hash_ok,
+            Some("course/lecture1_v2.pdf"),
+            4096,
+            Some(&owner_id),
+            Some(&owner_id),
+        )
+        .unwrap();
+        ingest_remote_catalog_batch(
+            &db_batch,
+            vec![BlobRecord {
+                hash: hash_ok.to_string(),
+                name: Some("course/lecture1_v2.pdf".to_string()),
+                size_bytes: 4096,
+                owner_node_id: Some(owner_id.clone()),
+                ..Default::default()
+            }],
+            Some(&owner_id),
+        )
+        .unwrap();
+        assert_eq!(
+            get_blob(&db_single, hash_ok).unwrap().unwrap().name.as_deref(),
+            Some("course/lecture1_v2.pdf")
+        );
+        assert_eq!(
+            get_blob(&db_batch, hash_ok).unwrap().unwrap().name.as_deref(),
+            Some("course/lecture1_v2.pdf")
+        );
+        assert_eq!(get_blob(&db_single, hash_ok).unwrap().unwrap().size_bytes, 4096);
+        assert_eq!(get_blob(&db_batch, hash_ok).unwrap().unwrap().size_bytes, 4096);
+
+        // 5. Name collision policy:
+        //    - single-record upsert returns Err
+        //    - batched upsert skips only the colliding upsert and still records votes/seeds
+        let single_err = upsert_remote_catalog_blob(
+            &db_single,
+            hash_collide,
+            Some("course/lecture1_v2.pdf"),
+            512,
+            Some(&owner_id),
+            Some(&owner_id),
+        )
+        .unwrap_err();
+        assert!(
+            single_err.to_string().contains("Path already occupied"),
+            "Unexpected error message: {single_err}"
+        );
+        assert!(get_blob(&db_single, hash_collide).unwrap().is_none());
+
+        ingest_remote_catalog_batch(
+            &db_batch,
+            vec![BlobRecord {
+                hash: hash_collide.to_string(),
+                name: Some("course/lecture1_v2.pdf".to_string()),
+                size_bytes: 512,
+                owner_node_id: Some(owner_id.clone()),
+                delete_votes: vec![owner_id.clone()],
+                is_cached: true,
+                ..Default::default()
+            }],
+            Some(&owner_id),
+        )
+        .unwrap();
+        assert!(
+            get_blob(&db_batch, hash_collide).unwrap().is_none(),
+            "Colliding batch upsert must be skipped"
+        );
+        assert_eq!(
+            get_delete_votes(&db_batch, hash_collide).unwrap().len(),
+            1,
+            "Vote attribution must still run when batch upsert skips on path collision"
+        );
+        assert_eq!(
+            get_seed_count(&db_batch, hash_collide, None, false).unwrap(),
+            1,
+            "Peer seed update must still run when batch upsert skips on path collision"
+        );
+    }
+
+    #[test]
+    fn shared_vote_quarantine_and_star_helpers_preserve_behavior() {
+        let (_dir, db) = make_db();
+        let hash = "2000000000000000000000000000000000000000000000000000000000000001";
+        let voter_a = iroh::SecretKey::generate().public().to_string();
+        let voter_b = iroh::SecretKey::generate().public().to_string();
+
+        upsert_blob(&db, hash, Some("notes.pdf"), 128, false, Some(&voter_a)).unwrap();
+
+        // Vote helpers: cast, list, remove for both Delete and Keep kinds
+        assert_eq!(cast_delete_vote(&db, hash, &voter_a).unwrap(), 1);
+        assert_eq!(cast_delete_vote(&db, hash, &voter_b).unwrap(), 2);
+        assert_eq!(get_delete_votes(&db, hash).unwrap().len(), 2);
+        assert_eq!(remove_delete_vote(&db, hash, &voter_a).unwrap(), 1);
+        assert_eq!(get_delete_votes(&db, hash).unwrap().len(), 1);
+
+        assert_eq!(cast_keep_vote(&db, hash, &voter_a).unwrap(), 1);
+        assert_eq!(get_keep_votes(&db, hash).unwrap().len(), 1);
+        assert_eq!(remove_keep_vote(&db, hash, &voter_a).unwrap(), 0);
+        assert!(get_keep_votes(&db, hash).unwrap().is_empty());
+
+        // Star helpers: is_starred and toggle_star
+        assert!(!is_starred(&db, hash).unwrap());
+        assert!(toggle_star(&db, hash).unwrap());
+        assert!(is_starred(&db, hash).unwrap());
+        assert!(!toggle_star(&db, hash).unwrap());
+        assert!(!is_starred(&db, hash).unwrap());
+
+        // Quarantine auto-expiry helper across is_quarantined, list_all_blobs_filtered_for_node,
+        // and list_sync_catalog_entries
+        let expired_at = now_unix() - 10;
+        {
+            let conn = db.lock();
+            conn.execute(
+                "UPDATE local_blobs SET is_quarantined = 1, quarantine_expires_at = ?1 WHERE hash = ?2",
+                params![expired_at, hash],
+            )
+            .unwrap();
+        }
+        assert!(!is_quarantined(&db, hash).unwrap());
+
+        {
+            let conn = db.lock();
+            conn.execute(
+                "UPDATE local_blobs SET is_quarantined = 1, quarantine_expires_at = ?1 WHERE hash = ?2",
+                params![expired_at, hash],
+            )
+            .unwrap();
+        }
+        let entries = list_sync_catalog_entries(&db, &voter_a, 10).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].hash, hash);
     }
 }

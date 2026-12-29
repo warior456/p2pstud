@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, fireEvent, act } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { createTauriIpcHarness, type TauriIpcHarness } from './helpers/tauriIpcHarness';
 import type { StorageStats } from '../types';
@@ -69,6 +69,7 @@ describe('StorageCards workflows', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
@@ -242,5 +243,93 @@ describe('StorageCards workflows', () => {
         /Failed to update location:.*Permission denied/i
       );
     });
+  });
+
+  it('renders Restart Now button after cache location change and handles restart_app success and fallback error', async () => {
+    const user = userEvent.setup();
+    harness.setCommandHandler('restart_app', () => undefined);
+
+    render(<CacheLocationCard />);
+
+    await waitFor(() => {
+      expect(
+        (screen.getByLabelText(/Cache Storage Location/i) as HTMLInputElement).value
+      ).toBe('/var/lib/p2pstud/cache');
+    });
+
+    // Update cache location -> shows Restart Now button
+    pickedDirQueue.push('/mnt/secondary/p2pstud-cache');
+    await user.click(screen.getByRole('button', { name: /Choose Folder\.\.\./i }));
+
+    const restartBtn = await screen.findByRole('button', { name: /Restart Now/i });
+    await user.click(restartBtn);
+    await waitFor(() => {
+      expect(harness.getCalls('restart_app')).toHaveLength(1);
+    });
+
+    // Reset default -> shows Restart Now button; if restart_app rejects, renders assertive fallback message
+    await user.click(screen.getByRole('button', { name: /Reset Default/i }));
+    const resetRestartBtn = await screen.findByRole('button', { name: /Restart Now/i });
+
+    harness.failNext('restart_app', 'Platform restart blocked');
+    await user.click(resetRestartBtn);
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(
+        /Could not restart automatically.*Platform restart blocked.*manually/i
+      );
+    });
+    expect(harness.getCalls('restart_app')).toHaveLength(2);
+  });
+
+  it('cancels a pending 300ms debounced cache slider save when Full Mirror Mode is enabled within the debounce window', async () => {
+    vi.useFakeTimers();
+    const onStatsUpdated = vi.fn();
+
+    render(<CacheAllocationCard stats={MOCK_STATS} onStatsUpdated={onStatsUpdated} />);
+
+    // Flush initial get_setting effect
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(harness.getCalls('get_setting')).toHaveLength(1);
+
+    const slider = screen.getByLabelText(/Cache Quota Limit/i) as HTMLInputElement;
+    const fullMirrorCheckbox = screen.getByLabelText(/Enable Full Mirror Mode/i) as HTMLInputElement;
+    expect(fullMirrorCheckbox.checked).toBe(false);
+
+    // Drag cache slider -> starts 300ms debounce
+    act(() => {
+      fireEvent.change(slider, { target: { value: '20' } });
+    });
+    expect(harness.getCalls('set_cache_limit')).toHaveLength(0);
+
+    // Within 300ms, enable Full Mirror Mode -> cancels pending slider debounce and sends only fullMirror: true
+    await act(async () => {
+      vi.advanceTimersByTime(150);
+      fireEvent.click(fullMirrorCheckbox);
+      await Promise.resolve();
+    });
+
+    expect(harness.getCalls('set_cache_limit')).toHaveLength(1);
+    expect(harness.getCalls('set_cache_limit')[0].args).toEqual({
+      bytes: null,
+      fullMirror: true,
+    });
+    expect(fullMirrorCheckbox.checked).toBe(true);
+    expect(slider).toBeDisabled();
+
+    // Advance well past the original 300ms debounce window -> stale slider save must NOT fire
+    await act(async () => {
+      vi.advanceTimersByTime(500);
+      await Promise.resolve();
+    });
+
+    expect(harness.getCalls('set_cache_limit')).toHaveLength(1);
+    expect(harness.getCalls('set_cache_limit')[0].args).toEqual({
+      bytes: null,
+      fullMirror: true,
+    });
+    expect(onStatsUpdated).toHaveBeenCalledTimes(1);
   });
 });

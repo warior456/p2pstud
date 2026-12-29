@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { KeyRound, ShieldCheck, ShieldAlert, Info } from 'lucide-react';
+import { KeyRound, ShieldCheck, ShieldExclamationPoint, Info } from 'lucide-react';
 import { FormField } from '../ui';
 
 interface CredentialsStepProps {
@@ -82,7 +82,7 @@ export function CredentialsStep({
 
         {!passphrase.trim() ? (
           <div className="bg-amber-950/40 border border-amber-800/60 rounded-lg p-3 flex items-start gap-2.5 text-xs text-amber-200">
-            <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            <ShieldExclamationPoint className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
             <div className="space-y-1">
               <strong className="text-amber-300">Public Swarm Transparency & Safety:</strong>
               <p className="text-[11px] text-amber-200/90 leading-relaxed">

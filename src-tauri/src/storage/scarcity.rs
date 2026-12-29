@@ -94,10 +94,10 @@ async fn find_endangered_blob_with_store(
             // Quality penalty (Step 38): Net rating <= -3 is heavily deprioritized
             let is_downvoted = blob.net_rating <= -3;
 
-            // Aging penalty (Step 41): Older than 5 years (157,766,400s) is deprioritized
+            // Aging penalty (Step 41): Older than 5 years (`FIVE_YEARS_SECS`) is deprioritized
             let is_ancient = blob
                 .catalog_first_seen_at
-                .map(|t| now - t > 157_766_400)
+                .map(|t| now - t > crate::storage::pruning::FIVE_YEARS_SECS)
                 .unwrap_or(false);
 
             let priority_tier = if is_downvoted || is_ancient { 1 } else { 0 };

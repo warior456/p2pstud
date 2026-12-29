@@ -14,12 +14,14 @@ mod integration {
     use iroh::{Endpoint, SecretKey};
     use iroh_blobs::store::fs::FsStore as BlobStore;
     use iroh_blobs::BlobsProtocol;
-    use p2pstud_lib::p2p::engine::{GuardedBlobsProtocol, IrohEngine};
+    use p2pstud_lib::p2p::engine::{
+        prewarm_enabled_workspace_keys, GuardedBlobsProtocol, IrohEngine,
+    };
     use p2pstud_lib::p2p::sync::{
         check_peer_blob_rate_limit, clear_active_peers, ensure_private_swarm_auth,
-        get_active_peer_ids, get_sync_alpn, is_authenticated_swarm_peer,
-        record_authenticated_swarm_peer, register_active_peer, sync_catalog_with_peer,
-        CatalogSyncHandler,
+        get_active_peer_ids, get_sync_alpn, is_authenticated_swarm_peer_for_swarm,
+        record_authenticated_swarm_peer_for_gen, register_active_peer_for_gen,
+        sync_catalog_with_peer, CatalogSyncHandler,
     };
     use p2pstud_lib::storage::db::Database;
     use tempfile::TempDir;
@@ -279,7 +281,11 @@ mod integration {
         let endpoint_b = bind_loopback_endpoint(SecretKey::generate(), Some(lookup_b)).await?;
 
         // 1. Before authenticating over the private sync_alpn, GuardedBlobsProtocol must reject with code 2
-        assert!(!is_authenticated_swarm_peer(endpoint_b.id()));
+        assert!(!is_authenticated_swarm_peer_for_swarm(
+            endpoint_b.id(),
+            db_a.swarm_id(),
+            db_a.network_generation(),
+        ));
         let unauth_conn =
             timeout(IO_TIMEOUT, endpoint_b.connect(endpoint_a.addr(), iroh_blobs::ALPN)).await??;
         assert_application_close_code(unauth_conn, 2, b"unauthorized_swarm_peer").await;
@@ -291,7 +297,11 @@ mod integration {
         )
         .await?;
         assert!(
-            is_authenticated_swarm_peer(endpoint_b.id()),
+            is_authenticated_swarm_peer_for_swarm(
+                endpoint_b.id(),
+                db_a.swarm_id(),
+                db_a.network_generation(),
+            ),
             "Node A's CatalogSyncHandler must authenticate Node B during ensure_private_swarm_auth"
         );
 
@@ -343,9 +353,15 @@ mod integration {
 
         // Setup Node B and mark it authenticated on swarm-v1
         let endpoint_b = bind_loopback_endpoint(SecretKey::generate(), None).await?;
-        register_active_peer(endpoint_b.id());
-        record_authenticated_swarm_peer(endpoint_b.id());
-        assert!(is_authenticated_swarm_peer(endpoint_b.id()));
+        let gen_v1 = db_a.network_generation();
+        let swarm_v1 = db_a.swarm_id();
+        register_active_peer_for_gen(endpoint_b.id(), gen_v1, &db_a);
+        record_authenticated_swarm_peer_for_gen(endpoint_b.id(), gen_v1, &db_a);
+        assert!(is_authenticated_swarm_peer_for_swarm(
+            endpoint_b.id(),
+            swarm_v1,
+            gen_v1,
+        ));
         assert!(get_active_peer_ids().contains(&endpoint_b.id()));
 
         // Switch swarm secret in DB to swarm-v2
@@ -365,12 +381,13 @@ mod integration {
         .await??;
         assert_application_close_code(conn, 4, b"network_switched").await;
 
-        // 2. IrohEngine::update_network_alpn clears active + authenticated peers and updates sync_alpn
-        engine.update_network_alpn(db_a.clone()).await;
+        // 2. IrohEngine::update_network_alpn_with_keys clears active + authenticated peers and updates sync_alpn
+        let keys = prewarm_enabled_workspace_keys(&db_a).await;
+        engine.update_network_alpn_with_keys(db_a.clone(), &keys).await;
         assert_eq!(engine.sync_alpn, alpn_v2);
         assert!(
-            !is_authenticated_swarm_peer(endpoint_b.id()),
-            "update_network_alpn must clear prior authenticated peers"
+            !is_authenticated_swarm_peer_for_swarm(endpoint_b.id(), swarm_v1, gen_v1),
+            "update_network_alpn_with_keys must clear prior authenticated peers"
         );
         assert!(
             get_active_peer_ids().is_empty(),
@@ -512,7 +529,11 @@ mod integration {
             endpoint_a.addr(),
         )
         .await?;
-        assert!(p2pstud_lib::p2p::sync::is_authenticated_swarm_peer(endpoint_a.id()));
+        assert!(p2pstud_lib::p2p::sync::is_authenticated_swarm_peer_for_swarm(
+            endpoint_a.id(),
+            db_b.swarm_id(),
+            db_b.network_generation(),
+        ));
         assert!(
             p2pstud_lib::storage::blob_tracker::get_blob(&db_a, private_hash)?.is_some(),
             "Authorized private-swarm peer must receive synced catalog entry"
@@ -548,7 +569,11 @@ mod integration {
         .await;
         assert!(res.is_err(), "Sync with unauthenticated peer must fail");
         assert!(
-            !p2pstud_lib::p2p::sync::is_authenticated_swarm_peer(endpoint_e.id()),
+            !p2pstud_lib::p2p::sync::is_authenticated_swarm_peer_for_swarm(
+                endpoint_e.id(),
+                db_b.swarm_id(),
+                db_b.network_generation(),
+            ),
             "Unauthenticated peer must NOT be marked authenticated"
         );
         assert!(

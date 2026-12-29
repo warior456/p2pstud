@@ -1,5 +1,5 @@
 import React, { useEffect } from 'react';
-import { PackageOpen, CheckCircle2, AlertCircle, X, HardDrive, Loader2 } from 'lucide-react';
+import { PackageOpen, CircleCheck, CircleExclamationPoint, X, HardDrive, LoaderCircle } from 'lucide-react';
 import { ImportProgress } from '../types';
 import { formatBytes, formatSpeed } from '../utils/formatters';
 import { ProgressBar, StatusBanner } from './ui';
@@ -50,13 +50,13 @@ export const ImportingBanner: React.FC<ImportingBannerProps> = ({ progress, onDi
         {/* Left: Icon & status title */}
         <div className="flex items-center gap-2.5 min-w-0">
           {isCompleted ? (
-            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+            <CircleCheck className="w-4 h-4 text-emerald-600 shrink-0" />
           ) : isError ? (
-            <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
+            <CircleExclamationPoint className="w-4 h-4 text-red-600 shrink-0" />
           ) : (
             <div className="relative shrink-0 flex items-center justify-center">
               <PackageOpen className="w-4 h-4 text-indigo-600" aria-hidden="true" />
-              <Loader2 className="w-4 h-4 text-indigo-400 absolute animate-spin motion-reduce:animate-none opacity-40" aria-hidden="true" />
+              <LoaderCircle className="w-4 h-4 text-indigo-400 absolute animate-spin motion-reduce:animate-none opacity-40" aria-hidden="true" />
             </div>
           )}
 

@@ -94,6 +94,10 @@ pub struct AppState {
     /// scoped by `ApprovalPurpose`, canonicalized, and bounded by `PATH_APPROVAL_TTL` (AUDIT-09, F-10).
     approved_paths:
         std::sync::Mutex<std::collections::HashMap<(ApprovalPurpose, String), std::time::Instant>>,
+    /// True only while the frontend Explorer view is active with no blocking modal/overlay open.
+    /// Prevents `WindowEvent::DragDrop::Drop` from approving dangling OS paths while the user
+    /// is in Onboarding, Settings, a viewer, or a modal dialog.
+    native_drop_enabled: std::sync::atomic::AtomicBool,
 }
 
 impl AppState {
@@ -113,7 +117,18 @@ impl AppState {
             data_dir,
             disk_size_cache,
             approved_paths: std::sync::Mutex::new(std::collections::HashMap::new()),
+            native_drop_enabled: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    pub fn set_native_drop_enabled(&self, enabled: bool) {
+        self.native_drop_enabled
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn is_native_drop_enabled(&self) -> bool {
+        self.native_drop_enabled
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Clone the `IrohEngine` handle and immediately drop the `RwLock` read guard
@@ -160,6 +175,19 @@ impl AppState {
         self.insert_approved_path_at(purpose, path, std::time::Instant::now());
     }
 
+    /// Re-insert a previously approved path preserving its original approval timestamp
+    /// so retryable errors never extend the original `PATH_APPROVAL_TTL` window (F-10).
+    pub fn reapprove_path_for_at(
+        &self,
+        purpose: ApprovalPurpose,
+        path: &str,
+        approved_at: std::time::Instant,
+    ) {
+        if std::time::Instant::now().saturating_duration_since(approved_at) <= PATH_APPROVAL_TTL {
+            self.insert_approved_path_at(purpose, path, approved_at);
+        }
+    }
+
     #[cfg(test)]
     pub fn approve_path_for_at(
         &self,
@@ -170,20 +198,28 @@ impl AppState {
         self.insert_approved_path_at(purpose, path, approved_at);
     }
 
-    pub fn consume_approved_path_for(&self, purpose: ApprovalPurpose, path: &str) -> bool {
+    pub fn consume_approved_path_with_timestamp(
+        &self,
+        purpose: ApprovalPurpose,
+        path: &str,
+    ) -> Option<std::time::Instant> {
         let normalized = normalize_approval_path(path);
         if normalized.is_empty() {
-            return false;
+            return None;
         }
         if let Ok(mut map) = self.approved_paths.lock() {
             let now = std::time::Instant::now();
             map.retain(|_, ts| now.saturating_duration_since(*ts) <= PATH_APPROVAL_TTL);
             map.remove(&(purpose, normalized))
-                .map(|ts| now.saturating_duration_since(ts) <= PATH_APPROVAL_TTL)
-                .unwrap_or(false)
+                .filter(|ts| now.saturating_duration_since(*ts) <= PATH_APPROVAL_TTL)
         } else {
-            false
+            None
         }
+    }
+
+    pub fn consume_approved_path_for(&self, purpose: ApprovalPurpose, path: &str) -> bool {
+        self.consume_approved_path_with_timestamp(purpose, path)
+            .is_some()
     }
 
     /// Non-consuming check for whether `path` is currently approved for `purpose` within TTL.
@@ -240,9 +276,105 @@ impl AppState {
             data_dir,
             disk_size_cache: Arc::new(DiskSizeCache::new()),
             approved_paths: std::sync::Mutex::new(std::collections::HashMap::new()),
+            native_drop_enabled: std::sync::atomic::AtomicBool::new(false),
         };
         (state, temp_dir)
     }
+}
+
+/// Gate native window file drops on `state.is_native_drop_enabled()` so OS drops outside the
+/// active Explorer (or while a modal is open) neither approve paths nor emit drop events.
+pub(crate) fn process_window_drop_paths(
+    state: &AppState,
+    paths: &[std::path::PathBuf],
+) -> Option<NativeFileDropPayload> {
+    if !state.is_native_drop_enabled() || paths.is_empty() {
+        return None;
+    }
+    Some(process_dropped_paths(state, paths))
+}
+
+/// Structured payload emitted to the frontend when OS files are dropped onto the window.
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+pub struct NativeFileDropPayload {
+    pub files: Vec<commands::file_cmds::SelectedFileInfo>,
+    pub rejected: Vec<String>,
+}
+
+/// Maximum number of OS-dropped files approved in a single drag-and-drop batch so a
+/// giant drop cannot evict earlier entries from `AppState::approved_paths` (`MAX_APPROVED_PATHS`).
+const MAX_DROPPED_FILES_PER_BATCH: usize = 256;
+
+/// Inspect OS-dropped filesystem paths on the Rust backend, register regular files in
+/// `AppState`'s AUDIT-09 / F-10 allowlist, and reject directories or non-regular files
+/// with clear user-facing error descriptions.
+pub(crate) fn process_dropped_paths(
+    state: &AppState,
+    paths: &[std::path::PathBuf],
+) -> NativeFileDropPayload {
+    let mut files = Vec::new();
+    let mut rejected = Vec::new();
+
+    if paths.len() > MAX_DROPPED_FILES_PER_BATCH {
+        rejected.push(format!(
+            "Dropped {} items (limit is {} per batch; extra items were skipped)",
+            paths.len(),
+            MAX_DROPPED_FILES_PER_BATCH
+        ));
+    }
+
+    for path in paths.iter().take(MAX_DROPPED_FILES_PER_BATCH) {
+        let display_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| "dropped item".to_string());
+
+        let meta = match std::fs::metadata(path) {
+            Ok(m) => m,
+            Err(_) => {
+                rejected.push(format!(
+                    "\"{display_name}\" could not be accessed or does not exist"
+                ));
+                continue;
+            }
+        };
+
+        if meta.is_dir() {
+            rejected.push(format!(
+                "\"{display_name}\" is a folder (compress as a .zip archive or drop individual files instead)"
+            ));
+            continue;
+        }
+
+        if !meta.is_file() {
+            rejected.push(format!("\"{display_name}\" is not a regular file"));
+            continue;
+        }
+
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        let path_str = path.to_string_lossy().to_string();
+
+        // SECURITY (AUDIT-09, F-10, F-07): Approve only OS-dropped regular files on the backend.
+        // For `.zip` archives, approve both ReadUploadFile and ReadImportZip (single-use pair).
+        state.approve_path_for(ApprovalPurpose::ReadUploadFile, &path_str);
+        if name.to_ascii_lowercase().ends_with(".zip") {
+            state.approve_path_for(ApprovalPurpose::ReadImportZip, &path_str);
+        }
+
+        files.push(commands::file_cmds::SelectedFileInfo {
+            path: path_str,
+            name,
+            size_bytes: meta.len(),
+        });
+    }
+
+    NativeFileDropPayload { files, rejected }
 }
 
 /// Validate whether a WebView navigation target URL is permitted.
@@ -269,6 +401,141 @@ pub(crate) fn is_navigation_url_allowed(url: &tauri::Url, is_debug: bool) -> boo
         }
         _ => false,
     }
+}
+
+/// Outcome of evaluating whether clicking Quit in the system tray can exit immediately
+/// or must reveal the main window and prompt the user for confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TrayQuitDecision {
+    pub has_sole_seeds: bool,
+    pub has_pending_update: bool,
+}
+
+impl TrayQuitDecision {
+    pub(crate) fn should_prompt(self) -> bool {
+        self.has_sole_seeds || self.has_pending_update
+    }
+}
+
+/// Evaluate whether quitting from the system tray requires user confirmation due to
+/// sole-seeded files in any enabled sync workspace or a staged update installer on disk.
+pub(crate) async fn evaluate_tray_quit_guard_impl(
+    db: &Arc<Database>,
+    our_node_id: &str,
+    endpoint_opt: Option<&iroh::Endpoint>,
+) -> TrayQuitDecision {
+    let workspaces = db.enabled_sync_workspaces();
+    let mut has_sole_seeds = false;
+    for (_secret, ws_db) in workspaces {
+        if let Some(endpoint) = endpoint_opt {
+            crate::commands::peer_cmds::verify_candidate_remote_seeds(
+                endpoint,
+                &ws_db,
+                our_node_id,
+            )
+            .await;
+        }
+        let sole_seeds = crate::storage::blob_tracker::get_sole_seed_files(&ws_db, our_node_id)
+            .unwrap_or_default();
+        if !sole_seeds.is_empty() {
+            has_sole_seeds = true;
+        }
+    }
+    let has_pending_update = db
+        .get_setting("update_pending")
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some("true")
+        && db
+            .get_setting("update_installer_path")
+            .ok()
+            .flatten()
+            .map(|p| {
+                !p.trim().is_empty()
+                    && std::path::Path::new(p.trim_start_matches(r"\\?\")).is_file()
+            })
+            .unwrap_or(false);
+    TrayQuitDecision {
+        has_sole_seeds,
+        has_pending_update,
+    }
+}
+
+/// Reconcile local blob storage on startup: prune orphaned disk blobs, re-index valid
+/// uncached `.data` files into `FsStore`, reset ghost `local_blobs` rows to remote status,
+/// and refresh `DiskSizeCache`.
+pub(crate) async fn reconcile_startup_blobs_impl(
+    store: &iroh_blobs::store::fs::FsStore,
+    blob_dir: std::path::PathBuf,
+    db: Arc<Database>,
+    disk_cache: &Arc<DiskSizeCache>,
+) {
+    // First prune any orphaned files on disk left over from old sessions / database resets
+    let cleanup_dir = blob_dir.clone();
+    let cleanup_db = db.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        storage::path_utils::cleanup_orphaned_disk_blobs(&cleanup_dir, &cleanup_db)
+    })
+    .await;
+    disk_cache.mark_dirty();
+
+    let heal_data_dir = blob_dir.join("data");
+    if let Ok(mut dir_entries) = tokio::fs::read_dir(&heal_data_dir).await {
+        while let Ok(Some(entry)) = dir_entries.next_entry().await {
+            let path = entry.path();
+            if let Some(name) = path.file_name().and_then(|f| f.to_str()) {
+                if name.ends_with(".data") {
+                    let hash_str = name.trim_end_matches(".data");
+                    if let Ok(parsed) = hash_str.parse::<iroh_blobs::Hash>() {
+                        if !storage::hosting_worker::is_blob_cached(store, &parsed).await {
+                            // Stream from disk instead of loading multi-GB blobs into RAM (Track 8)
+                            if store.blobs().add_path(&path).await.is_ok() {
+                                tracing::info!(hash = %hash_str, "Re-indexed existing disk blob into redb store");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Reconcile local_blobs in SQLite: if a blob was marked written_at > 0
+    // but the bytes are missing from both redb store and disk, reset written_at = 0
+    let candidate_hashes: Vec<String> = {
+        let conn = db.lock();
+        let list = if let Ok(mut stmt) =
+            conn.prepare("SELECT hash FROM local_blobs WHERE written_at IS NOT NULL AND written_at > 0")
+        {
+            if let Ok(rows) = stmt.query_map([], |r| r.get(0)) {
+                rows.flatten().collect()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        list
+    };
+
+    for hash_str in candidate_hashes {
+        if let Ok(parsed) = hash_str.parse::<iroh_blobs::Hash>() {
+            let in_store = storage::hosting_worker::is_blob_cached(store, &parsed).await;
+            let in_data_dir = tokio::fs::try_exists(heal_data_dir.join(format!("{hash_str}.data")))
+                .await
+                .unwrap_or(false);
+            let in_blob_dir = tokio::fs::try_exists(blob_dir.join(format!("{hash_str}.data")))
+                .await
+                .unwrap_or(false);
+            if !in_store && !in_data_dir && !in_blob_dir {
+                let _ = storage::blob_tracker::mark_blob_remote(&db, &hash_str);
+                tracing::warn!(hash = %hash_str, "Reconciled ghost blob: content missing from disk/store, marked remote");
+            }
+        }
+    }
+
+    // Refresh disk-size cache after startup auto-heal & orphan cleanup complete
+    disk_cache.refresh_now(blob_dir).await;
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -400,46 +667,13 @@ pub fn run() {
                                         guard.as_ref().map(|e| e.endpoint.clone()),
                                     )
                                 };
-                                let workspaces = db.enabled_sync_workspaces();
-                                let mut has_sole_seeds = false;
-                                for (_secret, ws_db) in workspaces {
-                                    if let Some(ref endpoint) = endpoint_opt {
-                                        crate::commands::peer_cmds::verify_candidate_remote_seeds(
-                                            endpoint,
-                                            &ws_db,
-                                            &our_node_id,
-                                        )
-                                        .await;
-                                    }
-                                    let sole_seeds =
-                                        crate::storage::blob_tracker::get_sole_seed_files(
-                                            &ws_db,
-                                            &our_node_id,
-                                        )
-                                        .unwrap_or_default();
-                                    if !sole_seeds.is_empty() {
-                                        has_sole_seeds = true;
-                                    }
-                                }
-                                let has_pending_update = db
-                                    .get_setting("update_pending")
-                                    .ok()
-                                    .flatten()
-                                    .as_deref()
-                                    == Some("true")
-                                    && db
-                                        .get_setting("update_installer_path")
-                                        .ok()
-                                        .flatten()
-                                        .map(|p| {
-                                            !p.trim().is_empty()
-                                                && std::path::Path::new(
-                                                    p.trim_start_matches(r"\\?\"),
-                                                )
-                                                .is_file()
-                                        })
-                                        .unwrap_or(false);
-                                if !has_sole_seeds && !has_pending_update {
+                                let decision = evaluate_tray_quit_guard_impl(
+                                    &db,
+                                    &our_node_id,
+                                    endpoint_opt.as_ref(),
+                                )
+                                .await;
+                                if !decision.should_prompt() {
                                     // Direct shutdown when not the sole active seed and no staged update awaits install
                                     app_handle_clone.exit(0);
                                 } else {
@@ -512,69 +746,13 @@ pub fn run() {
                 let heal_db = db_clone.clone();
                 let heal_disk_cache = disk_cache_clone.clone();
                 tauri::async_runtime::spawn(async move {
-                    // First prune any orphaned files on disk left over from old sessions / database resets
-                    let cleanup_dir = heal_blob_dir.clone();
-                    let cleanup_db = heal_db.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        storage::path_utils::cleanup_orphaned_disk_blobs(&cleanup_dir, &cleanup_db)
-                    })
+                    reconcile_startup_blobs_impl(
+                        &heal_store,
+                        heal_blob_dir,
+                        heal_db,
+                        &heal_disk_cache,
+                    )
                     .await;
-                    heal_disk_cache.mark_dirty();
-
-                    let heal_data_dir = heal_blob_dir.join("data");
-                    if let Ok(mut dir_entries) = tokio::fs::read_dir(&heal_data_dir).await {
-                        while let Ok(Some(entry)) = dir_entries.next_entry().await {
-                            let path = entry.path();
-                            if let Some(name) = path.file_name().and_then(|f| f.to_str()) {
-                                if name.ends_with(".data") {
-                                    let hash_str = name.trim_end_matches(".data");
-                                    if let Ok(parsed) = hash_str.parse::<iroh_blobs::Hash>() {
-                                        if !storage::hosting_worker::is_blob_cached(&heal_store, &parsed).await {
-                                            // Stream from disk instead of loading multi-GB blobs into RAM (Track 8)
-                                            if heal_store.blobs().add_path(&path).await.is_ok() {
-                                                tracing::info!(hash = %hash_str, "Re-indexed existing disk blob into redb store");
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Reconcile local_blobs in SQLite: if a blob was marked written_at > 0
-                    // but the bytes are missing from both redb store and disk, reset written_at = 0
-                    let candidate_hashes: Vec<String> = {
-                        let conn = heal_db.lock();
-                        let list = if let Ok(mut stmt) = conn.prepare("SELECT hash FROM local_blobs WHERE written_at IS NOT NULL AND written_at > 0") {
-                            if let Ok(rows) = stmt.query_map([], |r| r.get(0)) {
-                                rows.flatten().collect()
-                            } else {
-                                Vec::new()
-                            }
-                        } else {
-                            Vec::new()
-                        };
-                        list
-                    };
-
-                    for hash_str in candidate_hashes {
-                        if let Ok(parsed) = hash_str.parse::<iroh_blobs::Hash>() {
-                            let in_store = storage::hosting_worker::is_blob_cached(&heal_store, &parsed).await;
-                            let in_data_dir = tokio::fs::try_exists(heal_data_dir.join(format!("{hash_str}.data")))
-                                .await
-                                .unwrap_or(false);
-                            let in_blob_dir = tokio::fs::try_exists(heal_blob_dir.join(format!("{hash_str}.data")))
-                                .await
-                                .unwrap_or(false);
-                            if !in_store && !in_data_dir && !in_blob_dir {
-                                let _ = storage::blob_tracker::mark_blob_remote(&heal_db, &hash_str);
-                                tracing::warn!(hash = %hash_str, "Reconciled ghost blob: content missing from disk/store, marked remote");
-                            }
-                        }
-                    }
-
-                    // Refresh disk-size cache after startup auto-heal & orphan cleanup complete
-                    heal_disk_cache.refresh_now(heal_blob_dir).await;
                 });
 
                 // 2. Start the Iroh node with the loaded store (shared store, no file lock conflict).
@@ -636,12 +814,33 @@ pub fn run() {
 
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::CloseRequested { api, .. } => {
                 // Minimize to system tray so P2P syncing continues in background
                 api.prevent_close();
                 let _ = window.hide();
             }
+            tauri::WindowEvent::DragDrop(drag_event) => match drag_event {
+                tauri::DragDropEvent::Enter { .. } => {
+                    let state = window.state::<AppState>();
+                    if state.is_native_drop_enabled() {
+                        let _ = window.emit("native-drag-enter", ());
+                    }
+                }
+                tauri::DragDropEvent::Leave => {
+                    let _ = window.emit("native-drag-leave", ());
+                }
+                tauri::DragDropEvent::Drop { paths, .. } => {
+                    let _ = window.emit("native-drag-leave", ());
+                    let state = window.state::<AppState>();
+                    if let Some(payload) = process_window_drop_paths(&state, paths) {
+                        let _ = window.emit("native-file-drop", payload);
+                    }
+                }
+                tauri::DragDropEvent::Over { .. } => {}
+                _ => {}
+            },
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             commands::storage_cmds::get_storage_stats,
@@ -683,6 +882,7 @@ pub fn run() {
             commands::file_cmds::save_note,
             commands::file_cmds::upload_file_bytes,
             commands::file_cmds::upload_file_path,
+            commands::file_cmds::set_native_drop_enabled,
             commands::file_cmds::pick_files_dialog,
             commands::file_cmds::pick_zip_dialog,
             commands::file_cmds::import_zip_bytes,
@@ -737,6 +937,7 @@ pub fn run() {
             commands::backup_cmds::install_app_update,
             commands::backup_cmds::dismiss_app_update,
             commands::backup_cmds::confirm_app_exit,
+            commands::backup_cmds::restart_app,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -945,5 +1146,360 @@ mod tests {
             assert!(!is_navigation_url_allowed(&u, false), "release MUST block {blocked}");
             assert!(!is_navigation_url_allowed(&u, true), "debug MUST block {blocked}");
         }
+    }
+
+    #[tokio::test]
+    async fn reconcile_startup_blobs_cleans_orphans_reindexes_disk_blobs_resets_ghosts_and_refreshes_cache() {
+        let dir = TempDir::new().expect("tempdir");
+        let data_dir = dir.path().to_path_buf();
+        let db = Arc::new(Database::open(&data_dir.join("p2pstud.db")).expect("open db"));
+        let blob_dir = data_dir.join("blobs");
+        let blob_data_dir = blob_dir.join("data");
+        std::fs::create_dir_all(&blob_data_dir).expect("create blob data dir");
+        let store = IrohEngine::load_store(&blob_dir)
+            .await
+            .expect("load store");
+        let disk_cache = Arc::new(DiskSizeCache::new());
+
+        // 1. Valid uncached disk blob registered in local_blobs -> must survive orphan cleanup
+        //    and be re-indexed into FsStore.
+        let valid_bytes = b"valid startup disk blob waiting to be reindexed";
+        let valid_hash = iroh_blobs::Hash::new(valid_bytes);
+        let valid_hash_hex = valid_hash.to_hex().to_string();
+        let valid_disk_path = blob_data_dir.join(format!("{valid_hash_hex}.data"));
+        std::fs::write(&valid_disk_path, valid_bytes).expect("write valid disk blob");
+        crate::storage::blob_tracker::upsert_blob(
+            &db,
+            &valid_hash_hex,
+            Some("startup/valid.txt"),
+            valid_bytes.len() as u64,
+            false,
+            Some("owner_local"),
+        )
+        .expect("upsert valid blob");
+        assert!(
+            !crate::storage::hosting_worker::is_blob_cached(&store, &valid_hash).await,
+            "valid disk blob should not be cached in FsStore before startup reconciliation"
+        );
+
+        // 2. Orphaned disk blob not referenced in any SQLite database -> must be pruned.
+        let orphan_bytes = b"orphaned disk blob from stale session";
+        let orphan_hash = iroh_blobs::Hash::new(orphan_bytes);
+        let orphan_hash_hex = orphan_hash.to_hex().to_string();
+        let orphan_disk_path = blob_data_dir.join(format!("{orphan_hash_hex}.data"));
+        std::fs::write(&orphan_disk_path, orphan_bytes).expect("write orphan disk blob");
+
+        // 3. Ghost local_blobs row (written_at > 0, missing from both FsStore and disk) ->
+        //    must be reset to remote status via mark_blob_remote.
+        let ghost_hash_hex = iroh_blobs::Hash::new(b"ghost-blob-missing-from-disk-and-store")
+            .to_hex()
+            .to_string();
+        crate::storage::blob_tracker::upsert_blob(
+            &db,
+            &ghost_hash_hex,
+            Some("startup/ghost.txt"),
+            42,
+            false,
+            Some("owner_local"),
+        )
+        .expect("upsert ghost blob");
+        crate::storage::blob_tracker::mark_blob_local(&db, &ghost_hash_hex)
+            .expect("mark ghost local");
+        assert!(
+            crate::storage::blob_tracker::get_blob(&db, &ghost_hash_hex)
+                .expect("query ghost")
+                .expect("ghost row")
+                .written_at
+                .unwrap_or(0)
+                > 0
+        );
+
+        reconcile_startup_blobs_impl(&store, blob_dir.clone(), db.clone(), &disk_cache).await;
+
+        assert!(
+            !orphan_disk_path.exists(),
+            "orphaned .data file must be removed during startup reconciliation"
+        );
+        assert!(
+            valid_disk_path.exists(),
+            "known valid .data file must be preserved during orphan cleanup"
+        );
+        assert!(
+            crate::storage::hosting_worker::is_blob_cached(&store, &valid_hash).await,
+            "valid uncached .data file must be re-indexed into FsStore"
+        );
+
+        let ghost_after = crate::storage::blob_tracker::get_blob(&db, &ghost_hash_hex)
+            .expect("query ghost after reconcile")
+            .expect("ghost row still present");
+        assert_eq!(
+            ghost_after.written_at,
+            Some(0),
+            "ghost local_blobs row must be reset to remote status (written_at = 0)"
+        );
+
+        assert!(
+            !disk_cache.is_dirty(),
+            "DiskSizeCache must be clean after startup reconciliation refresh"
+        );
+        let expected_size = crate::storage::path_utils::calculate_dir_size(&blob_dir);
+        assert_eq!(
+            disk_cache.get_cached(),
+            expected_size,
+            "DiskSizeCache must reflect refreshed blob_dir byte size"
+        );
+        assert!(
+            disk_cache.get_cached() >= valid_bytes.len() as u64,
+            "refreshed DiskSizeCache size should include remaining blob data"
+        );
+    }
+
+    #[tokio::test]
+    async fn evaluate_tray_quit_guard_checks_primary_and_secondary_enabled_workspaces() {
+        let dir = TempDir::new().expect("tempdir");
+        let db = Arc::new(Database::open(&dir.path().join("p2pstud.db")).expect("open db"));
+        let our_node_id = "node_local_sole_seed";
+
+        // 1. Safe exit when no sole seeds and no pending update.
+        let decision = evaluate_tray_quit_guard_impl(&db, our_node_id, None).await;
+        assert_eq!(
+            decision,
+            TrayQuitDecision {
+                has_sole_seeds: false,
+                has_pending_update: false,
+            }
+        );
+        assert!(!decision.should_prompt());
+
+        // 2. Local file with an active remote seeder is NOT a sole seed -> safe exit.
+        let shared_hash = iroh_blobs::Hash::new(b"shared-primary-file")
+            .to_hex()
+            .to_string();
+        crate::storage::blob_tracker::upsert_blob(
+            &db,
+            &shared_hash,
+            Some("shared.pdf"),
+            1024,
+            false,
+            Some(our_node_id),
+        )
+        .expect("upsert shared");
+        crate::storage::blob_tracker::mark_blob_local(&db, &shared_hash)
+            .expect("mark shared local");
+        {
+            let conn = db.lock();
+            conn.execute(
+                "INSERT INTO file_seeds (hash, peer_node_id, last_seen_at) VALUES (?1, ?2, ?3)",
+                rusqlite::params![
+                    &shared_hash,
+                    "remote_peer_active",
+                    crate::storage::blob_tracker::now_unix()
+                ],
+            )
+            .expect("insert remote seed");
+        }
+        let decision = evaluate_tray_quit_guard_impl(&db, our_node_id, None).await;
+        assert!(!decision.has_sole_seeds);
+        assert!(!decision.should_prompt());
+
+        // 3. Sole-seed file in primary workspace -> prompt.
+        let primary_sole_hash = iroh_blobs::Hash::new(b"primary-sole-seed-file")
+            .to_hex()
+            .to_string();
+        crate::storage::blob_tracker::upsert_blob(
+            &db,
+            &primary_sole_hash,
+            Some("primary-only.pdf"),
+            2048,
+            false,
+            Some(our_node_id),
+        )
+        .expect("upsert primary sole");
+        crate::storage::blob_tracker::mark_blob_local(&db, &primary_sole_hash)
+            .expect("mark primary sole local");
+        let decision = evaluate_tray_quit_guard_impl(&db, our_node_id, None).await;
+        assert!(decision.has_sole_seeds);
+        assert!(!decision.has_pending_update);
+        assert!(decision.should_prompt());
+
+        // Give the primary file a fresh remote seed so primary is safe again.
+        {
+            let conn = db.lock();
+            conn.execute(
+                "INSERT INTO file_seeds (hash, peer_node_id, last_seen_at) VALUES (?1, ?2, ?3)",
+                rusqlite::params![
+                    &primary_sole_hash,
+                    "remote_peer_backup",
+                    crate::storage::blob_tracker::now_unix()
+                ],
+            )
+            .expect("insert backup seed");
+        }
+
+        // 4. Create a secondary workspace with a sole-seed file, then switch back to primary.
+        db.switch_network("secondary-workspace")
+            .expect("switch to secondary");
+        let secondary_sole_hash = iroh_blobs::Hash::new(b"secondary-sole-seed-file")
+            .to_hex()
+            .to_string();
+        crate::storage::blob_tracker::upsert_blob(
+            &db,
+            &secondary_sole_hash,
+            Some("secondary-only.pdf"),
+            4096,
+            false,
+            Some(our_node_id),
+        )
+        .expect("upsert secondary sole");
+        crate::storage::blob_tracker::mark_blob_local(&db, &secondary_sole_hash)
+            .expect("mark secondary sole local");
+        db.switch_network("").expect("switch back to primary");
+
+        // While secondary is NOT sync-enabled, tray quit only checks enabled workspaces -> safe exit.
+        let decision = evaluate_tray_quit_guard_impl(&db, our_node_id, None).await;
+        assert!(!decision.has_sole_seeds);
+        assert!(!decision.should_prompt());
+
+        // Enabling background sync on secondary workspace causes tray quit to prompt.
+        db.set_workspace_sync_enabled("secondary-workspace", true)
+            .expect("enable secondary sync");
+        let decision = evaluate_tray_quit_guard_impl(&db, our_node_id, None).await;
+        assert!(decision.has_sole_seeds);
+        assert!(!decision.has_pending_update);
+        assert!(decision.should_prompt());
+    }
+
+    #[tokio::test]
+    async fn evaluate_tray_quit_guard_validates_pending_update_installer_paths() {
+        let dir = TempDir::new().expect("tempdir");
+        let db = Arc::new(Database::open(&dir.path().join("p2pstud.db")).expect("open db"));
+        let our_node_id = "node_local_updater";
+
+        // Pending flag set without installer path -> safe exit.
+        db.set_setting("update_pending", "true")
+            .expect("set update_pending");
+        let decision = evaluate_tray_quit_guard_impl(&db, our_node_id, None).await;
+        assert!(!decision.has_pending_update);
+        assert!(!decision.should_prompt());
+
+        // Blank / whitespace installer path -> safe exit.
+        db.set_setting("update_installer_path", "   ")
+            .expect("set blank installer path");
+        let decision = evaluate_tray_quit_guard_impl(&db, our_node_id, None).await;
+        assert!(!decision.has_pending_update);
+        assert!(!decision.should_prompt());
+
+        // Missing installer file on disk -> safe exit.
+        let missing_path = dir.path().join("does-not-exist-installer.bin");
+        db.set_setting(
+            "update_installer_path",
+            &missing_path.to_string_lossy(),
+        )
+        .expect("set missing installer path");
+        let decision = evaluate_tray_quit_guard_impl(&db, our_node_id, None).await;
+        assert!(!decision.has_pending_update);
+        assert!(!decision.should_prompt());
+
+        // Existing installer file -> prompt.
+        let installer_path = dir.path().join("p2pstud-update-installer.bin");
+        std::fs::write(&installer_path, b"fake installer payload").expect("write installer");
+        db.set_setting(
+            "update_installer_path",
+            &installer_path.to_string_lossy(),
+        )
+        .expect("set valid installer path");
+        let decision = evaluate_tray_quit_guard_impl(&db, our_node_id, None).await;
+        assert!(!decision.has_sole_seeds);
+        assert!(decision.has_pending_update);
+        assert!(decision.should_prompt());
+
+        // Windows extended-length `\\?\`-prefixed path to existing installer file -> prompt.
+        let extended_path = format!(r"\\?\{}", installer_path.display());
+        db.set_setting("update_installer_path", &extended_path)
+            .expect("set extended installer path");
+        let decision = evaluate_tray_quit_guard_impl(&db, our_node_id, None).await;
+        assert!(!decision.has_sole_seeds);
+        assert!(decision.has_pending_update);
+        assert!(decision.should_prompt());
+
+        // Clearing update_pending with existing installer file -> safe exit.
+        db.set_setting("update_pending", "false")
+            .expect("clear update_pending");
+        let decision = evaluate_tray_quit_guard_impl(&db, our_node_id, None).await;
+        assert!(!decision.has_pending_update);
+        assert!(!decision.should_prompt());
+    }
+
+    #[tokio::test]
+    async fn process_dropped_paths_approves_regular_and_zip_files_and_rejects_directories() {
+        let (state, dir) = AppState::new_for_test().await;
+
+        let regular_path = dir.path().join("lecture.pdf");
+        std::fs::write(&regular_path, b"pdf-content").expect("write regular file");
+
+        let zip_path = dir.path().join("course-pack.ZIP");
+        std::fs::write(&zip_path, b"PK\x03\x04dummy").expect("write zip file");
+
+        let subdir_path = dir.path().join("my_folder");
+        std::fs::create_dir_all(&subdir_path).expect("create subdir");
+
+        let missing_path = dir.path().join("missing.txt");
+
+        let payload = process_dropped_paths(
+            &state,
+            &[
+                regular_path.clone(),
+                zip_path.clone(),
+                subdir_path.clone(),
+                missing_path.clone(),
+            ],
+        );
+
+        assert_eq!(payload.files.len(), 2);
+        assert_eq!(payload.files[0].name, "lecture.pdf");
+        assert_eq!(payload.files[0].size_bytes, 11);
+        assert_eq!(payload.files[1].name, "course-pack.ZIP");
+        assert_eq!(payload.files[1].size_bytes, 9);
+
+        assert_eq!(payload.rejected.len(), 2);
+        assert!(payload.rejected[0].contains("my_folder") && payload.rejected[0].contains("folder"));
+        assert!(payload.rejected[1].contains("missing.txt"));
+
+        // Regular file: approved for ReadUploadFile only (not ReadImportZip).
+        let regular_str = regular_path.to_string_lossy().to_string();
+        assert!(state.is_path_approved_for(ApprovalPurpose::ReadUploadFile, &regular_str));
+        assert!(!state.is_path_approved_for(ApprovalPurpose::ReadImportZip, &regular_str));
+
+        // ZIP archive: approved for both ReadUploadFile and ReadImportZip (single-use pair).
+        let zip_str = zip_path.to_string_lossy().to_string();
+        assert!(state.is_path_approved_for(ApprovalPurpose::ReadUploadFile, &zip_str));
+        assert!(state.is_path_approved_for(ApprovalPurpose::ReadImportZip, &zip_str));
+
+        // Rejected directory & missing path: must NOT be approved.
+        let subdir_str = subdir_path.to_string_lossy().to_string();
+        let missing_str = missing_path.to_string_lossy().to_string();
+        assert!(!state.is_path_approved_for(ApprovalPurpose::ReadUploadFile, &subdir_str));
+        assert!(!state.is_path_approved_for(ApprovalPurpose::ReadImportZip, &subdir_str));
+        assert!(!state.is_path_approved_for(ApprovalPurpose::ReadUploadFile, &missing_str));
+    }
+
+    #[tokio::test]
+    async fn process_window_drop_paths_blocks_approvals_when_native_drop_disabled() {
+        let (state, dir) = AppState::new_for_test().await;
+        let regular_path = dir.path().join("blocked.pdf");
+        std::fs::write(&regular_path, b"pdf-content").expect("write regular file");
+        let regular_str = regular_path.to_string_lossy().to_string();
+
+        // Disabled by default: drop must return None and MUST NOT approve any paths.
+        assert!(!state.is_native_drop_enabled());
+        assert!(process_window_drop_paths(&state, std::slice::from_ref(&regular_path)).is_none());
+        assert!(!state.is_path_approved_for(ApprovalPurpose::ReadUploadFile, &regular_str));
+
+        // Once Explorer enables native drop, window drop approves and returns payload.
+        state.set_native_drop_enabled(true);
+        let payload = process_window_drop_paths(&state, std::slice::from_ref(&regular_path))
+            .expect("enabled native drop should process paths");
+        assert_eq!(payload.files.len(), 1);
+        assert!(state.is_path_approved_for(ApprovalPurpose::ReadUploadFile, &regular_str));
     }
 }

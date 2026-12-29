@@ -26,7 +26,6 @@ use crate::p2p::sync::{
 use crate::storage::db::{Database, SwarmId};
 
 pub type NodeId = EndpointId;
-pub type NodeAddr = EndpointAddr;
 
 /// Maximum number of hashes accepted in a single `GetManyRequest` to bound SQLite work.
 const MAX_GET_MANY_HASHES: usize = 256;
@@ -508,12 +507,14 @@ impl GuardedBlobsProtocol {
         self
     }
 
-    pub fn with_conn_semaphore(mut self, conn_semaphore: Arc<tokio::sync::Semaphore>) -> Self {
+    #[cfg(test)]
+    fn with_conn_semaphore(mut self, conn_semaphore: Arc<tokio::sync::Semaphore>) -> Self {
         self.conn_semaphore = conn_semaphore;
         self
     }
 
-    pub fn with_open_swarm_max_conn_lifetime(
+    #[cfg(test)]
+    fn with_open_swarm_max_conn_lifetime(
         mut self,
         max_lifetime: std::time::Duration,
     ) -> Self {
@@ -755,6 +756,21 @@ fn mount_multi_workspace_router(
     (blobs, builder.spawn())
 }
 
+/// Bind a QUIC endpoint with `presets::N0` and portmapping disabled (UPnP / NAT-PMP off).
+async fn bind_quic_endpoint(
+    secret_key: SecretKey,
+    relay_mode: iroh::RelayMode,
+    addr_filter: iroh::endpoint_info::AddrFilter,
+) -> std::result::Result<Endpoint, iroh::endpoint::BindError> {
+    Endpoint::builder(presets::N0)
+        .secret_key(secret_key)
+        .relay_mode(relay_mode)
+        .addr_filter(addr_filter)
+        .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
+        .bind()
+        .await
+}
+
 impl IrohEngine {
     /// Update the active sync ALPNs and re-spawn the protocol router when switching swarm
     /// networks or modifying the set of background-synced workspaces.
@@ -762,7 +778,8 @@ impl IrohEngine {
     /// Pre-warms Argon2id auth keys off async worker threads (HIGH-4) and shuts down the
     /// previous `Router` before spawning the replacement to eliminate dual-router `accept()`
     /// competition when background tasks still hold cloned `IrohEngine` handles (HIGH-6).
-    pub async fn update_network_alpn(&mut self, db: Arc<Database>) {
+    #[cfg(test)]
+    pub(crate) async fn update_network_alpn(&mut self, db: Arc<Database>) {
         let precomputed = prewarm_enabled_workspace_keys(&db).await;
         self.update_network_alpn_with_keys(db, &precomputed).await;
     }
@@ -805,6 +822,22 @@ impl IrohEngine {
         self.blobs = blobs;
         let mut guard = self.router.lock().await;
         *guard = Some(running_router);
+    }
+
+    /// Gracefully shut down the active router and QUIC endpoint prior to application restart
+    /// so sockets and background protocol tasks stop before releasing `FsStore` locks.
+    pub async fn shutdown(&self) {
+        let _ = self.router_shutdown.send(true);
+        crate::p2p::sync::clear_active_peers();
+        let router_opt = {
+            let mut guard = self.router.lock().await;
+            guard.take()
+        };
+        if let Some(router) = router_opt {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), router.shutdown()).await;
+        } else {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), self.endpoint.close()).await;
+        }
     }
     /// Returns true if an error message indicates an incompatible legacy redb v2 file format.
     fn is_legacy_redb_error(err_str: &str) -> bool {
@@ -887,24 +920,22 @@ impl IrohEngine {
             }
         };
 
-        let endpoint = match Endpoint::builder(presets::N0)
-            .secret_key(secret_key.clone())
-            .relay_mode(relay_mode)
-            .addr_filter(initial_addr_filter.clone())
-            .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
-            .bind()
-            .await
+        let endpoint = match bind_quic_endpoint(
+            secret_key.clone(),
+            relay_mode,
+            initial_addr_filter.clone(),
+        )
+        .await
         {
             Ok(ep) => ep,
             Err(e) => {
                 tracing::warn!("Failed to bind endpoint with configured relay: {}. Trying fallback with RelayMode::Default...", e);
-                match Endpoint::builder(presets::N0)
-                    .secret_key(secret_key.clone())
-                    .relay_mode(iroh::RelayMode::Default)
-                    .addr_filter(initial_addr_filter.clone())
-                    .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
-                    .bind()
-                    .await
+                match bind_quic_endpoint(
+                    secret_key.clone(),
+                    iroh::RelayMode::Default,
+                    initial_addr_filter.clone(),
+                )
+                .await
                 {
                     Ok(ep) => ep,
                     Err(e2) => {
@@ -919,13 +950,12 @@ impl IrohEngine {
                             return Err(e2.into());
                         }
                         tracing::warn!("Failed to bind with default relay: {}. Falling back to local-only RelayMode::Disabled...", e2);
-                        Endpoint::builder(presets::N0)
-                            .secret_key(secret_key.clone())
-                            .relay_mode(iroh::RelayMode::Disabled)
-                            .addr_filter(initial_addr_filter)
-                            .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
-                            .bind()
-                            .await?
+                        bind_quic_endpoint(
+                            secret_key.clone(),
+                            iroh::RelayMode::Disabled,
+                            initial_addr_filter,
+                        )
+                        .await?
                     }
                 }
             }
@@ -1845,6 +1875,23 @@ mod tests {
                 h_quarantined_expired.to_string(),
             ])
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bind_quic_endpoint_binds_offline_endpoint_with_disabled_relay() -> Result<()> {
+        let secret_key = SecretKey::generate();
+        let expected_id = secret_key.public();
+
+        let endpoint = bind_quic_endpoint(
+            secret_key,
+            RelayMode::Disabled,
+            iroh::endpoint_info::AddrFilter::unfiltered(),
+        )
+        .await?;
+
+        assert_eq!(endpoint.id(), expected_id);
+        endpoint.close().await;
         Ok(())
     }
 }

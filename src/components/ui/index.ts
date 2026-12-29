@@ -6,3 +6,7 @@ export { StatusBanner } from './StatusBanner';
 export { ProgressBar } from './ProgressBar';
 export { Tabs } from './Tabs';
 export type { TabItem } from './Tabs';
+export { PassphraseInput } from './PassphraseInput';
+export type { PassphraseInputProps } from './PassphraseInput';
+export { RestartRequiredBanner } from './RestartRequiredBanner';
+export type { RestartRequiredBannerProps } from './RestartRequiredBanner';

@@ -1,5 +1,5 @@
 import { useEffect, useId, useState } from 'react';
-import { Sparkles, Sliders, BookOpen, X } from 'lucide-react';
+import { Sparkles, SlidersVertical, BookOpen, X } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import type { AppSettings } from '../../types';
 import { OnboardingSimple } from './OnboardingSimple';
@@ -207,7 +207,7 @@ export function OnboardingWizard({ isOpen = true, onComplete, onCancel }: Onboar
                 className="bg-slate-800/80 hover:bg-slate-800 border border-slate-700/80 hover:border-indigo-500/50 rounded-xl p-4 text-left space-y-2 transition group"
               >
                 <div className="w-8 h-8 rounded-lg bg-indigo-500/10 text-indigo-400 flex items-center justify-center group-hover:bg-indigo-500/20 transition">
-                  <Sliders className="w-4 h-4" aria-hidden="true" />
+                  <SlidersVertical className="w-4 h-4" aria-hidden="true" />
                 </div>
                 <div>
                   <h3 className="text-xs font-semibold text-slate-100 group-hover:text-indigo-300 transition">

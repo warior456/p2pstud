@@ -5013,4 +5013,129 @@ mod tests {
             "other network database records must remain intact"
         );
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_database_open_restricts_real_private_files_and_skips_symlinks() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let data_dir = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+
+        // Real private file inside data_dir with permissive 0o644 mode should be tightened to 0o600.
+        let real_known = data_dir.path().join("known_networks.json");
+        fs::write(&real_known, "[]").unwrap();
+        fs::set_permissions(&real_known, fs::Permissions::from_mode(0o644)).unwrap();
+
+        // External target outside data_dir referenced via symlink inside data_dir must NOT be chmodded.
+        let external_target = outside_dir.path().join("external_secret.txt");
+        fs::write(&external_target, "").unwrap();
+        fs::set_permissions(&external_target, fs::Permissions::from_mode(0o644)).unwrap();
+        let symlinked_active = data_dir.path().join("active_network.txt");
+        symlink(&external_target, &symlinked_active).unwrap();
+
+        let db_path = data_dir.path().join("p2pstud.db");
+        let _db = Database::open(&db_path).unwrap();
+
+        let real_mode = fs::metadata(&real_known).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            real_mode, 0o600,
+            "real private file in data_dir must be tightened to 0o600 on Database::open"
+        );
+
+        let db_file = data_dir.path().join("p2pstud_default.db");
+        let db_mode = fs::metadata(&db_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            db_mode, 0o600,
+            "opened workspace SQLite database must be tightened to 0o600"
+        );
+
+        let external_mode = fs::metadata(&external_target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            external_mode, 0o644,
+            "restrict_existing_private_file must not mutate permissions on external symlink targets"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_symlinked_updater_state_falls_back_to_empty_and_scrubs_legacy_rows() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let data_dir = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let db_path = data_dir.path().join("p2pstud.db");
+
+        // Seed legacy update_* rows directly in SQLite before creating a symlinked updater_state.json.
+        {
+            let db = Database::open(&db_path).unwrap();
+            let conn = db.lock();
+            for (k, v) in [
+                ("update_target_version", "2.5.0"),
+                ("update_pending", "true"),
+                ("update_installer_path", "/tmp/legacy.AppImage"),
+            ] {
+                conn.execute(
+                    "INSERT INTO settings(key, value) VALUES(?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![k, v],
+                )
+                .unwrap();
+            }
+        }
+
+        // Create an external updater_state.json target with untrusted values and 0o644 permissions,
+        // and point data_dir/updater_state.json to it via symlink.
+        let external_updater = outside_dir.path().join("external_updater_state.json");
+        fs::write(
+            &external_updater,
+            r#"{"update_target_version":"9.9.9","update_pending":"true","update_installer_path":"/tmp/evil.AppImage"}"#,
+        )
+        .unwrap();
+        fs::set_permissions(&external_updater, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let symlinked_updater = data_dir.path().join(UPDATER_STATE_FILE);
+        symlink(&external_updater, &symlinked_updater).unwrap();
+
+        // Database::open must refuse to follow the symlink, return an empty updater state,
+        // leave the external target's permissions untouched, and scrub legacy SQLite rows.
+        let reopened = Database::open(&db_path).unwrap();
+        assert!(
+            reopened.get_setting("update_target_version").unwrap().is_none(),
+            "symlinked updater_state.json must not load external target values"
+        );
+        assert!(
+            reopened.get_setting("update_pending").unwrap().is_none(),
+            "symlinked updater_state.json must fall back to empty map"
+        );
+        assert!(
+            reopened.get_setting("update_installer_path").unwrap().is_none(),
+            "symlinked updater_state.json must not expose external installer path"
+        );
+
+        let external_mode = fs::metadata(&external_updater).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            external_mode, 0o644,
+            "symlinked updater_state.json target must keep its original permissions"
+        );
+
+        let conn = reopened.lock();
+        for key in [
+            "update_target_version",
+            "update_pending",
+            "update_installer_path",
+        ] {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM settings WHERE key = ?1",
+                    params![key],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                count, 0,
+                "legacy SQLite key {key} must be scrubbed even when updater_state.json is a symlink"
+            );
+        }
+    }
 }
