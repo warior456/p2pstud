@@ -321,9 +321,11 @@ pub(crate) async fn export_app_backup_with_identity_impl(
         return Err("Directory traversal '..' detected in destination path".to_string());
     }
     // Single purpose-scoped native-dialog approval check covering all backup export destinations (AUDIT-39, F-10).
-    if !state.consume_approved_path_for(crate::ApprovalPurpose::WriteBackupExport, &dest_path) {
+    let Some(approved_at) =
+        state.consume_approved_path_with_timestamp(crate::ApprovalPurpose::WriteBackupExport, &dest_path)
+    else {
         return Err("Security restriction: Backup destination path must be selected via the native save dialog.".to_string());
-    }
+    };
 
     let active_secret = state.db.active_network_secret();
     let db_path = state.db.get_network_db_path(&active_secret);
@@ -334,7 +336,7 @@ pub(crate) async fn export_app_backup_with_identity_impl(
     let db_for_checkpoint = state.db.clone();
     let include_identity = passphrase_buf.is_some();
 
-    tokio::task::spawn_blocking(move || -> Result<(), String> {
+    let export_outcome = tokio::task::spawn_blocking(move || -> Result<(), String> {
         if !db_path.exists() {
             return Err("Active workspace database file not found".to_string());
         }
@@ -444,7 +446,19 @@ pub(crate) async fn export_app_backup_with_identity_impl(
         Ok(())
     })
     .await
-    .map_err(|e| sanitize_ipc_error("Export backup archive", e))??;
+    .map_err(|e| sanitize_ipc_error("Export backup archive", e))
+    .and_then(|res| res);
+
+    if let Err(err) = export_outcome {
+        // Re-approve the previously approved destination path on retryable export failure
+        // preserving its original approval timestamp so the F-10 120s TTL is never extended.
+        state.reapprove_path_for_at(
+            crate::ApprovalPurpose::WriteBackupExport,
+            &dest_path,
+            approved_at,
+        );
+        return Err(err);
+    }
 
     tracing::info!(
         dest = %dest.display(),
@@ -3108,6 +3122,53 @@ pub async fn confirm_app_exit(
         app.exit(0);
     }
     Ok(())
+}
+
+/// Release active P2P/FsStore locks (preventing Windows `redb` `blobs.db` lock races with
+/// the newly spawned process) and checkpoint the SQLite WAL before restarting the application.
+pub(crate) async fn prepare_app_restart_impl(state: &AppState) -> Result<(), String> {
+    // 1. Shut down IrohEngine first so its Router/BlobsProtocol drop their clones of FsStore.
+    let engine_opt = {
+        let mut guard = state.engine.write().await;
+        guard.take()
+    };
+    if let Some(engine) = engine_opt {
+        engine.shutdown().await;
+        drop(engine);
+    }
+
+    // 2. Shut down and drop FsStore so redb flushes and releases the exclusive OS file lock
+    // on `blobs.db` before `app.restart()` spawns the replacement process.
+    let store_opt = {
+        let mut guard = state.store.write().await;
+        guard.take()
+    };
+    if let Some(store) = store_opt {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), store.shutdown()).await;
+        drop(store);
+    }
+
+    // 3. Checkpoint SQLite WAL so all settings and catalog writes are flushed to the main DB file.
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || {
+        if let Err(err) = db.checkpoint_wal() {
+            tracing::warn!(error = %err, "SQLite WAL checkpoint before app restart returned an error");
+        }
+    })
+    .await
+    .map_err(|e| sanitize_ipc_error("Checkpoint database before restart", e))
+}
+
+/// Checkpoint SQLite WAL and restart the application cleanly via Tauri v2's restart path.
+/// `AppHandle::restart` runs `cleanup_before_exit` (releasing `tauri-plugin-single-instance`
+/// locks on Windows, macOS, and Linux) before spawning the new instance.
+#[tauri::command]
+pub async fn restart_app(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    prepare_app_restart_impl(&state).await?;
+    app.restart();
 }
 
 #[cfg(test)]
@@ -6356,6 +6417,100 @@ p2pstud.app/Contents/Resources/App Icon.icns";
         assert!(
             !target_dir.with_extension("new").exists(),
             ".new sibling file must be removed when atomic rename fails"
+        );
+    }
+
+    #[tokio::test]
+    async fn export_failure_reapproves_write_backup_export_for_immediate_retry() {
+        let (state, dir) = AppState::new_for_test().await;
+        // Intentionally do NOT create iroh_secret.key yet so encrypted export fails inside spawn_blocking.
+        let backup_zip = dir.path().join("retryable_export.zip");
+        let backup_zip_str = backup_zip.to_string_lossy().to_string();
+        state.approve_path_for(crate::ApprovalPurpose::WriteBackupExport, &backup_zip_str);
+
+        let err = export_app_backup_with_identity_impl(
+            &state,
+            backup_zip_str.clone(),
+            Some("correct-horse-battery".to_string()),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.contains("iroh_secret.key"),
+            "expected missing identity key error, got: {err}"
+        );
+        assert!(
+            state.is_path_approved_for(crate::ApprovalPurpose::WriteBackupExport, &backup_zip_str),
+            "WriteBackupExport approval must be re-approved after retryable export failure"
+        );
+
+        // Once the identity key exists, immediate retry succeeds without re-opening save dialog.
+        let _key = crate::p2p::identity::load_or_create_secret_key(&state.data_dir).unwrap();
+        let saved = export_app_backup_with_identity_impl(
+            &state,
+            backup_zip_str.clone(),
+            Some("correct-horse-battery".to_string()),
+        )
+        .await
+        .expect("retry after fixing error should succeed using re-approved path");
+        assert_eq!(saved, backup_zip_str);
+        assert!(
+            !state.is_path_approved_for(crate::ApprovalPurpose::WriteBackupExport, &backup_zip_str),
+            "WriteBackupExport approval must remain consumed after successful export"
+        );
+    }
+
+    #[tokio::test]
+    async fn export_failure_does_not_approve_unapproved_path() {
+        let (state, dir) = AppState::new_for_test().await;
+        let unapproved_zip = dir.path().join("unapproved_export.zip");
+        let unapproved_str = unapproved_zip.to_string_lossy().to_string();
+
+        let err = export_app_backup_with_identity_impl(&state, unapproved_str.clone(), None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("native save dialog"), "got: {err}");
+        assert!(
+            !state.is_path_approved_for(crate::ApprovalPurpose::WriteBackupExport, &unapproved_str),
+            "unapproved path must never become approved on error"
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_app_restart_releases_store_lock_and_checkpoints_sqlite_wal() {
+        let (state, _dir) = AppState::new_for_test().await;
+        let blob_dir = state.data_dir.join("blobs");
+        state
+            .db
+            .set_setting("custom_blob_dir", "/tmp/test-cache-dir")
+            .expect("write setting before restart checkpoint");
+
+        prepare_app_restart_impl(&state)
+            .await
+            .expect("prepare_app_restart_impl should release locks and checkpoint WAL cleanly");
+
+        assert!(
+            state.engine.read().await.is_none(),
+            "IrohEngine must be taken and shut down before app.restart()"
+        );
+        assert!(
+            state.store.read().await.is_none(),
+            "FsStore must be taken and shut down before app.restart()"
+        );
+
+        // Proves redb released its exclusive OS file lock so a newly spawned process can open blobs.db immediately.
+        let reopened = crate::p2p::engine::IrohEngine::load_store(&blob_dir)
+            .await
+            .expect("new process must be able to open FsStore immediately after prepare_app_restart_impl");
+        let _ = reopened.shutdown().await;
+
+        assert_eq!(
+            state
+                .db
+                .get_setting("custom_blob_dir")
+                .expect("read setting after checkpoint")
+                .as_deref(),
+            Some("/tmp/test-cache-dir")
         );
     }
 }

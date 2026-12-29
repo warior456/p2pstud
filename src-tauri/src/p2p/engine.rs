@@ -823,6 +823,22 @@ impl IrohEngine {
         let mut guard = self.router.lock().await;
         *guard = Some(running_router);
     }
+
+    /// Gracefully shut down the active router and QUIC endpoint prior to application restart
+    /// so sockets and background protocol tasks stop before releasing `FsStore` locks.
+    pub async fn shutdown(&self) {
+        let _ = self.router_shutdown.send(true);
+        crate::p2p::sync::clear_active_peers();
+        let router_opt = {
+            let mut guard = self.router.lock().await;
+            guard.take()
+        };
+        if let Some(router) = router_opt {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), router.shutdown()).await;
+        } else {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), self.endpoint.close()).await;
+        }
+    }
     /// Returns true if an error message indicates an incompatible legacy redb v2 file format.
     fn is_legacy_redb_error(err_str: &str) -> bool {
         err_str.contains("redb v2")

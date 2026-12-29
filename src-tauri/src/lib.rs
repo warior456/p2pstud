@@ -160,6 +160,19 @@ impl AppState {
         self.insert_approved_path_at(purpose, path, std::time::Instant::now());
     }
 
+    /// Re-insert a previously approved path preserving its original approval timestamp
+    /// so retryable errors never extend the original `PATH_APPROVAL_TTL` window (F-10).
+    pub fn reapprove_path_for_at(
+        &self,
+        purpose: ApprovalPurpose,
+        path: &str,
+        approved_at: std::time::Instant,
+    ) {
+        if std::time::Instant::now().saturating_duration_since(approved_at) <= PATH_APPROVAL_TTL {
+            self.insert_approved_path_at(purpose, path, approved_at);
+        }
+    }
+
     #[cfg(test)]
     pub fn approve_path_for_at(
         &self,
@@ -170,20 +183,28 @@ impl AppState {
         self.insert_approved_path_at(purpose, path, approved_at);
     }
 
-    pub fn consume_approved_path_for(&self, purpose: ApprovalPurpose, path: &str) -> bool {
+    pub fn consume_approved_path_with_timestamp(
+        &self,
+        purpose: ApprovalPurpose,
+        path: &str,
+    ) -> Option<std::time::Instant> {
         let normalized = normalize_approval_path(path);
         if normalized.is_empty() {
-            return false;
+            return None;
         }
         if let Ok(mut map) = self.approved_paths.lock() {
             let now = std::time::Instant::now();
             map.retain(|_, ts| now.saturating_duration_since(*ts) <= PATH_APPROVAL_TTL);
             map.remove(&(purpose, normalized))
-                .map(|ts| now.saturating_duration_since(ts) <= PATH_APPROVAL_TTL)
-                .unwrap_or(false)
+                .filter(|ts| now.saturating_duration_since(*ts) <= PATH_APPROVAL_TTL)
         } else {
-            false
+            None
         }
+    }
+
+    pub fn consume_approved_path_for(&self, purpose: ApprovalPurpose, path: &str) -> bool {
+        self.consume_approved_path_with_timestamp(purpose, path)
+            .is_some()
     }
 
     /// Non-consuming check for whether `path` is currently approved for `purpose` within TTL.
@@ -783,6 +804,7 @@ pub fn run() {
             commands::backup_cmds::install_app_update,
             commands::backup_cmds::dismiss_app_update,
             commands::backup_cmds::confirm_app_exit,
+            commands::backup_cmds::restart_app,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
