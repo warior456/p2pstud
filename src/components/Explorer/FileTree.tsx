@@ -71,6 +71,8 @@ interface FileTreeProps {
   onFileUploaded?: (hash: string) => void;
   onTriggerUpload?: () => void;
   onUploadFiles?: (files: FileList | File[]) => void;
+  /** True while an OS-level native Tauri file drag is hovering over the window. */
+  isNativeDragging?: boolean;
   onMove?: (hash: string) => void;
   onMoveToFolder?: (sourceHash: string, targetFolderName: string) => void;
   onRate?: (hash: string, rating: 1 | -1 | 0) => void;
@@ -130,6 +132,7 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
   onEvictLocal,
   onTriggerUpload,
   onUploadFiles,
+  isNativeDragging = false,
   onMove,
   onMoveToFolder,
   onRate,
@@ -172,7 +175,9 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
 
   const handleDragOver = (e: React.DragEvent) => {
     e.preventDefault();
-    setIsDragging(true);
+    if (!isNativeDragging) {
+      setIsDragging(true);
+    }
   };
 
   const handleDragLeave = () => {
@@ -182,6 +187,9 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
   const handleDrop = async (e: React.DragEvent) => {
     e.preventDefault();
     setIsDragging(false);
+    if (isNativeDragging) {
+      return;
+    }
 
     const items = e.dataTransfer.files;
     if (items.length > 0) {
@@ -190,6 +198,8 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
       }
     }
   };
+
+  const isDragActive = isDragging || isNativeDragging;
 
   const activeUploads = useMemo(
     () => uploadQueue.filter((item) => isActiveUploadStage(item.status)),
@@ -328,7 +338,7 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
       className={`flex-1 overflow-y-auto bg-white transition-colors flex flex-col ${
-        isDragging ? 'bg-blue-50/50 border-2 border-dashed border-blue-400' : ''
+        isDragActive ? 'bg-blue-50/50 border-2 border-dashed border-blue-400' : ''
       }`}
     >
       {/* Pending Community Deletion Swarm Warning Banner */}

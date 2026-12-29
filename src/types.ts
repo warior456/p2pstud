@@ -206,6 +206,17 @@ export interface ZipImportSummary {
   errors: string[];
 }
 
+export interface SelectedFileInfo {
+  path: string;
+  name: string;
+  size_bytes: number;
+}
+
+export interface NativeFileDropPayload {
+  files: SelectedFileInfo[];
+  rejected: string[];
+}
+
 export interface ImportProgress {
   import_id?: string;
   archive_name: string;

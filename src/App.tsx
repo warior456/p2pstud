@@ -22,6 +22,8 @@ import {
   FileEntry, 
   UploadItem, 
   ZipImportSummary, 
+  SelectedFileInfo,
+  NativeFileDropPayload,
   NetworkProfileInfo, 
   NetworkDatabaseInfo,
   ImportProgress,
@@ -49,6 +51,7 @@ import { SettingsWorkbench } from './components/Settings/SettingsWorkbench';
 import type { SettingsSectionId } from './components/Settings/settingsRegistry';
 import { TelemetryBar } from './components/Footer/TelemetryBar';
 import { readFileBytes } from './utils/readFileBytes';
+import { uploadFileBytes, importZipBytes } from './utils/uploadBinaryIpc';
 import { OfflineBanner } from './components/OfflineBanner';
 import { SoleSeedBanner } from './components/SoleSeedBanner';
 import { BannerRail, BannerRailItem } from './components/BannerRail';
@@ -62,12 +65,6 @@ import { ModalDialog } from './components/Modals/ModalDialog';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { isSameNodeId, toCanonicalHexNodeId } from './utils/nodeId';
-
-interface SelectedFileInfo {
-  path: string;
-  name: string;
-  size_bytes: number;
-}
 
 interface BlobRecord {
   hash: string;
@@ -256,6 +253,12 @@ export default function App() {
   const [showZipModal, setShowZipModal] = useState<boolean>(false);
   const [selectedHashes, setSelectedHashes] = useState<string[]>([]);
   const [importProgress, setImportProgress] = useState<ImportProgress | null>(null);
+  const [isNativeDragging, setIsNativeDragging] = useState<boolean>(false);
+  const lastNativeDropAtRef = useRef<number>(0);
+  const canAcceptNativeDropRef = useRef<boolean>(false);
+  const handleUploadSelectedFilesRef = useRef<(selected: SelectedFileInfo[]) => Promise<void>>(
+    async () => {}
+  );
 
   // Auto-updater, network classification, and quit modal states
   const [availableUpdate, setAvailableUpdate] = useState<UpdateInfo | null>(null);
@@ -702,6 +705,48 @@ export default function App() {
     );
 
     trackUnlisten(
+      listen('native-drag-enter', () => {
+        if (
+          canAcceptNativeDropRef.current &&
+          !document.querySelector('dialog[open], [aria-modal="true"]')
+        ) {
+          setIsNativeDragging(true);
+        }
+      })
+    );
+
+    trackUnlisten(
+      listen('native-drag-leave', () => {
+        setIsNativeDragging(false);
+      })
+    );
+
+    trackUnlisten(
+      listen<NativeFileDropPayload>('native-file-drop', (e) => {
+        setIsNativeDragging(false);
+        lastNativeDropAtRef.current = Date.now();
+        if (
+          !canAcceptNativeDropRef.current ||
+          document.querySelector('dialog[open], [aria-modal="true"]')
+        ) {
+          return;
+        }
+        const payload = e.payload;
+        if (!payload) return;
+        if (payload.rejected && payload.rejected.length > 0) {
+          const summary =
+            payload.rejected.length === 1
+              ? `Cannot upload dropped item: ${payload.rejected[0]}.`
+              : `Skipped ${payload.rejected.length} unsupported dropped items: ${payload.rejected.slice(0, 2).join('; ')}.`;
+          enqueueToast(summary, { variant: 'error' });
+        }
+        if (payload.files && payload.files.length > 0) {
+          void handleUploadSelectedFilesRef.current(payload.files);
+        }
+      })
+    );
+
+    trackUnlisten(
       listen('app-quit-requested', () =>
         runQuitCheck({ trackVerifying: false, onError: 'open-modal' })
       )
@@ -938,6 +983,34 @@ export default function App() {
     [runUploadPipeline]
   );
 
+  const canAcceptNativeDrop =
+    onboardingComplete !== false &&
+    !showOnboardingModal &&
+    currentView === 'explorer' &&
+    !showZipModal &&
+    !showQuitModal &&
+    !showAddFilterModal &&
+    !securityModalTarget &&
+    !isNavDrawerOpen;
+
+  useEffect(() => {
+    handleUploadSelectedFilesRef.current = handleUploadSelectedFiles;
+  }, [handleUploadSelectedFiles]);
+
+  useEffect(() => {
+    canAcceptNativeDropRef.current = canAcceptNativeDrop;
+    if (!canAcceptNativeDrop) {
+      setIsNativeDragging(false);
+    }
+    void invoke('set_native_drop_enabled', { enabled: canAcceptNativeDrop }).catch(() => {});
+  }, [canAcceptNativeDrop]);
+
+  useEffect(() => {
+    return () => {
+      void invoke('set_native_drop_enabled', { enabled: false }).catch(() => {});
+    };
+  }, []);
+
   const handleTriggerUpload = useCallback(async () => {
     try {
       const selected = await invoke<SelectedFileInfo[] | null>('pick_files_dialog');
@@ -953,7 +1026,12 @@ export default function App() {
   const handleUploadFiles = useCallback(
     async (selectedFiles: FileList | File[]) => {
       if (!selectedFiles || selectedFiles.length === 0) return;
-      await runUploadPipeline(Array.from(selectedFiles), {
+      const fileList: File[] = [];
+      for (let i = 0; i < selectedFiles.length; i++) {
+        const f = selectedFiles[i];
+        if (f) fileList.push(f);
+      }
+      await runUploadPipeline(fileList, {
         getName: (f) => f.name,
         getSize: (f) => f.size,
         // Lazily read bytes only when the user confirms Unpack / Upload as ZIP (memory-safe & AUDIT-09 compliant).
@@ -964,12 +1042,11 @@ export default function App() {
         }),
         uploadEntry: async (file, targetName, markUploading, isStale) => {
           // SECURITY (AUDIT-09): HTML5 drop / <input> files are never pre-approved by native
-          // pick_files_dialog, so always stream bytes via upload_file_bytes.
+          // pick_files_dialog or window drag-drop, so stream raw binary bytes via upload_file_bytes.
           const buffer = await file.arrayBuffer();
           if (isStale()) return false;
-          const bytes = Array.from(new Uint8Array(buffer));
           markUploading();
-          await invoke('upload_file_bytes', { name: targetName, data: bytes });
+          await uploadFileBytes(targetName, buffer);
           return true;
         },
         errorLogPrefix: 'Failed to upload file:',
@@ -982,6 +1059,17 @@ export default function App() {
       });
     },
     [runUploadPipeline]
+  );
+
+  const handleExplorerHtmlDrop = useCallback(
+    (droppedFiles: FileList | File[]) => {
+      // Suppress duplicate HTML5 drop if Tauri's native drag-and-drop already handled this drop.
+      if (Date.now() - lastNativeDropAtRef.current < 500) {
+        return;
+      }
+      void handleUploadFiles(droppedFiles);
+    },
+    [handleUploadFiles]
   );
 
   const handleFileInputChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1055,17 +1143,9 @@ export default function App() {
         });
       } else if (target.file) {
         const buffer = await target.file.arrayBuffer();
-        const bytes = Array.from(new Uint8Array(buffer));
-        summary = await invoke<ZipImportSummary>('import_zip_bytes', {
-          data: bytes,
-          targetFolder,
-        });
+        summary = await importZipBytes(buffer, targetFolder);
       } else if (target.data) {
-        const bytes = Array.from(target.data);
-        summary = await invoke<ZipImportSummary>('import_zip_bytes', {
-          data: bytes,
-          targetFolder,
-        });
+        summary = await importZipBytes(target.data, targetFolder);
       } else {
         throw new Error('No valid ZIP file target provided');
       }
@@ -1153,17 +1233,15 @@ export default function App() {
       } else if (target.file) {
         const buffer = await target.file.arrayBuffer();
         if (workspaceGenRef.current !== gen) return;
-        const bytes = Array.from(new Uint8Array(buffer));
         setUploadQueue((prev) =>
           prev.map((q) => (q.id === queueId ? { ...q, status: 'uploading' } : q))
         );
-        await invoke('upload_file_bytes', { name: targetName, data: bytes });
+        await uploadFileBytes(targetName, buffer);
       } else if (target.data) {
-        const bytes = Array.from(target.data);
         setUploadQueue((prev) =>
           prev.map((q) => (q.id === queueId ? { ...q, status: 'uploading' } : q))
         );
-        await invoke('upload_file_bytes', { name: targetName, data: bytes });
+        await uploadFileBytes(targetName, target.data);
       } else {
         throw new Error('No upload source is available for this archive.');
       }
@@ -1624,19 +1702,19 @@ export default function App() {
         );
 
         try {
-          let bytes: number[];
+          let payload: ArrayBuffer | Uint8Array;
           if (item.retryFile) {
             const buffer = await item.retryFile.arrayBuffer();
             if (workspaceGenRef.current !== gen) return;
-            bytes = Array.from(new Uint8Array(buffer));
+            payload = buffer;
           } else {
-            bytes = Array.from(item.retryBytes!);
+            payload = item.retryBytes!;
           }
 
           setUploadQueue((prev) =>
             prev.map((q) => (q.id === id ? { ...q, status: 'uploading' } : q))
           );
-          await invoke('upload_file_bytes', { name: item.name, data: bytes });
+          await uploadFileBytes(item.name, payload);
           if (workspaceGenRef.current !== gen) return;
 
           setUploadQueue((prev) =>
@@ -3327,7 +3405,8 @@ export default function App() {
                 onNavigateUp={handleNavigateUp}
                 onCreateFolder={handleCreateFolder}
                 onDeleteFolder={handleDeleteFolder}
-                onUploadFiles={handleUploadFiles}
+                onUploadFiles={handleExplorerHtmlDrop}
+                isNativeDragging={isNativeDragging}
                 onExportFolderZip={handleExportFolderZip}
                 onPin={handlePin}
                 onUnpin={handleUnpin}

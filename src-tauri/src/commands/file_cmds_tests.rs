@@ -1004,3 +1004,160 @@ async fn rate_file_and_report_dangerous_require_engine_and_persist_with_test_eng
     assert_eq!(info.report_count, 1);
     assert_eq!(info.reasons, vec!["Suspicious macro payload".to_string()]);
 }
+
+#[tokio::test]
+async fn raw_binary_upload_file_bytes_matches_blake3_hash_and_validates_headers() {
+    let (state, dir) = AppState::new_for_test().await;
+
+    // 1. Valid raw binary request with UTF-8 percent-encoded filename (spaces, slash, Unicode, '+').
+    let payload_bytes = b"Study notes for CS101 + Calculus".to_vec();
+    let mut headers = tauri::http::HeaderMap::new();
+    headers.insert(
+        "x-file-name",
+        tauri::http::HeaderValue::from_static("CS101%2FR%C3%A9sum%C3%A9%20%2B%20Notes.txt"),
+    );
+    let body = tauri::ipc::InvokeBody::Raw(payload_bytes.clone());
+
+    let (decoded_name, extracted_bytes) =
+        extract_upload_file_bytes_request(&headers, &body).expect("valid raw binary request");
+    assert_eq!(decoded_name, "CS101/Résumé + Notes.txt");
+    assert_eq!(extracted_bytes, payload_bytes);
+
+    let hash_from_bytes = upload_file_bytes_impl(None, decoded_name.clone(), extracted_bytes, &state)
+        .await
+        .expect("upload_file_bytes_impl should succeed");
+
+    // Verify BLAKE3 hash matches both direct blake3::hash and disk-streamed upload_file_path_impl.
+    let expected_blake3 = blake3::hash(&payload_bytes).to_hex().to_string();
+    assert_eq!(hash_from_bytes, expected_blake3);
+
+    let rec = get_blob(&state.db, &hash_from_bytes)
+        .unwrap()
+        .expect("blob metadata persisted");
+    assert_eq!(rec.name.as_deref(), Some("CS101/Résumé + Notes.txt"));
+    assert_eq!(rec.size_bytes, payload_bytes.len() as u64);
+
+    // Compare against upload_file_path_impl on identical file bytes via native drop approval.
+    let disk_path = dir.path().join("Résumé + Notes.txt");
+    std::fs::write(&disk_path, &payload_bytes).expect("write disk file");
+    let drop_payload = crate::process_dropped_paths(&state, std::slice::from_ref(&disk_path));
+    assert_eq!(drop_payload.files.len(), 1);
+    assert!(drop_payload.rejected.is_empty());
+
+    let hash_from_path = upload_file_path_impl(
+        None,
+        drop_payload.files[0].path.clone(),
+        Some(decoded_name),
+        &state,
+    )
+    .await
+    .expect("upload_file_path_impl with dropped path should succeed");
+    assert_eq!(hash_from_path, hash_from_bytes);
+
+    // Single-use approval must be consumed after upload_file_path_impl.
+    let replay_err = upload_file_path_impl(None, drop_payload.files[0].path.clone(), None, &state)
+        .await
+        .unwrap_err();
+    assert!(
+        replay_err.contains("Security restriction"),
+        "reused dropped path must fail AUDIT-09 check: {replay_err}"
+    );
+
+    // 2. Missing x-file-name header is rejected.
+    let empty_headers = tauri::http::HeaderMap::new();
+    let missing_err = extract_upload_file_bytes_request(&empty_headers, &body).unwrap_err();
+    assert!(
+        missing_err.contains("x-file-name"),
+        "unexpected err: {missing_err}"
+    );
+
+    // 3. JSON body (non-raw) is rejected.
+    let json_body = tauri::ipc::InvokeBody::Json(serde_json::json!({ "data": [1, 2, 3] }));
+    let json_err = extract_upload_file_bytes_request(&headers, &json_body).unwrap_err();
+    assert!(
+        json_err.contains("raw binary"),
+        "unexpected err: {json_err}"
+    );
+}
+
+#[tokio::test]
+async fn raw_binary_import_zip_bytes_and_native_drop_import_zip_file_match_hashes_and_enforce_allowlist() {
+    let (state, dir) = AppState::new_for_test().await;
+
+    let note_bytes = b"Lecture 2 quantum notes".to_vec();
+    let zip_bytes = make_zip_bytes(&[("week2/notes.txt", &note_bytes)]);
+    let expected_hash = blake3::hash(&note_bytes).to_hex().to_string();
+
+    // 1. Raw binary import_zip_bytes with UTF-8 percent-encoded target folder header.
+    let mut headers = tauri::http::HeaderMap::new();
+    headers.insert(
+        "x-target-folder",
+        tauri::http::HeaderValue::from_static("Physics%20101%2FModule%20%C3%9C"),
+    );
+    let body = tauri::ipc::InvokeBody::Raw(zip_bytes.clone());
+    let (extracted_bytes, target_folder) =
+        extract_import_zip_bytes_request(&headers, &body).expect("valid raw zip request");
+    assert_eq!(target_folder.as_deref(), Some("Physics 101/Module Ü"));
+    assert_eq!(extracted_bytes, zip_bytes);
+
+    let summary_bytes = import_zip_bytes_impl(None, extracted_bytes, target_folder, &state)
+        .await
+        .expect("import_zip_bytes_impl should succeed");
+    assert_eq!(summary_bytes.files_imported, 1);
+    assert!(summary_bytes.errors.is_empty());
+
+    let rec = get_blob(&state.db, &expected_hash)
+        .unwrap()
+        .expect("imported file persisted with expected BLAKE3 hash");
+    assert_eq!(
+        rec.name.as_deref(),
+        Some("Physics 101/Module Ü/week2/notes.txt")
+    );
+    assert_eq!(rec.size_bytes, note_bytes.len() as u64);
+
+    // 2. Absent x-target-folder header yields None, and JSON body is rejected.
+    let empty_headers = tauri::http::HeaderMap::new();
+    let (_, no_folder) =
+        extract_import_zip_bytes_request(&empty_headers, &body).expect("optional header");
+    assert_eq!(no_folder, None);
+    let json_body = tauri::ipc::InvokeBody::Json(serde_json::json!({ "data": [80, 75] }));
+    let json_err = extract_import_zip_bytes_request(&empty_headers, &json_body).unwrap_err();
+    assert!(json_err.contains("raw binary"), "unexpected err: {json_err}");
+
+    // 3. Native-dropped ZIP path succeeds via import_zip_file_impl and revokes paired ReadUploadFile.
+    let zip_path = dir.path().join("physics.zip");
+    std::fs::write(&zip_path, &zip_bytes).expect("write zip to disk");
+    let drop_payload = crate::process_dropped_paths(&state, std::slice::from_ref(&zip_path));
+    assert_eq!(drop_payload.files.len(), 1);
+    let dropped_zip_path = drop_payload.files[0].path.clone();
+
+    let summary_disk = import_zip_file_impl(None, dropped_zip_path.clone(), None, &state)
+        .await
+        .expect("import_zip_file_impl with dropped zip should succeed");
+    assert_eq!(summary_disk.files_imported, 1);
+    assert!(summary_disk.errors.is_empty());
+
+    // Paired ReadUploadFile approval must be revoked after import_zip_file_impl consumes the path.
+    let upload_err = upload_file_path_impl(None, dropped_zip_path, None, &state)
+        .await
+        .unwrap_err();
+    assert!(
+        upload_err.contains("Security restriction"),
+        "paired approval must be revoked: {upload_err}"
+    );
+}
+
+#[test]
+fn extract_raw_ipc_body_bounded_rejects_oversized_payload_before_cloning() {
+    let body = tauri::ipc::InvokeBody::Raw(vec![0xAB; 17]);
+    let err = extract_raw_ipc_body_bounded(&body, 16, "upload_file_bytes").unwrap_err();
+    assert!(
+        err.contains("exceeds") && err.contains("upload_file_bytes"),
+        "unexpected error: {err}"
+    );
+
+    let ok = extract_raw_ipc_body_bounded(&body, 17, "upload_file_bytes")
+        .expect("payload at exact limit should succeed");
+    assert_eq!(ok.len(), 17);
+}
+

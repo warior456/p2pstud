@@ -94,6 +94,10 @@ pub struct AppState {
     /// scoped by `ApprovalPurpose`, canonicalized, and bounded by `PATH_APPROVAL_TTL` (AUDIT-09, F-10).
     approved_paths:
         std::sync::Mutex<std::collections::HashMap<(ApprovalPurpose, String), std::time::Instant>>,
+    /// True only while the frontend Explorer view is active with no blocking modal/overlay open.
+    /// Prevents `WindowEvent::DragDrop::Drop` from approving dangling OS paths while the user
+    /// is in Onboarding, Settings, a viewer, or a modal dialog.
+    native_drop_enabled: std::sync::atomic::AtomicBool,
 }
 
 impl AppState {
@@ -113,7 +117,18 @@ impl AppState {
             data_dir,
             disk_size_cache,
             approved_paths: std::sync::Mutex::new(std::collections::HashMap::new()),
+            native_drop_enabled: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    pub fn set_native_drop_enabled(&self, enabled: bool) {
+        self.native_drop_enabled
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn is_native_drop_enabled(&self) -> bool {
+        self.native_drop_enabled
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Clone the `IrohEngine` handle and immediately drop the `RwLock` read guard
@@ -261,9 +276,93 @@ impl AppState {
             data_dir,
             disk_size_cache: Arc::new(DiskSizeCache::new()),
             approved_paths: std::sync::Mutex::new(std::collections::HashMap::new()),
+            native_drop_enabled: std::sync::atomic::AtomicBool::new(false),
         };
         (state, temp_dir)
     }
+}
+
+/// Gate native window file drops on `state.is_native_drop_enabled()` so OS drops outside the
+/// active Explorer (or while a modal is open) neither approve paths nor emit drop events.
+pub(crate) fn process_window_drop_paths(
+    state: &AppState,
+    paths: &[std::path::PathBuf],
+) -> Option<NativeFileDropPayload> {
+    if !state.is_native_drop_enabled() || paths.is_empty() {
+        return None;
+    }
+    Some(process_dropped_paths(state, paths))
+}
+
+/// Structured payload emitted to the frontend when OS files are dropped onto the window.
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+pub struct NativeFileDropPayload {
+    pub files: Vec<commands::file_cmds::SelectedFileInfo>,
+    pub rejected: Vec<String>,
+}
+
+/// Inspect OS-dropped filesystem paths on the Rust backend, register regular files in
+/// `AppState`'s AUDIT-09 / F-10 allowlist, and reject directories or non-regular files
+/// with clear user-facing error descriptions.
+pub(crate) fn process_dropped_paths(
+    state: &AppState,
+    paths: &[std::path::PathBuf],
+) -> NativeFileDropPayload {
+    let mut files = Vec::new();
+    let mut rejected = Vec::new();
+
+    for path in paths {
+        let display_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| "dropped item".to_string());
+
+        let meta = match std::fs::metadata(path) {
+            Ok(m) => m,
+            Err(_) => {
+                rejected.push(format!(
+                    "\"{display_name}\" could not be accessed or does not exist"
+                ));
+                continue;
+            }
+        };
+
+        if meta.is_dir() {
+            rejected.push(format!(
+                "\"{display_name}\" is a folder (compress as a .zip archive or drop individual files instead)"
+            ));
+            continue;
+        }
+
+        if !meta.is_file() {
+            rejected.push(format!("\"{display_name}\" is not a regular file"));
+            continue;
+        }
+
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        let path_str = path.to_string_lossy().to_string();
+
+        // SECURITY (AUDIT-09, F-10, F-07): Approve only OS-dropped regular files on the backend.
+        // For `.zip` archives, approve both ReadUploadFile and ReadImportZip (single-use pair).
+        state.approve_path_for(ApprovalPurpose::ReadUploadFile, &path_str);
+        if name.to_ascii_lowercase().ends_with(".zip") {
+            state.approve_path_for(ApprovalPurpose::ReadImportZip, &path_str);
+        }
+
+        files.push(commands::file_cmds::SelectedFileInfo {
+            path: path_str,
+            name,
+            size_bytes: meta.len(),
+        });
+    }
+
+    NativeFileDropPayload { files, rejected }
 }
 
 /// Validate whether a WebView navigation target URL is permitted.
@@ -703,12 +802,33 @@ pub fn run() {
 
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::CloseRequested { api, .. } => {
                 // Minimize to system tray so P2P syncing continues in background
                 api.prevent_close();
                 let _ = window.hide();
             }
+            tauri::WindowEvent::DragDrop(drag_event) => match drag_event {
+                tauri::DragDropEvent::Enter { .. } => {
+                    let state = window.state::<AppState>();
+                    if state.is_native_drop_enabled() {
+                        let _ = window.emit("native-drag-enter", ());
+                    }
+                }
+                tauri::DragDropEvent::Leave => {
+                    let _ = window.emit("native-drag-leave", ());
+                }
+                tauri::DragDropEvent::Drop { paths, .. } => {
+                    let _ = window.emit("native-drag-leave", ());
+                    let state = window.state::<AppState>();
+                    if let Some(payload) = process_window_drop_paths(&state, paths) {
+                        let _ = window.emit("native-file-drop", payload);
+                    }
+                }
+                tauri::DragDropEvent::Over { .. } => {}
+                _ => {}
+            },
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             commands::storage_cmds::get_storage_stats,
@@ -750,6 +870,7 @@ pub fn run() {
             commands::file_cmds::save_note,
             commands::file_cmds::upload_file_bytes,
             commands::file_cmds::upload_file_path,
+            commands::file_cmds::set_native_drop_enabled,
             commands::file_cmds::pick_files_dialog,
             commands::file_cmds::pick_zip_dialog,
             commands::file_cmds::import_zip_bytes,
@@ -1295,5 +1416,78 @@ mod tests {
         let decision = evaluate_tray_quit_guard_impl(&db, our_node_id, None).await;
         assert!(!decision.has_pending_update);
         assert!(!decision.should_prompt());
+    }
+
+    #[tokio::test]
+    async fn process_dropped_paths_approves_regular_and_zip_files_and_rejects_directories() {
+        let (state, dir) = AppState::new_for_test().await;
+
+        let regular_path = dir.path().join("lecture.pdf");
+        std::fs::write(&regular_path, b"pdf-content").expect("write regular file");
+
+        let zip_path = dir.path().join("course-pack.ZIP");
+        std::fs::write(&zip_path, b"PK\x03\x04dummy").expect("write zip file");
+
+        let subdir_path = dir.path().join("my_folder");
+        std::fs::create_dir_all(&subdir_path).expect("create subdir");
+
+        let missing_path = dir.path().join("missing.txt");
+
+        let payload = process_dropped_paths(
+            &state,
+            &[
+                regular_path.clone(),
+                zip_path.clone(),
+                subdir_path.clone(),
+                missing_path.clone(),
+            ],
+        );
+
+        assert_eq!(payload.files.len(), 2);
+        assert_eq!(payload.files[0].name, "lecture.pdf");
+        assert_eq!(payload.files[0].size_bytes, 11);
+        assert_eq!(payload.files[1].name, "course-pack.ZIP");
+        assert_eq!(payload.files[1].size_bytes, 9);
+
+        assert_eq!(payload.rejected.len(), 2);
+        assert!(payload.rejected[0].contains("my_folder") && payload.rejected[0].contains("folder"));
+        assert!(payload.rejected[1].contains("missing.txt"));
+
+        // Regular file: approved for ReadUploadFile only (not ReadImportZip).
+        let regular_str = regular_path.to_string_lossy().to_string();
+        assert!(state.is_path_approved_for(ApprovalPurpose::ReadUploadFile, &regular_str));
+        assert!(!state.is_path_approved_for(ApprovalPurpose::ReadImportZip, &regular_str));
+
+        // ZIP archive: approved for both ReadUploadFile and ReadImportZip (single-use pair).
+        let zip_str = zip_path.to_string_lossy().to_string();
+        assert!(state.is_path_approved_for(ApprovalPurpose::ReadUploadFile, &zip_str));
+        assert!(state.is_path_approved_for(ApprovalPurpose::ReadImportZip, &zip_str));
+
+        // Rejected directory & missing path: must NOT be approved.
+        let subdir_str = subdir_path.to_string_lossy().to_string();
+        let missing_str = missing_path.to_string_lossy().to_string();
+        assert!(!state.is_path_approved_for(ApprovalPurpose::ReadUploadFile, &subdir_str));
+        assert!(!state.is_path_approved_for(ApprovalPurpose::ReadImportZip, &subdir_str));
+        assert!(!state.is_path_approved_for(ApprovalPurpose::ReadUploadFile, &missing_str));
+    }
+
+    #[tokio::test]
+    async fn process_window_drop_paths_blocks_approvals_when_native_drop_disabled() {
+        let (state, dir) = AppState::new_for_test().await;
+        let regular_path = dir.path().join("blocked.pdf");
+        std::fs::write(&regular_path, b"pdf-content").expect("write regular file");
+        let regular_str = regular_path.to_string_lossy().to_string();
+
+        // Disabled by default: drop must return None and MUST NOT approve any paths.
+        assert!(!state.is_native_drop_enabled());
+        assert!(process_window_drop_paths(&state, std::slice::from_ref(&regular_path)).is_none());
+        assert!(!state.is_path_approved_for(ApprovalPurpose::ReadUploadFile, &regular_str));
+
+        // Once Explorer enables native drop, window drop approves and returns payload.
+        state.set_native_drop_enabled(true);
+        let payload = process_window_drop_paths(&state, std::slice::from_ref(&regular_path))
+            .expect("enabled native drop should process paths");
+        assert_eq!(payload.files.len(), 1);
+        assert!(state.is_path_approved_for(ApprovalPurpose::ReadUploadFile, &regular_str));
     }
 }

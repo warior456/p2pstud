@@ -560,6 +560,9 @@ export function createTauriIpcHarness(options: TauriIpcHarnessOptions = {}): Tau
       case 'restart_app':
         return undefined;
 
+      case 'set_native_drop_enabled':
+        return undefined;
+
       default:
         throw new Error(`Unhandled Tauri IPC command in test harness: ${command}`);
     }

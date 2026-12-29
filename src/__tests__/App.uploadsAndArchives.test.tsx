@@ -12,6 +12,28 @@ vi.mock('@tauri-apps/api/event', () => ({
   listen: vi.fn(),
 }));
 
+function isRawBinaryPayload(value: unknown): value is ArrayBuffer | Uint8Array {
+  return (
+    ArrayBuffer.isView(value) ||
+    Object.prototype.toString.call(value) === '[object ArrayBuffer]'
+  );
+}
+
+function toUint8Array(value: unknown): Uint8Array {
+  if (value instanceof Uint8Array) return value;
+  if (ArrayBuffer.isView(value)) {
+    return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  }
+  return new Uint8Array(value as ArrayBuffer);
+}
+
+function expectNoBinaryArrayFromExpansion(spy: { mock: { calls: unknown[][] } }) {
+  const binaryCalls = spy.mock.calls.filter(
+    ([arg]) => ArrayBuffer.isView(arg) || Object.prototype.toString.call(arg) === '[object ArrayBuffer]'
+  );
+  expect(binaryCalls).toHaveLength(0);
+}
+
 function createFileWithBytes(name: string, content: string, type = 'application/octet-stream'): File {
   const file = new File([content], name, { type });
   const encoded = new TextEncoder().encode(content);
@@ -148,7 +170,7 @@ describe('App upload, drag-and-drop, and ZIP archive workflows', () => {
       expect(onUploadFiles).toHaveBeenCalledTimes(1);
     });
 
-    it('uploads byte-based files dropped onto FileTree via upload_file_bytes', async () => {
+    it('uploads byte-based files dropped onto FileTree via raw binary upload_file_bytes without Array.from', async () => {
       const { invokeMock } = setupTauriMock({
         handlers: {
           upload_file_bytes: () => 'hash-bytes',
@@ -158,20 +180,30 @@ describe('App upload, drag-and-drop, and ZIP archive workflows', () => {
       render(<App />);
       const dropTarget = await screen.findByText('Shared Workspace is Empty');
       const file = createFileWithBytes('summary.md', '# Hello', 'text/markdown');
+      const arrayFromSpy = vi.spyOn(Array, 'from');
 
       fireEvent.drop(dropTarget, {
         dataTransfer: { files: [file] },
       });
 
       await waitFor(() => {
-        expect(invokeMock).toHaveBeenCalledWith('upload_file_bytes', {
-          name: 'summary.md',
-          data: Array.from(new TextEncoder().encode('# Hello')),
-        });
+        expect(invokeMock).toHaveBeenCalledWith(
+          'upload_file_bytes',
+          expect.anything(),
+          { headers: { 'x-file-name': encodeURIComponent('summary.md') } }
+        );
       });
+
+      const call = invokeMock.mock.calls.find(([cmd]) => cmd === 'upload_file_bytes');
+      expect(call).toBeDefined();
+      expect(isRawBinaryPayload(call![1])).toBe(true);
+      expect(Array.isArray(call![1])).toBe(false);
+      expect(new TextDecoder().decode(toUint8Array(call![1]))).toBe('# Hello');
+      expectNoBinaryArrayFromExpansion(arrayFromSpy);
+      arrayFromSpy.mockRestore();
     });
 
-    it('uploads files from fallback input via upload_file_bytes even if a JS path property exists (AUDIT-09)', async () => {
+    it('uploads files from fallback input via raw binary upload_file_bytes even if a JS path property exists (AUDIT-09)', async () => {
       const { invokeMock } = setupTauriMock({
         handlers: {
           upload_file_bytes: () => 'hash-bytes-safe',
@@ -183,15 +215,129 @@ describe('App upload, drag-and-drop, and ZIP archive workflows', () => {
 
       const file = createFileWithBytes('slides.pdf', 'pdf-data', 'application/pdf');
       Object.defineProperty(file, 'path', { value: '/home/student/slides.pdf' });
+      const arrayFromSpy = vi.spyOn(Array, 'from');
 
       const fileInput = container.querySelectorAll('input[type="file"]')[0] as HTMLInputElement;
       fireEvent.change(fileInput, { target: { files: [file] } });
 
       await waitFor(() => {
-        expect(invokeMock).toHaveBeenCalledWith('upload_file_bytes', {
-          name: 'slides.pdf',
-          data: Array.from(new TextEncoder().encode('pdf-data')),
+        expect(invokeMock).toHaveBeenCalledWith(
+          'upload_file_bytes',
+          expect.anything(),
+          { headers: { 'x-file-name': encodeURIComponent('slides.pdf') } }
+        );
+      });
+      const call = invokeMock.mock.calls.find(([cmd]) => cmd === 'upload_file_bytes');
+      expect(isRawBinaryPayload(call![1])).toBe(true);
+      expect(Array.isArray(call![1])).toBe(false);
+      expect(new TextDecoder().decode(toUint8Array(call![1]))).toBe('pdf-data');
+      expect(invokeMock).not.toHaveBeenCalledWith('upload_file_path', expect.anything());
+      expectNoBinaryArrayFromExpansion(arrayFromSpy);
+      arrayFromSpy.mockRestore();
+    });
+
+    it('handles native Tauri drag-enter, drag-leave, file-drop, rejected folders, and suppresses duplicate HTML5 drop', async () => {
+      const { invokeMock, emitEvent } = setupTauriMock({
+        handlers: {
+          upload_file_path: () => 'hash-native-drop',
+          import_zip_file: () => ({
+            files_imported: 2,
+            total_bytes: 2048,
+            errors: [],
+          }),
+        },
+      });
+
+      const { container } = render(<App />);
+      const dropTarget = await screen.findByText('Shared Workspace is Empty');
+
+      // Native drag-enter highlights FileTree drop container
+      await emitEvent('native-drag-enter');
+      expect(container.querySelector('.border-dashed.border-blue-400')).toBeInTheDocument();
+
+      // Native drag-leave removes highlight
+      await emitEvent('native-drag-leave');
+      expect(container.querySelector('.border-dashed.border-blue-400')).not.toBeInTheDocument();
+
+      // Native file-drop routes regular file via upload_file_path, ZIP via modal, and shows toast for rejected folder
+      const arrayFromSpy = vi.spyOn(Array, 'from');
+      await emitEvent('native-drag-enter');
+      await emitEvent('native-file-drop', {
+        files: [
+          { path: '/tmp/notes.pdf', name: 'notes.pdf', size_bytes: 5120 },
+          { path: '/tmp/archive.zip', name: 'archive.zip', size_bytes: 10240 },
+        ],
+        rejected: ['"LectureFolder" is a folder (compress as a .zip archive or drop individual files instead)'],
+      });
+
+      expect(container.querySelector('.border-dashed.border-blue-400')).not.toBeInTheDocument();
+
+      await waitFor(() => {
+        expect(invokeMock).toHaveBeenCalledWith('upload_file_path', {
+          filePath: '/tmp/notes.pdf',
+          targetName: 'notes.pdf',
         });
+      });
+
+      // Rejected folder surfaces clear error toast
+      expect(
+        await screen.findByText(/Cannot upload dropped item: "LectureFolder" is a folder/i)
+      ).toBeInTheDocument();
+
+      // Dropped ZIP opens ZipImportModal and unpacks via import_zip_file (not import_zip_bytes)
+      expect(await screen.findByText('Import ZIP Archive')).toBeInTheDocument();
+      fireEvent.click(
+        screen.getByRole('button', { name: /Unpack & Import All Files into Folder/i })
+      );
+      await waitFor(() => {
+        expect(invokeMock).toHaveBeenCalledWith('import_zip_file', {
+          filePath: '/tmp/archive.zip',
+          targetFolder: null,
+        });
+      });
+
+      // Duplicate HTML5 drop immediately after native drop is ignored
+      const dupFile = createFileWithBytes('notes.pdf', 'dup-bytes', 'application/pdf');
+      fireEvent.drop(dropTarget, { dataTransfer: { files: [dupFile] } });
+      expect(invokeMock).not.toHaveBeenCalledWith('upload_file_bytes', expect.anything(), expect.anything());
+      expect(invokeMock).not.toHaveBeenCalledWith('import_zip_bytes', expect.anything(), expect.anything());
+      expectNoBinaryArrayFromExpansion(arrayFromSpy);
+      arrayFromSpy.mockRestore();
+    });
+
+    it('disables native drop on backend and ignores drops while a modal or Settings view is open', async () => {
+      const { invokeMock, emitEvent } = setupTauriMock({
+        handlers: {
+          pick_zip_dialog: () => ({
+            path: '/tmp/lectures.zip',
+            name: 'lectures.zip',
+            size_bytes: 1024,
+          }),
+          upload_file_path: () => 'hash-should-not-upload',
+        },
+      });
+
+      const { container } = render(<App />);
+      await screen.findByText('Shared Workspace is Empty');
+
+      await waitFor(() => {
+        expect(invokeMock).toHaveBeenCalledWith('set_native_drop_enabled', { enabled: true });
+      });
+
+      // Open ZipImportModal -> native drop must be disabled on backend and ignored on frontend
+      fireEvent.click(screen.getByRole('button', { name: /Import ZIP/i }));
+      expect(await screen.findByText('Import ZIP Archive')).toBeInTheDocument();
+
+      await waitFor(() => {
+        expect(invokeMock).toHaveBeenCalledWith('set_native_drop_enabled', { enabled: false });
+      });
+
+      await emitEvent('native-drag-enter');
+      expect(container.querySelector('.border-dashed.border-blue-400')).not.toBeInTheDocument();
+
+      await emitEvent('native-file-drop', {
+        files: [{ path: '/tmp/behind-modal.pdf', name: 'behind-modal.pdf', size_bytes: 512 }],
+        rejected: [],
       });
       expect(invokeMock).not.toHaveBeenCalledWith('upload_file_path', expect.anything());
     });
@@ -261,11 +407,16 @@ describe('App upload, drag-and-drop, and ZIP archive workflows', () => {
       );
 
       await waitFor(() => {
-        expect(invokeMock).toHaveBeenCalledWith('import_zip_bytes', {
-          data: Array.from(new TextEncoder().encode('PK-bad')),
-          targetFolder: null,
-        });
+        expect(invokeMock).toHaveBeenCalledWith(
+          'import_zip_bytes',
+          expect.anything(),
+          { headers: {} }
+        );
       });
+      const call = invokeMock.mock.calls.find(([cmd]) => cmd === 'import_zip_bytes');
+      expect(isRawBinaryPayload(call![1])).toBe(true);
+      expect(Array.isArray(call![1])).toBe(false);
+      expect(new TextDecoder().decode(toUint8Array(call![1]))).toBe('PK-bad');
 
       await waitFor(() => {
         expect(alertSpy).toHaveBeenCalledWith(expect.stringContaining('ZIP import failed'));
@@ -293,11 +444,16 @@ describe('App upload, drag-and-drop, and ZIP archive workflows', () => {
       );
 
       await waitFor(() => {
-        expect(invokeMock).toHaveBeenCalledWith('upload_file_bytes', {
-          name: 'bundle.zip',
-          data: Array.from(new TextEncoder().encode('PK-data')),
-        });
+        expect(invokeMock).toHaveBeenCalledWith(
+          'upload_file_bytes',
+          expect.anything(),
+          { headers: { 'x-file-name': encodeURIComponent('bundle.zip') } }
+        );
       });
+      const call = invokeMock.mock.calls.find(([cmd]) => cmd === 'upload_file_bytes');
+      expect(isRawBinaryPayload(call![1])).toBe(true);
+      expect(Array.isArray(call![1])).toBe(false);
+      expect(new TextDecoder().decode(toUint8Array(call![1]))).toBe('PK-data');
 
       await waitFor(() => {
         expect(
