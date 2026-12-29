@@ -4003,6 +4003,9 @@ mod tests {
         use iroh::protocol::Router;
         use std::sync::atomic::Ordering::SeqCst;
 
+        let _sync_guard = global_sync_state_test_lock().lock().await;
+        clear_active_peers();
+
         let dir_a = TempDir::new().unwrap();
         let db_a = Arc::new(Database::open(&dir_a.path().join("a.db")).unwrap());
         let dir_b = TempDir::new().unwrap();
@@ -4081,6 +4084,9 @@ mod tests {
         use iroh::protocol::Router;
         use std::sync::atomic::Ordering::SeqCst;
 
+        let _sync_guard = global_sync_state_test_lock().lock().await;
+        clear_active_peers();
+
         let dir_a = TempDir::new().unwrap();
         let db_a = Arc::new(Database::open(&dir_a.path().join("a.db")).unwrap());
         let dir_b = TempDir::new().unwrap();
@@ -4147,6 +4153,9 @@ mod tests {
         use iroh::endpoint::presets;
         use iroh::protocol::Router;
         use std::sync::atomic::Ordering::SeqCst;
+
+        let _sync_guard = global_sync_state_test_lock().lock().await;
+        clear_active_peers();
 
         let dir_a = TempDir::new().unwrap();
         let db_a = Arc::new(Database::open(&dir_a.path().join("a.db")).unwrap());
@@ -4684,6 +4693,9 @@ mod tests {
     async fn test_sync_catalog_with_peer_concurrent_announce_tombstone_then_catalog() {
         use iroh::endpoint::presets;
         use iroh::protocol::Router;
+
+        let _sync_guard = global_sync_state_test_lock().lock().await;
+        clear_active_peers();
 
         let dir_a = TempDir::new().unwrap();
         let db_a = Arc::new(Database::open(&dir_a.path().join("db_a.db")).unwrap());

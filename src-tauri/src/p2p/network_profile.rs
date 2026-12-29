@@ -797,9 +797,9 @@ mod tests {
     fn test_trusted_profile_clears_campus_stealth_flag() {
         let _sync_guard = crate::p2p::sync::global_sync_state_test_lock().blocking_lock();
         let (_dir, db) = make_test_db();
-        save_ssid_rule(&db, "StudentDormTrusted", "trusted").unwrap();
+        save_ssid_rule(&db, "MyHomeFiber_5G", "trusted").unwrap();
 
-        let (profile, _) = resolve_network_profile(&db, Some("StudentDormTrusted"));
+        let (profile, _) = resolve_network_profile(&db, Some("MyHomeFiber_5G"));
         assert_eq!(profile, NetworkProfile::Trusted);
         assert!(
             !is_campus_stealth_active(),
