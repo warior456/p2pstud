@@ -674,22 +674,23 @@ pub fn run() {
                                 )
                                 .await;
                                 if !decision.should_prompt() {
-                                    // Direct shutdown when not the sole active seed and no staged update awaits install
+                                    // Direct shutdown when not the sole active seed and no staged update awaits install.
+                                    // Gracefully shut down IrohEngine, FsStore (`blobs.db`), and SQLite WAL before exit.
+                                    {
+                                        let state = app_handle_clone.state::<AppState>();
+                                        let _ = commands::backup_cmds::prepare_app_restart_impl(&state).await;
+                                    }
                                     app_handle_clone.exit(0);
                                 } else {
-                                    // Sole seed or pending update: open window and show quit confirmation modal
+                                    // Sole seed or pending update: open window and show quit confirmation modal once
                                     if let Some(window) = app_handle_clone.get_webview_window("main") {
                                         let _ = window.show();
                                         let _ = window.unminimize();
                                         let _ = window.set_focus();
                                         let _ = window.emit("app-quit-requested", ());
+                                    } else {
+                                        let _ = app_handle_clone.emit("app-quit-requested", ());
                                     }
-                                    let _ = app_handle_clone.emit("app-quit-requested", ());
-                                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-                                    if let Some(window) = app_handle_clone.get_webview_window("main") {
-                                        let _ = window.emit("app-quit-requested", ());
-                                    }
-                                    let _ = app_handle_clone.emit("app-quit-requested", ());
                                 }
                             });
                         }

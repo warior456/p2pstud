@@ -13,8 +13,11 @@ use tokio::sync::RwLock;
 use crate::p2p::engine::IrohEngine;
 use crate::p2p::sync::{broadcast_catalog_event_with_db, SyncMessage};
 use crate::storage::path_utils::DiskSizeCache;
-use crate::storage::blob_tracker::delete_blob;
-use crate::storage::db::Database;
+use crate::storage::blob_tracker::{
+    delete_blob, prune_expired_seeding_receipts, prune_stale_empty_remote_virtual_folders,
+    prune_stale_file_seeds, prune_stale_peer_versions,
+};
+use crate::storage::db::{sweep_orphaned_blob_metadata_in_conn, Database};
 
 pub const TWO_YEARS_SECS: i64 = 63_072_000;
 pub const FIVE_YEARS_SECS: i64 = 157_766_400;
@@ -39,60 +42,74 @@ pub fn prune_expired_remote_tombstones(db: &Database, now: i64) -> Result<usize>
 /// Run a single lifecycle pruning pass.
 /// Returns the list of purged blob hashes.
 pub async fn run_lifecycle_pruning_pass(
-    db: &Database,
+    db: &Arc<Database>,
     engine: Option<&IrohEngine>,
 ) -> Result<Vec<String>> {
+    let start_gen = db.network_generation();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs() as i64;
 
-    // Step A: Update last_any_seed_seen_at for any active blobs
-    {
-        let conn = db.lock();
-        let _ = conn.execute(
-            "UPDATE local_blobs SET last_any_seed_seen_at = ?1
-             WHERE hash IN (
-                 SELECT DISTINCT hash FROM file_seeds WHERE last_seen_at > ?1 - 3600
-             )",
-            rusqlite::params![now],
-        );
-    }
+    type PruningCandidates = (std::path::PathBuf, Vec<(String, Option<String>)>);
 
-    // Step B: Identify dead files (0 seeds for >= 2 years, UNPINNED only)
-    let dead_candidates: Vec<(String, Option<String>)> = {
-        let conn = db.lock();
-        let mut stmt = conn.prepare(
-            "SELECT hash, name FROM local_blobs
-             WHERE is_pinned = 0
-               AND (
-                 last_any_seed_seen_at < ?1 - ?2
-                 OR (last_any_seed_seen_at IS NULL AND catalog_first_seen_at < ?1 - ?2)
-               )",
-        )?;
-        let rows = stmt.query_map(rusqlite::params![now, TWO_YEARS_SECS], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
-        })?;
-        let mut list = Vec::new();
-        for row in rows {
-            list.push(row?);
-        }
-        list
+    // Step A & B: Refresh last_any_seed_seen_at, snapshot blob_dir, and identify dead unpinned files
+    // under `start_gen` so a concurrent workspace switch never mixes catalogs.
+    let Some(init_res) = db.run_for_generation(
+        start_gen,
+        || -> Result<PruningCandidates> {
+            let dead_candidates = {
+                let conn = db.lock();
+                let _ = conn.execute(
+                    "UPDATE local_blobs SET last_any_seed_seen_at = ?1
+                     WHERE hash IN (
+                         SELECT DISTINCT hash FROM file_seeds WHERE last_seen_at > ?1 - 3600
+                     )",
+                    rusqlite::params![now],
+                );
+
+                let mut stmt = conn.prepare(
+                    "SELECT hash, name FROM local_blobs
+                     WHERE is_pinned = 0
+                       AND (
+                         last_any_seed_seen_at < ?1 - ?2
+                         OR (last_any_seed_seen_at IS NULL AND catalog_first_seen_at < ?1 - ?2)
+                       )",
+                )?;
+                let rows = stmt.query_map(rusqlite::params![now, TWO_YEARS_SECS], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                })?;
+                let mut list = Vec::new();
+                for row in rows {
+                    list.push(row?);
+                }
+                list
+            };
+            let blob_dir = db.resolve_blob_dir();
+            Ok((blob_dir, dead_candidates))
+        },
+    ) else {
+        return Ok(Vec::new());
     };
+    let (blob_dir, dead_candidates) = init_res?;
 
     let mut purged = Vec::new();
     for (hash_str, name) in dead_candidates {
+        if db.network_generation() != start_gen {
+            return Ok(purged);
+        }
         tracing::info!(hash = %hash_str, name = ?name, "Pruning dead file — 0 seeds for 2+ years");
 
-        // Double check pin status for absolute safety
-        let is_pinned: bool = {
-            let conn = db.lock();
+        // Double check pin status for absolute safety under `start_gen`
+        let Some(is_pinned) = db.with_conn_for_gen(start_gen, |conn| {
             conn.query_row(
                 "SELECT is_pinned FROM local_blobs WHERE hash = ?1",
                 rusqlite::params![&hash_str],
                 |r| r.get::<_, i64>(0).map(|v| v != 0),
             )
             .unwrap_or(false)
+        }) else {
+            return Ok(purged);
         };
 
         if is_pinned {
@@ -100,31 +117,48 @@ pub async fn run_lifecycle_pruning_pass(
         }
 
         // Check whether any other workspace references this hash before purging shared FsStore bytes (HIGH-1)
-        let referenced_elsewhere = db.is_hash_referenced_in_other_workspaces(&hash_str);
+        let db_check = Arc::clone(db);
+        let hash_check = hash_str.clone();
+        let referenced_elsewhere = tokio::task::spawn_blocking(move || {
+            db_check.is_hash_referenced_in_other_workspaces(&hash_check)
+        })
+        .await
+        .unwrap_or(true);
 
-        if !referenced_elsewhere {
-            // Delete from local blob store tags if present
-            if let Some(eng) = engine {
-                let _ = eng.store.tags().delete(hash_str.as_bytes()).await;
-                if let Some(n) = &name {
-                    let _ = eng.store.tags().delete(n.as_bytes()).await;
-                }
-            }
-
-            // Physically remove files (.data, .obao4, etc.) from disk on a blocking thread
-            let blob_dir = db.resolve_blob_dir();
-            let hash_owned = hash_str.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                crate::storage::path_utils::delete_blob_files_from_disk(&blob_dir, &hash_owned);
-            })
-            .await;
+        if db.network_generation() != start_gen {
+            return Ok(purged);
         }
 
-        // Delete from SQLite
-        if delete_blob(db, &hash_str).is_ok() {
+        // Delete from SQLite first (guarded by `start_gen`) so a concurrent workspace switch
+        // never removes shared FsStore tags or disk files for the wrong workspace.
+        let Some(del_res) = db.run_for_generation(start_gen, || delete_blob(db, &hash_str)) else {
+            return Ok(purged);
+        };
+        if del_res.is_ok() {
+            if !referenced_elsewhere {
+                // Delete from local blob store tags if present
+                if let Some(eng) = engine {
+                    let _ = eng.store.tags().delete(hash_str.as_bytes()).await;
+                    if let Some(n) = &name {
+                        let _ = eng.store.tags().delete(n.as_bytes()).await;
+                    }
+                }
+
+                // Physically remove files (.data, .obao4, etc.) from disk on a blocking thread
+                let del_dir = blob_dir.clone();
+                let hash_owned = hash_str.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::storage::path_utils::delete_blob_files_from_disk(&del_dir, &hash_owned);
+                })
+                .await;
+            }
+
             purged.push(hash_str.clone());
 
-            // Broadcast deletion to peers if engine is running
+            // Broadcast deletion to peers if engine is running and active workspace is unchanged
+            if db.network_generation() != start_gen {
+                return Ok(purged);
+            }
             if let Some(eng) = engine {
                 let our_id = eng.node_id().to_string();
                 broadcast_catalog_event_with_db(
@@ -141,8 +175,24 @@ pub async fn run_lifecycle_pruning_pass(
         }
     }
 
-    // Step C: Prune expired remote deletion tombstones while preserving local-origin tombstones
-    let _ = prune_expired_remote_tombstones(db, now)?;
+    // Step C: Prune expired remote deletion tombstones, expired seeding receipts, stale
+    // peer_versions, stale file_seeds, stale empty remote virtual folders, and sweep any
+    // orphaned sync metadata rows (SQLite DoS defense).
+    let local_node_id = engine.map(|e| e.node_id().to_string());
+    if let Some(res) = db.run_for_generation(start_gen, || -> Result<()> {
+        let _ = prune_expired_remote_tombstones(db, now)?;
+        let _ = prune_expired_seeding_receipts(db, now)?;
+        let _ = prune_stale_peer_versions(db, now)?;
+        let _ = prune_stale_file_seeds(db, now)?;
+        let _ = prune_stale_empty_remote_virtual_folders(db, now, local_node_id.as_deref())?;
+        {
+            let conn = db.lock();
+            sweep_orphaned_blob_metadata_in_conn(&conn)?;
+        }
+        Ok(())
+    }) {
+        res?;
+    }
 
     Ok(purged)
 }
@@ -446,6 +496,82 @@ mod tests {
             is_blob_tombstoned(&db, &expired_local_hash).unwrap(),
             "Expired local-origin tombstone must never be pruned"
         );
+    }
+
+    #[tokio::test]
+    async fn test_pruning_sweeps_orphaned_metadata_and_expires_receipts_versions_seeds_and_remote_folders() {
+        use crate::storage::blob_tracker::{
+            create_virtual_folder_with_limits, list_virtual_folders,
+            EMPTY_REMOTE_FOLDER_TTL_SECS, PEER_VERSION_ACTIVE_WINDOW_SECS,
+            SEEDING_RECEIPT_TTL_SECS, STALE_FILE_SEED_TTL_SECS,
+        };
+
+        let (_dir, db) = make_test_db();
+        let now = current_unix_secs();
+        let alive_hash = iroh_blobs::Hash::new(b"alive-pruning-meta").to_hex().to_string();
+        let orphan_hash = iroh_blobs::Hash::new(b"orphan-pruning-meta").to_hex().to_string();
+        let remote_peer = iroh::SecretKey::generate().public().to_string();
+
+        upsert_blob(&db, &alive_hash, Some("KeepDir/doc.pdf"), 512, false, Some(&remote_peer)).unwrap();
+        create_virtual_folder_with_limits(&db, "LocalEmpty", None, None, None).unwrap();
+        create_virtual_folder_with_limits(&db, "RemoteStaleEmpty/Nested", Some(&remote_peer), None, None).unwrap();
+        create_virtual_folder_with_limits(&db, "KeepDir", Some(&remote_peer), None, None).unwrap();
+
+        {
+            let conn = db.lock();
+            // Backdate remote empty folder tree past EMPTY_REMOTE_FOLDER_TTL_SECS (and local empty too).
+            let old_folder_ts = now - EMPTY_REMOTE_FOLDER_TTL_SECS - 3600;
+            conn.execute("UPDATE virtual_folders SET created_at = ?1", rusqlite::params![old_folder_ts]).unwrap();
+
+            // Orphaned seeding_receipts & catalog_entry_senders for non-existent hash.
+            conn.execute(
+                "INSERT INTO seeding_receipts(hash, seeder_node_id, recipient_node_id, bytes_transferred, issued_at, signature)
+                 VALUES(?1, 's1', 'r1', 100, ?2, 'sig_orphan')",
+                rusqlite::params![&orphan_hash, now],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO catalog_entry_senders(hash, sender_peer_id)
+                 VALUES(?1, 's1')",
+                rusqlite::params![&orphan_hash],
+            ).unwrap();
+
+            // Expired seeding receipt for alive hash.
+            conn.execute(
+                "INSERT INTO seeding_receipts(hash, seeder_node_id, recipient_node_id, bytes_transferred, issued_at, signature)
+                 VALUES(?1, 's1', 'r2', 100, ?2, 'sig_old')",
+                rusqlite::params![&alive_hash, now - SEEDING_RECEIPT_TTL_SECS - 3600],
+            ).unwrap();
+
+            // Stale peer_versions & stale file_seeds.
+            conn.execute(
+                "INSERT INTO peer_versions(node_id, app_version, last_seen_at) VALUES('old_peer', '0.3.0', ?1)",
+                rusqlite::params![now - PEER_VERSION_ACTIVE_WINDOW_SECS - 3600],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO file_seeds(hash, peer_node_id, last_seen_at) VALUES(?1, 'old_seeder', ?2)",
+                rusqlite::params![&alive_hash, now - STALE_FILE_SEED_TTL_SECS - 3600],
+            ).unwrap();
+        }
+
+        run_lifecycle_pruning_pass(&db, None).await.unwrap();
+
+        let conn = db.lock();
+        let receipts_left: i64 = conn.query_row("SELECT COUNT(*) FROM seeding_receipts", [], |r| r.get(0)).unwrap();
+        let senders_left: i64 = conn.query_row("SELECT COUNT(*) FROM catalog_entry_senders WHERE hash = ?1", rusqlite::params![&orphan_hash], |r| r.get(0)).unwrap();
+        let versions_left: i64 = conn.query_row("SELECT COUNT(*) FROM peer_versions", [], |r| r.get(0)).unwrap();
+        let seeds_left: i64 = conn.query_row("SELECT COUNT(*) FROM file_seeds", [], |r| r.get(0)).unwrap();
+        drop(conn);
+
+        assert_eq!(receipts_left, 0, "orphaned and expired seeding_receipts must be pruned");
+        assert_eq!(senders_left, 0, "orphaned catalog_entry_senders must be swept");
+        assert_eq!(versions_left, 0, "stale peer_versions must be pruned");
+        assert_eq!(seeds_left, 0, "stale file_seeds must be pruned");
+
+        let folders = list_virtual_folders(&db).unwrap();
+        assert!(folders.contains(&"LocalEmpty".to_string()), "local empty folder must be preserved");
+        assert!(folders.contains(&"KeepDir".to_string()), "non-empty remote folder must be preserved");
+        assert!(!folders.contains(&"RemoteStaleEmpty".to_string()), "stale empty remote folder tree must be pruned");
+        assert!(!folders.contains(&"RemoteStaleEmpty/Nested".to_string()));
     }
 }
 

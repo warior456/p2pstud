@@ -38,7 +38,7 @@ interface MarkdownEditorProps {
   hash?: string;
   fileName?: string;
   initialContent?: string;
-  onSave?: (newContent: string) => void | Promise<void>;
+  onSave?: (newContent: string) => void | string | Promise<string | void>;
   onClose?: () => void;
 }
 
@@ -54,60 +54,147 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
   const [saved, setSaved] = useState<boolean>(true);
   const [loading, setLoading] = useState<boolean>(false);
 
-  // Load content if hash provided
-  useEffect(() => {
-    if (!hash) return;
-    let cancelled = false;
+  const onSaveRef = useRef(onSave);
+  onSaveRef.current = onSave;
+  const contentRef = useRef<string>(initialContent);
+  contentRef.current = content;
+  const lastSavedContentRef = useRef<string>(initialContent);
+  const lastSavedHashRef = useRef<string | null>(null);
+  const savedHashesRef = useRef<Set<string>>(new Set());
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const saveInFlightRef = useRef<boolean>(false);
+  const pendingSaveRef = useRef<boolean>(false);
+  const deferredHashRef = useRef<string | null>(null);
+  const isMountedRef = useRef<boolean>(true);
+  const loadRequestIdRef = useRef<number>(0);
+
+  const loadFileByHash = useRef((targetHash: string) => {
+    const requestId = ++loadRequestIdRef.current;
     setLoading(true);
-    readFileBytes(hash)
+    readFileBytes(targetHash)
       .then((bytes) => {
-        if (cancelled) return;
-        if (bytes && bytes.length > 0) {
-          const text = new TextDecoder().decode(bytes);
+        if (!isMountedRef.current || loadRequestIdRef.current !== requestId) return;
+        if (bytes) {
+          const text = bytes.length > 0 ? new TextDecoder().decode(bytes) : '';
+          contentRef.current = text;
+          lastSavedContentRef.current = text;
           setContent(text);
+          setSaved(true);
         }
         setLoading(false);
       })
       .catch((err) => {
-        if (cancelled) return;
+        if (!isMountedRef.current || loadRequestIdRef.current !== requestId) return;
         console.error('Failed to load markdown file:', err);
         setLoading(false);
       });
-    return () => {
-      cancelled = true;
-    };
-  }, [hash]);
-
-  // Debounced auto-save
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  });
 
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
+      loadRequestIdRef.current += 1;
       if (timerRef.current) {
         clearTimeout(timerRef.current);
+        timerRef.current = null;
       }
+      pendingSaveRef.current = false;
     };
   }, []);
 
+  // Load content if hash provided, skipping reloads triggered by our own auto-saves
+  useEffect(() => {
+    if (!hash) return;
+
+    if (hash === lastSavedHashRef.current || savedHashesRef.current.has(hash)) {
+      return;
+    }
+
+    if (saveInFlightRef.current) {
+      // Defer deciding whether to reload until the active save settles and reports its new hash.
+      deferredHashRef.current = hash;
+      return;
+    }
+
+    if (timerRef.current) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    pendingSaveRef.current = false;
+    lastSavedHashRef.current = null;
+    savedHashesRef.current.clear();
+    deferredHashRef.current = null;
+
+    loadFileByHash.current(hash);
+    return () => {
+      loadRequestIdRef.current += 1;
+    };
+  }, [hash]);
+
+  const flushSave = async () => {
+    if (saveInFlightRef.current) {
+      pendingSaveRef.current = true;
+      return;
+    }
+
+    saveInFlightRef.current = true;
+    if (isMountedRef.current) {
+      setSaving(true);
+    }
+
+    let failed = false;
+    try {
+      do {
+        pendingSaveRef.current = false;
+        const textToSave = contentRef.current;
+        const saveFn = onSaveRef.current;
+        const returnedHash = saveFn ? await saveFn(textToSave) : undefined;
+        if (typeof returnedHash === 'string' && returnedHash.length > 0) {
+          lastSavedHashRef.current = returnedHash;
+          savedHashesRef.current.add(returnedHash);
+        }
+        lastSavedContentRef.current = textToSave;
+      } while (isMountedRef.current && pendingSaveRef.current);
+    } catch (err) {
+      failed = true;
+      pendingSaveRef.current = false;
+      console.error('Failed to save note:', err);
+      if (isMountedRef.current) {
+        setSaved(false);
+      }
+    } finally {
+      saveInFlightRef.current = false;
+      if (isMountedRef.current) {
+        setSaving(false);
+        if (!failed) {
+          setSaved(contentRef.current === lastSavedContentRef.current);
+        }
+        const deferredHash = deferredHashRef.current;
+        deferredHashRef.current = null;
+        if (
+          deferredHash &&
+          deferredHash !== lastSavedHashRef.current &&
+          !savedHashesRef.current.has(deferredHash)
+        ) {
+          lastSavedHashRef.current = null;
+          savedHashesRef.current.clear();
+          loadFileByHash.current(deferredHash);
+        }
+      }
+    }
+  };
+
   const handleChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const text = e.target.value;
+    contentRef.current = text;
     setContent(text);
     setSaved(false);
 
     if (timerRef.current) clearTimeout(timerRef.current);
-    timerRef.current = setTimeout(async () => {
-      setSaving(true);
-      try {
-        if (onSave) {
-          await onSave(text);
-        }
-        setSaved(true);
-      } catch (err) {
-        console.error('Failed to save note:', err);
-        setSaved(false);
-      } finally {
-        setSaving(false);
-      }
+    timerRef.current = setTimeout(() => {
+      timerRef.current = null;
+      void flushSave();
     }, 1000);
   };
 

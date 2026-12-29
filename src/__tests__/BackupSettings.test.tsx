@@ -848,4 +848,43 @@ describe('BackupSettings workflows', () => {
     });
     expect(screen.queryByText(/Could not inspect backup archive/i)).not.toBeInTheDocument();
   });
+
+  it('clears stale restorePath and archiveInfo when restore_app_backup rejects due to expired native file picker approval', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+
+    harness.state.backupArchiveInfoByPath['/backups/restore-1.zip'] = {
+      has_database: true,
+      has_encrypted_identity: true,
+      has_legacy_identity: false,
+    };
+
+    render(<BackupSettings />);
+
+    const restoreInput = screen.getByPlaceholderText(
+      /Click Select File to choose a p2pstud backup ZIP archive/i
+    ) as HTMLInputElement;
+    const restoreButton = screen.getByRole('button', { name: /Restore Backup/i });
+
+    await user.click(screen.getByRole('button', { name: /Select File\.\.\./i }));
+    await waitFor(() => {
+      expect(restoreInput.value).toBe('/backups/restore-1.zip');
+      expect(screen.getByLabelText(/Backup Passphrase/i)).toBeInTheDocument();
+    });
+
+    await user.type(screen.getByLabelText(/Backup Passphrase/i), 'correct-horse-battery');
+    harness.failNext(
+      'restore_app_backup',
+      'Restore path approval expired — please re-select the archive via the native file picker.'
+    );
+
+    await user.click(restoreButton);
+
+    await waitFor(() => {
+      expect(screen.getByText(/Restore failed:.*native file picker/i)).toBeInTheDocument();
+    });
+    expect(restoreInput.value).toBe('');
+    expect(screen.queryByLabelText(/Backup Passphrase/i)).not.toBeInTheDocument();
+    expect(restoreButton).toBeDisabled();
+  });
 });

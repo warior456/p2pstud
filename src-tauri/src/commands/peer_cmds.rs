@@ -467,6 +467,12 @@ pub async fn verify_single_peer_online(
                 .is_err()
                 {
                     connection.close(2u32.into(), b"unauthorized_swarm_peer");
+                    db.with_conn_for_gen(start_gen, |conn| {
+                        let _ = conn.execute(
+                            "UPDATE file_seeds SET last_seen_at = 0 WHERE peer_node_id = ?1",
+                            rusqlite::params![peer_id_str],
+                        );
+                    });
                     crate::p2p::sync::unregister_active_peer_for_swarm(peer_id, db.swarm_id());
                     return false;
                 }
@@ -1413,5 +1419,105 @@ mod tests {
         let relays: Vec<iroh::RelayUrl> = result.relay_urls().cloned().collect();
 
         assert_eq!(relays, vec![eu_relay]);
+    }
+
+    #[tokio::test]
+    async fn verify_single_peer_online_expires_file_seeds_on_private_swarm_auth_failure() {
+        let _sync_guard = crate::p2p::sync::global_sync_state_test_lock().lock().await;
+        crate::p2p::sync::clear_active_peers();
+
+        // Pre-warm Argon2id auth keys so the 800ms private auth handshake never times out on CPU.
+        let _ = crate::p2p::sync::derive_swarm_auth_key("private-alpha-verify-test");
+        let _ = crate::p2p::sync::derive_swarm_auth_key("private-beta-verify-test");
+
+        let (state_a, _dir_a) = AppState::new_for_test().await;
+        state_a
+            .db
+            .set_setting("network_profile_override", "trusted")
+            .unwrap();
+        state_a
+            .db
+            .switch_network("private-alpha-verify-test")
+            .unwrap();
+        let store_a = state_a.snapshot_store().await.unwrap();
+        let engine_a = crate::p2p::engine::IrohEngine::start_for_test(
+            &state_a.data_dir,
+            state_a.db.clone(),
+            store_a,
+        )
+        .await
+        .unwrap();
+        *state_a.engine.write().await = Some(engine_a.clone());
+
+        let (state_b, _dir_b) = AppState::new_for_test().await;
+        state_b
+            .db
+            .set_setting("network_profile_override", "trusted")
+            .unwrap();
+        state_b
+            .db
+            .switch_network("private-beta-verify-test")
+            .unwrap();
+        let store_b = state_b.snapshot_store().await.unwrap();
+        let engine_b = crate::p2p::engine::IrohEngine::start_for_test(
+            &state_b.data_dir,
+            state_b.db.clone(),
+            store_b,
+        )
+        .await
+        .unwrap();
+        *state_b.engine.write().await = Some(engine_b.clone());
+
+        // Establish transport address knowledge so engine_a can reach engine_b on PRIVATE_SYNC_ALPN.
+        let conn = engine_a
+            .endpoint
+            .connect(engine_b.endpoint.addr(), crate::p2p::sync::PRIVATE_SYNC_ALPN)
+            .await
+            .unwrap();
+        conn.close(0u32.into(), b"addr_warmup");
+
+        let peer_b_id = engine_b.node_id();
+        let peer_b_str = peer_b_id.to_string();
+        let hash = "abababababababababababababababababababababababababababababababab";
+        crate::p2p::sync::register_active_peer_for_gen(
+            peer_b_id,
+            state_a.db.network_generation(),
+            &state_a.db,
+        );
+        {
+            let conn = state_a.db.lock();
+            conn.execute(
+                "INSERT INTO file_seeds(hash, peer_node_id, last_seen_at) VALUES (?1, ?2, ?3)",
+                rusqlite::params![hash, &peer_b_str, crate::storage::blob_tracker::now_unix()],
+            )
+            .unwrap();
+        }
+
+        // Peer B is reachable on PRIVATE_SYNC_ALPN but holds a different passphrase -> auth fails.
+        assert!(
+            !verify_single_peer_online(&engine_a.endpoint, &state_a.db, &peer_b_str).await
+        );
+        let expired_seen: i64 = state_a
+            .db
+            .lock()
+            .query_row(
+                "SELECT last_seen_at FROM file_seeds WHERE hash = ?1 AND peer_node_id = ?2",
+                rusqlite::params![hash, &peer_b_str],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            expired_seen, 0,
+            "failed private-swarm auth must expire stale file_seeds.last_seen_at to 0"
+        );
+        assert!(
+            !crate::p2p::sync::get_active_peer_ids_for_swarm(
+                state_a.db.swarm_id(),
+                state_a.db.network_generation()
+            )
+            .contains(&peer_b_id)
+        );
+
+        crate::p2p::sync::clear_active_peers();
     }
 }

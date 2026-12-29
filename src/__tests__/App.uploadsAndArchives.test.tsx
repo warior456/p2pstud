@@ -341,6 +341,147 @@ describe('App upload, drag-and-drop, and ZIP archive workflows', () => {
       });
       expect(invokeMock).not.toHaveBeenCalledWith('upload_file_path', expect.anything());
     });
+
+    it('keeps native drop disabled while onboardingComplete is unresolved, while importing ZIP, and while switching workspaces', async () => {
+      let resolveOnboarding!: (val: string | null) => void;
+      const onboardingPromise = new Promise<string | null>((resolve) => {
+        resolveOnboarding = resolve;
+      });
+      let resolveImportZip!: (res: { files_imported: number; total_bytes: number; errors: string[] }) => void;
+      const importZipPromise = new Promise<{ files_imported: number; total_bytes: number; errors: string[] }>((resolve) => {
+        resolveImportZip = resolve;
+      });
+      let resolveSwitchDb!: () => void;
+      const switchDbPromise = new Promise<void>((resolve) => {
+        resolveSwitchDb = resolve;
+      });
+
+      const { invokeMock, emitEvent } = setupTauriMock({
+        handlers: {
+          get_setting: (args) => {
+            if (args?.key === 'onboarding_complete') return onboardingPromise;
+            if (args?.key === 'update_pending') return 'false';
+            return null;
+          },
+          pick_zip_dialog: () => ({
+            path: '/tmp/pack.zip',
+            name: 'pack.zip',
+            size_bytes: 1024,
+          }),
+          import_zip_file: () => importZipPromise,
+          list_network_databases: () => [
+            {
+              network_secret: null,
+              display_name: 'Default Network (Open Swarm)',
+              db_file: 'p2pstud.db',
+              file_count: 0,
+              seedable_file_count: 0,
+              is_active: true,
+              is_syncing: true,
+            },
+            {
+              network_secret: 'cohort-a-secret',
+              display_name: 'Cohort A',
+              db_file: 'cohort.db',
+              file_count: 3,
+              seedable_file_count: 1,
+              is_active: false,
+              is_syncing: false,
+            },
+          ],
+          switch_network_database: () => switchDbPromise,
+          upload_file_path: () => 'hash-should-not-upload',
+        },
+      });
+
+      render(<App />);
+      await screen.findByText('Default Network (Open Swarm) is Empty');
+
+      // While onboarding_complete has not resolved yet (null), native drop MUST NOT be enabled
+      const enabledCallsWhileUnresolved = invokeMock.mock.calls.filter(
+        ([cmd, arg]) => cmd === 'set_native_drop_enabled' && (arg as { enabled?: boolean })?.enabled === true
+      );
+      expect(enabledCallsWhileUnresolved).toHaveLength(0);
+
+      await emitEvent('native-file-drop', {
+        files: [{ path: '/tmp/early.pdf', name: 'early.pdf', size_bytes: 128 }],
+        rejected: [],
+      });
+      expect(invokeMock).not.toHaveBeenCalledWith('upload_file_path', expect.anything());
+
+      // Once onboarding_complete resolves to 'true', native drop is enabled
+      resolveOnboarding('true');
+      await waitFor(() => {
+        expect(invokeMock).toHaveBeenCalledWith('set_native_drop_enabled', { enabled: true });
+      });
+
+      // Start ZIP import -> native drop stays disabled while importingZip is true (even after modal closes)
+      invokeMock.mockClear();
+      fireEvent.click(screen.getByRole('button', { name: /Import ZIP/i }));
+      expect(await screen.findByText('Import ZIP Archive')).toBeInTheDocument();
+      fireEvent.click(
+        screen.getByRole('button', { name: /Unpack & Import All Files into Folder/i })
+      );
+
+      await waitFor(() => {
+        expect(invokeMock).toHaveBeenCalledWith('import_zip_file', expect.anything());
+      });
+      // Modal closed, importingZip is true -> must NOT re-enable native drop yet
+      const enabledDuringZip = invokeMock.mock.calls.filter(
+        ([cmd, arg]) => cmd === 'set_native_drop_enabled' && (arg as { enabled?: boolean })?.enabled === true
+      );
+      expect(enabledDuringZip).toHaveLength(0);
+
+      resolveImportZip({ files_imported: 1, total_bytes: 512, errors: [] });
+      await waitFor(() => {
+        expect(invokeMock).toHaveBeenCalledWith('set_native_drop_enabled', { enabled: true });
+      });
+
+      // Start workspace switch -> native drop disables while switchingWorkspaceDb !== null
+      invokeMock.mockClear();
+      const workspaceBtn = await screen.findByRole('button', { name: /Cohort A/i });
+      fireEvent.click(workspaceBtn);
+
+      await waitFor(() => {
+        expect(invokeMock).toHaveBeenCalledWith('switch_network_database', {
+          secret: 'cohort-a-secret',
+        });
+        expect(invokeMock).toHaveBeenCalledWith('set_native_drop_enabled', { enabled: false });
+      });
+
+      resolveSwitchDb();
+      await waitFor(() => {
+        expect(invokeMock).toHaveBeenCalledWith('set_native_drop_enabled', { enabled: true });
+      });
+    });
+
+    it('cleans up import-progress listener immediately if App unmounts before listen resolves', async () => {
+      const unlistenImportProgress = vi.fn();
+      let resolveImportListen!: (unlisten: () => void) => void;
+      const importListenPromise = new Promise<() => void>((resolve) => {
+        resolveImportListen = resolve;
+      });
+
+      const { listenMock } = setupTauriMock();
+      const baseImpl = listenMock.getMockImplementation();
+      listenMock.mockImplementation((eventName: string, handler: any) => {
+        if (eventName === 'import-progress') {
+          return importListenPromise;
+        }
+        return baseImpl ? baseImpl(eventName, handler) : Promise.resolve(() => {});
+      });
+
+      const { unmount } = render(<App />);
+      await screen.findByText('Shared Workspace is Empty');
+
+      unmount();
+      expect(unlistenImportProgress).not.toHaveBeenCalled();
+
+      resolveImportListen(unlistenImportProgress);
+      await waitFor(() => {
+        expect(unlistenImportProgress).toHaveBeenCalledTimes(1);
+      });
+    });
   });
 
   describe('handleExecuteZipUnpack and handleExecuteUploadAsZip', () => {
@@ -747,6 +888,72 @@ describe('App upload, drag-and-drop, and ZIP archive workflows', () => {
       });
       expect(errorSpy).toHaveBeenCalled();
       expect(listeners.get('export-progress')?.size ?? 0).toBe(0);
+    });
+
+    it('passes exact virtual path without double-prefixing when exporting current folder or nested subfolder from toolbar', async () => {
+      const nestedFiles: MockBlobRecord[] = [
+        {
+          hash: 'a'.repeat(64),
+          name: 'CS101/Week1/slides.pdf',
+          size_bytes: 4096,
+          last_accessed_at: 1700000000,
+          is_pinned: false,
+          owner_node_id: 'a'.repeat(64),
+          is_cached: true,
+          is_quarantined: false,
+        },
+      ];
+
+      const { invokeMock } = setupTauriMock({
+        files: nestedFiles,
+        handlers: {
+          export_folder_zip_preflight: () => ({
+            locally_available: 1,
+            needs_download: 0,
+            total_size_bytes: 4096,
+          }),
+          pick_folder_export_save_dialog: (args) => `/tmp/${args?.defaultName}`,
+          export_folder_zip: () => undefined,
+        },
+      });
+
+      render(<App />);
+
+      // Navigate into top-level folder CS101 and export via toolbar button
+      fireEvent.click(await screen.findByRole('button', { name: 'CS101' }));
+      await screen.findByRole('button', { name: 'Week1' });
+
+      fireEvent.click(screen.getByRole('button', { name: /Export Folder as ZIP/i }));
+
+      await waitFor(() => {
+        expect(invokeMock).toHaveBeenCalledWith('export_folder_zip_preflight', {
+          virtualPath: 'CS101',
+        });
+        expect(invokeMock).toHaveBeenCalledWith('export_folder_zip', {
+          virtualPath: 'CS101',
+          destPath: '/tmp/CS101_export.zip',
+        });
+      });
+
+      // Navigate into nested subfolder CS101/Week1 and export via toolbar button
+      invokeMock.mockClear();
+      fireEvent.click(screen.getByRole('button', { name: 'Week1' }));
+      await screen.findByText('slides.pdf');
+
+      fireEvent.click(screen.getByRole('button', { name: /Export Folder as ZIP/i }));
+
+      await waitFor(() => {
+        expect(invokeMock).toHaveBeenCalledWith('export_folder_zip_preflight', {
+          virtualPath: 'CS101/Week1',
+        });
+        expect(invokeMock).toHaveBeenCalledWith('pick_folder_export_save_dialog', {
+          defaultName: 'CS101_Week1_export.zip',
+        });
+        expect(invokeMock).toHaveBeenCalledWith('export_folder_zip', {
+          virtualPath: 'CS101/Week1',
+          destPath: '/tmp/CS101_Week1_export.zip',
+        });
+      });
     });
   });
 

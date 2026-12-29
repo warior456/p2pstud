@@ -54,6 +54,7 @@ interface FileTreeProps {
   onNavigateUp?: () => void;
   onCreateFolder?: () => void;
   onDeleteFolder?: (folderName: string) => void;
+  onDeleteCurrentFolder?: () => void;
   showAllFavorites?: boolean;
   onToggleAllFavorites?: () => void;
   onPin: (hash: string) => void;
@@ -79,6 +80,7 @@ interface FileTreeProps {
   onToggleStar?: (hash: string) => void;
   onReportDangerous?: (hash: string, reason: string) => void;
   onExportFolderZip?: (folderVirtualPath: string) => void;
+  onExportCurrentFolderZip?: () => void;
   onBlockFile?: (hash: string) => void;
   onInspectSecurity?: (file: FileEntry) => void;
   /** When false, Pending Community Deletion banner is rendered by BannerRail instead of inline. */
@@ -116,6 +118,7 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
   onNavigateUp,
   onCreateFolder,
   onDeleteFolder,
+  onDeleteCurrentFolder,
   showAllFavorites = false,
   onToggleAllFavorites,
   onPin,
@@ -139,6 +142,7 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
   onToggleStar,
   onReportDangerous,
   onExportFolderZip,
+  onExportCurrentFolderZip,
   onBlockFile,
   onInspectSecurity,
   showPendingDeletionBanner = true,
@@ -431,11 +435,17 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
         {(filteredFiles.length > 0 || activeUploads.length > 0) &&
           !isRoot &&
           currentFolderName &&
-          onExportFolderZip && (
+          (onExportCurrentFolderZip || onExportFolderZip) && (
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                onClick={() => onExportFolderZip(currentFolderName)}
+                onClick={() => {
+                  if (onExportCurrentFolderZip) {
+                    onExportCurrentFolderZip();
+                  } else {
+                    onExportFolderZip?.(currentFolderName);
+                  }
+                }}
                 className="flex items-center gap-1.5 px-2.5 py-1 text-gray-700 bg-white border border-gray-200 hover:bg-gray-100 rounded-md font-medium transition-colors shadow-2xs cursor-pointer text-xs"
                 title="Export this entire folder as a compressed ZIP archive"
               >
@@ -563,11 +573,17 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
                 !hasActiveSearchOrFilter &&
                 !isRoot &&
                 files.length === 0 &&
-                onDeleteFolder &&
+                (onDeleteCurrentFolder || onDeleteFolder) &&
                 currentFolderName && (
                   <button
                     type="button"
-                    onClick={() => onDeleteFolder(currentFolderName)}
+                    onClick={() => {
+                      if (onDeleteCurrentFolder) {
+                        onDeleteCurrentFolder();
+                      } else {
+                        onDeleteFolder?.(currentFolderName);
+                      }
+                    }}
                     className="px-3.5 py-2 bg-red-50 hover:bg-red-100 text-red-600 rounded-lg text-xs font-semibold flex items-center gap-2 transition-colors border border-red-200 cursor-pointer"
                   >
                     <Trash className="w-4 h-4 text-red-600" />

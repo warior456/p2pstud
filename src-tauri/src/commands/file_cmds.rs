@@ -8,7 +8,7 @@ use crate::p2p::engine::IrohEngine;
 use crate::p2p::sync::{broadcast_catalog_event_with_db, SyncMessage};
 use crate::storage::db::Database;
 use crate::storage::blob_tracker::{
-    cast_delete_vote, cast_keep_vote, get_blob, get_seed_count,
+    cast_delete_vote_local, cast_keep_vote_local, get_blob, get_seed_count,
     list_all_blobs_filtered_for_node, record_peer_seed, remove_delete_vote, remove_keep_vote,
     rename_blob, set_pinned, touch_blob, upsert_blob, BlobRecord, DeletionTombstone,
 };
@@ -89,13 +89,14 @@ pub struct ImportProgressPayload {
     pub error: Option<String>,
 }
 
-/// Helper function to reliably emit import progress to both the global app handle
-/// and explicitly to the main webview window.
+/// Emit import progress once — targeting the `main` webview window when available,
+/// falling back to the global app handle otherwise (avoids duplicate Tauri v2 delivery).
 pub(crate) fn emit_import_progress(app: Option<&AppHandle>, payload: &ImportProgressPayload) {
     if let Some(app) = app {
-        let _ = app.emit("import-progress", payload);
         if let Some(win) = app.get_webview_window("main") {
             let _ = win.emit("import-progress", payload);
+        } else {
+            let _ = app.emit("import-progress", payload);
         }
     }
 }
@@ -206,7 +207,7 @@ where
         Ok(res) => res,
         Err(UploadIngestError::Direct(err)) => return Err(err),
         Err(UploadIngestError::Store { message, total_bytes }) => {
-            let err_msg = format!("{ingest_error_prefix}: {message}");
+            let err_msg = sanitize_ipc_error(ingest_error_prefix, message);
             emit_import_progress(
                 app,
                 &build_single_file_progress_payload(import_id, clean_name, total_bytes, SingleFileProgressState::Error(err_msg.clone())),
@@ -429,10 +430,34 @@ fn check_read_file_access(db: &crate::storage::db::Database, hash: &str) -> Resu
 }
 
 /// Attempt to download a blob from candidate peers in order, reading the blob
-/// bytes from the local store once after a peer download succeeds.
-async fn download_blob_single_read<FDown, FutDown, FRead, FutRead>(
+/// bytes from the local store once after a peer download succeeds, and propagating
+/// hard safety errors (such as in-memory size cap violations) immediately.
+async fn download_blob_single_read_bounded<FDown, FutDown, FRead, FutRead>(
     candidates: &[String],
     mut download_from_peer: FDown,
+    mut read_blob: FRead,
+) -> Result<Option<(bytes::Bytes, String)>, String>
+where
+    FDown: FnMut(&str) -> FutDown,
+    FutDown: std::future::Future<Output = bool>,
+    FRead: FnMut() -> FutRead,
+    FutRead: std::future::Future<Output = Result<Option<bytes::Bytes>, String>>,
+{
+    for peer_id in candidates {
+        if download_from_peer(peer_id).await {
+            if let Some(bytes) = read_blob().await? {
+                return Ok(Some((bytes, peer_id.clone())));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Test-compatible wrapper around `download_blob_single_read_bounded`.
+#[cfg(test)]
+async fn download_blob_single_read<FDown, FutDown, FRead, FutRead>(
+    candidates: &[String],
+    download_from_peer: FDown,
     mut read_blob: FRead,
 ) -> Option<(bytes::Bytes, String)>
 where
@@ -441,14 +466,13 @@ where
     FRead: FnMut() -> FutRead,
     FutRead: std::future::Future<Output = Option<bytes::Bytes>>,
 {
-    for peer_id in candidates {
-        if download_from_peer(peer_id).await {
-            if let Some(bytes) = read_blob().await {
-                return Some((bytes, peer_id.clone()));
-            }
-        }
-    }
-    None
+    download_blob_single_read_bounded(candidates, download_from_peer, || {
+        let fut = read_blob();
+        async move { Ok(fut.await) }
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// Read a file's bytes from the local iroh-blobs store, automatically downloading
@@ -469,7 +493,7 @@ pub async fn read_file_bytes(
 /// Maximum file size allowed for full in-memory binary IPC reads (`read_file_bytes`).
 /// Larger files should be opened via `open_file_with_default_app` or exported via
 /// `download_file_to_downloads` to avoid OOM crashes in the backend or WebView.
-const MAX_IN_MEMORY_READ_BYTES: u64 = 256 * 1024 * 1024;
+pub(crate) const MAX_IN_MEMORY_READ_BYTES: u64 = 256 * 1024 * 1024;
 
 pub(crate) async fn read_file_bytes_impl(
     state: &AppState,
@@ -496,7 +520,9 @@ pub(crate) async fn read_file_bytes_impl(
         .map_err(|e| format!("invalid hash '{hash}': {e}"))?;
 
     // 1. Try reading from local blob store or verified disk fallback (works 100% offline!)
-    let data = if let Some(bytes) = load_blob_bytes(state, parsed_hash).await {
+    let data = if let Some(bytes) =
+        load_blob_bytes_bounded(state, parsed_hash, MAX_IN_MEMORY_READ_BYTES).await?
+    {
         bytes
     } else {
         // Blob is not in local cache: fetch on-demand from the swarm peers!
@@ -518,7 +544,7 @@ pub(crate) async fn read_file_bytes_impl(
         );
 
         let (downloaded, successful_seeder_id) =
-            fetch_blob_from_peers(state, &hash, parsed_hash).await?;
+            fetch_blob_from_peers(state, &hash, parsed_hash, MAX_IN_MEMORY_READ_BYTES).await?;
 
         // Record dynamic network download throughput
         state.bandwidth.record_download(downloaded.len() as u64);
@@ -682,7 +708,7 @@ async fn save_note_impl(
         .blobs()
         .add_bytes(bytes::Bytes::from(content.into_bytes()))
         .await
-        .map_err(|e| format!("blob import failed: {e}"))?;
+        .map_err(|e| sanitize_ipc_error("Save note content", e))?;
     let new_hash = tag_info.hash.to_hex().to_string();
 
     if new_hash == hash {
@@ -779,15 +805,20 @@ pub(crate) fn decode_ipc_header_value(raw: &str) -> Result<String, String> {
 }
 
 /// Maximum byte size accepted via raw binary IPC fallback commands (`upload_file_bytes`,
-/// `import_zip_bytes`) before rejecting to prevent unbounded memory cloning in the backend.
+/// `import_zip_bytes`) before rejecting to prevent unbounded memory consumption in the backend.
 /// Larger files should use native file dialogs or native window drag-and-drop (streamed from disk).
 pub(crate) const MAX_RAW_IPC_UPLOAD_BYTES: usize = 512 * 1024 * 1024;
 
-pub(crate) fn extract_raw_ipc_body_bounded(
-    body: &tauri::ipc::InvokeBody,
+/// Chunk size used when asynchronously spooling a borrowed raw IPC payload to a temporary file
+/// without cloning the payload buffer on the heap.
+const RAW_IPC_SPOOL_CHUNK_BYTES: usize = 256 * 1024;
+
+/// Zero-copy bounded extraction of a raw binary IPC body slice.
+pub(crate) fn extract_raw_ipc_body_bounded<'a>(
+    body: &'a tauri::ipc::InvokeBody,
     max_bytes: usize,
     command_name: &str,
-) -> Result<Vec<u8>, String> {
+) -> Result<&'a [u8], String> {
     match body {
         tauri::ipc::InvokeBody::Raw(bytes) => {
             if bytes.len() > max_bytes {
@@ -796,7 +827,7 @@ pub(crate) fn extract_raw_ipc_body_bounded(
                     max_bytes / (1024 * 1024)
                 ));
             }
-            Ok(bytes.clone())
+            Ok(bytes.as_slice())
         }
         tauri::ipc::InvokeBody::Json(_) => {
             Err(format!("Expected raw binary IPC body for {command_name}"))
@@ -804,10 +835,10 @@ pub(crate) fn extract_raw_ipc_body_bounded(
     }
 }
 
-pub(crate) fn extract_upload_file_bytes_request(
+pub(crate) fn extract_upload_file_bytes_request<'a>(
     headers: &tauri::http::HeaderMap,
-    body: &tauri::ipc::InvokeBody,
-) -> Result<(String, Vec<u8>), String> {
+    body: &'a tauri::ipc::InvokeBody,
+) -> Result<(String, &'a [u8]), String> {
     let raw_name = headers
         .get("x-file-name")
         .ok_or_else(|| "Missing required 'x-file-name' IPC header".to_string())?
@@ -821,10 +852,10 @@ pub(crate) fn extract_upload_file_bytes_request(
     Ok((name, data))
 }
 
-pub(crate) fn extract_import_zip_bytes_request(
+pub(crate) fn extract_import_zip_bytes_request<'a>(
     headers: &tauri::http::HeaderMap,
-    body: &tauri::ipc::InvokeBody,
-) -> Result<(Vec<u8>, Option<String>), String> {
+    body: &'a tauri::ipc::InvokeBody,
+) -> Result<(&'a [u8], Option<String>), String> {
     let target_folder = match headers.get("x-target-folder") {
         Some(val) => {
             let raw = val
@@ -841,6 +872,75 @@ pub(crate) fn extract_import_zip_bytes_request(
     };
     let data = extract_raw_ipc_body_bounded(body, MAX_RAW_IPC_UPLOAD_BYTES, "import_zip_bytes")?;
     Ok((data, target_folder))
+}
+
+/// Spool a borrowed raw IPC payload slice directly into an OS-private `NamedTempFile` in bounded
+/// async chunks without cloning the payload on the heap.
+async fn spool_raw_ipc_slice_to_tempfile(
+    bytes: &[u8],
+    context: &str,
+) -> Result<tempfile::NamedTempFile, String> {
+    use tokio::io::AsyncWriteExt;
+
+    let tmp = tokio::task::spawn_blocking(tempfile::NamedTempFile::new)
+        .await
+        .map_err(|e| sanitize_ipc_error(context, e))?
+        .map_err(|e| sanitize_ipc_error(context, e))?;
+    let std_file = tmp
+        .reopen()
+        .map_err(|e| sanitize_ipc_error(context, e))?;
+    let mut async_file = tokio::fs::File::from_std(std_file);
+    for chunk in bytes.chunks(RAW_IPC_SPOOL_CHUNK_BYTES) {
+        async_file
+            .write_all(chunk)
+            .await
+            .map_err(|e| sanitize_ipc_error(context, e))?;
+    }
+    async_file
+        .flush()
+        .await
+        .map_err(|e| sanitize_ipc_error(context, e))?;
+    Ok(tmp)
+}
+
+enum StagedRawUpload {
+    TempFile {
+        file: tempfile::NamedTempFile,
+        size_bytes: u64,
+    },
+    StrippedImage(Vec<u8>),
+}
+
+/// Stage a borrowed raw upload payload without double-buffering non-image payloads.
+/// Images are metadata-stripped directly from the borrowed slice; non-images are spooled
+/// directly to a temporary file so the caller can drop `tauri::ipc::Request` before blob ingest.
+async fn stage_raw_upload_slice(raw_bytes: &[u8]) -> Result<StagedRawUpload, String> {
+    if crate::storage::metadata_stripper::is_strippable_image_magic(raw_bytes) {
+        let size_bytes = raw_bytes.len() as u64;
+        if size_bytes > crate::storage::metadata_stripper::MAX_STRIPPABLE_IMAGE_BYTES {
+            return Err("Image exceeds 100 MB metadata-stripping safety limit.".to_string());
+        }
+        // Privacy guard (AUDIT-36): strictly strip EXIF/GPS/text metadata directly from borrowed slice.
+        let stripped = crate::storage::metadata_stripper::strip_metadata_strict(raw_bytes)?;
+        Ok(StagedRawUpload::StrippedImage(stripped))
+    } else {
+        let size_bytes = raw_bytes.len() as u64;
+        let file =
+            spool_raw_ipc_slice_to_tempfile(raw_bytes, "Stage raw binary upload").await?;
+        Ok(StagedRawUpload::TempFile { file, size_bytes })
+    }
+}
+
+/// Consume `tauri::ipc::Request` into a staged upload and drop the IPC payload buffer BEFORE
+/// `FsStore` ingestion begins.
+async fn stage_upload_file_bytes_request(
+    request: tauri::ipc::Request<'_>,
+) -> Result<(String, StagedRawUpload), String> {
+    let (name, raw_bytes) = extract_upload_file_bytes_request(request.headers(), request.body())?;
+    let clean_name = crate::storage::path_utils::sanitize_virtual_path(&name)
+        .map_err(|e| format!("Invalid filename: {e}"))?;
+    let staged = stage_raw_upload_slice(raw_bytes).await?;
+    Ok((clean_name, staged))
 }
 
 /// Toggle whether OS-level window drag-and-drop is currently permitted to approve dropped paths.
@@ -863,22 +963,33 @@ pub async fn upload_file_bytes(
     request: tauri::ipc::Request<'_>,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
-    let (name, data) = extract_upload_file_bytes_request(request.headers(), request.body())?;
-    upload_file_bytes_impl(Some(&app), name, data, &state).await
+    let (clean_name, staged) = stage_upload_file_bytes_request(request).await?;
+    upload_staged_raw_bytes_impl(Some(&app), clean_name, staged, &state).await
 }
 
+#[cfg(test)]
 async fn upload_file_bytes_impl(
     app: Option<&AppHandle>,
     name: String,
-    data: Vec<u8>,
+    data: impl AsRef<[u8]>,
     state: &AppState,
 ) -> Result<String, String> {
     let clean_name = crate::storage::path_utils::sanitize_virtual_path(&name)
         .map_err(|e| format!("Invalid filename: {e}"))?;
+    let staged = stage_raw_upload_slice(data.as_ref()).await?;
+    upload_staged_raw_bytes_impl(app, clean_name, staged, state).await
+}
 
-    // Privacy guard (AUDIT-36): strictly strip EXIF/GPS/text metadata (fail closed on malformed images)
-    let data = crate::storage::metadata_stripper::strip_metadata_strict(&data)?;
-    let size_bytes = data.len() as u64;
+async fn upload_staged_raw_bytes_impl(
+    app: Option<&AppHandle>,
+    clean_name: String,
+    staged: StagedRawUpload,
+    state: &AppState,
+) -> Result<String, String> {
+    let size_bytes = match &staged {
+        StagedRawUpload::TempFile { size_bytes, .. } => *size_bytes,
+        StagedRawUpload::StrippedImage(bytes) => bytes.len() as u64,
+    };
 
     let (hash, owner_node_id, final_size) = upload_single_file(
         app,
@@ -888,12 +999,33 @@ async fn upload_file_bytes_impl(
         false,
         "blob import failed",
         |store| async move {
-            store
-                .blobs()
-                .add_bytes(bytes::Bytes::from(data))
-                .await
-                .map(|tag_info| (tag_info, size_bytes))
-                .map_err(|e| UploadIngestError::Store { message: e.to_string(), total_bytes: size_bytes })
+            match staged {
+                StagedRawUpload::TempFile { file, size_bytes } => {
+                    let res = store
+                        .blobs()
+                        .add_path(file.path())
+                        .await
+                        .map(|tag_info| (tag_info, size_bytes))
+                        .map_err(|e| UploadIngestError::Store {
+                            message: e.to_string(),
+                            total_bytes: size_bytes,
+                        });
+                    drop(file);
+                    res
+                }
+                StagedRawUpload::StrippedImage(data) => {
+                    let len = data.len() as u64;
+                    store
+                        .blobs()
+                        .add_bytes(bytes::Bytes::from(data))
+                        .await
+                        .map(|tag_info| (tag_info, len))
+                        .map_err(|e| UploadIngestError::Store {
+                            message: e.to_string(),
+                            total_bytes: len,
+                        })
+                }
+            }
         },
     )
     .await?;
@@ -998,7 +1130,7 @@ async fn vote_delete_file_impl(
 
     let (my_node_id, engine, _) = resolve_identity_context(state).await?;
 
-    let votes = cast_delete_vote(&state.db, &hash, &my_node_id)
+    let votes = cast_delete_vote_local(&state.db, &hash, &my_node_id)
         .map_err(|e| sanitize_ipc_error("Record delete vote", e))?;
 
     // Broadcast vote to all connected swarm peers
@@ -1070,7 +1202,7 @@ async fn vote_keep_file_impl(
 
     let (my_node_id, engine, _) = resolve_identity_context(state).await?;
 
-    let votes = cast_keep_vote(&state.db, &hash, &my_node_id)
+    let votes = cast_keep_vote_local(&state.db, &hash, &my_node_id)
         .map_err(|e| sanitize_ipc_error("Record keep vote", e))?;
 
     // Broadcast keep vote to all connected swarm peers
@@ -1239,7 +1371,7 @@ pub async fn export_file(
         Some(
             app.path()
                 .download_dir()
-                .map_err(|e| format!("Failed to resolve Downloads folder: {e}"))?,
+                .map_err(|e| sanitize_ipc_error("Resolve Downloads folder", e))?,
         )
     } else {
         None
@@ -1402,27 +1534,62 @@ pub(crate) async fn export_file_impl(
     Ok(())
 }
 
-/// Read a blob from the running engine, the preloaded store, or local disk fallback.
-/// Returns `None` if the blob is absent locally or exceeds `MAX_IN_MEMORY_READ_BYTES`.
-async fn load_blob_bytes(state: &AppState, hash: iroh_blobs::Hash) -> Option<Vec<u8>> {
-    if let Some(engine) = state.snapshot_engine().await {
-        if let Some(size) = crate::storage::hosting_worker::get_cached_blob_size(&engine.store, &hash).await {
-            if size > MAX_IN_MEMORY_READ_BYTES {
-                return None;
+fn format_in_memory_limit_error(actual_size: u64, max_bytes: u64) -> String {
+    if max_bytes >= 1024 * 1024 {
+        format!(
+            "File size ({} MB) exceeds the {} MB in-memory safety limit. Please export or download the file instead.",
+            actual_size.div_ceil(1024 * 1024),
+            max_bytes / (1024 * 1024),
+        )
+    } else {
+        format!(
+            "File size ({actual_size} bytes) exceeds the {max_bytes} byte in-memory safety limit. Please export or download the file instead."
+        )
+    }
+}
+
+/// Read a completely cached blob from `store` into memory only if its verified size
+/// does not exceed `max_bytes` (prevents OOM when a peer under-reports catalog `size_bytes`).
+async fn read_store_blob_bytes_bounded(
+    store: &iroh_blobs::store::fs::FsStore,
+    parsed_hash: iroh_blobs::Hash,
+    max_bytes: u64,
+) -> Result<Option<bytes::Bytes>, String> {
+    let Some(actual_size) =
+        crate::storage::hosting_worker::get_cached_blob_size(store, &parsed_hash).await
+    else {
+        return Ok(None);
+    };
+    if actual_size > max_bytes {
+        return Err(format_in_memory_limit_error(actual_size, max_bytes));
+    }
+    match store.blobs().get_bytes(parsed_hash).await {
+        Ok(bytes) => {
+            if (bytes.len() as u64) > max_bytes {
+                return Err(format_in_memory_limit_error(bytes.len() as u64, max_bytes));
             }
+            Ok(Some(bytes))
         }
-        if let Ok(bytes) = engine.store.blobs().get_bytes(hash).await {
-            return Some(bytes.to_vec());
+        Err(_) => Ok(None),
+    }
+}
+
+/// Read a blob from the running engine, the preloaded store, or local disk fallback,
+/// checking verified size against `max_bytes` before loading bytes into RAM.
+/// Returns `Ok(None)` if the blob is absent locally, or `Err(...)` if it exceeds `max_bytes`.
+async fn load_blob_bytes_bounded(
+    state: &AppState,
+    hash: iroh_blobs::Hash,
+    max_bytes: u64,
+) -> Result<Option<Vec<u8>>, String> {
+    if let Some(engine) = state.snapshot_engine().await {
+        if let Some(bytes) = read_store_blob_bytes_bounded(&engine.store, hash, max_bytes).await? {
+            return Ok(Some(bytes.to_vec()));
         }
     }
     if let Some(store) = state.snapshot_store().await {
-        if let Some(size) = crate::storage::hosting_worker::get_cached_blob_size(&store, &hash).await {
-            if size > MAX_IN_MEMORY_READ_BYTES {
-                return None;
-            }
-        }
-        if let Ok(bytes) = store.blobs().get_bytes(hash).await {
-            return Some(bytes.to_vec());
+        if let Some(bytes) = read_store_blob_bytes_bounded(&store, hash, max_bytes).await? {
+            return Ok(Some(bytes.to_vec()));
         }
     }
 
@@ -1441,36 +1608,50 @@ async fn load_blob_bytes(state: &AppState, hash: iroh_blobs::Hash) -> Option<Vec
 
     if let Some(path) = found_path {
         if let Ok(meta) = tokio::fs::metadata(&path).await {
-            if meta.len() > MAX_IN_MEMORY_READ_BYTES {
-                return None;
+            if meta.len() > max_bytes {
+                return Err(format_in_memory_limit_error(meta.len(), max_bytes));
             }
         }
         if let Ok(bytes) = tokio::fs::read(&path).await {
             // SECURITY (AUDIT-35): Always verify BLAKE3 integrity on disk fallback before
             // trusting, returning, or re-indexing bytes.
             if iroh_blobs::Hash::new(&bytes) != hash {
-                tracing::warn!(hash = %hash_hex, path = %path.display(), "Corrupted/tampered disk blob failed BLAKE3 check; purging");
+                tracing::warn!(
+                    hash = %hash_hex,
+                    path = %crate::storage::path_utils::redact_sensitive_path(&path),
+                    "Corrupted/tampered disk blob failed BLAKE3 check; purging"
+                );
                 let _ = tokio::fs::remove_file(&path).await;
-                return None;
+                return Ok(None);
             }
             // Auto-heal / re-index into store from disk path without duplicating the in-memory buffer
             if let Some(engine) = state.snapshot_engine().await {
                 let _ = engine.store.blobs().add_path(&path).await;
             }
             let _ = crate::storage::blob_tracker::mark_blob_local(&state.db, &hash_hex);
-            return Some(bytes);
+            return Ok(Some(bytes));
         }
     }
 
-    None
+    Ok(None)
 }
 
-/// Fetch a blob from known peers (owner first, then active seeders).
+#[cfg(test)]
+async fn load_blob_bytes(state: &AppState, hash: iroh_blobs::Hash) -> Option<Vec<u8>> {
+    load_blob_bytes_bounded(state, hash, MAX_IN_MEMORY_READ_BYTES)
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Fetch a blob from known peers (owner first, then active seeders), enforcing `max_bytes`
+/// against the verified blob size before loading bytes into memory.
 /// Returns `(verified_bytes, winning_seeder_node_id)` on success.
 async fn fetch_blob_from_peers(
     state: &AppState,
     hash: &str,
     parsed_hash: iroh_blobs::Hash,
+    max_bytes: u64,
 ) -> Result<(Vec<u8>, String), String> {
     let hash = hash.to_ascii_lowercase();
     let hash = hash.as_str();
@@ -1478,6 +1659,13 @@ async fn fetch_blob_from_peers(
         "File is not stored in local offline cache and the peer network is currently disconnected."
             .to_string()
     })?;
+    if let Some(actual_size) =
+        crate::storage::hosting_worker::get_cached_blob_size(&engine.store, &parsed_hash).await
+    {
+        if actual_size > max_bytes {
+            return Err(format_in_memory_limit_error(actual_size, max_bytes));
+        }
+    }
     let my_node_id = engine.node_id().to_string();
     let blob_rec = get_blob(&state.db, hash).ok().flatten();
 
@@ -1489,7 +1677,8 @@ async fn fetch_blob_from_peers(
     }
 
     let db_ref: &crate::storage::db::Database = &state.db;
-    if let Some((bytes, owner)) = download_blob_single_read(
+    let store_ref = &engine.store;
+    if let Some((bytes, owner)) = download_blob_single_read_bounded(
         &owner_candidates,
         |peer| {
             let peer = peer.to_string();
@@ -1505,9 +1694,9 @@ async fn fetch_blob_from_peers(
                 }
             }
         },
-        || async { engine.store.blobs().get_bytes(parsed_hash).await.ok() },
+        || async move { read_store_blob_bytes_bounded(store_ref, parsed_hash, max_bytes).await },
     )
-    .await
+    .await?
     {
         let actual_hash = iroh_blobs::Hash::new(&bytes);
         if actual_hash != parsed_hash {
@@ -1534,7 +1723,7 @@ async fn fetch_blob_from_peers(
         list
     };
 
-    if let Some((bytes, seeder)) = download_blob_single_read(
+    if let Some((bytes, seeder)) = download_blob_single_read_bounded(
         &seeders,
         |peer| {
             let peer = peer.to_string();
@@ -1550,17 +1739,21 @@ async fn fetch_blob_from_peers(
                 }
             }
         },
-        || async {
-            let bytes = engine.store.blobs().get_bytes(parsed_hash).await.ok()?;
+        || async move {
+            let Some(bytes) =
+                read_store_blob_bytes_bounded(store_ref, parsed_hash, max_bytes).await?
+            else {
+                return Ok(None);
+            };
             let actual_hash = iroh_blobs::Hash::new(&bytes);
             if actual_hash != parsed_hash {
                 tracing::error!(expected = %parsed_hash, actual = %actual_hash, "Corrupted/poisoned chunk received from peer!");
-                return None;
+                return Ok(None);
             }
-            Some(bytes)
+            Ok(Some(bytes))
         },
     )
-    .await
+    .await?
     {
         let _ = crate::storage::blob_tracker::mark_blob_local(&state.db, hash);
         state.disk_size_cache.mark_dirty();
@@ -1589,18 +1782,95 @@ async fn fetch_blob_from_peers(
     }
 }
 
-/// Load a blob from local storage, falling back to an on-demand swarm fetch.
-async fn load_or_fetch_blob_bytes(state: &AppState, hash: &str) -> Result<Vec<u8>, String> {
+/// Ensure a cloud-only blob is downloaded into the local `FsStore` from known peers (owner first,
+/// then active seeders) without loading the payload into RAM. Returns the verified cached size in
+/// bytes if the blob is now available locally in `engine.store`.
+async fn ensure_blob_cached_from_peers(
+    state: &AppState,
+    hash: &str,
+    parsed_hash: iroh_blobs::Hash,
+) -> Option<u64> {
+    let hash_lower = hash.to_ascii_lowercase();
+    let engine = state.snapshot_engine().await?;
+    if let Some(sz) =
+        crate::storage::hosting_worker::get_cached_blob_size(&engine.store, &parsed_hash).await
+    {
+        return Some(sz);
+    }
+
+    let my_node_id = engine.node_id().to_string();
+    let blob_rec = get_blob(&state.db, &hash_lower).ok().flatten();
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(owner) = blob_rec.as_ref().and_then(|r| r.owner_node_id.clone()) {
+        if !crate::storage::db::is_matching_node_id(&owner, &my_node_id) {
+            candidates.push(owner);
+        }
+    }
+    {
+        let conn = state.db.lock();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT peer_node_id FROM file_seeds WHERE hash = ?1 AND peer_node_id != ?2 ORDER BY last_seen_at DESC",
+        ) {
+            if let Ok(rows) =
+                stmt.query_map(rusqlite::params![&hash_lower, &my_node_id], |r| r.get::<_, String>(0))
+            {
+                for row in rows.flatten() {
+                    if !candidates
+                        .iter()
+                        .any(|c| crate::storage::db::is_matching_node_id(c, &row))
+                    {
+                        candidates.push(row);
+                    }
+                }
+            }
+        };
+    }
+
+    for peer in candidates {
+        let Ok(peer_id) = peer.parse::<iroh::EndpointId>() else {
+            continue;
+        };
+        crate::p2p::sync::ensure_private_swarm_auth(&engine.endpoint, &state.db, peer_id).await;
+        let downloader = engine.store.downloader(&engine.endpoint);
+        if matches!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(120),
+                downloader.download(parsed_hash, vec![peer_id]),
+            )
+            .await,
+            Ok(Ok(()))
+        ) {
+            if let Some(actual_size) =
+                crate::storage::hosting_worker::get_cached_blob_size(&engine.store, &parsed_hash)
+                    .await
+            {
+                let _ = crate::storage::blob_tracker::mark_blob_local(&state.db, &hash_lower);
+                state.disk_size_cache.mark_dirty();
+                return Some(actual_size);
+            }
+        }
+    }
+
+    None
+}
+
+/// Load a blob from local storage, falling back to an on-demand swarm fetch,
+/// enforcing `max_bytes` before buffering bytes into memory.
+async fn load_or_fetch_blob_bytes(
+    state: &AppState,
+    hash: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, String> {
     let hash = hash.to_ascii_lowercase();
     let hash = hash.as_str();
     let _ = crate::storage::blob_tracker::touch_blob(&state.db, hash);
     let parsed_hash = hash
         .parse::<iroh_blobs::Hash>()
         .map_err(|e| format!("invalid hash '{hash}': {e}"))?;
-    if let Some(bytes) = load_blob_bytes(state, parsed_hash).await {
+    if let Some(bytes) = load_blob_bytes_bounded(state, parsed_hash, max_bytes).await? {
         return Ok(bytes);
     }
-    let (bytes, _seeder_id) = fetch_blob_from_peers(state, hash, parsed_hash).await?;
+    let (bytes, _seeder_id) = fetch_blob_from_peers(state, hash, parsed_hash, max_bytes).await?;
     Ok(bytes)
 }
 
@@ -1700,7 +1970,7 @@ pub async fn download_file_to_downloads(
     let downloads = app
         .path()
         .download_dir()
-        .map_err(|e| format!("Failed to resolve Downloads folder: {e}"))?;
+        .map_err(|e| sanitize_ipc_error("Resolve Downloads folder", e))?;
     download_file_to_downloads_impl(&state, hash, file_name, &downloads).await
 }
 
@@ -1718,22 +1988,108 @@ pub(crate) async fn download_file_to_downloads_impl(
         return Err("Security restriction: Downloading this file is blocked because it is on your local blocklist.".to_string());
     }
 
-    let data = load_or_fetch_blob_bytes(state, &hash).await?;
-
-    std::fs::create_dir_all(downloads_dir)
-        .map_err(|e| format!("Failed to create Downloads folder: {e}"))?;
+    let parsed_hash = hash
+        .parse::<iroh_blobs::Hash>()
+        .map_err(|e| format!("invalid hash '{hash}': {e}"))?;
 
     let fallback = format!("{}-{}", &hash[..hash.len().min(8)], "download");
     let name = safe_file_name(file_name.as_deref().unwrap_or(&fallback), &fallback);
     let target = unique_destination(downloads_dir, &name);
 
-    if is_executable_masquerading_as_doc(&target, &data) {
-        return Err("Security alert: This file claims to be a document or image, but contains executable binary headers (masquerading attack). Download blocked.".to_string());
+    let blob_meta = get_blob(&state.db, &hash).ok().flatten();
+    let blob_size = blob_meta.as_ref().map(|b| b.size_bytes).unwrap_or(0);
+    let store_opt = resolve_local_store(state).await;
+    let mut cached_size = if let Some(store) = store_opt.as_ref() {
+        crate::storage::hosting_worker::get_cached_blob_size(store, &parsed_hash).await
+    } else {
+        None
+    };
+
+    // If the blob is cloud-only and we are online, download it into the local `FsStore` first
+    // (streaming to disk inside `iroh-blobs` without buffering in RAM) so large >256 MiB files
+    // take the streamed export path cleanly on the very first download click.
+    if cached_size.is_none() {
+        cached_size = ensure_blob_cached_from_peers(state, &hash, parsed_hash).await;
     }
 
-    let safe_data = crate::storage::metadata_stripper::strip_metadata_strict(&data)?;
-    std::fs::write(&target, safe_data)
-        .map_err(|e| sanitize_ipc_error("Save downloaded file", e))?;
+    let mut streamed = false;
+    if let (Some(store), Some(actual_size)) = (store_opt.as_ref(), cached_size) {
+        let effective_size = actual_size.max(blob_size);
+        if crate::commands::backup_cmds::can_stream_large_export(&name, effective_size) {
+            let _ = crate::storage::blob_tracker::touch_blob(&state.db, &hash);
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut reader = store.blobs().reader(parsed_hash);
+            let mut header = [0u8; 4096];
+            let mut header_len = 0usize;
+            while header_len < header.len() {
+                match reader.read(&mut header[header_len..]).await {
+                    Ok(0) => break,
+                    Ok(n) => header_len += n,
+                    Err(e) => {
+                        return Err(sanitize_ipc_error("Read cached blob stream", e));
+                    }
+                }
+            }
+            if is_executable_masquerading_as_doc(&target, &header[..header_len]) {
+                return Err("Security alert: This file claims to be a document or image, but contains executable binary headers (masquerading attack). Download blocked.".to_string());
+            }
+            if !crate::commands::backup_cmds::can_stream_export_header(&header[..header_len]) {
+                if effective_size > crate::storage::metadata_stripper::MAX_STRIPPABLE_IMAGE_BYTES {
+                    return Err("Image exceeds 100 MB metadata-stripping safety limit.".to_string());
+                }
+                // Fall through to buffered path for EXIF/XMP metadata stripping.
+            } else {
+                std::fs::create_dir_all(downloads_dir)
+                    .map_err(|e| sanitize_ipc_error("Create Downloads folder", e))?;
+                let mut out_file = tokio::fs::File::create(&target)
+                    .await
+                    .map_err(|e| sanitize_ipc_error("Save downloaded file", e))?;
+                if let Err(e) = out_file.write_all(&header[..header_len]).await {
+                    drop(out_file);
+                    let _ = tokio::fs::remove_file(&target).await;
+                    return Err(sanitize_ipc_error("Save downloaded file", e));
+                }
+                let mut buf = vec![0u8; 64 * 1024];
+                loop {
+                    let n = match reader.read(&mut buf).await {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(e) => {
+                            drop(out_file);
+                            let _ = tokio::fs::remove_file(&target).await;
+                            return Err(sanitize_ipc_error("Read cached blob stream", e));
+                        }
+                    };
+                    if let Err(e) = out_file.write_all(&buf[..n]).await {
+                        drop(out_file);
+                        let _ = tokio::fs::remove_file(&target).await;
+                        return Err(sanitize_ipc_error("Save downloaded file", e));
+                    }
+                }
+                if let Err(e) = out_file.flush().await {
+                    drop(out_file);
+                    let _ = tokio::fs::remove_file(&target).await;
+                    return Err(sanitize_ipc_error("Save downloaded file", e));
+                }
+                streamed = true;
+            }
+        }
+    }
+
+    if !streamed {
+        let data = load_or_fetch_blob_bytes(state, &hash, MAX_IN_MEMORY_READ_BYTES).await?;
+
+        if is_executable_masquerading_as_doc(&target, &data) {
+            return Err("Security alert: This file claims to be a document or image, but contains executable binary headers (masquerading attack). Download blocked.".to_string());
+        }
+
+        let safe_data = crate::storage::metadata_stripper::strip_metadata_strict(&data)?;
+        std::fs::create_dir_all(downloads_dir)
+            .map_err(|e| sanitize_ipc_error("Create Downloads folder", e))?;
+        std::fs::write(&target, safe_data)
+            .map_err(|e| sanitize_ipc_error("Save downloaded file", e))?;
+    }
+
     if let Err(e) = attach_windows_zone_identifier_export(&target) {
         let _ = std::fs::remove_file(&target);
         return Err(format!("Security restriction: {e}. Downloaded file removed."));
@@ -1749,7 +2105,7 @@ pub(crate) fn attach_windows_zone_identifier(path: &std::path::Path) -> Result<(
     {
         let zone_path = format!("{}:Zone.Identifier", path.display());
         std::fs::write(&zone_path, "[ZoneTransfer]\r\nZoneId=3\r\n")
-            .map_err(|e| format!("Failed to attach Windows Mark-of-the-Web: {e}"))?;
+            .map_err(|e| sanitize_ipc_error("Attach Windows Mark-of-the-Web", e))?;
     }
     #[cfg(not(target_os = "windows"))]
     let _ = path;
@@ -1766,13 +2122,13 @@ pub(crate) fn attach_windows_zone_identifier_export(path: &std::path::Path) -> R
         if let Err(e) = std::fs::write(&zone_path, "[ZoneTransfer]\r\nZoneId=3\r\n") {
             if matches!(e.raw_os_error(), Some(1) | Some(50) | Some(123)) {
                 tracing::warn!(
-                    path = %path.display(),
+                    path = %crate::storage::path_utils::redact_sensitive_path(path),
                     error = %e,
                     "Destination filesystem does not support NTFS Zone.Identifier ADS (e.g. FAT32/exFAT); skipping MotW"
                 );
                 return Ok(());
             }
-            return Err(format!("Failed to attach Windows Mark-of-the-Web: {e}"));
+            return Err(sanitize_ipc_error("Attach Windows Mark-of-the-Web", e));
         }
     }
     #[cfg(not(target_os = "windows"))]
@@ -2019,19 +2375,19 @@ pub(crate) async fn open_file_with_default_app_impl(
         return Err("Security restriction: Preview cache directory must not be a symlink or junction.".to_string());
     }
     std::fs::create_dir_all(cache_dir)
-        .map_err(|e| format!("Failed to create preview cache root: {e}"))?;
+        .map_err(|e| sanitize_ipc_error("Create preview cache root", e))?;
     if crate::storage::path_utils::is_symlink_or_junction(cache_dir) {
         return Err("Security restriction: Preview cache directory must not be a symlink or junction.".to_string());
     }
     let canon_cache_dir = std::fs::canonicalize(cache_dir)
-        .map_err(|e| format!("Failed to canonicalize preview cache root: {e}"))?;
+        .map_err(|e| sanitize_ipc_error("Resolve preview cache root", e))?;
 
     let preview_root = canon_cache_dir.join("preview");
     if crate::storage::path_utils::is_symlink_or_junction(&preview_root) {
         return Err("Security restriction: Preview directory must not be a symlink or junction.".to_string());
     }
     std::fs::create_dir_all(&preview_root)
-        .map_err(|e| format!("Failed to create preview directory: {e}"))?;
+        .map_err(|e| sanitize_ipc_error("Create preview directory", e))?;
     if crate::storage::path_utils::is_symlink_or_junction(&preview_root) {
         return Err("Security restriction: Preview directory must not be a symlink or junction.".to_string());
     }
@@ -2042,12 +2398,12 @@ pub(crate) async fn open_file_with_default_app_impl(
         return Err("Security restriction: Preview target directory must not be a symlink or junction.".to_string());
     }
     std::fs::create_dir_all(&preview_dir)
-        .map_err(|e| format!("Failed to create preview cache: {e}"))?;
+        .map_err(|e| sanitize_ipc_error("Create preview cache", e))?;
     if crate::storage::path_utils::is_symlink_or_junction(&preview_dir) {
         return Err("Security restriction: Preview target directory must not be a symlink or junction.".to_string());
     }
     let canon_preview_dir = std::fs::canonicalize(&preview_dir)
-        .map_err(|e| format!("Failed to canonicalize preview directory: {e}"))?;
+        .map_err(|e| sanitize_ipc_error("Resolve preview directory", e))?;
     if !canon_preview_dir.starts_with(&canon_cache_dir) {
         return Err("Security restriction: Preview directory escapes cache root.".to_string());
     }
@@ -2057,7 +2413,7 @@ pub(crate) async fn open_file_with_default_app_impl(
         return Err("Security restriction: Preview target file must not be a symlink or junction.".to_string());
     }
 
-    let data = load_or_fetch_blob_bytes(state, &hash).await?;
+    let data = load_or_fetch_blob_bytes(state, &hash, MAX_PREVIEW_OPEN_BYTES).await?;
     if (data.len() as u64) > MAX_PREVIEW_OPEN_BYTES {
         return Err(format!(
             "Security restriction: Actual file size exceeds the {} MB preview limit.",
@@ -2164,7 +2520,7 @@ pub(crate) async fn open_file_with_default_app_impl(
 
     opener
         .spawn()
-        .map_err(|e| format!("Failed to open file with the system viewer: {e}"))?;
+        .map_err(|e| sanitize_ipc_error("Open file with system viewer", e))?;
     Ok(target_str)
 }
 
@@ -2450,7 +2806,7 @@ pub async fn import_zip_archive_internal<R: std::io::Read + std::io::Seek + Send
             (archive, total_entries, total_uncompressed_bytes, prescan_err)
         })
         .await
-        .map_err(|e| format!("ZIP pre-scan task failed: {e}"))?;
+        .map_err(|e| sanitize_ipc_error("Pre-scan ZIP archive", e))?;
 
     if let Some(msg) = prescan_err {
         summary.errors.push(msg);
@@ -2628,7 +2984,7 @@ pub async fn import_zip_archive_internal<R: std::io::Read + std::io::Seek + Send
             (archive, outcome)
         })
         .await
-        .map_err(|e| format!("ZIP extraction task failed: {e}"))?;
+        .map_err(|e| sanitize_ipc_error("Extract ZIP archive", e))?;
         archive = returned_archive;
 
         let (entry_name, sanitized_path, file_bytes) = match outcome {
@@ -2679,7 +3035,9 @@ pub async fn import_zip_archive_internal<R: std::io::Read + std::io::Seek + Send
         {
             Ok(t) => t,
             Err(e) => {
-                summary.errors.push(format!("Failed importing '{sanitized_path}' to store: {e}"));
+                summary
+                    .errors
+                    .push(sanitize_ipc_error(&format!("Import '{sanitized_path}' to store"), e));
                 continue;
             }
         };
@@ -2724,15 +3082,17 @@ pub async fn import_zip_archive_internal<R: std::io::Read + std::io::Seek + Send
         match db_res {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
-                summary
-                    .errors
-                    .push(format!("Database insert failed for '{sanitized_path}': {e}"));
+                summary.errors.push(sanitize_ipc_error(
+                    &format!("Save catalog metadata for '{sanitized_path}'"),
+                    e,
+                ));
                 continue;
             }
             Err(e) => {
-                summary
-                    .errors
-                    .push(format!("Database insert task failed for '{sanitized_path}': {e}"));
+                summary.errors.push(sanitize_ipc_error(
+                    &format!("Save catalog metadata for '{sanitized_path}'"),
+                    e,
+                ));
                 continue;
             }
         }
@@ -2819,32 +3179,61 @@ pub async fn import_zip_archive_internal<R: std::io::Read + std::io::Seek + Send
     Ok(summary)
 }
 
-/// Unpack and import in-memory ZIP archive bytes via raw binary IPC (`tauri::ipc::Request`)
+/// Consume `tauri::ipc::Request` into a spooled temporary ZIP file and drop the IPC payload
+/// buffer BEFORE `ZipArchive` parsing and extraction begin.
+async fn stage_import_zip_bytes_request(
+    request: tauri::ipc::Request<'_>,
+) -> Result<(tempfile::NamedTempFile, Option<String>), String> {
+    let (raw_bytes, target_folder) =
+        extract_import_zip_bytes_request(request.headers(), request.body())?;
+    let tmp = spool_raw_ipc_slice_to_tempfile(raw_bytes, "Stage raw ZIP upload").await?;
+    Ok((tmp, target_folder))
+}
+
+/// Unpack and import raw binary IPC ZIP archive bytes (`tauri::ipc::Request`)
 /// with an optional percent-encoded `x-target-folder` header.
+/// Spools the raw payload to a temporary file and drops the IPC request before unpacking
+/// so peak RAM stays bounded without double-buffering the archive.
 #[tauri::command]
 pub async fn import_zip_bytes(
     app: AppHandle,
     request: tauri::ipc::Request<'_>,
     state: State<'_, AppState>,
 ) -> Result<ZipImportSummary, String> {
-    let (data, target_folder) =
-        extract_import_zip_bytes_request(request.headers(), request.body())?;
-    import_zip_bytes_impl(Some(&app), data, target_folder, &state).await
+    let (tmp, target_folder) = stage_import_zip_bytes_request(request).await?;
+    import_zip_tempfile_impl(Some(&app), tmp, target_folder, &state).await
 }
 
+#[cfg(test)]
 async fn import_zip_bytes_impl(
     app: Option<&AppHandle>,
-    data: Vec<u8>,
+    data: impl AsRef<[u8]>,
     target_folder: Option<String>,
     state: &AppState,
 ) -> Result<ZipImportSummary, String> {
+    let tmp = spool_raw_ipc_slice_to_tempfile(data.as_ref(), "Stage raw ZIP upload").await?;
+    import_zip_tempfile_impl(app, tmp, target_folder, state).await
+}
+
+async fn import_zip_tempfile_impl(
+    app: Option<&AppHandle>,
+    tmp: tempfile::NamedTempFile,
+    target_folder: Option<String>,
+    state: &AppState,
+) -> Result<ZipImportSummary, String> {
+    let file = tmp
+        .reopen()
+        .map_err(|e| sanitize_ipc_error("Reopen staged ZIP archive", e))?;
     let archive = tokio::task::spawn_blocking(move || {
-        let cursor = std::io::Cursor::new(data);
-        zip::ZipArchive::new(cursor).map_err(|e| format!("invalid zip archive: {e}"))
+        let reader = std::io::BufReader::new(file);
+        zip::ZipArchive::new(reader)
+            .map_err(|e| sanitize_ipc_error("Open invalid zip archive", e))
     })
     .await
-    .map_err(|e| format!("ZIP open task failed: {e}"))??;
-    import_zip_archive_internal(archive, "Archive.zip", target_folder, state, app).await
+    .map_err(|e| sanitize_ipc_error("Open ZIP archive", e))??;
+    let res = import_zip_archive_internal(archive, "Archive.zip", target_folder, state, app).await;
+    drop(tmp);
+    res
 }
 
 /// Import a local ZIP archive file directly from disk via streaming BufReader (supports multi-GB ZIPs).
@@ -2908,9 +3297,9 @@ fn read_magic_header_from_path(
     path: &std::path::Path,
 ) -> Result<([u8; crate::storage::metadata_stripper::IMAGE_MAGIC_HEADER_LEN], usize), UploadIngestError> {
     let mut file = std::fs::File::open(path)
-        .map_err(|e| UploadIngestError::Direct(format!("failed opening file: {e}")))?;
+        .map_err(|e| UploadIngestError::Direct(sanitize_ipc_error("Open selected file", e)))?;
     read_magic_header_from_reader(&mut file)
-        .map_err(|e| UploadIngestError::Direct(format!("failed reading file header: {e}")))
+        .map_err(|e| UploadIngestError::Direct(sanitize_ipc_error("Read file header", e)))
 }
 
 /// Upload a file directly from a disk path (supports multi-GB files without memory exhaustion).
@@ -2970,7 +3359,12 @@ async fn upload_file_path_impl(
                 }
                 let raw_bytes = tokio::fs::read(&path_buf)
                     .await
-                    .map_err(|e| UploadIngestError::Direct(format!("failed reading image for EXIF stripping: {e}")))?;
+                    .map_err(|e| {
+                        UploadIngestError::Direct(sanitize_ipc_error(
+                            "Read image for EXIF stripping",
+                            e,
+                        ))
+                    })?;
                 let stripped = crate::storage::metadata_stripper::strip_metadata_strict(&raw_bytes)
                     .map_err(UploadIngestError::Direct)?;
                 let stripped_len = stripped.len() as u64;
@@ -3008,14 +3402,14 @@ async fn batch_delete_files_impl(
 
     for hash in hashes {
         let hash = hash.to_ascii_lowercase();
-        let is_owner = match get_blob(&state.db, &hash) {
-            Ok(Some(r)) => r
-                .owner_node_id
-                .as_deref()
-                .map(|o| crate::storage::db::is_matching_node_id(o, &my_id))
-                .unwrap_or(false),
-            _ => false,
+        let Ok(Some(blob)) = get_blob(&state.db, &hash) else {
+            continue;
         };
+        let is_owner = blob
+            .owner_node_id
+            .as_deref()
+            .map(|o| crate::storage::db::is_matching_node_id(o, &my_id))
+            .unwrap_or(false);
 
         if is_owner {
             let now = crate::storage::blob_tracker::now_unix();
@@ -3048,7 +3442,7 @@ async fn batch_delete_files_impl(
             }
         } else {
             // Community voting delete
-            if cast_delete_vote(&state.db, &hash, &my_id).is_ok() {
+            if cast_delete_vote_local(&state.db, &hash, &my_id).is_ok() {
                 broadcast_catalog_event_opt(
                     &engine,
                     &state.db,
@@ -3342,8 +3736,9 @@ async fn delete_folder_impl(
         )
         .map_err(|e| sanitize_ipc_error("Delete folder", e))?;
 
-        // Prune raw blob storage tags for deleted hashes only when unreferenced by other workspaces (HIGH-1)
-        if let Some(engine) = engine_opt.as_ref() {
+        // Prune raw blob storage tags for deleted hashes only when unreferenced by other workspaces (HIGH-1).
+        // Uses `resolve_local_store` so tag cleanup also runs when the P2P engine is offline.
+        if let Some(store) = resolve_local_store(state).await {
             for h in &deleted_hashes {
                 let db_check = state.db.clone();
                 let h_check = h.clone();
@@ -3353,10 +3748,12 @@ async fn delete_folder_impl(
                 .await
                 .unwrap_or(true);
                 if !referenced_elsewhere {
-                    let _ = engine.store.tags().delete(h.as_bytes()).await;
+                    let _ = store.tags().delete(h.as_bytes()).await;
                 }
             }
+        }
 
+        if let Some(engine) = engine_opt.as_ref() {
             // Broadcast deletion tombstones first
             if !tombstones.is_empty() {
                 broadcast_catalog_event_with_db(
@@ -3931,9 +4328,14 @@ mod tests {
         );
 
         // 4. fetch_blob_from_peers returns clean disconnected error when engine is offline.
-        let peer_err = fetch_blob_from_peers(&state, &missing_hex, expected_missing)
-            .await
-            .unwrap_err();
+        let peer_err = fetch_blob_from_peers(
+            &state,
+            &missing_hex,
+            expected_missing,
+            MAX_IN_MEMORY_READ_BYTES,
+        )
+        .await
+        .unwrap_err();
         assert!(
             peer_err.contains("disconnected"),
             "unexpected fetch_blob_from_peers error: {peer_err}"
@@ -4484,6 +4886,8 @@ mod tests {
     #[tokio::test]
     async fn uppercase_hash_ipc_requests_respect_lowercase_quarantine_and_blocklist() {
         let (state, dir) = AppState::new_for_test().await;
+        // Private workspace enforces community quarantine quorum (open swarm downgrades to badges only).
+        state.db.switch_network("private-uppercase-quarantine-test").unwrap();
         let downloads = dir.path().join("downloads");
         let cache = dir.path().join("cache");
         std::fs::create_dir_all(&downloads).unwrap();
@@ -5177,6 +5581,220 @@ mod tests {
             huge_err.contains("preview limit"),
             "oversized blob must be rejected before fetch; got: {huge_err}"
         );
+    }
+
+    #[tokio::test]
+    async fn fetch_blob_from_peers_and_bounded_reads_reject_oversized_blobs_before_get_bytes() {
+        let (state, _dir) = AppState::new_for_test().await;
+        let store = resolve_local_store(&state).await.expect("store");
+        let engine = IrohEngine::start_for_test(&state.data_dir, state.db.clone(), store.clone())
+            .await
+            .expect("start test engine");
+        *state.engine.write().await = Some(engine);
+
+        let payload = vec![0x5Au8; 256];
+        let hash = seed_test_blob(&state, Some("docs/huge_spoofed.bin"), &payload).await;
+        let parsed_hash: iroh_blobs::Hash = hash.parse().expect("valid hash");
+
+        // 1. Direct bounded store helper rejects verified blob exceeding max_bytes.
+        let bounded_err = read_store_blob_bytes_bounded(&store, parsed_hash, 64)
+            .await
+            .unwrap_err();
+        assert!(
+            bounded_err.contains("in-memory safety limit"),
+            "unexpected error: {bounded_err}"
+        );
+        let bounded_ok = read_store_blob_bytes_bounded(&store, parsed_hash, 256)
+            .await
+            .expect("exact-limit read should succeed")
+            .expect("blob should exist");
+        assert_eq!(bounded_ok.as_ref(), payload.as_slice());
+
+        // 2. load_blob_bytes_bounded rejects oversized local blob with Err instead of falling through.
+        let load_err = load_blob_bytes_bounded(&state, parsed_hash, 64)
+            .await
+            .unwrap_err();
+        assert!(
+            load_err.contains("in-memory safety limit"),
+            "unexpected load_blob_bytes_bounded error: {load_err}"
+        );
+
+        // 3. fetch_blob_from_peers rejects oversized blob in engine.store before calling get_bytes.
+        let fetch_err = fetch_blob_from_peers(&state, &hash, parsed_hash, 64)
+            .await
+            .unwrap_err();
+        assert!(
+            fetch_err.contains("in-memory safety limit"),
+            "unexpected fetch_blob_from_peers error: {fetch_err}"
+        );
+
+        // 4. download_blob_single_read_bounded propagates hard size-limit Err immediately
+        //    without falling through to subsequent candidates.
+        let candidates = vec!["peer-1".to_string(), "peer-2".to_string()];
+        let mut attempted_peers = Vec::new();
+        let propagated = download_blob_single_read_bounded(
+            &candidates,
+            |peer| {
+                attempted_peers.push(peer.to_string());
+                async { true }
+            },
+            || async { read_store_blob_bytes_bounded(&store, parsed_hash, 64).await },
+        )
+        .await
+        .unwrap_err();
+        assert!(propagated.contains("in-memory safety limit"));
+        assert_eq!(
+            attempted_peers,
+            vec!["peer-1".to_string()],
+            "must stop immediately on hard size-limit error without retrying other peers"
+        );
+    }
+
+    #[tokio::test]
+    async fn download_file_to_downloads_streams_large_cached_blobs_and_preserves_security_guards() {
+        let (state, dir) = AppState::new_for_test().await;
+        let downloads_dir = dir.path().join("downloads");
+        let store = resolve_local_store(&state).await.expect("store");
+        let over_256mb = 300 * 1024 * 1024;
+        let large_size = 80 * 1024 * 1024;
+
+        let seed_with_reported_size = |name: &str, content: &[u8], reported_size: u64| {
+            let store = store.clone();
+            let db = state.db.clone();
+            let name = name.to_string();
+            let bytes = bytes::Bytes::copy_from_slice(content);
+            async move {
+                let tag = store.blobs().add_bytes(bytes).await.unwrap();
+                let hash = tag.hash.to_hex().to_string();
+                upsert_blob(&db, &hash, Some(&name), reported_size, false, None).unwrap();
+                hash
+            }
+        };
+
+        // 1. >256 MiB offline cached non-image video streams cleanly without hitting in-memory limit.
+        let video_bytes = b"\x00\x00\x00\x18ftypmp42LARGE_OFFLINE_VIDEO_STREAM";
+        let video_hash = seed_with_reported_size("lecture_full.mp4", video_bytes, over_256mb).await;
+        let out_path = download_file_to_downloads_impl(
+            &state,
+            video_hash,
+            Some("lecture_full.mp4".to_string()),
+            &downloads_dir,
+        )
+        .await
+        .expect("large locally cached non-image file must stream cleanly to Downloads");
+        assert_eq!(std::fs::read(&out_path).unwrap(), video_bytes);
+
+        // 2. Large renamed JPEG falls back to buffered EXIF stripping and removes GPS marker.
+        let jpeg = minimal_jpeg_with_exif();
+        let jpeg_hash = seed_with_reported_size("renamed_large.bin", &jpeg, large_size).await;
+        let out_jpeg_path = download_file_to_downloads_impl(
+            &state,
+            jpeg_hash,
+            Some("renamed_large.bin".to_string()),
+            &downloads_dir,
+        )
+        .await
+        .expect("large renamed JPEG should fall back to buffered EXIF stripping");
+        let out_jpeg = std::fs::read(&out_jpeg_path).unwrap();
+        assert!(out_jpeg.starts_with(&[0xFF, 0xD8]));
+        assert!(!out_jpeg.windows(17).any(|w| w == b"CAMERA_GPS_SECRET"));
+
+        // 3. Large masquerading executable header claiming .pdf is blocked during header inspection.
+        let masq_hash =
+            seed_with_reported_size("masquerade_large.pdf", b"MZ\x90\x00evil-pe", over_256mb).await;
+        let masq_err = download_file_to_downloads_impl(
+            &state,
+            masq_hash,
+            Some("masquerade_large.pdf".to_string()),
+            &downloads_dir,
+        )
+        .await
+        .unwrap_err();
+        assert!(masq_err.contains("masquerading"), "got: {masq_err}");
+        assert!(!downloads_dir.join("masquerade_large.pdf").exists());
+
+        // 4. >100 MB renamed image fails closed before buffering.
+        let oversized_img_hash =
+            seed_with_reported_size("oversized_photo.bin", &jpeg, 105 * 1024 * 1024).await;
+        let img_err = download_file_to_downloads_impl(
+            &state,
+            oversized_img_hash,
+            Some("oversized_photo.bin".to_string()),
+            &downloads_dir,
+        )
+        .await
+        .unwrap_err();
+        assert!(img_err.contains("100 MB"), "got: {img_err}");
+        assert!(!downloads_dir.join("oversized_photo.bin").exists());
+    }
+
+    #[tokio::test]
+    async fn batch_delete_files_skips_nonexistent_hashes_without_casting_orphan_votes() {
+        let (state, _dir) = AppState::new_for_test().await;
+        let nonexistent_hash = iroh_blobs::Hash::new(b"totally-nonexistent-blob")
+            .to_hex()
+            .to_string();
+
+        let deleted = batch_delete_files_impl(vec![nonexistent_hash.clone()], &state)
+            .await
+            .expect("batch_delete_files_impl should succeed");
+        assert!(
+            deleted.is_empty(),
+            "nonexistent hashes must not be reported as deleted: {deleted:?}"
+        );
+
+        let vote_count: i64 = state
+            .db
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM file_delete_votes WHERE hash = ?1",
+                rusqlite::params![&nonexistent_hash],
+                |r| r.get(0),
+            )
+            .expect("query file_delete_votes");
+        assert_eq!(
+            vote_count, 0,
+            "batch_delete_files_impl must never insert orphan delete votes for nonexistent hashes"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_folder_impl_cleans_up_local_store_tags_while_offline() {
+        let (state, _dir) = AppState::new_for_test().await;
+        assert!(
+            state.engine.read().await.is_none(),
+            "test requires offline state (engine == None)"
+        );
+        let (owner_node_id, _, _) = resolve_identity_context(&state).await.expect("identity");
+        let store = resolve_local_store(&state).await.expect("local store");
+
+        create_folder_impl(Some("offline_course".to_string()), None, &state)
+            .await
+            .expect("create folder");
+        let (hash, disk_file) = seed_owned_blob_with_disk_and_tag(
+            &state,
+            &owner_node_id,
+            "offline_course/syllabus.txt",
+            b"offline folder deletion test",
+            false,
+        )
+        .await;
+        assert!(
+            store.tags().get(hash.as_bytes()).await.unwrap().is_some(),
+            "tag must exist before offline recursive folder deletion"
+        );
+
+        delete_folder_impl(Some("offline_course".to_string()), None, Some(true), &state)
+            .await
+            .expect("offline recursive delete_folder_impl should succeed");
+
+        assert!(
+            store.tags().get(hash.as_bytes()).await.unwrap().is_none(),
+            "local FsStore tag must be deleted even when P2P engine is offline"
+        );
+        assert!(get_blob(&state.db, &hash).unwrap().is_none());
+        assert!(!disk_file.exists());
+        assert_eq!(count_tombstones_for_hash(&state, &hash), 1);
     }
 }
 

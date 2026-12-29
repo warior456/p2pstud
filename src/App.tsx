@@ -211,7 +211,11 @@ export default function App() {
   const [pdfFile, setPdfFile] = useState<FileEntry | null>(null);
   const [pdfLoadError, setPdfLoadError] = useState<string | null>(null);
   const [markdownHash, setMarkdownHash] = useState<string | null>(null);
+  const markdownHashRef = useRef<string | null>(null);
+  markdownHashRef.current = markdownHash;
   const [markdownName, setMarkdownName] = useState<string>('');
+  const markdownNameRef = useRef<string>('');
+  markdownNameRef.current = markdownName;
   const [viewerRetryKey, setViewerRetryKey] = useState(0);
   const pdfLoadRequestIdRef = useRef(0);
   const [networkProfile, setNetworkProfile] = useState<NetworkProfileInfo | null>(null);
@@ -423,26 +427,35 @@ export default function App() {
 
   // Listen for backend import progress events
   useEffect(() => {
+    let active = true;
     let unlisten: (() => void) | undefined;
     listen<ImportProgress>('import-progress', (event) => {
+      if (!active) return;
       setImportProgress(event.payload);
       if (event.payload.status === 'completed') {
         loadWorkspaceFiles();
         loadWorkspaceFolders();
         refetchStats();
         setTimeout(() => {
-          setImportProgress((curr) => (curr?.status === 'completed' ? null : curr));
+          if (active) {
+            setImportProgress((curr) => (curr?.status === 'completed' ? null : curr));
+          }
         }, 3500);
       }
     })
       .then((unsub) => {
-        unlisten = unsub;
+        if (!active) {
+          unsub();
+        } else {
+          unlisten = unsub;
+        }
       })
       .catch((err) => {
         console.warn('Could not register import-progress listener:', err);
       });
 
     return () => {
+      active = false;
       if (unlisten) unlisten();
     };
   }, []);
@@ -984,9 +997,11 @@ export default function App() {
   );
 
   const canAcceptNativeDrop =
-    onboardingComplete !== false &&
+    onboardingComplete === true &&
     !showOnboardingModal &&
     currentView === 'explorer' &&
+    switchingWorkspaceDb === null &&
+    !importingZip &&
     !showZipModal &&
     !showQuitModal &&
     !showAddFilterModal &&
@@ -1298,9 +1313,15 @@ export default function App() {
     }
   };
 
-  const handleExportFolderZip = useCallback(async (folderNameOrPath: string) => {
+  const currentFolderVirtualPath = paths.length > 1 ? paths.slice(1).join('/') : '';
+
+  const handleExportFolderZip = useCallback(async (folderNameOrPath: string, isFullVirtualPath = false) => {
     try {
-      const virtualPath = currentPrefix ? `${currentPrefix}${folderNameOrPath}` : folderNameOrPath;
+      const virtualPath = isFullVirtualPath
+        ? folderNameOrPath
+        : currentPrefix
+          ? `${currentPrefix}${folderNameOrPath}`
+          : folderNameOrPath;
       const preflight = await invoke<ExportPreflightInfo>('export_folder_zip_preflight', {
         virtualPath,
       });
@@ -1363,6 +1384,11 @@ export default function App() {
       alert(`Folder export failed: ${err}`);
     }
   }, [currentPrefix, enqueueToast]);
+
+  const handleExportCurrentFolderZip = useCallback(() => {
+    if (!currentFolderVirtualPath) return;
+    void handleExportFolderZip(currentFolderVirtualPath, true);
+  }, [currentFolderVirtualPath, handleExportFolderZip]);
 
   const handleClassifyNetwork = useCallback(
     async (ssid: string, profile: 'campus' | 'trusted') => {
@@ -1483,8 +1509,12 @@ export default function App() {
     }
   }, [currentPrefix, loadWorkspaceFiles]);
 
-  const handleDeleteFolder = useCallback(async (folderName: string) => {
-    const targetFolder = currentPrefix ? `${currentPrefix}${folderName}` : folderName;
+  const handleDeleteFolder = useCallback(async (folderNameOrPath: string, isFullVirtualPath = false) => {
+    const targetFolder = isFullVirtualPath
+      ? folderNameOrPath
+      : currentPrefix
+        ? `${currentPrefix}${folderNameOrPath}`
+        : folderNameOrPath;
     const targetPrefix = `${targetFolder}/`;
     const containedFiles = filesRef.current.filter(
       (f) => f.name === targetFolder || f.name.startsWith(targetPrefix)
@@ -1496,18 +1526,18 @@ export default function App() {
     );
     if (foreignFiles.length > 0) {
       enqueueToast(
-        `Cannot delete "${folderName}": it contains ${foreignFiles.length} file(s) uploaded by other peers. Only their owner can remove them.`,
+        `Cannot delete "${folderNameOrPath}": it contains ${foreignFiles.length} file(s) uploaded by other peers. Only their owner can remove them.`,
         { variant: 'warning' }
       );
       return;
     }
 
     if (containedFiles.length > 0) {
-      if (!confirm(`Folder "${folderName}" contains ${containedFiles.length} file(s).\n\nAre you sure you want to permanently delete this folder and all ${containedFiles.length} file(s) inside it?`)) {
+      if (!confirm(`Folder "${folderNameOrPath}" contains ${containedFiles.length} file(s).\n\nAre you sure you want to permanently delete this folder and all ${containedFiles.length} file(s) inside it?`)) {
         return;
       }
     } else {
-      if (!confirm(`Are you sure you want to delete folder "${folderName}"?`)) return;
+      if (!confirm(`Are you sure you want to delete folder "${folderNameOrPath}"?`)) return;
     }
 
     try {
@@ -1515,7 +1545,7 @@ export default function App() {
       setCustomFolders((prev) => prev.filter((f) => f !== targetFolder && !f.startsWith(targetPrefix)));
       setFiles((prev) => prev.filter((f) => f.name !== targetFolder && !f.name.startsWith(targetPrefix)));
       setPaths((prev) =>
-        prev.length > 1 && prev[prev.length - 1] === folderName ? prev.slice(0, -1) : prev
+        prev.length > 1 && prev.slice(1).join('/') === targetFolder ? prev.slice(0, -1) : prev
       );
       await loadWorkspaceFiles();
       await loadWorkspaceFolders();
@@ -1524,6 +1554,11 @@ export default function App() {
       enqueueToast(`Failed to delete folder: ${err}`, { variant: 'error' });
     }
   }, [currentPrefix, nodeId, loadWorkspaceFiles, loadWorkspaceFolders, refetchStats, enqueueToast]);
+
+  const handleDeleteCurrentFolder = useCallback(() => {
+    if (!currentFolderVirtualPath) return;
+    void handleDeleteFolder(currentFolderVirtualPath, true);
+  }, [currentFolderVirtualPath, handleDeleteFolder]);
 
   const handleNavigateFolder = useCallback((folderName: string) => {
     setPaths((prev) => [...prev, folderName]);
@@ -2579,6 +2614,7 @@ export default function App() {
     try {
       const soleSeeds = await invoke<SoleSeedFile[]>('get_sole_seed_files');
       if (soleSeeds && soleSeeds.length > 0) {
+        setCurrentView('explorer');
         setPaths([activeWorkspaceName]);
         const hashes = soleSeeds.map((s) => s.hash);
         setSelectedHashes(hashes);
@@ -2591,6 +2627,33 @@ export default function App() {
       console.warn('Failed to display sole seeds:', err);
     }
   }, [activeWorkspaceName, enqueueToast]);
+
+  const handleSaveMarkdownNote = useCallback(
+    async (newContent: string): Promise<string | void> => {
+      const currentHash = markdownHashRef.current;
+      if (!currentHash) return;
+      const startGen = workspaceGenRef.current;
+      const newHash = await invoke<string>('save_note', {
+        hash: currentHash,
+        name: markdownNameRef.current,
+        content: newContent,
+      });
+      if (workspaceGenRef.current !== startGen) {
+        return newHash;
+      }
+      if (newHash !== currentHash) {
+        if (markdownHashRef.current === currentHash) {
+          markdownHashRef.current = newHash;
+          setMarkdownHash(newHash);
+          setSelectedHash(newHash);
+        }
+        void loadWorkspaceFiles();
+        refetchStats();
+      }
+      return newHash;
+    },
+    [loadWorkspaceFiles, refetchStats]
+  );
 
   const activeBanners = useMemo<BannerRailItem[]>(() => {
     const items: BannerRailItem[] = [];
@@ -3405,9 +3468,11 @@ export default function App() {
                 onNavigateUp={handleNavigateUp}
                 onCreateFolder={handleCreateFolder}
                 onDeleteFolder={handleDeleteFolder}
+                onDeleteCurrentFolder={handleDeleteCurrentFolder}
                 onUploadFiles={handleExplorerHtmlDrop}
                 isNativeDragging={isNativeDragging}
                 onExportFolderZip={handleExportFolderZip}
+                onExportCurrentFolderZip={handleExportCurrentFolderZip}
                 onPin={handlePin}
                 onUnpin={handleUnpin}
                 onDownload={handleDownload}
@@ -3479,20 +3544,7 @@ export default function App() {
                   hash={markdownHash ?? undefined}
                   fileName={markdownName || undefined}
                   initialContent={markdownHash ? '' : '# Notes & Markdown Preview\n\nEdit notes here or preview documents.'}
-                  onSave={async (newContent) => {
-                    if (!markdownHash) return;
-                    const newHash = await invoke<string>('save_note', {
-                      hash: markdownHash,
-                      name: markdownName,
-                      content: newContent,
-                    });
-                    if (newHash !== markdownHash) {
-                      setMarkdownHash(newHash);
-                      setSelectedHash(newHash);
-                      await loadWorkspaceFiles();
-                      refetchStats();
-                    }
-                  }}
+                  onSave={handleSaveMarkdownNote}
                   onClose={() => setCurrentView('explorer')}
                 />
               </Suspense>
