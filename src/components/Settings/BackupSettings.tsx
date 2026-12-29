@@ -2,13 +2,13 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import {
   Archive,
   Download,
-  ShieldAlert,
-  CheckCircle2,
+  ShieldExclamationPoint,
+  CircleCheck,
   Upload,
   RefreshCw,
   Sparkles,
   FolderSearch,
-  AlertTriangle,
+  TriangleExclamationPoint,
   KeyRound,
   Info,
 } from 'lucide-react';
@@ -360,7 +360,7 @@ export function ExportBackupCard() {
         {includeIdentity ? (
           <>
             <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 flex items-start gap-2.5 text-xs text-amber-900">
-              <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+              <ShieldExclamationPoint className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
               <span className="leading-relaxed">
                 Your identity key will be encrypted with Argon2id + ChaCha20-Poly1305 and stored as{' '}
                 <code className="font-mono text-[11px] bg-amber-100 px-1 py-0.5 rounded">
@@ -385,19 +385,19 @@ export function ExportBackupCard() {
                 description={
                   isPassphraseBlank ? (
                     <span className="inline-flex items-center gap-1 text-red-600 font-medium">
-                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <TriangleExclamationPoint className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                       <span>Passphrase cannot be blank or whitespace only.</span>
                     </span>
                   ) : isPassphraseLengthMet ? (
                     <span className="inline-flex items-center gap-1 text-emerald-700 font-medium">
-                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <CircleCheck className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                       <span>
                         {passphraseChars} / {MIN_BACKUP_PASSPHRASE_LENGTH} characters minimum met
                       </span>
                     </span>
                   ) : passphraseChars > 0 ? (
                     <span className="inline-flex items-center gap-1 text-amber-700 font-medium">
-                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <TriangleExclamationPoint className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                       <span>
                         {passphraseChars} / {MIN_BACKUP_PASSPHRASE_LENGTH} characters minimum
                       </span>
@@ -425,12 +425,12 @@ export function ExportBackupCard() {
                 description={
                   isConfirmMismatch ? (
                     <span className="inline-flex items-center gap-1 text-red-600 font-medium">
-                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <TriangleExclamationPoint className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                       <span>Passphrases do not match.</span>
                     </span>
                   ) : isConfirmMatching ? (
                     <span className="inline-flex items-center gap-1 text-emerald-700 font-medium">
-                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <CircleCheck className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                       <span>Passphrases match</span>
                     </span>
                   ) : (
@@ -502,9 +502,9 @@ export function ExportBackupCard() {
         }`}
       >
         {isSuccess ? (
-          <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+          <CircleCheck className="w-4 h-4 text-emerald-600 shrink-0" />
         ) : (
-          <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
+          <TriangleExclamationPoint className="w-4 h-4 text-red-600 shrink-0" />
         )}
         <span>{exportMessage}</span>
       </StatusBanner>
@@ -714,7 +714,7 @@ export function RestoreBackupCard() {
           ) : archiveInfo.has_legacy_identity ? (
             <>
               <div className="flex items-start gap-2 text-xs text-amber-900">
-                <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                <ShieldExclamationPoint className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
                 <span className="leading-relaxed">
                   Legacy backup detected: contains both{' '}
                   <code className="font-mono text-[11px] bg-amber-100 px-1 py-0.5 rounded">p2pstud.db</code>{' '}
@@ -760,7 +760,7 @@ export function RestoreBackupCard() {
           keepMounted
           className="p-3 rounded-lg text-xs flex items-center gap-2 font-medium bg-red-50 text-red-800 border border-red-200"
         >
-          <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
+          <TriangleExclamationPoint className="w-4 h-4 text-red-600 shrink-0" />
           <span>{restoreMessage}</span>
         </StatusBanner>
       )}

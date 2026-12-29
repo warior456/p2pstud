@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { CheckCircle2, XCircle, RefreshCw, AlertCircle, Stethoscope, Play, ShieldQuestion } from 'lucide-react';
+import { CircleCheck, CircleX, RefreshCw, CircleExclamationPoint, Stethoscope, Play, ShieldQuestionMark } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { DoctorTestResult, DoctorReport, NetworkProfileInfo } from '../../types';
@@ -149,7 +149,7 @@ export function ConnectionDoctor({ onClose: _onClose }: ConnectionDoctorProps) {
           urgency="polite"
           className="bg-amber-50 border border-amber-200 rounded-xl p-3.5 flex items-start gap-2.5"
         >
-          <ShieldQuestion className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+          <ShieldQuestionMark className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
           <div className="text-xs text-amber-900 leading-relaxed">
             <strong>Unverified network{profile?.ssid ? ` "${profile.ssid}"` : ''}.</strong> P2PStud has not
             classified this Wi-Fi yet. Running the doctor sends a few short TCP/UDP probes to the relay and
@@ -229,12 +229,12 @@ export function ConnectionDoctor({ onClose: _onClose }: ConnectionDoctorProps) {
                 {!isPending && res && (
                   res.ok ? (
                     <div className="flex items-center gap-1 text-xs text-teal-700 font-semibold bg-teal-50 px-2 py-0.5 rounded border border-teal-200">
-                      <CheckCircle2 className="w-4 h-4 text-teal-600" />
+                      <CircleCheck className="w-4 h-4 text-teal-600" />
                       <span>Pass</span>
                     </div>
                   ) : (
                     <div className="flex items-center gap-1 text-xs text-rose-700 font-semibold bg-rose-50 px-2 py-0.5 rounded border border-rose-200">
-                      <XCircle className="w-4 h-4 text-rose-600" />
+                      <CircleX className="w-4 h-4 text-rose-600" />
                       <span>{t.critical ? 'Blocked' : 'Unavailable'}</span>
                     </div>
                   )
@@ -252,7 +252,7 @@ export function ConnectionDoctor({ onClose: _onClose }: ConnectionDoctorProps) {
         className="bg-amber-50 border border-amber-200 rounded-xl p-4 space-y-2"
       >
         <div className="flex items-center gap-2 text-xs font-bold text-amber-900">
-          <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+          <CircleExclamationPoint className="w-4 h-4 text-amber-600 shrink-0" />
           <span>Campus Network Diagnostic Advice</span>
         </div>
         <div className="space-y-1.5 text-xs text-amber-900/90 pl-6 list-disc font-medium">

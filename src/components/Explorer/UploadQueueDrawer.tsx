@@ -1,5 +1,5 @@
 import React, { useId, useState } from 'react';
-import { UploadCloud, CheckCircle2, AlertCircle, Loader2, X } from 'lucide-react';
+import { CloudUpload, CircleCheck, CircleExclamationPoint, LoaderCircle, X } from 'lucide-react';
 import { UploadItem, isActiveUploadStage } from '../../types';
 import { formatBytes } from '../../utils/formatters';
 import { DisclosureHeader } from '../ui/DisclosureHeader';
@@ -91,7 +91,7 @@ export const UploadQueueDrawer: React.FC<UploadQueueDrawerProps> = ({
         }
       >
         <span className="relative shrink-0">
-          <UploadCloud className="w-5 h-5 text-blue-400" />
+          <CloudUpload className="w-5 h-5 text-blue-400" />
           {activeCount > 0 && (
             <span className="absolute -top-1 -right-1 flex h-2.5 w-2.5">
               <span className="animate-ping motion-reduce:animate-none absolute inline-flex h-full w-full rounded-full bg-blue-400 opacity-75"></span>
@@ -128,11 +128,11 @@ export const UploadQueueDrawer: React.FC<UploadQueueDrawerProps> = ({
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2 min-w-0">
                     {isActive ? (
-                      <Loader2 className="w-4 h-4 text-blue-600 animate-spin motion-reduce:animate-none shrink-0" />
+                      <LoaderCircle className="w-4 h-4 text-blue-600 animate-spin motion-reduce:animate-none shrink-0" />
                     ) : item.status === 'completed' ? (
-                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                      <CircleCheck className="w-4 h-4 text-emerald-600 shrink-0" />
                     ) : (
-                      <AlertCircle className="w-4 h-4 text-red-500 shrink-0" />
+                      <CircleExclamationPoint className="w-4 h-4 text-red-500 shrink-0" />
                     )}
                     <span className="text-xs font-semibold text-gray-800 truncate" title={item.name}>
                       {item.name}

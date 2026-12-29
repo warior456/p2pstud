@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { AlertTriangle, CheckCircle2, RefreshCw } from 'lucide-react';
+import { CircleCheck, RefreshCw, TriangleExclamationPoint } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import { StatusBanner } from './StatusBanner';
 
@@ -47,7 +47,7 @@ export const RestartRequiredBanner: React.FC<RestartRequiredBannerProps> = ({
     <div className={`space-y-2 ${className}`.trim()}>
       <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2 text-xs font-medium min-w-0 flex-1">
-          <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" aria-hidden="true" />
+          <CircleCheck className="w-4 h-4 text-emerald-600 shrink-0" aria-hidden="true" />
           <StatusBanner urgency="polite" as="span">
             {message}
           </StatusBanner>
@@ -72,7 +72,7 @@ export const RestartRequiredBanner: React.FC<RestartRequiredBannerProps> = ({
         keepMounted
         className="p-2.5 rounded-lg text-xs font-medium bg-red-50 text-red-800 border border-red-200 flex items-start gap-2"
       >
-        <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" aria-hidden="true" />
+        <TriangleExclamationPoint className="w-4 h-4 text-red-600 shrink-0 mt-0.5" aria-hidden="true" />
         <span>{restartError}</span>
       </StatusBanner>
     </div>

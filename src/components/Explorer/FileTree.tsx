@@ -1,20 +1,20 @@
 import React, { useState, useMemo, useCallback, useEffect, useRef } from 'react';
 import { 
-  UploadCloud, 
+  CloudUpload, 
   Plus, 
   FolderPlus, 
   ArrowLeft, 
-  AlertTriangle, 
+  TriangleExclamationPoint, 
   Shield, 
-  Trash2, 
-  Filter, 
+  Trash, 
+  Funnel, 
   Star, 
   HardDrive,
   Download,
   FolderInput,
   Archive,
   X,
-  Loader2,
+  LoaderCircle,
   Search
 } from 'lucide-react';
 import { FileEntry, UploadItem, isActiveUploadStage } from '../../types';
@@ -348,7 +348,7 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
           className="bg-red-50 border-b border-red-200 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-red-900 shadow-2xs"
         >
           <div className="flex items-center gap-2 min-w-0">
-            <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" aria-hidden="true" />
+            <TriangleExclamationPoint className="w-4 h-4 text-red-600 shrink-0" aria-hidden="true" />
             <span>
               <strong>Pending Community Deletion:</strong> {pendingDeletionFiles.length}{' '}
               {pendingDeletionFiles.length === 1 ? 'file has' : 'files have'} reached the 86% delete consensus and will be permanently deleted after the 24h grace period. Review and click <strong>Defend</strong> to keep files you need!
@@ -521,7 +521,7 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
         ) : offlineOnly || favoritesActive ? (
           <div className="flex flex-col items-center justify-center flex-1 text-center p-8">
             <div className="w-16 h-16 rounded-full bg-blue-50 flex items-center justify-center text-blue-500 mb-4 shadow-xs">
-              <Filter className="w-8 h-8" aria-hidden="true" />
+              <Funnel className="w-8 h-8" aria-hidden="true" />
             </div>
             <h3 className="text-base font-semibold text-gray-800 mb-1">
               {offlineOnly ? 'No offline files available' : 'No favorites yet'}
@@ -546,7 +546,7 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
         ) : (
           <div className="flex flex-col items-center justify-center flex-1 text-center p-8">
             <div className="w-16 h-16 rounded-full bg-blue-50 flex items-center justify-center text-blue-500 mb-4 shadow-xs">
-              <UploadCloud className="w-8 h-8" aria-hidden="true" />
+              <CloudUpload className="w-8 h-8" aria-hidden="true" />
             </div>
             <h3 className="text-base font-semibold text-gray-800 mb-1">
               {isRoot
@@ -570,7 +570,7 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
                     onClick={() => onDeleteFolder(currentFolderName)}
                     className="px-3.5 py-2 bg-red-50 hover:bg-red-100 text-red-600 rounded-lg text-xs font-semibold flex items-center gap-2 transition-colors border border-red-200 cursor-pointer"
                   >
-                    <Trash2 className="w-4 h-4 text-red-600" />
+                    <Trash className="w-4 h-4 text-red-600" />
                     Delete This Empty Folder
                   </button>
                 )}
@@ -604,7 +604,7 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
           className="flex flex-col items-center justify-center flex-1 text-center p-8"
         >
           <div className="w-16 h-16 rounded-full bg-blue-50 flex items-center justify-center text-blue-600 mb-4 shadow-xs">
-            <Loader2 className="w-8 h-8 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+            <LoaderCircle className="w-8 h-8 animate-spin motion-reduce:animate-none" aria-hidden="true" />
           </div>
           <h3 className="text-base font-semibold text-gray-800 mb-1">
             Uploading {activeUploads.length} {activeUploads.length === 1 ? 'file' : 'files'}...
@@ -693,7 +693,7 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
                   : `Vote to delete ${activeSelected.length} community file(s)`
               }
             >
-              <Trash2 className="w-3.5 h-3.5 text-red-400" />
+              <Trash className="w-3.5 h-3.5 text-red-400" />
               <span>
                 {ownedSelectedCount > 0
                   ? `Delete (${ownedSelectedCount} owned)`

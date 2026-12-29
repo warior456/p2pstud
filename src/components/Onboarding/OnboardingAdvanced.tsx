@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { CheckCircle2, ChevronRight } from 'lucide-react';
+import { CircleCheck, ChevronRight } from 'lucide-react';
 import { CredentialsStep } from './CredentialsStep';
 import { FormField } from '../ui';
 
@@ -302,7 +302,7 @@ export function OnboardingAdvanced({
               className="px-5 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-xs font-medium flex items-center gap-1.5 shadow-sm"
             >
               <span>Complete Setup</span>
-              <CheckCircle2 className="w-4 h-4" />
+              <CircleCheck className="w-4 h-4" />
             </button>
           </div>
         </div>

@@ -1,5 +1,5 @@
 import React from 'react';
-import { Home, ChevronRight, Lock, Globe } from 'lucide-react';
+import { House, ChevronRight, Lock, Globe } from 'lucide-react';
 import { IconButton } from '../ui';
 
 interface BreadcrumbsProps {
@@ -33,7 +33,7 @@ export const Breadcrumbs: React.FC<BreadcrumbsProps> = ({
             onClick={() => onNavigate(-1)}
             className="flex items-center text-gray-600 hover:text-blue-600 transition-colors p-1 rounded hover:bg-gray-200"
           >
-            <Home className="w-4 h-4" />
+            <House className="w-4 h-4" />
           </IconButton>
         </li>
 
