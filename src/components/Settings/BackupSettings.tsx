@@ -311,8 +311,13 @@ export function ExportBackupCard() {
       setPassphrase('');
       setConfirmPassphrase('');
     } catch (err) {
-      setExportMessage(`Export failed: ${String(err)}`);
+      const errMsg = String(err);
+      setExportMessage(`Export failed: ${errMsg}`);
       setIsSuccess(false);
+      // Clear expired/unapproved destination path so the next click re-opens the native save dialog.
+      if (errMsg.includes('native save dialog')) {
+        setDestPath('');
+      }
     } finally {
       setIsExporting(false);
     }

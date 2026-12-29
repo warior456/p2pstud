@@ -1,7 +1,18 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, waitFor, act } from '@testing-library/react';
+import { render, screen, waitFor, act, fireEvent } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { createTauriIpcHarness, type TauriIpcHarness } from './helpers/tauriIpcHarness';
+import type { BackupArchiveInfo } from '../types';
+
+function createDeferred<T = void>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
 
 const { invokeMock, listenMock } = vi.hoisted(() => ({
   invokeMock: vi.fn(),
@@ -583,5 +594,258 @@ describe('BackupSettings workflows', () => {
         /Could not restart automatically.*Restart unavailable in test.*manually/i
       );
     });
+  });
+
+  it('disables Browse while exporting, preserves destPath on retryable failure, and retries without re-prompting', async () => {
+    const user = userEvent.setup();
+    const firstExport = createDeferred<string>();
+    let exportAttempt = 0;
+
+    harness.setCommandHandler('export_app_backup', (args) => {
+      exportAttempt += 1;
+      if (exportAttempt === 1) {
+        return firstExport.promise;
+      }
+      return String(args.destPath ?? '/backups/export-1.zip');
+    });
+
+    render(<BackupSettings />);
+
+    const browseButton = screen.getByRole('button', { name: /Browse\.\.\./i });
+    const exportButton = screen.getByRole('button', { name: /Export Backup/i });
+    const exportInput = screen.getByPlaceholderText(
+      /Click Browse or Export Backup to choose save location/i
+    ) as HTMLInputElement;
+
+    // Pick destination path first via Browse...
+    await user.click(browseButton);
+    await waitFor(() => {
+      expect(exportInput.value).toBe('/backups/export-1.zip');
+    });
+    expect(harness.getCalls('pick_backup_save_dialog')).toHaveLength(1);
+
+    // Start export -> Browse and Export buttons disable while IPC is active
+    await user.click(exportButton);
+    await waitFor(() => {
+      expect(browseButton).toBeDisabled();
+      expect(screen.getByRole('button', { name: /Exporting\.\.\./i })).toBeDisabled();
+    });
+
+    // Reject export -> preserves destPath for immediate retry, re-enables Browse, and renders assertive error
+    await act(async () => {
+      firstExport.reject(new Error('Disk full'));
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText(/Export failed:.*Disk full/i)).toBeInTheDocument();
+    });
+    expect(exportInput.value).toBe('/backups/export-1.zip');
+    expect(browseButton).toBeEnabled();
+    expect(screen.getByRole('button', { name: /Export Backup/i })).toBeEnabled();
+
+    // Retrying export reuses preserved destPath without re-opening save dialog and clears it on success
+    await user.click(screen.getByRole('button', { name: /Export Backup/i }));
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Backup successfully saved to: \/backups\/export-1\.zip/i)
+      ).toBeInTheDocument();
+    });
+    expect(harness.getCalls('pick_backup_save_dialog')).toHaveLength(1);
+    expect(harness.getCalls('export_app_backup')).toHaveLength(2);
+    expect(exportInput.value).toBe('');
+  });
+
+  it('disables Select File while inspecting or restoring a backup archive', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+
+    const inspectDeferred = createDeferred<BackupArchiveInfo>();
+    const restoreDeferred = createDeferred<string>();
+
+    harness.setCommandHandler('inspect_app_backup', () => inspectDeferred.promise);
+    harness.setCommandHandler('restore_app_backup', () => restoreDeferred.promise);
+
+    render(<BackupSettings />);
+
+    const selectFileButton = screen.getByRole('button', { name: /Select File\.\.\./i });
+    const restoreButton = screen.getByRole('button', { name: /Restore Backup/i });
+
+    // Start archive selection -> Select File disables while inspect_app_backup is in flight
+    await user.click(selectFileButton);
+    await waitFor(() => {
+      expect(selectFileButton).toBeDisabled();
+      expect(restoreButton).toBeDisabled();
+    });
+
+    // Resolve inspection -> Select File and Restore Backup re-enable
+    await act(async () => {
+      inspectDeferred.resolve({
+        has_database: true,
+        has_encrypted_identity: false,
+        has_legacy_identity: false,
+      });
+      await inspectDeferred.promise;
+    });
+
+    await waitFor(() => {
+      expect(selectFileButton).toBeEnabled();
+      expect(restoreButton).toBeEnabled();
+    });
+
+    // Start restore -> Select File disables while restore_app_backup is in flight
+    await user.click(restoreButton);
+    await waitFor(() => {
+      expect(selectFileButton).toBeDisabled();
+      expect(screen.getByRole('button', { name: /Restoring\.\.\./i })).toBeDisabled();
+    });
+
+    // Complete restore -> Select File re-enables
+    await act(async () => {
+      restoreDeferred.resolve('Workspace restored successfully from /backups/restore-1.zip.');
+      await restoreDeferred.promise;
+    });
+
+    await waitFor(() => {
+      expect(selectFileButton).toBeEnabled();
+      expect(
+        screen.getByText(/Workspace restored successfully from \/backups\/restore-1\.zip\./i)
+      ).toBeInTheDocument();
+    });
+  });
+
+  it('discards stale out-of-order inspect_app_backup responses and errors when a newer archive is selected', async () => {
+    const dialog1 = createDeferred<string | null>();
+    const dialog2 = createDeferred<string | null>();
+    const dialogQueue = [dialog1, dialog2];
+
+    const inspect1 = createDeferred<BackupArchiveInfo>();
+    const inspect2 = createDeferred<BackupArchiveInfo>();
+
+    harness.setCommandHandler('pick_backup_restore_dialog', () => {
+      return dialogQueue.shift()?.promise ?? Promise.resolve(null);
+    });
+    harness.setCommandHandler('inspect_app_backup', (args) => {
+      if (args.filePath === '/backups/old-encrypted.zip') {
+        return inspect1.promise;
+      }
+      return inspect2.promise;
+    });
+
+    render(<BackupSettings />);
+
+    const selectFileButton = screen.getByRole('button', { name: /Select File\.\.\./i });
+    const restoreInput = screen.getByPlaceholderText(
+      /Click Select File to choose a p2pstud backup ZIP archive/i
+    ) as HTMLInputElement;
+
+    // Trigger two overlapping file-dialog invocations before either resolves
+    fireEvent.click(selectFileButton);
+    fireEvent.click(selectFileButton);
+    expect(harness.getCalls('pick_backup_restore_dialog')).toHaveLength(2);
+
+    // First dialog resolves -> starts inspect #1
+    await act(async () => {
+      dialog1.resolve('/backups/old-encrypted.zip');
+      await dialog1.promise;
+    });
+    expect(restoreInput.value).toBe('/backups/old-encrypted.zip');
+    expect(selectFileButton).toBeDisabled();
+
+    // Second dialog resolves -> supersedes inspect #1 and starts inspect #2
+    await act(async () => {
+      dialog2.resolve('/backups/new-catalog-only.zip');
+      await dialog2.promise;
+    });
+    expect(restoreInput.value).toBe('/backups/new-catalog-only.zip');
+    expect(selectFileButton).toBeDisabled();
+
+    // Newer inspect #2 resolves first (catalog-only, no passphrase required)
+    await act(async () => {
+      inspect2.resolve({
+        has_database: true,
+        has_encrypted_identity: false,
+        has_legacy_identity: false,
+      });
+      await inspect2.promise;
+    });
+
+    await waitFor(() => {
+      expect(selectFileButton).toBeEnabled();
+      expect(screen.getByRole('button', { name: /Restore Backup/i })).toBeEnabled();
+    });
+    expect(screen.queryByLabelText(/Backup Passphrase/i)).not.toBeInTheDocument();
+
+    // Stale inspect #1 resolves late with has_encrypted_identity: true -> must be discarded
+    await act(async () => {
+      inspect1.resolve({
+        has_database: true,
+        has_encrypted_identity: true,
+        has_legacy_identity: false,
+      });
+      await inspect1.promise;
+    });
+
+    expect(restoreInput.value).toBe('/backups/new-catalog-only.zip');
+    expect(screen.queryByLabelText(/Backup Passphrase/i)).not.toBeInTheDocument();
+  });
+
+  it('ignores stale inspect_app_backup errors and keeps Select File disabled until the newer inspection finishes', async () => {
+    const dialog1 = createDeferred<string | null>();
+    const dialog2 = createDeferred<string | null>();
+    const dialogQueue = [dialog1, dialog2];
+
+    const inspect1 = createDeferred<BackupArchiveInfo>();
+    const inspect2 = createDeferred<BackupArchiveInfo>();
+
+    harness.setCommandHandler('pick_backup_restore_dialog', () => {
+      return dialogQueue.shift()?.promise ?? Promise.resolve(null);
+    });
+    harness.setCommandHandler('inspect_app_backup', (args) => {
+      if (args.filePath === '/backups/corrupt-old.zip') {
+        return inspect1.promise;
+      }
+      return inspect2.promise;
+    });
+
+    render(<BackupSettings />);
+
+    const selectFileButton = screen.getByRole('button', { name: /Select File\.\.\./i });
+    fireEvent.click(selectFileButton);
+    fireEvent.click(selectFileButton);
+
+    await act(async () => {
+      dialog1.resolve('/backups/corrupt-old.zip');
+      await dialog1.promise;
+    });
+    await act(async () => {
+      dialog2.resolve('/backups/valid-new.zip');
+      await dialog2.promise;
+    });
+
+    // Stale inspect #1 rejects while inspect #2 is still pending
+    await act(async () => {
+      inspect1.reject(new Error('Corrupt ZIP header'));
+      await Promise.resolve();
+    });
+
+    // Error must be dropped and Select File must remain disabled until inspect #2 settles
+    expect(screen.queryByText(/Could not inspect backup archive/i)).not.toBeInTheDocument();
+    expect(selectFileButton).toBeDisabled();
+
+    await act(async () => {
+      inspect2.resolve({
+        has_database: true,
+        has_encrypted_identity: true,
+        has_legacy_identity: false,
+      });
+      await inspect2.promise;
+    });
+
+    await waitFor(() => {
+      expect(selectFileButton).toBeEnabled();
+      expect(screen.getByLabelText(/Backup Passphrase/i)).toBeInTheDocument();
+    });
+    expect(screen.queryByText(/Could not inspect backup archive/i)).not.toBeInTheDocument();
   });
 });

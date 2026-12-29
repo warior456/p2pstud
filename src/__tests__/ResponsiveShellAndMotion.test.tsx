@@ -24,6 +24,7 @@ describe('Responsive drawer shell, skip link, and global reduced motion', () => 
 
   afterEach(() => {
     document.documentElement.removeAttribute('data-reduce-motion');
+    vi.restoreAllMocks();
   });
 
   it('reveals Skip to main content on first Tab press and moves focus to <main id="main-content">', async () => {
@@ -162,5 +163,51 @@ describe('Responsive drawer shell, skip link, and global reduced motion', () => 
     expect(css).toContain('@media (prefers-reduced-motion: reduce)');
     expect(css).toContain('[data-reduce-motion="true"]');
     expect(css).toContain('animation-name: none !important');
+  });
+
+  it('keeps the mobile navigation drawer open when pressing Escape while renaming a workspace', async () => {
+    const user = userEvent.setup();
+    setupTauriMock({
+      handlers: {
+        list_network_databases: () => [
+          {
+            db_file: 'private-cohort.db',
+            network_secret: 'cohort-secret-123',
+            label: 'CS Cohort',
+            file_count: 4,
+            seedable_file_count: 4,
+            is_active: true,
+            sync_enabled: true,
+          },
+        ],
+      },
+    });
+
+    render(<App />);
+
+    const menuButton = await screen.findByRole('button', { name: /Open workspace navigation/i });
+    await user.click(menuButton);
+    expect(menuButton).toHaveAttribute('aria-expanded', 'true');
+
+    // Start renaming the private workspace inside the open drawer
+    const renameBtn = await screen.findByRole('button', { name: /Rename workspace/i });
+    await user.click(renameBtn);
+
+    const renameInput = await screen.findByRole('textbox', { name: /Workspace name/i });
+    await user.click(renameInput);
+    expect(renameInput).toHaveFocus();
+
+    // First Escape cancels rename ONLY and keeps the mobile nav drawer open
+    await user.keyboard('{Escape}');
+    await waitFor(() => {
+      expect(screen.queryByRole('textbox', { name: /Workspace name/i })).not.toBeInTheDocument();
+    });
+    expect(menuButton).toHaveAttribute('aria-expanded', 'true');
+
+    // Second Escape (no longer renaming) closes the mobile nav drawer
+    await user.keyboard('{Escape}');
+    await waitFor(() => {
+      expect(menuButton).toHaveAttribute('aria-expanded', 'false');
+    });
   });
 });

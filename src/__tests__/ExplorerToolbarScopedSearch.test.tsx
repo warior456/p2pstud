@@ -1,5 +1,5 @@
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import App from '../App';
 import { setupTauriMock, MockBlobRecord } from './test-utils/tauriMock';
 
@@ -45,6 +45,10 @@ describe('Explorer Command Toolbar, Folder-Scoped Search, Loading & Empty States
   beforeEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
   });
 
   it('keeps the global header free of explorer-only search, Import ZIP, and Upload File controls across Explorer, Settings, PDF, and Markdown views', async () => {
@@ -233,5 +237,84 @@ describe('Explorer Command Toolbar, Folder-Scoped Search, Loading & Empty States
 
     fireEvent.keyDown(window, { key: '/' });
     expect(searchInput).toHaveFocus();
+  });
+
+  it('restores searchScope to folder when toggling off a Quick Filter, clicking Clear Filter, or disabling All Favorites', async () => {
+    const filesWithStar: MockBlobRecord[] = [
+      { ...COURSE_FILES[0], is_starred: false },
+      { ...COURSE_FILES[1], is_starred: false },
+      { ...COURSE_FILES[2], is_starred: true },
+    ];
+    setupTauriMock({ files: filesWithStar });
+    render(<App />);
+
+    fireEvent.click(await screen.findByText('Algorithms'));
+    expect(await screen.findByText('sorting-slides.pdf')).toBeInTheDocument();
+
+    const toolbar = screen.getByTestId('explorer-command-toolbar');
+    const thisFolderBtn = within(toolbar).getByRole('button', { name: 'This Folder' });
+    const allFoldersBtn = within(toolbar).getByRole('button', { name: 'All Folders' });
+    const docsFilterBtn = screen.getByRole('button', { name: /^Documents$/i });
+
+    // 1. Activate Documents Quick Filter -> switches to All Folders; toggle off -> restores This Folder
+    fireEvent.click(docsFilterBtn);
+    expect(allFoldersBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByTestId('breadcrumbs-global-scope-pill')).toHaveTextContent('All Folders');
+
+    fireEvent.click(docsFilterBtn);
+    expect(thisFolderBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(allFoldersBtn).toHaveAttribute('aria-pressed', 'false');
+    expect(screen.queryByTestId('breadcrumbs-global-scope-pill')).not.toBeInTheDocument();
+
+    // 2. Activate Documents Quick Filter again -> click "✕ Clear Filter" -> restores This Folder
+    fireEvent.click(docsFilterBtn);
+    expect(allFoldersBtn).toHaveAttribute('aria-pressed', 'true');
+
+    fireEvent.click(screen.getByRole('button', { name: /Clear Filter/i }));
+    expect(thisFolderBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(allFoldersBtn).toHaveAttribute('aria-pressed', 'false');
+    expect(screen.queryByTestId('breadcrumbs-global-scope-pill')).not.toBeInTheDocument();
+
+    // 3. Enable All Favorites -> switches to All Folders; disable All Favorites -> restores This Folder
+    const allFavoritesBtn = screen.getByRole('button', { name: /All Favorites/i });
+    fireEvent.click(allFavoritesBtn);
+    expect(allFoldersBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByText('Physics/quantum-notes.pdf')).toBeInTheDocument();
+
+    fireEvent.click(allFavoritesBtn);
+    expect(thisFolderBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(allFoldersBtn).toHaveAttribute('aria-pressed', 'false');
+    expect(screen.queryByTestId('breadcrumbs-global-scope-pill')).not.toBeInTheDocument();
+  });
+
+  it('clears showAllFavorites when switching searchScope back to This Folder', async () => {
+    const filesWithStar: MockBlobRecord[] = [
+      { ...COURSE_FILES[0], is_starred: false },
+      { ...COURSE_FILES[1], is_starred: false },
+      { ...COURSE_FILES[2], is_starred: true },
+    ];
+    setupTauriMock({ files: filesWithStar });
+    render(<App />);
+
+    expect(await screen.findByText('Algorithms')).toBeInTheDocument();
+
+    const toolbar = screen.getByTestId('explorer-command-toolbar');
+    const thisFolderBtn = within(toolbar).getByRole('button', { name: 'This Folder' });
+    const allFoldersBtn = within(toolbar).getByRole('button', { name: 'All Folders' });
+    const allFavoritesBtn = screen.getByRole('button', { name: /All Favorites/i });
+
+    // Enable All Favorites -> only starred file is shown and scope is All Folders
+    fireEvent.click(allFavoritesBtn);
+    expect(allFoldersBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByText('Physics/quantum-notes.pdf')).toBeInTheDocument();
+    expect(screen.queryByText('Algorithms')).not.toBeInTheDocument();
+
+    // Switch scope to This Folder -> clears showAllFavorites and restores normal folder listing
+    fireEvent.click(thisFolderBtn);
+    expect(thisFolderBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(allFoldersBtn).toHaveAttribute('aria-pressed', 'false');
+    expect(screen.queryByTestId('breadcrumbs-global-scope-pill')).not.toBeInTheDocument();
+    expect(screen.getByText('Algorithms')).toBeInTheDocument();
+    expect(screen.getByText('Physics')).toBeInTheDocument();
   });
 });
