@@ -326,6 +326,35 @@ pub async fn get_network_profile(
     })
 }
 
+async fn refresh_endpoint_network_profile(state: &AppState) {
+    crate::p2p::network_profile::invalidate_ssid_cache();
+
+    if let Some(engine) = state.snapshot_engine().await {
+        let (prof, _) = crate::p2p::network_profile::resolve_network_profile(
+            &state.db,
+            crate::p2p::network_profile::get_cached_or_detect_ssid().as_deref(),
+        );
+        crate::p2p::network_profile::apply_network_profile_to_endpoint(&engine.endpoint, prof);
+    }
+}
+
+fn attach_fallback_relays(
+    mut addr: iroh::EndpointAddr,
+    local_relays: impl IntoIterator<Item = iroh::RelayUrl>,
+) -> iroh::EndpointAddr {
+    if addr.relay_urls().next().is_none() {
+        for relay in local_relays {
+            addr = addr.with_relay_url(relay);
+        }
+        if addr.relay_urls().next().is_none() {
+            if let Ok(relay) = crate::p2p::relay::EU_RELAY_URL.parse::<iroh::RelayUrl>() {
+                addr = addr.with_relay_url(relay);
+            }
+        }
+    }
+    addr
+}
+
 /// Manually force a profile override ('auto', 'campus', or 'trusted').
 #[tauri::command]
 pub async fn set_network_profile_override(
@@ -340,15 +369,7 @@ pub async fn set_network_profile_override(
         .db
         .set_setting("network_profile_override", &p)
         .map_err(|e| sanitize_ipc_error("Save network profile override", e))?;
-    crate::p2p::network_profile::invalidate_ssid_cache();
-
-    if let Some(engine) = state.snapshot_engine().await {
-        let (prof, _) = crate::p2p::network_profile::resolve_network_profile(
-            &state.db,
-            crate::p2p::network_profile::get_cached_or_detect_ssid().as_deref(),
-        );
-        crate::p2p::network_profile::apply_network_profile_to_endpoint(&engine.endpoint, prof);
-    }
+    refresh_endpoint_network_profile(&state).await;
     Ok(())
 }
 
@@ -369,15 +390,7 @@ pub(crate) async fn add_ssid_rule_impl(
 ) -> Result<(), String> {
     crate::p2p::network_profile::save_ssid_rule(&state.db, &ssid, &profile)
         .map_err(|e| sanitize_ipc_error("Save SSID rule", e))?;
-    crate::p2p::network_profile::invalidate_ssid_cache();
-
-    if let Some(engine) = state.snapshot_engine().await {
-        let (prof, _) = crate::p2p::network_profile::resolve_network_profile(
-            &state.db,
-            crate::p2p::network_profile::get_cached_or_detect_ssid().as_deref(),
-        );
-        crate::p2p::network_profile::apply_network_profile_to_endpoint(&engine.endpoint, prof);
-    }
+    refresh_endpoint_network_profile(state).await;
     Ok(())
 }
 
@@ -408,15 +421,7 @@ pub(crate) async fn delete_ssid_rule_impl(
 ) -> Result<(), String> {
     crate::p2p::network_profile::delete_ssid_rule_db(&state.db, &ssid)
         .map_err(|e| sanitize_ipc_error("Delete SSID rule", e))?;
-    crate::p2p::network_profile::invalidate_ssid_cache();
-
-    if let Some(engine) = state.snapshot_engine().await {
-        let (prof, _) = crate::p2p::network_profile::resolve_network_profile(
-            &state.db,
-            crate::p2p::network_profile::get_cached_or_detect_ssid().as_deref(),
-        );
-        crate::p2p::network_profile::apply_network_profile_to_endpoint(&engine.endpoint, prof);
-    }
+    refresh_endpoint_network_profile(state).await;
     Ok(())
 }
 
@@ -430,15 +435,10 @@ pub async fn verify_single_peer_online(
         return false;
     };
 
-    let mut addr = iroh::EndpointAddr::from(peer_id);
-    for relay in endpoint.addr().relay_urls() {
-        addr = addr.with_relay_url(relay.clone());
-    }
-    if addr.relay_urls().next().is_none() {
-        if let Ok(relay) = crate::p2p::relay::EU_RELAY_URL.parse::<iroh::RelayUrl>() {
-            addr = addr.with_relay_url(relay);
-        }
-    }
+    let addr = attach_fallback_relays(
+        iroh::EndpointAddr::from(peer_id),
+        endpoint.addr().relay_urls().cloned(),
+    );
 
     let start_gen = db.network_generation();
     let alpn = crate::p2p::sync::get_sync_alpn(db);
@@ -679,16 +679,10 @@ where
                 .into_iter()
                 .filter(|peer_id| peer_id.to_string() != our_node_id)
                 .map(|peer_id| {
-                    let mut addr = iroh::EndpointAddr::from(peer_id);
-                    for relay in &local_relays {
-                        addr = addr.with_relay_url(relay.clone());
-                    }
-                    if addr.relay_urls().next().is_none() {
-                        if let Ok(relay) = crate::p2p::relay::EU_RELAY_URL.parse::<iroh::RelayUrl>() {
-                            addr = addr.with_relay_url(relay);
-                        }
-                    }
-                    addr
+                    attach_fallback_relays(
+                        iroh::EndpointAddr::from(peer_id),
+                        local_relays.iter().cloned(),
+                    )
                 })
                 .collect();
         crate::p2p::sync::sync_catalog_with_peers(
@@ -733,17 +727,8 @@ where
     if let Ok(Some(bootstrap)) = state.db.get_setting("bootstrap_peer") {
         let trimmed = bootstrap.trim();
         if !trimmed.is_empty() {
-            if let Ok(mut addr) = parse_peer_address(trimmed, None) {
-                if addr.relay_urls().next().is_none() {
-                    for relay in engine.endpoint.addr().relay_urls() {
-                        addr = addr.with_relay_url(relay.clone());
-                    }
-                    if addr.relay_urls().next().is_none() {
-                        if let Ok(relay) = crate::p2p::relay::EU_RELAY_URL.parse::<iroh::RelayUrl>() {
-                            addr = addr.with_relay_url(relay);
-                        }
-                    }
-                }
+            if let Ok(addr) = parse_peer_address(trimmed, None) {
+                let addr = attach_fallback_relays(addr, engine.endpoint.addr().relay_urls().cloned());
                 // SECURITY (AUDIT-11): Strip direct IP:port addresses on Campus/Privacy Shield
                 // before syncing OR dialing the blob protocol.
                 let addr = crate::p2p::network_profile::sanitize_endpoint_addr(
@@ -1388,5 +1373,45 @@ mod tests {
         );
 
         crate::p2p::sync::clear_active_peers();
+    }
+
+    #[test]
+    fn attach_fallback_relays_preserves_existing_relay_urls() {
+        let peer_id = iroh::SecretKey::generate().public();
+        let existing_relay: iroh::RelayUrl = "https://usw1-1.relay.n0.iroh.link/".parse().unwrap();
+        let local_relay: iroh::RelayUrl = "https://aps1-1.relay.n0.iroh.link/".parse().unwrap();
+
+        let addr = iroh::EndpointAddr::from(peer_id).with_relay_url(existing_relay.clone());
+        let result = attach_fallback_relays(addr, [local_relay]);
+        let relays: Vec<iroh::RelayUrl> = result.relay_urls().cloned().collect();
+
+        assert_eq!(relays, vec![existing_relay]);
+    }
+
+    #[test]
+    fn attach_fallback_relays_attaches_local_relays_when_missing() {
+        let peer_id = iroh::SecretKey::generate().public();
+        let local_relay_1: iroh::RelayUrl = "https://usw1-1.relay.n0.iroh.link/".parse().unwrap();
+        let local_relay_2: iroh::RelayUrl = "https://aps1-1.relay.n0.iroh.link/".parse().unwrap();
+
+        let addr = iroh::EndpointAddr::from(peer_id);
+        let result = attach_fallback_relays(addr, [local_relay_1.clone(), local_relay_2.clone()]);
+        let relays: Vec<iroh::RelayUrl> = result.relay_urls().cloned().collect();
+
+        assert!(relays.contains(&local_relay_1));
+        assert!(relays.contains(&local_relay_2));
+        assert_eq!(relays.len(), 2);
+    }
+
+    #[test]
+    fn attach_fallback_relays_falls_back_to_eu_relay_when_none_available() {
+        let peer_id = iroh::SecretKey::generate().public();
+        let eu_relay: iroh::RelayUrl = crate::p2p::relay::EU_RELAY_URL.parse().unwrap();
+
+        let addr = iroh::EndpointAddr::from(peer_id);
+        let result = attach_fallback_relays(addr, std::iter::empty());
+        let relays: Vec<iroh::RelayUrl> = result.relay_urls().cloned().collect();
+
+        assert_eq!(relays, vec![eu_relay]);
     }
 }
