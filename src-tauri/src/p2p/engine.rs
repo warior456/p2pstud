@@ -933,31 +933,36 @@ impl IrohEngine {
 
     /// Load or rebuild the local redb BlobStore safely once.
     pub async fn load_store(blob_dir: &Path) -> Result<BlobStore> {
-        std::fs::create_dir_all(blob_dir)?;
+        tokio::fs::create_dir_all(blob_dir).await?;
         match BlobStore::load(blob_dir).await {
             Ok(s) => Ok(s),
             Err(e) => {
                 let err_str = e.to_string();
                 if Self::is_legacy_redb_error(&err_str) {
                     tracing::warn!("Incompatible legacy blob store index detected ({err_str}). Backing up legacy index and rebuilding redb store...");
-                    let old_db = blob_dir.join("blobs.db");
-                    if old_db.exists() {
-                        let ts = crate::storage::blob_tracker::now_unix();
-                        let mut backup = blob_dir.join(format!("blobs.db.v2.{ts}.bak"));
-                        let mut suffix = 1u32;
-                        while backup.exists() && suffix < 1000 {
-                            backup = blob_dir.join(format!("blobs.db.v2.{ts}.{suffix}.bak"));
-                            suffix += 1;
+                    let blob_dir_owned = blob_dir.to_path_buf();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let old_db = blob_dir_owned.join("blobs.db");
+                        if old_db.exists() {
+                            let ts = crate::storage::blob_tracker::now_unix();
+                            let mut backup = blob_dir_owned.join(format!("blobs.db.v2.{ts}.bak"));
+                            let mut suffix = 1u32;
+                            while backup.exists() && suffix < 1000 {
+                                backup =
+                                    blob_dir_owned.join(format!("blobs.db.v2.{ts}.{suffix}.bak"));
+                                suffix += 1;
+                            }
+                            if let Err(rename_err) = std::fs::rename(&old_db, &backup) {
+                                tracing::warn!(
+                                    error = %rename_err,
+                                    old_db = %old_db.display(),
+                                    backup = %backup.display(),
+                                    "Failed to back up legacy blob store index before rebuild"
+                                );
+                            }
                         }
-                        if let Err(rename_err) = std::fs::rename(&old_db, &backup) {
-                            tracing::warn!(
-                                error = %rename_err,
-                                old_db = %old_db.display(),
-                                backup = %backup.display(),
-                                "Failed to back up legacy blob store index before rebuild"
-                            );
-                        }
-                    }
+                    })
+                    .await;
                     Ok(BlobStore::load(blob_dir).await?)
                 } else {
                     Err(e.into())
@@ -969,16 +974,26 @@ impl IrohEngine {
     /// Start an Iroh node using a preloaded BlobStore.
     /// Loads or creates a persistent identity and begins listening for incoming QUIC connections.
     pub async fn start(data_dir: &Path, db: Arc<Database>, store: BlobStore) -> Result<Self> {
-        // 1. Load persistent Ed25519 identity.
-        let secret_key: SecretKey = load_or_create_secret_key(data_dir)?;
+        // 1. Load persistent Ed25519 identity and initial network/relay config off Tokio workers.
+        let data_dir_owned = data_dir.to_path_buf();
+        let db_init = db.clone();
+        let (secret_key, relay_url, initial_profile) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let secret_key = load_or_create_secret_key(&data_dir_owned)?;
+            let relay_url = db_init
+                .get_setting("relay_url")
+                .unwrap_or_default()
+                .unwrap_or_default();
+            let (initial_profile, _) = crate::p2p::network_profile::resolve_network_profile(
+                &db_init,
+                crate::p2p::network_profile::get_cached_or_detect_ssid().as_deref(),
+            );
+            Ok((secret_key, relay_url, initial_profile))
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("IrohEngine startup initialization task panicked: {e}"))??;
         let node_id = secret_key.public();
 
         // 2. Resolve relay URL from settings (defaults to EU/US global relay pool).
-        let relay_url = db
-            .get_setting("relay_url")
-            .unwrap_or_default()
-            .unwrap_or_default();
-
         let (relay_mode, relay_display) = crate::p2p::relay::build_relay_mode(&relay_url);
 
         tracing::info!(%node_id, relay = %relay_display, "Starting Iroh node");
@@ -988,11 +1003,6 @@ impl IrohEngine {
         // alerts (such as unauthorized UPnP port forwards classified as BitTorrent distribution).
         // Check current network profile: on Campus networks, use AddrFilter::relay_only() so all
         // peer traffic strictly tunnels through port 443 HTTPS relay, avoiding suspicious high-port UDP probes.
-        let (initial_profile, _) = crate::p2p::network_profile::resolve_network_profile(
-            &db,
-            crate::p2p::network_profile::get_cached_or_detect_ssid().as_deref(),
-        );
-
         let initial_addr_filter = match initial_profile {
             crate::p2p::network_profile::NetworkProfile::Campus => {
                 crate::p2p::network_profile::set_campus_stealth_flag(true);

@@ -2227,76 +2227,11 @@ pub(crate) fn record_authenticated_swarm_peer_at(
 
 type PeerRateLimiterMap = std::collections::HashMap<iroh::EndpointId, (u32, std::time::Instant)>;
 
-/// Per-peer fixed-window rate limiter with bounded memory and fail-closed mutex handling.
-#[derive(Debug)]
-pub(crate) struct PeerRateLimiter {
-    entries: std::sync::Mutex<PeerRateLimiterMap>,
-    max_per_window: u32,
-    window: std::time::Duration,
-    max_tracked_peers: usize,
-}
-
-impl PeerRateLimiter {
-    const DEFAULT_MAX_TRACKED_PEERS: usize = 4096;
-
-    pub(crate) fn new(max_per_window: u32, window: std::time::Duration) -> Self {
-        Self {
-            entries: std::sync::Mutex::new(std::collections::HashMap::new()),
-            max_per_window,
-            window,
-            max_tracked_peers: Self::DEFAULT_MAX_TRACKED_PEERS,
-        }
-    }
-
-    pub(crate) fn check(&self, peer_id: iroh::EndpointId) -> bool {
-        self.check_at(peer_id, std::time::Instant::now())
-    }
-
-    pub(crate) fn check_at(&self, peer_id: iroh::EndpointId, now: std::time::Instant) -> bool {
-        // SECURITY (AUDIT-07): Fail closed on poisoned mutex rather than bypassing rate limit.
-        let mut lock = match self.entries.lock() {
-            Ok(guard) => guard,
-            Err(_) => return false,
-        };
-
-        // Periodically evict stale entries to bound memory usage under ephemeral-key floods.
-        if lock.len() >= 1024 {
-            lock.retain(|_, (_, ts)| now.duration_since(*ts) <= self.window * 2);
-        }
-        if !lock.contains_key(&peer_id) && lock.len() >= self.max_tracked_peers {
-            // Prune expired windows first before evicting active peers.
-            lock.retain(|_, (_, ts)| now.duration_since(*ts) <= self.window);
-            if lock.len() >= self.max_tracked_peers {
-                // SECURITY (AUDIT-43): Prefer evicting the oldest under-limit peer so single-request
-                // ephemeral floods cannot reset active rate-limit bans; fall back to oldest overall.
-                let evict_key = lock
-                    .iter()
-                    .filter(|(_, (count, _))| *count < self.max_per_window)
-                    .min_by_key(|(_, (_, ts))| *ts)
-                    .or_else(|| lock.iter().min_by_key(|(_, (_, ts))| *ts))
-                    .map(|(k, _)| *k);
-                if let Some(oldest_key) = evict_key {
-                    lock.remove(&oldest_key);
-                }
-            }
-        }
-
-        let entry = lock.entry(peer_id).or_insert((0, now));
-        if now.duration_since(entry.1) > self.window {
-            *entry = (1, now);
-            true
-        } else if entry.0 < self.max_per_window {
-            entry.0 += 1;
-            true
-        } else {
-            false
-        }
-    }
-}
+pub(crate) use crate::p2p::rate_limit::PeerRateLimiter;
 
 fn peer_sync_rate_limiter() -> &'static PeerRateLimiter {
     static LIMITER: std::sync::OnceLock<PeerRateLimiter> = std::sync::OnceLock::new();
-    LIMITER.get_or_init(|| PeerRateLimiter::new(40, std::time::Duration::from_secs(10)))
+    LIMITER.get_or_init(PeerRateLimiter::default_limits)
 }
 
 fn check_peer_sync_rate_limit(peer_id: iroh::EndpointId) -> bool {
@@ -2309,7 +2244,7 @@ fn check_peer_sync_rate_limit(peer_id: iroh::EndpointId) -> bool {
 /// long-lived QUIC connection.
 pub(crate) fn peer_blob_stream_rate_limiter() -> &'static Arc<PeerRateLimiter> {
     static LIMITER: std::sync::OnceLock<Arc<PeerRateLimiter>> = std::sync::OnceLock::new();
-    LIMITER.get_or_init(|| Arc::new(PeerRateLimiter::new(120, std::time::Duration::from_secs(10))))
+    LIMITER.get_or_init(|| Arc::new(PeerRateLimiter::default_stream_limits()))
 }
 
 fn register_active_peer_in_swarm_gen(
@@ -2847,7 +2782,7 @@ async fn perform_private_swarm_auth_with_key(
 ) -> Result<()> {
     let my_id_str = our_node_id.to_string();
     let peer_id_str = peer_id.to_string();
-    let nonce = SecretKey::generate().to_bytes();
+    let nonce: [u8; 32] = rand::RngExt::random(&mut rand::rng());
     let client_mac =
         compute_swarm_auth_mac_with_key(auth_key, "client", &my_id_str, &peer_id_str, &nonce);
 
@@ -2912,32 +2847,84 @@ pub async fn perform_private_swarm_auth(
         .await
 }
 
+/// Safety margin subtracted from `SWARM_AUTH_TTL` when deciding whether to skip a
+/// redundant outbound `ensure_private_swarm_auth` handshake via the local TTL cache.
+const OUTBOUND_AUTH_CACHE_MARGIN: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Returns true if `peer_id` has a fresh cached authentication entry for `(swarm_id, active_gen)`
+/// with at least `OUTBOUND_AUTH_CACHE_MARGIN` remaining before expiry.
+pub fn is_peer_authenticated_for_swarm(
+    peer_id: iroh::EndpointId,
+    swarm_id: SwarmId,
+    active_gen: u64,
+) -> bool {
+    let Ok(lock) = authenticated_swarm_peers().read() else {
+        return false;
+    };
+    let Some(&(gen, auth_ts)) = lock.get(&(peer_id, swarm_id)) else {
+        return false;
+    };
+    if gen != active_gen {
+        return false;
+    }
+    let effective_ttl = SWARM_AUTH_TTL.saturating_sub(OUTBOUND_AUTH_CACHE_MARGIN);
+    std::time::Instant::now().saturating_duration_since(auth_ts) < effective_ttl
+}
+
+/// Remove a cached authentication entry for `(peer_id, swarm_id)` so the next outbound
+/// download attempt performs a fresh `SwarmAuthChallenge` handshake (e.g. after remote restart).
+pub fn invalidate_authenticated_swarm_peer(peer_id: iroh::EndpointId, swarm_id: SwarmId) {
+    if let Ok(mut lock) = authenticated_swarm_peers().write() {
+        lock.remove(&(peer_id, swarm_id));
+    }
+}
+
 /// On private swarms (`network_secret` set), perform a mutual `SwarmAuthChallenge` handshake
 /// over the active private `sync_alpn` before dialing `iroh_blobs::ALPN`, so both peers verify
 /// knowledge of `network_secret` even for transitive seeders or after a peer restart.
+///
+/// Consults the `authenticated_swarm_peers` TTL cache first to avoid redundant handshakes on
+/// repeated downloads from the same peer within the active swarm generation.
 pub async fn ensure_private_swarm_auth(
     endpoint: &Endpoint,
     db: &Database,
     peer_id: iroh::EndpointId,
 ) {
+    ensure_private_swarm_auth_with_mode(endpoint, db, peer_id, false).await;
+}
+
+/// Perform `ensure_private_swarm_auth`, optionally bypassing the local TTL cache (`force_refresh`)
+/// when a remote peer may have restarted and forgotten our previous session.
+async fn ensure_private_swarm_auth_with_mode(
+    endpoint: &Endpoint,
+    db: &Database,
+    peer_id: iroh::EndpointId,
+    force_refresh: bool,
+) -> bool {
     let start_gen = db.network_generation();
+    let swarm_id = db.swarm_id();
     let secret = db
         .get_setting("network_secret")
         .unwrap_or_default()
         .unwrap_or_default();
     if secret.trim().is_empty() {
-        return;
+        return false;
+    }
+    if !force_refresh && is_peer_authenticated_for_swarm(peer_id, swarm_id, start_gen) {
+        return true;
     }
     let alpn = derive_sync_alpn(&secret);
     let Ok(auth_key) = derive_swarm_auth_key_async(secret).await else {
         tracing::warn!("Failed to derive private swarm auth key; aborting auth handshake");
-        return;
+        return false;
     };
     if db.network_generation() != start_gen {
-        return;
+        return false;
     }
-    let peer_addr = crate::p2p::network_profile::sanitize_endpoint_addr(
+    let ssid = crate::p2p::network_profile::get_cached_or_detect_ssid_async().await;
+    let peer_addr = crate::p2p::network_profile::sanitize_endpoint_addr_with_ssid(
         db,
+        ssid.as_deref(),
         EndpointAddr::from(peer_id),
         endpoint.addr().relay_urls().cloned(),
     );
@@ -2966,6 +2953,112 @@ pub async fn ensure_private_swarm_auth(
         }
     })
     .await;
+    false
+}
+
+/// Default batch size when querying candidate seeders concurrently for a blob download.
+pub const DEFAULT_BLOB_DOWNLOAD_PEER_BATCH: usize = 3;
+
+/// Authenticate (using the TTL cache with automatic re-auth on cached failure) and race bounded
+/// batches of candidate peers to download `parsed_hash` into `store`.
+/// Returns the first winning `EndpointId` whose download completed, or `None`.
+pub async fn download_blob_from_peers_batched(
+    endpoint: &Endpoint,
+    store: &iroh_blobs::store::fs::FsStore,
+    db: &Arc<Database>,
+    parsed_hash: iroh_blobs::Hash,
+    candidates: &[iroh::EndpointId],
+    expected_gen: Option<u64>,
+    per_attempt_timeout: std::time::Duration,
+) -> Option<iroh::EndpointId> {
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let swarm_id = db.swarm_id();
+    let is_private = !db.is_open_swarm();
+
+    for batch in candidates.chunks(DEFAULT_BLOB_DOWNLOAD_PEER_BATCH) {
+        if let Some(gen) = expected_gen {
+            if db.network_generation() != gen {
+                return None;
+            }
+        }
+
+        let mut join_set: tokio::task::JoinSet<Option<iroh::EndpointId>> =
+            tokio::task::JoinSet::new();
+
+        for &peer_id in batch {
+            let ep = endpoint.clone();
+            let st = store.clone();
+            let db_clone = db.clone();
+            join_set.spawn(async move {
+                if let Some(gen) = expected_gen {
+                    if db_clone.network_generation() != gen {
+                        return None;
+                    }
+                }
+                let used_cached_auth =
+                    ensure_private_swarm_auth_with_mode(&ep, &db_clone, peer_id, false).await;
+                if let Some(gen) = expected_gen {
+                    if db_clone.network_generation() != gen {
+                        return None;
+                    }
+                }
+
+                let downloader = st.downloader(&ep);
+                if matches!(
+                    tokio::time::timeout(
+                        per_attempt_timeout,
+                        downloader.download(parsed_hash, vec![peer_id]),
+                    )
+                    .await,
+                    Ok(Ok(()))
+                ) {
+                    return Some(peer_id);
+                }
+
+                // If we skipped the auth handshake via the local TTL cache and the remote peer
+                // restarted (forgetting our auth), invalidate the cache entry and retry once.
+                if is_private && used_cached_auth {
+                    if let Some(gen) = expected_gen {
+                        if db_clone.network_generation() != gen {
+                            return None;
+                        }
+                    }
+                    invalidate_authenticated_swarm_peer(peer_id, swarm_id);
+                    ensure_private_swarm_auth_with_mode(&ep, &db_clone, peer_id, true).await;
+                    if let Some(gen) = expected_gen {
+                        if db_clone.network_generation() != gen {
+                            return None;
+                        }
+                    }
+                    let retry_downloader = st.downloader(&ep);
+                    if matches!(
+                        tokio::time::timeout(
+                            per_attempt_timeout,
+                            retry_downloader.download(parsed_hash, vec![peer_id]),
+                        )
+                        .await,
+                        Ok(Ok(()))
+                    ) {
+                        return Some(peer_id);
+                    }
+                }
+
+                None
+            });
+        }
+
+        while let Some(res) = join_set.join_next().await {
+            if let Ok(Some(winner)) = res {
+                join_set.abort_all();
+                return Some(winner);
+            }
+        }
+    }
+
+    None
 }
 
 /// Rate limit incoming blob connections per peer (AUDIT-27).
@@ -3117,6 +3210,44 @@ where
     ordered.into_iter().flatten().collect()
 }
 
+/// Precomputed local catalog & tombstone snapshot shared via `Arc` across all peer tasks
+/// within a single `fan_out_peer_sync` round so SQLite and BLAKE3 digests are computed once.
+struct SyncCatalogSnapshot {
+    generation: u64,
+    tombstones: Vec<DeletionTombstone>,
+    entries: Vec<CompactCatalogEntry>,
+    catalog_digest: String,
+    tombstone_digest: String,
+}
+
+async fn build_sync_catalog_snapshot(
+    db: &Arc<Database>,
+    store: Option<&iroh_blobs::store::fs::FsStore>,
+    my_node_id: &str,
+    start_gen: u64,
+) -> Result<SyncCatalogSnapshot> {
+    let db_tomb = db.clone();
+    let tombstones = tokio::task::spawn_blocking(move || {
+        db_tomb
+            .run_for_generation(start_gen, || {
+                list_tombstones_limited(&db_tomb, SYNC_BATCH_LIMIT).unwrap_or_default()
+            })
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default();
+    let entries = load_sync_catalog_entries(db, store, my_node_id).await?;
+    let catalog_digest = compute_catalog_digest(&entries);
+    let tombstone_digest = compute_tombstone_digest(&tombstones);
+    Ok(SyncCatalogSnapshot {
+        generation: start_gen,
+        tombstones,
+        entries,
+        catalog_digest,
+        tombstone_digest,
+    })
+}
+
 async fn fan_out_peer_sync(
     endpoint: &Endpoint,
     db: &Arc<Database>,
@@ -3130,6 +3261,22 @@ async fn fan_out_peer_sync(
         return;
     }
 
+    let swarm_id = db.swarm_id();
+    let has_eligible_peer = !respect_cooldown
+        || peer_addrs.iter().any(|addr| {
+            is_peer_sync_due_for_swarm(addr.id, swarm_id, DEFAULT_PEER_SYNC_COOLDOWN)
+        });
+    if !has_eligible_peer {
+        return;
+    }
+
+    let start_gen = db.network_generation();
+    let my_node_id = endpoint.id().to_string();
+    let shared_snapshot = build_sync_catalog_snapshot(db, store, &my_node_id, start_gen)
+        .await
+        .ok()
+        .map(Arc::new);
+
     let endpoint = endpoint.clone();
     let db = db.clone();
     let store = store.cloned();
@@ -3142,11 +3289,27 @@ async fn fan_out_peer_sync(
             let endpoint = endpoint.clone();
             let db = db.clone();
             let store = store.clone();
+            let snapshot = shared_snapshot.clone();
             async move {
                 if respect_cooldown {
-                    let _ = sync_catalog_with_peer_if_due(&endpoint, &db, store.as_ref(), addr).await;
+                    let _ = sync_catalog_with_peer_if_due_with_snapshot(
+                        &endpoint,
+                        &db,
+                        store.as_ref(),
+                        addr,
+                        DEFAULT_PEER_SYNC_COOLDOWN,
+                        snapshot,
+                    )
+                    .await;
                 } else {
-                    let _ = sync_catalog_with_peer(&endpoint, &db, store.as_ref(), addr).await;
+                    let _ = sync_catalog_with_peer_with_snapshot(
+                        &endpoint,
+                        &db,
+                        store.as_ref(),
+                        addr,
+                        snapshot,
+                    )
+                    .await;
                 }
             }
         },
@@ -3242,6 +3405,16 @@ pub async fn sync_catalog_with_peer(
     store: Option<&iroh_blobs::store::fs::FsStore>,
     peer_addr: EndpointAddr,
 ) -> Result<()> {
+    sync_catalog_with_peer_with_snapshot(endpoint, db, store, peer_addr, None).await
+}
+
+async fn sync_catalog_with_peer_with_snapshot(
+    endpoint: &Endpoint,
+    db: &Arc<Database>,
+    store: Option<&iroh_blobs::store::fs::FsStore>,
+    peer_addr: EndpointAddr,
+    precomputed_snapshot: Option<Arc<SyncCatalogSnapshot>>,
+) -> Result<()> {
     // SECURITY (F-03): Capture generation and secret BEFORE dialing so a network switch
     // mid-flight can never write open-swarm data or auth entries into the new private swarm.
     let start_gen = db.network_generation();
@@ -3261,11 +3434,12 @@ pub async fn sync_catalog_with_peer(
         return Ok(());
     }
 
-    let peer_addr = crate::p2p::network_profile::sanitize_endpoint_addr(
-        db,
+    let peer_addr = crate::p2p::network_profile::sanitize_endpoint_addr_async(
+        db.clone(),
         peer_addr,
-        endpoint.addr().relay_urls().cloned(),
-    );
+        endpoint.addr().relay_urls().cloned().collect(),
+    )
+    .await;
     let peer_id_str = peer_addr.id.to_string();
     let connect_timeout = std::time::Duration::from_secs(10);
     let io_timeout = std::time::Duration::from_secs(15);
@@ -3366,15 +3540,11 @@ pub async fn sync_catalog_with_peer(
     };
 
     let digest_fut = async {
-        // Load local top-500 tombstones and lean catalog entries once for digest negotiation
-        let my_tombstones = db
-            .run_for_generation(start_gen, || {
-                list_tombstones_limited(db, SYNC_BATCH_LIMIT).unwrap_or_default()
-            })
-            .unwrap_or_default();
-        let my_entries = load_sync_catalog_entries(db, store, &my_node_id).await?;
-        let my_catalog_digest = compute_catalog_digest(&my_entries);
-        let my_tombstone_digest = compute_tombstone_digest(&my_tombstones);
+        // Reuse shared round snapshot when available and generation-matched; otherwise compute once.
+        let snapshot = match precomputed_snapshot {
+            Some(snap) if snap.generation == start_gen => snap,
+            _ => Arc::new(build_sync_catalog_snapshot(db, store, &my_node_id, start_gen).await?),
+        };
 
         // 1. Attempt 1-RTT digest negotiation with updated peers.
         // Older peers fail JSON deserialization of CatalogDigestCheck and close the stream with 0 bytes,
@@ -3384,8 +3554,8 @@ pub async fn sync_catalog_with_peer(
             tokio::time::timeout(io_timeout, connection.open_bi()).await
         {
             let d_msg = SyncMessage::CatalogDigestCheck {
-                catalog_digest: my_catalog_digest,
-                tombstone_digest: my_tombstone_digest,
+                catalog_digest: snapshot.catalog_digest.clone(),
+                tombstone_digest: snapshot.tombstone_digest.clone(),
             };
             if let Ok(d_bytes) = serde_json::to_vec(&d_msg) {
                 let d_len = d_bytes.len() as u64;
@@ -3415,7 +3585,7 @@ pub async fn sync_catalog_with_peer(
             }
         }
 
-        Ok::<_, anyhow::Error>((my_tombstones, my_entries, digest_reply))
+        Ok::<_, anyhow::Error>((snapshot, digest_reply))
     };
 
     let ((), digest_res) = tokio::join!(announce_fut, digest_fut);
@@ -3423,7 +3593,7 @@ pub async fn sync_catalog_with_peer(
         connection.close(4u32.into(), b"network_switched");
         return Ok(());
     }
-    let (my_tombstones, mut my_entries, digest_reply) = digest_res?;
+    let (snapshot, digest_reply) = digest_res?;
 
     let (use_legacy_fallback, need_tombstones, need_catalog) = match digest_reply {
         Some((catalog_matches, tombstone_matches)) => (false, !tombstone_matches, !catalog_matches),
@@ -3435,11 +3605,13 @@ pub async fn sync_catalog_with_peer(
         return Ok(());
     }
 
+    let mut refreshed_entries: Option<Vec<CompactCatalogEntry>> = None;
+
     // 2. Synchronize cryptographically signed deletion tombstones first when needed
     // so any files deleted by their legitimate owners are purged locally and remotely before catalog exchange
     if need_tombstones {
         if let Ok(Ok((mut t_send, mut t_recv))) = tokio::time::timeout(io_timeout, connection.open_bi()).await {
-            let t_msg = SyncMessage::TombstoneDump(my_tombstones);
+            let t_msg = SyncMessage::TombstoneDump(snapshot.tombstones.clone());
             if let Ok(t_bytes) = serde_json::to_vec(&t_msg) {
                 let t_len = t_bytes.len() as u64;
                 if tokio::time::timeout(io_timeout, t_send.write_all(&t_bytes)).await.is_ok() {
@@ -3457,7 +3629,8 @@ pub async fn sync_catalog_with_peer(
                             return Ok(());
                         }
                         if applied > 0 && need_catalog {
-                            my_entries = load_sync_catalog_entries(db, store, &my_node_id).await?;
+                            refreshed_entries =
+                                Some(load_sync_catalog_entries(db, store, &my_node_id).await?);
                         }
                     }
                 }
@@ -3474,6 +3647,8 @@ pub async fn sync_catalog_with_peer(
         record_peer_synced_for_gen(peer_addr.id, start_gen, db);
         return Ok(());
     }
+
+    let my_entries = refreshed_entries.unwrap_or_else(|| snapshot.entries.clone());
 
     let (mut send, mut recv) = tokio::time::timeout(io_timeout, connection.open_bi())
         .await
@@ -3569,6 +3744,18 @@ pub async fn sync_catalog_with_peer_if_due_with_cooldown(
     peer_addr: EndpointAddr,
     cooldown: std::time::Duration,
 ) -> Result<PeerSyncOutcome> {
+    sync_catalog_with_peer_if_due_with_snapshot(endpoint, db, store, peer_addr, cooldown, None)
+        .await
+}
+
+async fn sync_catalog_with_peer_if_due_with_snapshot(
+    endpoint: &Endpoint,
+    db: &Arc<Database>,
+    store: Option<&iroh_blobs::store::fs::FsStore>,
+    peer_addr: EndpointAddr,
+    cooldown: std::time::Duration,
+    precomputed_snapshot: Option<Arc<SyncCatalogSnapshot>>,
+) -> Result<PeerSyncOutcome> {
     let swarm_id = db.swarm_id();
     let _guard = match try_acquire_peer_sync_guard_for_swarm(peer_addr.id, swarm_id, cooldown) {
         Ok(guard) => guard,
@@ -3583,7 +3770,8 @@ pub async fn sync_catalog_with_peer_if_due_with_cooldown(
     };
 
     // Mutex is NOT held across `.await`; `_guard` releases `in_flight` on drop (including error/timeout/panic).
-    sync_catalog_with_peer(endpoint, db, store, peer_addr).await?;
+    sync_catalog_with_peer_with_snapshot(endpoint, db, store, peer_addr, precomputed_snapshot)
+        .await?;
     Ok(PeerSyncOutcome::Synced)
 }
 
@@ -3710,6 +3898,13 @@ async fn broadcast_catalog_event_inner(
     let local_relays: Vec<iroh::RelayUrl> = local_addr.relay_urls().cloned().collect();
     let our_id = endpoint.id();
 
+    // Bound concurrent outbound QUIC broadcast dials so large swarms cannot spawn
+    // unbounded simultaneous QUIC handshakes.
+    const MAX_CONCURRENT_CATALOG_BROADCASTS: usize = 16;
+    let broadcast_sem = Arc::new(tokio::sync::Semaphore::new(
+        MAX_CONCURRENT_CATALOG_BROADCASTS,
+    ));
+
     let mut handles = Vec::with_capacity(peers.len());
     for peer_id in peers {
         let peer_addr = build_broadcast_peer_addr(peer_id, relay_only, &local_relays);
@@ -3717,14 +3912,18 @@ async fn broadcast_catalog_event_inner(
         let payload = bytes.clone();
         let proto = alpn_vec.clone();
         let key_opt = auth_key;
+        let sem = broadcast_sem.clone();
         handles.push(tokio::spawn(async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return false;
+            };
             let task_timeout = std::time::Duration::from_secs(10);
             let res = tokio::time::timeout(task_timeout, async move {
                 if let Ok(conn) = ep.connect(peer_addr, &proto).await {
                     if let Some(ref key) = key_opt {
                         let my_id_str = our_id.to_string();
                         let peer_id_str = peer_id.to_string();
-                        let nonce = SecretKey::generate().to_bytes();
+                        let nonce: [u8; 32] = rand::RngExt::random(&mut rand::rng());
                         let client_mac = compute_swarm_auth_mac_with_key(
                             key,
                             "client",
@@ -3951,8 +4150,7 @@ mod tests {
         let active_under_limit = SecretKey::generate().public();
         let active_throttled = SecretKey::generate().public();
 
-        {
-            let mut map = limiter.entries.lock().unwrap();
+        limiter.with_entries_mut(|map| {
             map.insert(expired, (1, base));
             map.insert(active_under_limit, (1, now));
             map.insert(active_throttled, (40, now));
@@ -3960,25 +4158,26 @@ mod tests {
                 map.insert(SecretKey::generate().public(), (1, now));
             }
             assert_eq!(map.len(), PeerRateLimiter::DEFAULT_MAX_TRACKED_PEERS);
-        }
+        });
 
         let overflow = SecretKey::generate().public();
         assert!(limiter.check_at(overflow, now));
 
-        let map = limiter.entries.lock().unwrap();
-        assert_eq!(map.len(), PeerRateLimiter::DEFAULT_MAX_TRACKED_PEERS);
-        assert!(
-            !map.contains_key(&expired),
-            "expired entry should be pruned at capacity before evicting active peers"
-        );
-        assert!(
-            map.contains_key(&active_under_limit),
-            "active under-limit peer should be preserved when expired entries can be pruned"
-        );
-        assert!(
-            map.contains_key(&active_throttled),
-            "active throttled peer should be preserved when expired entries can be pruned"
-        );
+        limiter.with_entries_mut(|map| {
+            assert_eq!(map.len(), PeerRateLimiter::DEFAULT_MAX_TRACKED_PEERS);
+            assert!(
+                !map.contains_key(&expired),
+                "expired entry should be pruned at capacity before evicting active peers"
+            );
+            assert!(
+                map.contains_key(&active_under_limit),
+                "active under-limit peer should be preserved when expired entries can be pruned"
+            );
+            assert!(
+                map.contains_key(&active_throttled),
+                "active throttled peer should be preserved when expired entries can be pruned"
+            );
+        });
     }
 
     #[test]
@@ -4008,7 +4207,7 @@ mod tests {
         }
 
         assert_eq!(
-            limiter.entries.lock().unwrap().len(),
+            limiter.tracked_len(),
             PeerRateLimiter::DEFAULT_MAX_TRACKED_PEERS
         );
         assert!(
@@ -4022,31 +4221,28 @@ mod tests {
         let limiter = PeerRateLimiter::new(40, std::time::Duration::from_secs(10));
         let t0 = std::time::Instant::now();
         let first = SecretKey::generate().public();
-        {
-            let mut map = limiter.entries.lock().unwrap();
+        limiter.with_entries_mut(|map| {
             map.insert(first, (40, t0));
-        }
+        });
         assert!(!limiter.check_at(first, t0));
 
         let t1 = t0 + std::time::Duration::from_millis(1);
-        {
-            let mut map = limiter.entries.lock().unwrap();
+        limiter.with_entries_mut(|map| {
             for _ in 1..PeerRateLimiter::DEFAULT_MAX_TRACKED_PEERS {
                 map.insert(SecretKey::generate().public(), (40, t1));
             }
-        }
+        });
 
         let t2 = t0 + std::time::Duration::from_millis(2);
         let overflow = SecretKey::generate().public();
         assert!(limiter.check_at(overflow, t2));
-        {
-            let map = limiter.entries.lock().unwrap();
+        limiter.with_entries_mut(|map| {
             assert_eq!(map.len(), PeerRateLimiter::DEFAULT_MAX_TRACKED_PEERS);
             assert!(
                 !map.contains_key(&first),
                 "oldest throttled entry should be evicted when all tracked entries are throttled"
             );
-        }
+        });
         assert!(limiter.check_at(first, t2));
     }
 
@@ -5165,7 +5361,7 @@ mod tests {
         let other_id = SecretKey::generate().public().to_string();
         let handler = CatalogSyncHandler::new(db.clone(), None, server_id.clone());
 
-        let nonce = SecretKey::generate().to_bytes();
+        let nonce: [u8; 32] = rand::RngExt::random(&mut rand::rng());
         let valid_client_mac =
             compute_swarm_auth_mac(secret, "client", &client_id, &server_id, &nonce);
 
@@ -7076,5 +7272,43 @@ mod tests {
             known_count, 1,
             "FileSeeded for known blob must record seeder in file_seeds"
         );
+    }
+
+    #[tokio::test]
+    async fn wave2_outbound_auth_cache_hits_valid_entries_and_honors_invalidation() {
+        let _guard = global_sync_state_test_lock().lock().await;
+        clear_active_peers();
+
+        let dir = TempDir::new().unwrap();
+        let db = Database::open(&dir.path().join("auth_cache.db")).unwrap();
+        db.set_setting("network_secret", "wave2-private-room").unwrap();
+        let swarm_id = db.swarm_id();
+        let gen = db.network_generation();
+        let peer_id = SecretKey::generate().public();
+
+        assert!(!is_peer_authenticated_for_swarm(peer_id, swarm_id, gen));
+
+        // Freshly authenticated entry is a cache hit for matching (swarm_id, gen).
+        record_authenticated_swarm_peer_for_gen(peer_id, gen, &db);
+        assert!(is_peer_authenticated_for_swarm(peer_id, swarm_id, gen));
+        // Wrong generation or wrong swarm must miss.
+        assert!(!is_peer_authenticated_for_swarm(peer_id, swarm_id, gen + 1));
+        assert!(!is_peer_authenticated_for_swarm(peer_id, DEFAULT_SWARM_ID, gen));
+
+        // Near-expiry entry (within OUTBOUND_AUTH_CACHE_MARGIN) must miss so it refreshes proactively.
+        let near_expiry = std::time::Instant::now()
+            .checked_sub(SWARM_AUTH_TTL - std::time::Duration::from_secs(30))
+            .unwrap();
+        insert_authenticated_swarm_peer_for_swarm_at(peer_id, swarm_id, gen, near_expiry);
+        assert!(
+            !is_peer_authenticated_for_swarm(peer_id, swarm_id, gen),
+            "entry within safety margin of expiry must not skip re-auth"
+        );
+
+        // Fresh entry + explicit invalidation forces re-auth.
+        record_authenticated_swarm_peer_for_gen(peer_id, gen, &db);
+        assert!(is_peer_authenticated_for_swarm(peer_id, swarm_id, gen));
+        invalidate_authenticated_swarm_peer(peer_id, swarm_id);
+        assert!(!is_peer_authenticated_for_swarm(peer_id, swarm_id, gen));
     }
 }

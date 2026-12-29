@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -31,8 +31,9 @@ use tokio::signal;
 use tokio::sync::Semaphore;
 use tracing_subscriber::EnvFilter;
 
-// Reuse shared identity and private-swarm auth logic from the library crate.
+// Reuse shared identity, rate limiting, and private-swarm auth logic from the library crate.
 use p2pstud_lib::p2p::identity::load_or_create_secret_key;
+use p2pstud_lib::p2p::rate_limit::{BoundedTtlMap, PeerRateLimiter as AnchorRateLimiter};
 use p2pstud_lib::p2p::sync::{
     check_swarm_auth_failure_backoff, compute_swarm_auth_mac_with_key, derive_swarm_auth_key,
     derive_sync_alpn, record_swarm_auth_failure, verify_swarm_auth_mac_with_key,
@@ -41,12 +42,32 @@ use p2pstud_lib::p2p::sync::{
     UNAUTH_STREAM_IO_TIMEOUT,
 };
 
+const DEFAULT_DATA_DIR: &str = "/var/lib/p2pstud";
+
+fn parse_trimmed_data_dir(raw: &str) -> std::result::Result<PathBuf, std::convert::Infallible> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        Ok(PathBuf::from(DEFAULT_DATA_DIR))
+    } else {
+        Ok(PathBuf::from(trimmed))
+    }
+}
+
+fn parse_trimmed_optional(raw: &str) -> std::result::Result<String, std::convert::Infallible> {
+    Ok(raw.trim().to_string())
+}
+
 /// P2P Campus Workspace — headless anchor node
 #[derive(Parser, Debug)]
 #[command(author, version, about)]
 struct Args {
     /// Directory for blob storage and the secret key file.
-    #[arg(long, default_value = "/var/lib/p2pstud")]
+    #[arg(
+        long,
+        env = "P2PSTUD_DATA_DIR",
+        default_value = DEFAULT_DATA_DIR,
+        value_parser = parse_trimmed_data_dir
+    )]
     data_dir: PathBuf,
 
     /// Port for the embedded iroh-net relay server (TLS).
@@ -66,7 +87,7 @@ struct Args {
     /// Optional private workspace namespace ID/secret to mirror.
     /// When set, peers must authenticate on the derived private sync ALPN before fetching blobs.
     /// Defaults to the public shared campus swarm if omitted.
-    #[arg(long)]
+    #[arg(long, env = "P2PSTUD_WORKSPACE_ID", value_parser = parse_trimmed_optional)]
     workspace_id: Option<String>,
 
     /// Maximum receive bytes/sec per client on the embedded relay server (`relay_cfg.limits.client_rx`).
@@ -84,7 +105,7 @@ struct Args {
     /// Disable the embedded relay server; run as a storage-only node.
     /// Use this when the relay is hosted separately, or inside Docker with
     /// the relay already running.
-    #[arg(long, default_value_t = false)]
+    #[arg(long, env = "P2PSTUD_NO_RELAY", default_value_t = false)]
     no_relay: bool,
 
     /// Explicitly opt in to running the embedded relay over cleartext HTTP (local dev only).
@@ -98,38 +119,19 @@ struct Args {
     health_check: bool,
 }
 
-/// Wire docker/.env.example environment variables as fallbacks (AUDIT-61).
-fn apply_env_fallbacks<F>(args: &mut Args, mut get_env: F)
-where
-    F: FnMut(&str) -> Option<String>,
-{
-    if args.data_dir == std::path::Path::new("/var/lib/p2pstud") {
-        if let Some(env_dir) = get_env("P2PSTUD_DATA_DIR") {
-            if !env_dir.trim().is_empty() {
-                args.data_dir = PathBuf::from(env_dir.trim());
-            }
+impl Args {
+    /// Normalize parsed CLI/env values so whitespace-only `P2PSTUD_WORKSPACE_ID` behaves as unset.
+    fn normalize(mut self) -> Self {
+        if self.workspace_id.as_deref().is_some_and(|w| w.trim().is_empty()) {
+            self.workspace_id = None;
         }
-    }
-    if args.workspace_id.is_none() {
-        if let Some(ws) = get_env("P2PSTUD_WORKSPACE_ID") {
-            if !ws.trim().is_empty() {
-                args.workspace_id = Some(ws.trim().to_string());
-            }
-        }
-    }
-    if !args.no_relay {
-        if let Some(v) = get_env("P2PSTUD_NO_RELAY") {
-            if matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes") {
-                args.no_relay = true;
-            }
-        }
+        self
     }
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let mut args = Args::parse();
-    apply_env_fallbacks(&mut args, |key| std::env::var(key).ok());
+    let args = Args::parse().normalize();
 
     if args.health_check {
         println!("OK");
@@ -455,8 +457,7 @@ async fn start_relay_server(args: &Args) -> Result<Option<iroh_relay::server::Se
 /// on the anchor's sync ALPN (F-08).
 #[derive(Debug)]
 struct AnchorAuthState {
-    peers: RwLock<HashMap<EndpointId, Instant>>,
-    ttl: Duration,
+    peers: RwLock<BoundedTtlMap<EndpointId, ()>>,
 }
 
 impl Default for AnchorAuthState {
@@ -470,8 +471,7 @@ impl AnchorAuthState {
 
     fn with_ttl(ttl: Duration) -> Self {
         Self {
-            peers: RwLock::new(HashMap::new()),
-            ttl,
+            peers: RwLock::new(BoundedTtlMap::new(ttl, Self::MAX_AUTHENTICATED_PEERS)),
         }
     }
 
@@ -481,99 +481,18 @@ impl AnchorAuthState {
 
     fn record_authenticated_at(&self, peer_id: EndpointId, ts: Instant) {
         if let Ok(mut lock) = self.peers.write() {
-            let now = Instant::now();
-            lock.retain(|_, recorded| now.saturating_duration_since(*recorded) < self.ttl);
-            if !lock.contains_key(&peer_id) && lock.len() >= Self::MAX_AUTHENTICATED_PEERS {
-                if let Some(oldest) = lock.iter().min_by_key(|(_, recorded)| **recorded).map(|(k, _)| *k) {
-                    lock.remove(&oldest);
-                }
-            }
-            lock.insert(peer_id, ts);
+            lock.insert_evicting_oldest_at(peer_id, (), ts, Instant::now());
         }
     }
 
     fn remaining_ttl(&self, peer_id: EndpointId) -> Option<Duration> {
         let lock = self.peers.read().ok()?;
-        let &ts = lock.get(&peer_id)?;
-        let elapsed = Instant::now().saturating_duration_since(ts);
-        self.ttl.checked_sub(elapsed).filter(|d| !d.is_zero())
+        lock.get_strict_remaining_at(&peer_id, Instant::now())
+            .map(|(_, rem)| rem)
     }
 
     fn is_authenticated(&self, peer_id: EndpointId) -> bool {
         self.remaining_ttl(peer_id).is_some()
-    }
-}
-
-/// Per-peer incoming connection/stream rate limiter for the headless anchor node.
-#[derive(Debug)]
-struct AnchorRateLimiter {
-    entries: Mutex<HashMap<EndpointId, (u32, Instant)>>,
-    max_per_window: u32,
-    window: Duration,
-}
-
-impl AnchorRateLimiter {
-    const DEFAULT_MAX_PER_WINDOW: u32 = 40;
-    const DEFAULT_MAX_STREAMS_PER_WINDOW: u32 = 120;
-    const DEFAULT_WINDOW: Duration = Duration::from_secs(10);
-    const MAX_TRACKED_PEERS: usize = 4096;
-
-    fn new(max_per_window: u32, window: Duration) -> Self {
-        Self {
-            entries: Mutex::new(HashMap::new()),
-            max_per_window,
-            window,
-        }
-    }
-
-    fn default_limits() -> Self {
-        Self::new(Self::DEFAULT_MAX_PER_WINDOW, Self::DEFAULT_WINDOW)
-    }
-
-    fn default_stream_limits() -> Self {
-        Self::new(Self::DEFAULT_MAX_STREAMS_PER_WINDOW, Self::DEFAULT_WINDOW)
-    }
-
-    fn check(&self, peer_id: EndpointId) -> bool {
-        // Fail closed on poisoned mutex rather than bypassing rate limit.
-        let mut lock = match self.entries.lock() {
-            Ok(guard) => guard,
-            Err(_) => return false,
-        };
-
-        let now = Instant::now();
-        if lock.len() >= 1024 {
-            lock.retain(|_, (_, ts)| now.duration_since(*ts) <= self.window * 2);
-        }
-        if !lock.contains_key(&peer_id) && lock.len() >= Self::MAX_TRACKED_PEERS {
-            // Prune entries whose rate-limit window has already expired before evicting active peers.
-            lock.retain(|_, (_, ts)| now.duration_since(*ts) <= self.window);
-            if lock.len() >= Self::MAX_TRACKED_PEERS {
-                // Prefer evicting the oldest under-limit peer so single-request ephemeral floods
-                // cannot reset active rate-limit bans; fall back to the oldest entry overall when
-                // all tracked peers are throttled.
-                let evict_key = lock
-                    .iter()
-                    .filter(|(_, (count, _))| *count < self.max_per_window)
-                    .min_by_key(|(_, (_, ts))| *ts)
-                    .or_else(|| lock.iter().min_by_key(|(_, (_, ts))| *ts))
-                    .map(|(k, _)| *k);
-                if let Some(key) = evict_key {
-                    lock.remove(&key);
-                }
-            }
-        }
-
-        let entry = lock.entry(peer_id).or_insert((0, now));
-        if now.duration_since(entry.1) > self.window {
-            *entry = (1, now);
-            true
-        } else if entry.0 < self.max_per_window {
-            entry.0 += 1;
-            true
-        } else {
-            false
-        }
     }
 }
 
@@ -1247,57 +1166,43 @@ mod tests {
 
     #[test]
     fn env_fallbacks_populate_defaults_and_respect_cli_precedence() {
-        // Env vars populate unset / default CLI fields (and trim whitespace).
-        let mut args = Args::try_parse_from(["anchor"]).unwrap();
-        apply_env_fallbacks(&mut args, |key| match key {
-            "P2PSTUD_DATA_DIR" => Some("  /srv/p2pstud  ".to_string()),
-            "P2PSTUD_WORKSPACE_ID" => Some("  math-202  ".to_string()),
-            "P2PSTUD_NO_RELAY" => Some(" YES ".to_string()),
-            _ => None,
-        });
-        assert_eq!(args.data_dir, PathBuf::from("/srv/p2pstud"));
-        assert_eq!(args.workspace_id.as_deref(), Some("math-202"));
-        assert!(args.no_relay);
+        // Clap env vars populate unset / default CLI fields (and trim whitespace).
+        use clap::CommandFactory;
+        let cmd = Args::command();
+        let data_dir_arg = cmd.get_arguments().find(|a| a.get_id() == "data_dir").unwrap();
+        assert_eq!(data_dir_arg.get_env().and_then(|s| s.to_str()), Some("P2PSTUD_DATA_DIR"));
+        let ws_arg = cmd.get_arguments().find(|a| a.get_id() == "workspace_id").unwrap();
+        assert_eq!(ws_arg.get_env().and_then(|s| s.to_str()), Some("P2PSTUD_WORKSPACE_ID"));
+        let no_relay_arg = cmd.get_arguments().find(|a| a.get_id() == "no_relay").unwrap();
+        assert_eq!(no_relay_arg.get_env().and_then(|s| s.to_str()), Some("P2PSTUD_NO_RELAY"));
 
-        // Explicit CLI flags take precedence over environment fallbacks.
-        let mut cli_args = Args::try_parse_from([
+        // Explicit CLI flags parse & trim cleanly, and whitespace-only values normalize to defaults.
+        let trimmed_args = Args::try_parse_from([
             "anchor",
             "--data-dir",
-            "/cli/dir",
+            "  /srv/p2pstud  ",
             "--workspace-id",
-            "cli-ws",
+            "  math-202  ",
+            "--no-relay",
         ])
-        .unwrap();
-        apply_env_fallbacks(&mut cli_args, |key| match key {
-            "P2PSTUD_DATA_DIR" => Some("/env/dir".to_string()),
-            "P2PSTUD_WORKSPACE_ID" => Some("env-ws".to_string()),
-            "P2PSTUD_NO_RELAY" => Some("false".to_string()),
-            _ => None,
-        });
-        assert_eq!(cli_args.data_dir, PathBuf::from("/cli/dir"));
-        assert_eq!(cli_args.workspace_id.as_deref(), Some("cli-ws"));
-        assert!(!cli_args.no_relay);
+        .unwrap()
+        .normalize();
+        assert_eq!(trimmed_args.data_dir, PathBuf::from("/srv/p2pstud"));
+        assert_eq!(trimmed_args.workspace_id.as_deref(), Some("math-202"));
+        assert!(trimmed_args.no_relay);
 
-        // Blank values and non-truthy P2PSTUD_NO_RELAY leave defaults intact.
-        let mut blank_args = Args::try_parse_from(["anchor"]).unwrap();
-        apply_env_fallbacks(&mut blank_args, |key| match key {
-            "P2PSTUD_DATA_DIR" => Some("   ".to_string()),
-            "P2PSTUD_WORKSPACE_ID" => Some("".to_string()),
-            "P2PSTUD_NO_RELAY" => Some("0".to_string()),
-            _ => None,
-        });
-        assert_eq!(blank_args.data_dir, PathBuf::from("/var/lib/p2pstud"));
+        let blank_args = Args::try_parse_from([
+            "anchor",
+            "--data-dir",
+            "   ",
+            "--workspace-id",
+            "   ",
+        ])
+        .unwrap()
+        .normalize();
+        assert_eq!(blank_args.data_dir, PathBuf::from(DEFAULT_DATA_DIR));
         assert_eq!(blank_args.workspace_id, None);
         assert!(!blank_args.no_relay);
-
-        // Numeric "1" and "true" also enable no_relay.
-        for truthy in ["1", "true", "TRUE"] {
-            let mut truthy_args = Args::try_parse_from(["anchor"]).unwrap();
-            apply_env_fallbacks(&mut truthy_args, |key| {
-                (key == "P2PSTUD_NO_RELAY").then(|| truthy.to_string())
-            });
-            assert!(truthy_args.no_relay, "expected '{truthy}' to enable no_relay");
-        }
     }
 
     #[tokio::test]
@@ -1391,7 +1296,7 @@ mod tests {
         // Ensure `first` has a strictly older timestamp than all subsequent entries.
         std::thread::sleep(Duration::from_millis(2));
 
-        for _ in 1..AnchorRateLimiter::MAX_TRACKED_PEERS {
+        for _ in 1..AnchorRateLimiter::DEFAULT_MAX_TRACKED_PEERS {
             let p = SecretKey::generate().public();
             assert!(limiter.check(p));
         }
@@ -1401,13 +1306,15 @@ mod tests {
         let overflow = SecretKey::generate().public();
         assert!(limiter.check(overflow));
         assert_eq!(
-            limiter.entries.lock().unwrap().len(),
-            AnchorRateLimiter::MAX_TRACKED_PEERS
+            limiter.tracked_len(),
+            AnchorRateLimiter::DEFAULT_MAX_TRACKED_PEERS
         );
-        assert!(
-            !limiter.entries.lock().unwrap().contains_key(&first),
-            "oldest throttled entry should be evicted when all tracked entries are throttled"
-        );
+        limiter.with_entries_mut(|lock| {
+            assert!(
+                !lock.contains_key(&first),
+                "oldest throttled entry should be evicted when all tracked entries are throttled"
+            );
+        });
         // Evicted peer can be re-admitted on a subsequent connection.
         assert!(limiter.check(first));
     }
@@ -1423,8 +1330,8 @@ mod tests {
             "peer exceeding max_per_window must be throttled"
         );
 
-        // Flood with more than MAX_TRACKED_PEERS unseen single-request ephemeral peers.
-        for i in 0..(AnchorRateLimiter::MAX_TRACKED_PEERS + 128) {
+        // Flood with more than DEFAULT_MAX_TRACKED_PEERS unseen single-request ephemeral peers.
+        for i in 0..(AnchorRateLimiter::DEFAULT_MAX_TRACKED_PEERS + 128) {
             let ephemeral = SecretKey::generate().public();
             assert!(
                 limiter.check(ephemeral),
@@ -1433,8 +1340,8 @@ mod tests {
         }
 
         assert_eq!(
-            limiter.entries.lock().unwrap().len(),
-            AnchorRateLimiter::MAX_TRACKED_PEERS
+            limiter.tracked_len(),
+            AnchorRateLimiter::DEFAULT_MAX_TRACKED_PEERS
         );
         assert!(
             !limiter.check(throttled),
@@ -1454,37 +1361,37 @@ mod tests {
         let active_under_limit = SecretKey::generate().public();
         let active_throttled = SecretKey::generate().public();
 
-        {
-            let mut lock = limiter.entries.lock().unwrap();
+        limiter.with_entries_mut(|lock| {
             let expired_ts = now
                 .checked_sub(Duration::from_secs(15))
                 .expect("instant subtraction for expired entry");
             lock.insert(expired, (1, expired_ts));
             lock.insert(active_under_limit, (1, now));
             lock.insert(active_throttled, (2, now));
-            for _ in 3..AnchorRateLimiter::MAX_TRACKED_PEERS {
+            for _ in 3..AnchorRateLimiter::DEFAULT_MAX_TRACKED_PEERS {
                 lock.insert(SecretKey::generate().public(), (1, now));
             }
-            assert_eq!(lock.len(), AnchorRateLimiter::MAX_TRACKED_PEERS);
-        }
+            assert_eq!(lock.len(), AnchorRateLimiter::DEFAULT_MAX_TRACKED_PEERS);
+        });
 
         let overflow = SecretKey::generate().public();
         assert!(limiter.check(overflow));
 
-        let lock = limiter.entries.lock().unwrap();
-        assert_eq!(lock.len(), AnchorRateLimiter::MAX_TRACKED_PEERS);
-        assert!(
-            !lock.contains_key(&expired),
-            "expired entry should be pruned at capacity before evicting active peers"
-        );
-        assert!(
-            lock.contains_key(&active_under_limit),
-            "active under-limit peer should be preserved when expired entries can be pruned"
-        );
-        assert!(
-            lock.contains_key(&active_throttled),
-            "active throttled peer should be preserved when expired entries can be pruned"
-        );
+        limiter.with_entries_mut(|lock| {
+            assert_eq!(lock.len(), AnchorRateLimiter::DEFAULT_MAX_TRACKED_PEERS);
+            assert!(
+                !lock.contains_key(&expired),
+                "expired entry should be pruned at capacity before evicting active peers"
+            );
+            assert!(
+                lock.contains_key(&active_under_limit),
+                "active under-limit peer should be preserved when expired entries can be pruned"
+            );
+            assert!(
+                lock.contains_key(&active_throttled),
+                "active throttled peer should be preserved when expired entries can be pruned"
+            );
+        });
     }
 
     #[test]

@@ -91,10 +91,7 @@ pub(crate) fn validate_windows_root_dir(raw: &str) -> std::io::Result<PathBuf> {
 /// Terminal Services directory virtualization, F-05).
 #[cfg(windows)]
 pub(crate) fn resolve_windows_system_exe(relative_parts: &[&str]) -> std::io::Result<PathBuf> {
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetSystemWindowsDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
-    }
+    use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 
     if relative_parts.is_empty() {
         return Err(std::io::Error::new(
@@ -175,8 +172,11 @@ pub(crate) fn is_symlink_or_junction(path: &Path) -> bool {
         }
         use std::os::windows::ffi::OsStrExt;
         use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FindClose, FindFirstFileW, FILE_ATTRIBUTE_REPARSE_POINT, WIN32_FIND_DATAW,
+        };
 
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
         if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
             let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
             while matches!(wide.last(), Some(&0x5C | &0x2F)) {
@@ -197,39 +197,7 @@ pub(crate) fn is_symlink_or_junction(path: &Path) -> bool {
             }
             wide.push(0);
 
-            #[repr(C)]
-            #[allow(dead_code)]
-            struct FileTime {
-                dw_low_date_time: u32,
-                dw_high_date_time: u32,
-            }
-
-            #[repr(C)]
-            #[allow(dead_code)]
-            struct Win32FindDataW {
-                dw_file_attributes: u32,
-                ft_creation_time: FileTime,
-                ft_last_access_time: FileTime,
-                ft_last_write_time: FileTime,
-                n_file_size_high: u32,
-                n_file_size_low: u32,
-                dw_reserved0: u32,
-                dw_reserved1: u32,
-                c_file_name: [u16; 260],
-                c_alternate_file_name: [u16; 14],
-            }
-
-            #[link(name = "kernel32")]
-            extern "system" {
-                fn FindFirstFileW(
-                    lp_file_name: *const u16,
-                    lp_find_file_data: *mut Win32FindDataW,
-                ) -> isize;
-                fn FindClose(h_find_file: isize) -> i32;
-            }
-
-            const INVALID_HANDLE_VALUE: isize = -1;
-            let mut find_data = std::mem::MaybeUninit::<Win32FindDataW>::zeroed();
+            let mut find_data = std::mem::MaybeUninit::<WIN32_FIND_DATAW>::zeroed();
             let handle = unsafe { FindFirstFileW(wide.as_ptr(), find_data.as_mut_ptr()) };
             if handle == INVALID_HANDLE_VALUE {
                 // Fail closed if we cannot inspect a non-root reparse point's tag.
@@ -238,7 +206,7 @@ pub(crate) fn is_symlink_or_junction(path: &Path) -> bool {
             let reparse_tag = unsafe {
                 let data = find_data.assume_init();
                 FindClose(handle);
-                data.dw_reserved0
+                data.dwReserved0
             };
             return is_blocked_windows_reparse_tag(reparse_tag);
         }

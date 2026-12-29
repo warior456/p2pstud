@@ -4211,6 +4211,7 @@ dependencies = [
  "iroh-blobs",
  "iroh-relay",
  "iroh-tickets",
+ "libc",
  "rand",
  "reqwest 0.12.28",
  "rfd",
@@ -4218,6 +4219,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "socket2 0.5.10",
  "tauri",
  "tauri-build",
@@ -4229,6 +4231,8 @@ dependencies = [
  "tracing-subscriber",
  "unicode-normalization",
  "url",
+ "windows-sys 0.61.2",
+ "zeroize",
  "zip",
 ]
 

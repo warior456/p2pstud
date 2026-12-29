@@ -36,7 +36,8 @@ async fn resolve_upload_context(
         .await
         .ok_or_else(|| "Local storage is not ready yet. Please retry in a moment.".to_string())?;
 
-    let key = crate::p2p::identity::load_or_create_secret_key(&state.data_dir)
+    let key = crate::p2p::identity::load_or_create_secret_key_async(state.data_dir.clone())
+        .await
         .map_err(|e| sanitize_ipc_error("Load local identity", e))?;
     Ok((store, key.public().to_string(), None))
 }
@@ -60,7 +61,8 @@ async fn resolve_identity_context(
         return Ok((node_id, Some(engine), secret_key));
     }
 
-    let key = crate::p2p::identity::load_or_create_secret_key(&state.data_dir)
+    let key = crate::p2p::identity::load_or_create_secret_key_async(state.data_dir.clone())
+        .await
         .map_err(|e| sanitize_ipc_error("Load local identity", e))?;
     let node_id = key.public().to_string();
     Ok((node_id, None, key))
@@ -264,77 +266,181 @@ async fn list_files_impl(state: &AppState) -> Result<Vec<BlobRecord>, String> {
     let my_node_id = if let Some(engine) = engine_opt.as_ref() {
         Some(engine.node_id().to_string())
     } else {
-        crate::p2p::identity::load_or_create_secret_key(&state.data_dir)
+        crate::p2p::identity::load_or_create_secret_key_async(state.data_dir.clone())
+            .await
             .ok()
             .map(|k| k.public().to_string())
     };
 
-    let mut blobs = list_all_blobs_filtered_for_node(&state.db, true, my_node_id.as_deref())
-        .map_err(|e| sanitize_ipc_error("List workspace files", e))?;
+    let db_list = state.db.clone();
+    let node_id_list = my_node_id.clone();
+    let (mut blobs, blob_dir) = tokio::task::spawn_blocking(move || {
+        let blobs = list_all_blobs_filtered_for_node(&db_list, true, node_id_list.as_deref())
+            .map_err(|e| sanitize_ipc_error("List workspace files", e))?;
+        let blob_dir = db_list.resolve_blob_dir();
+        Ok::<_, String>((blobs, blob_dir))
+    })
+    .await
+    .map_err(|e| sanitize_ipc_error("List workspace files", e))??;
 
     let maybe_store = match engine_opt {
         Some(engine) => Some(engine.store),
         None => state.snapshot_store().await,
     };
 
-    let blob_dir = state.db.resolve_blob_dir();
-    let data_dir = blob_dir.join("data");
+    // 1. Query local `FsStore` cache status asynchronously with bounded concurrency.
+    let mut store_cached = vec![false; blobs.len()];
+    let mut parsed_hashes: Vec<Option<iroh_blobs::Hash>> = blobs
+        .iter()
+        .map(|b| b.hash.parse::<iroh_blobs::Hash>().ok())
+        .collect();
 
-    for blob in &mut blobs {
-        if let Ok(parsed_hash) = blob.hash.parse::<iroh_blobs::Hash>() {
-            let mut is_cached = false;
-            if let Some(store) = maybe_store.as_ref() {
-                is_cached = is_blob_cached(store, &parsed_hash).await;
-            }
-            if !is_cached {
-                let disk_file = data_dir.join(format!("{}.data", blob.hash));
-                let fallback_disk_file = blob_dir.join(format!("{}.data", blob.hash));
-                let found_path = if disk_file.exists() {
-                    Some(disk_file)
-                } else if fallback_disk_file.exists() {
-                    Some(fallback_disk_file)
-                } else {
-                    None
+    if let Some(store) = maybe_store.as_ref() {
+        const STORE_STATUS_CONCURRENCY: usize = 16;
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(STORE_STATUS_CONCURRENCY));
+        let mut join_set = tokio::task::JoinSet::new();
+        for (idx, parsed_opt) in parsed_hashes.iter().copied().enumerate() {
+            let Some(parsed_hash) = parsed_opt else {
+                continue;
+            };
+            let s = store.clone();
+            let permit = sem.clone();
+            join_set.spawn(async move {
+                let Ok(_guard) = permit.acquire_owned().await else {
+                    return (idx, false);
                 };
+                (idx, is_blob_cached(&s, &parsed_hash).await)
+            });
+        }
+        while let Some(res) = join_set.join_next().await {
+            if let Ok((idx, cached)) = res {
+                store_cached[idx] = cached;
+            }
+        }
+    }
 
-                if let Some(f) = found_path {
-                    is_cached = true;
-                    // Auto-heal / re-index into store asynchronously (AUDIT-35: verify BLAKE3 hash first)
-                    if let Some(store) = maybe_store.as_ref() {
-                        let s = store.clone();
-                        let expected_hash = blob.hash.parse::<iroh_blobs::Hash>().ok();
-                        tokio::spawn(async move {
-                            if let Ok(bytes) = tokio::fs::read(&f).await {
-                                if let Some(exp) = expected_hash {
-                                    if iroh_blobs::Hash::new(&bytes) == exp {
-                                        let _ = s.blobs().add_bytes(bytes).await;
-                                    } else {
-                                        tracing::warn!(path = %f.display(), "Purging corrupted disk blob failing BLAKE3 check during auto-heal");
-                                        let _ = tokio::fs::remove_file(&f).await;
-                                    }
-                                }
-                            }
-                        });
+    // 2. For any valid-hash blobs missing from redb store, batch all disk `.exists()` checks
+    //    inside a single `spawn_blocking` task so Tokio workers never block on filesystem syscalls.
+    let uncached_candidates: Vec<(usize, String)> = blobs
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, blob)| {
+            if parsed_hashes[idx].is_some() && !store_cached[idx] {
+                Some((idx, blob.hash.clone()))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    let disk_recovered: Vec<(usize, std::path::PathBuf)> = if uncached_candidates.is_empty() {
+        Vec::new()
+    } else {
+        tokio::task::spawn_blocking(move || {
+            let data_dir = blob_dir.join("data");
+            let mut found = Vec::new();
+            for (idx, hash) in uncached_candidates {
+                let disk_file = data_dir.join(format!("{hash}.data"));
+                if disk_file.exists() {
+                    found.push((idx, disk_file));
+                } else {
+                    let fallback_disk_file = blob_dir.join(format!("{hash}.data"));
+                    if fallback_disk_file.exists() {
+                        found.push((idx, fallback_disk_file));
                     }
                 }
             }
+            found
+        })
+        .await
+        .unwrap_or_default()
+    };
+
+    for (idx, found_path) in disk_recovered {
+        store_cached[idx] = true;
+        // Auto-heal / re-index into store asynchronously (AUDIT-35: verify BLAKE3 hash first)
+        if let Some(store) = maybe_store.as_ref() {
+            let s = store.clone();
+            let expected_hash = parsed_hashes[idx];
+            tokio::spawn(async move {
+                if let Ok(bytes) = tokio::fs::read(&found_path).await {
+                    if let Some(exp) = expected_hash {
+                        if iroh_blobs::Hash::new(&bytes) == exp {
+                            let _ = s.blobs().add_bytes(bytes).await;
+                        } else {
+                            tracing::warn!(
+                                path = %found_path.display(),
+                                "Purging corrupted disk blob failing BLAKE3 check during auto-heal"
+                            );
+                            let _ = tokio::fs::remove_file(&found_path).await;
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    // 3. Reconcile SQLite presence markers in a single batched `spawn_blocking` transaction.
+    let mut to_mark_local: Vec<(usize, String)> = Vec::new();
+    let mut to_mark_remote: Vec<(usize, String)> = Vec::new();
+    for (idx, blob) in blobs.iter_mut().enumerate() {
+        if parsed_hashes[idx].take().is_some() {
+            let is_cached = store_cached[idx];
             blob.is_cached = is_cached;
-            // Keep the presence marker consistent with what is actually on disk.
             if is_cached {
-                if !blob.written_at.map(|w| w > 0).unwrap_or(false)
-                    && crate::storage::blob_tracker::mark_blob_local(&state.db, &blob.hash).is_ok()
-                {
-                    blob.written_at = Some(crate::storage::blob_tracker::now_unix());
+                if !blob.written_at.map(|w| w > 0).unwrap_or(false) {
+                    to_mark_local.push((idx, blob.hash.clone()));
                 }
             } else if blob.written_at.map(|w| w > 0).unwrap_or(false) {
-                // Ghost record: SQLite has written_at > 0, but the physical bytes are missing from store and disk.
-                // Reconcile SQLite so it accurately reflects that this node does NOT have the local content cached.
-                let _ = crate::storage::blob_tracker::mark_blob_remote(&state.db, &blob.hash);
-                blob.written_at = Some(0);
+                to_mark_remote.push((idx, blob.hash.clone()));
             }
             blob.seed_count = blob.seed_count.saturating_add(usize::from(blob.is_cached));
         }
     }
+
+    if !to_mark_local.is_empty() || !to_mark_remote.is_empty() {
+        let now = crate::storage::blob_tracker::now_unix();
+        let db_sync = state.db.clone();
+        let local_hashes: Vec<String> = to_mark_local.iter().map(|(_, h)| h.clone()).collect();
+        let remote_hashes: Vec<String> = to_mark_remote.iter().map(|(_, h)| h.clone()).collect();
+        let reconciled = tokio::task::spawn_blocking(move || {
+            let mut conn = db_sync.lock();
+            if let Ok(tx) = conn.transaction() {
+                for hash in &local_hashes {
+                    let h = hash.to_ascii_lowercase();
+                    let _ = tx.execute(
+                        "UPDATE local_blobs SET written_at = ?1 WHERE hash = ?2",
+                        rusqlite::params![now, h],
+                    );
+                    let _ = tx.execute(
+                        "DELETE FROM catalog_entry_senders WHERE hash = ?1",
+                        rusqlite::params![h],
+                    );
+                }
+                for hash in &remote_hashes {
+                    let h = hash.to_ascii_lowercase();
+                    let _ = tx.execute(
+                        "UPDATE local_blobs SET written_at = 0 WHERE hash = ?1",
+                        rusqlite::params![h],
+                    );
+                }
+                return tx.commit().is_ok();
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+
+        if reconciled {
+            for (idx, _) in to_mark_local {
+                blobs[idx].written_at = Some(now);
+            }
+            for (idx, _) in to_mark_remote {
+                blobs[idx].written_at = Some(0);
+            }
+        }
+    }
+
     Ok(blobs)
 }
 
@@ -1379,6 +1485,38 @@ pub async fn export_file(
     export_file_impl(&state, hash, dest_path, downloads_dir.as_deref()).await
 }
 
+/// Returns true if a file extension requires neither EXIF/XMP image stripping nor full-archive
+/// OOXML/ODF macro inspection, allowing direct 64 KiB chunked streaming to disk for any size.
+fn can_stream_export_extension(name: &str) -> bool {
+    let ext = std::path::Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    !matches!(
+        ext.as_str(),
+        "jpg"
+            | "jpeg"
+            | "png"
+            | "webp"
+            | "gif"
+            | "tif"
+            | "tiff"
+            | "zip"
+            | "docx"
+            | "docm"
+            | "xlsx"
+            | "xlsm"
+            | "pptx"
+            | "pptm"
+            | "odt"
+            | "ods"
+            | "odp"
+            | "odg"
+            | "odf"
+    )
+}
+
 pub(crate) async fn export_file_impl(
     state: &AppState,
     hash: String,
@@ -1386,7 +1524,7 @@ pub(crate) async fn export_file_impl(
     downloads_dir: Option<&std::path::Path>,
 ) -> Result<(), String> {
     let hash = hash.to_ascii_lowercase();
-    let dest_path = dest_path.trim();
+    let dest_path = dest_path.trim().to_string();
     if dest_path.is_empty() {
         return Err("Destination path is empty".to_string());
     }
@@ -1398,10 +1536,27 @@ pub(crate) async fn export_file_impl(
         .parse::<iroh_blobs::Hash>()
         .map_err(|e| format!("invalid hash '{hash}': {e}"))?;
 
-    if crate::storage::blob_tracker::is_quarantined(&state.db, &hash).unwrap_or(false) {
+    let db_check = state.db.clone();
+    let hash_check = hash.clone();
+    let (is_quarantined, is_blocked, blob_size) = tokio::task::spawn_blocking(move || {
+        let q = crate::storage::blob_tracker::is_quarantined(&db_check, &hash_check)
+            .unwrap_or(false);
+        let b = crate::storage::blob_tracker::is_blob_blocked(&db_check, &hash_check)
+            .unwrap_or(false);
+        let sz = get_blob(&db_check, &hash_check)
+            .ok()
+            .flatten()
+            .map(|r| r.size_bytes)
+            .unwrap_or(0);
+        (q, b, sz)
+    })
+    .await
+    .map_err(|e| sanitize_ipc_error("Check export permissions", e))?;
+
+    if is_quarantined {
         return Err("Security restriction: Exporting this file is blocked because it has been quarantined by community safety reports.".to_string());
     }
-    if crate::storage::blob_tracker::is_blob_blocked(&state.db, &hash).unwrap_or(false) {
+    if is_blocked {
         return Err("Security restriction: Exporting this file is blocked because it is on your local blocklist.".to_string());
     }
 
@@ -1411,41 +1566,47 @@ pub(crate) async fn export_file_impl(
             "File is not cached locally. Open or download it once before exporting.".to_string()
         })?;
 
-    let requested = std::path::PathBuf::from(dest_path);
+    let requested = std::path::PathBuf::from(&dest_path);
     let target = if requested.is_absolute() {
         // SECURITY (AUDIT-09, F-10): Absolute export destinations must come from the file save dialog.
-        if !state.consume_approved_path_for(crate::ApprovalPurpose::WriteFileExport, dest_path) {
+        if !state.consume_approved_path_for(crate::ApprovalPurpose::WriteFileExport, &dest_path) {
             return Err("Security restriction: Destination path must be selected via the native save dialog.".to_string());
         }
         requested
     } else {
         // SECURITY (AUDIT-33): Sanitize relative dest_path via sanitize_virtual_path before safe_join_new
         // to reject Windows ADS (::$DATA), trailing dots/spaces, DOS device names, and Bidi overrides.
-        let clean_rel = crate::storage::path_utils::sanitize_virtual_path(dest_path)
+        let clean_rel = crate::storage::path_utils::sanitize_virtual_path(&dest_path)
             .map_err(|e| format!("Invalid relative destination path: {e}"))?;
         let downloads = downloads_dir
-            .ok_or_else(|| "Failed to resolve Downloads folder".to_string())?;
-        std::fs::create_dir_all(downloads)
+            .ok_or_else(|| "Failed to resolve Downloads folder".to_string())?
+            .to_path_buf();
+        tokio::fs::create_dir_all(&downloads)
+            .await
             .map_err(|e| sanitize_ipc_error("Create Downloads folder", e))?;
-        crate::storage::path_utils::safe_join_new(downloads, &clean_rel)
-            .map_err(|e| format!("Invalid relative destination path: {e}"))?
+        tokio::task::spawn_blocking(move || {
+            crate::storage::path_utils::safe_join_new(&downloads, &clean_rel)
+                .map_err(|e| format!("Invalid relative destination path: {e}"))
+        })
+        .await
+        .map_err(|e| sanitize_ipc_error("Resolve export path", e))??
     };
 
     if let Some(parent) = target.parent() {
         if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
+            tokio::fs::create_dir_all(parent)
+                .await
                 .map_err(|e| sanitize_ipc_error("Create destination directory", e))?;
         }
     }
 
-    let blob_meta = get_blob(&state.db, &hash).ok().flatten();
-    let blob_size = blob_meta.as_ref().map(|b| b.size_bytes).unwrap_or(0);
     let target_name = target
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .to_string();
 
-    let mut use_buffered = !crate::commands::backup_cmds::can_stream_large_export(target_name, blob_size);
+    let mut use_buffered = !can_stream_export_extension(&target_name);
     if !use_buffered {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut reader = store.blobs().reader(parsed_hash);
@@ -1477,10 +1638,11 @@ pub(crate) async fn export_file_impl(
                 .await
                 .map_err(|e| sanitize_ipc_error("Write exported file", e))?;
             if header_len > 0 {
-                out_file
-                    .write_all(&header[..header_len])
-                    .await
-                    .map_err(|e| sanitize_ipc_error("Write exported file", e))?;
+                if let Err(e) = out_file.write_all(&header[..header_len]).await {
+                    drop(out_file);
+                    let _ = tokio::fs::remove_file(&target).await;
+                    return Err(sanitize_ipc_error("Write exported file", e));
+                }
             }
             let mut buf = vec![0u8; 64 * 1024];
             loop {
@@ -1505,6 +1667,7 @@ pub(crate) async fn export_file_impl(
                 .map_err(|e| sanitize_ipc_error("Write exported file", e))?;
         }
     }
+
     if use_buffered {
         let data = store
             .blobs()
@@ -1515,20 +1678,37 @@ pub(crate) async fn export_file_impl(
                 "File is not cached locally. Open or download it once before exporting.".to_string()
             })?;
 
-        if is_executable_masquerading_as_doc(&target, &data) {
-            return Err("Security alert: This file claims to be a document or image, but contains executable binary headers (masquerading attack). Export blocked.".to_string());
-        }
+        let target_write = target.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            if is_executable_masquerading_as_doc(&target_write, &data) {
+                return Err("Security alert: This file claims to be a document or image, but contains executable binary headers (masquerading attack). Export blocked.".to_string());
+            }
 
-        let safe_data = crate::storage::metadata_stripper::strip_metadata_strict(&data)?;
-        std::fs::write(&target, safe_data)
-            .map_err(|e| sanitize_ipc_error("Write exported file", e))?;
-    }
+            let safe_data = crate::storage::metadata_stripper::strip_metadata_strict(&data)?;
+            std::fs::write(&target_write, safe_data)
+                .map_err(|e| sanitize_ipc_error("Write exported file", e))?;
 
-    // SECURITY (AUDIT-33): Attach Mark-of-the-Web; allow FAT32/exFAT USB drives that do not
-    // support NTFS Alternate Data Streams while still failing closed on unexpected I/O errors.
-    if let Err(e) = attach_windows_zone_identifier_export(&target) {
-        let _ = std::fs::remove_file(&target);
-        return Err(format!("Security restriction: {e}. Exported file removed."));
+            // SECURITY (AUDIT-33): Attach Mark-of-the-Web; allow FAT32/exFAT USB drives that do not
+            // support NTFS Alternate Data Streams while still failing closed on unexpected I/O errors.
+            if let Err(e) = attach_windows_zone_identifier_export(&target_write) {
+                let _ = std::fs::remove_file(&target_write);
+                return Err(format!("Security restriction: {e}. Exported file removed."));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| sanitize_ipc_error("Write exported file", e))??;
+    } else {
+        let target_motw = target.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            if let Err(e) = attach_windows_zone_identifier_export(&target_motw) {
+                let _ = std::fs::remove_file(&target_motw);
+                return Err(format!("Security restriction: {e}. Exported file removed."));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| sanitize_ipc_error("Finalize exported file", e))??;
     }
 
     Ok(())
@@ -1708,56 +1888,51 @@ async fn fetch_blob_from_peers(
         return Ok((Vec::from(bytes), owner));
     }
 
-    let seeders: Vec<String> = {
+    let mut seeder_ids: Vec<iroh::EndpointId> = Vec::new();
+    {
         let conn = state.db.lock();
-        let mut list = Vec::new();
         if let Ok(mut stmt) = conn.prepare(
             "SELECT peer_node_id FROM file_seeds WHERE hash = ?1 AND peer_node_id != ?2 ORDER BY last_seen_at DESC",
         ) {
-            if let Ok(rows) = stmt.query_map(rusqlite::params![hash, &my_node_id], |r| r.get(0)) {
+            if let Ok(rows) =
+                stmt.query_map(rusqlite::params![hash, &my_node_id], |r| r.get::<_, String>(0))
+            {
                 for row in rows.flatten() {
-                    list.push(row);
+                    if let Ok(pid) = row.parse::<iroh::EndpointId>() {
+                        if !owner_candidates
+                            .iter()
+                            .any(|o| crate::storage::db::is_matching_node_id(o, &row))
+                            && !seeder_ids.contains(&pid)
+                        {
+                            seeder_ids.push(pid);
+                        }
+                    }
                 }
             }
-        }
-        list
-    };
+        };
+    }
 
-    if let Some((bytes, seeder)) = download_blob_single_read_bounded(
-        &seeders,
-        |peer| {
-            let peer = peer.to_string();
-            let engine = &engine;
-            async move {
-                if let Ok(seeder_id) = peer.parse::<iroh::EndpointId>() {
-                    crate::p2p::sync::ensure_private_swarm_auth(&engine.endpoint, db_ref, seeder_id)
-                        .await;
-                    let downloader = engine.store.downloader(&engine.endpoint);
-                    downloader.download(parsed_hash, vec![seeder_id]).await.is_ok()
-                } else {
-                    false
-                }
-            }
-        },
-        || async move {
-            let Some(bytes) =
-                read_store_blob_bytes_bounded(store_ref, parsed_hash, max_bytes).await?
-            else {
-                return Ok(None);
-            };
+    if let Some(winning_seeder) = crate::p2p::sync::download_blob_from_peers_batched(
+        &engine.endpoint,
+        &engine.store,
+        &state.db,
+        parsed_hash,
+        &seeder_ids,
+        None,
+        std::time::Duration::from_secs(120),
+    )
+    .await
+    {
+        if let Some(bytes) = read_store_blob_bytes_bounded(store_ref, parsed_hash, max_bytes).await? {
             let actual_hash = iroh_blobs::Hash::new(&bytes);
             if actual_hash != parsed_hash {
                 tracing::error!(expected = %parsed_hash, actual = %actual_hash, "Corrupted/poisoned chunk received from peer!");
-                return Ok(None);
+                return Err("Data integrity failure: downloaded payload does not match expected BLAKE3 hash.".to_string());
             }
-            Ok(Some(bytes))
-        },
-    )
-    .await?
-    {
-        let _ = crate::storage::blob_tracker::mark_blob_local(&state.db, hash);
-        state.disk_size_cache.mark_dirty();
-        return Ok((Vec::from(bytes), seeder));
+            let _ = crate::storage::blob_tracker::mark_blob_local(&state.db, hash);
+            state.disk_size_cache.mark_dirty();
+            return Ok((Vec::from(bytes), winning_seeder.to_string()));
+        }
     }
 
     let file_display = blob_rec
@@ -1826,28 +2001,29 @@ async fn ensure_blob_cached_from_peers(
         };
     }
 
-    for peer in candidates {
-        let Ok(peer_id) = peer.parse::<iroh::EndpointId>() else {
-            continue;
-        };
-        crate::p2p::sync::ensure_private_swarm_auth(&engine.endpoint, &state.db, peer_id).await;
-        let downloader = engine.store.downloader(&engine.endpoint);
-        if matches!(
-            tokio::time::timeout(
-                std::time::Duration::from_secs(120),
-                downloader.download(parsed_hash, vec![peer_id]),
-            )
-            .await,
-            Ok(Ok(()))
-        ) {
-            if let Some(actual_size) =
-                crate::storage::hosting_worker::get_cached_blob_size(&engine.store, &parsed_hash)
-                    .await
-            {
-                let _ = crate::storage::blob_tracker::mark_blob_local(&state.db, &hash_lower);
-                state.disk_size_cache.mark_dirty();
-                return Some(actual_size);
-            }
+    let peer_ids: Vec<iroh::EndpointId> = candidates
+        .into_iter()
+        .filter_map(|p| p.parse::<iroh::EndpointId>().ok())
+        .collect();
+
+    if crate::p2p::sync::download_blob_from_peers_batched(
+        &engine.endpoint,
+        &engine.store,
+        &state.db,
+        parsed_hash,
+        &peer_ids,
+        None,
+        std::time::Duration::from_secs(120),
+    )
+    .await
+    .is_some()
+    {
+        if let Some(actual_size) =
+            crate::storage::hosting_worker::get_cached_blob_size(&engine.store, &parsed_hash).await
+        {
+            let _ = crate::storage::blob_tracker::mark_blob_local(&state.db, &hash_lower);
+            state.disk_size_cache.mark_dirty();
+            return Some(actual_size);
         }
     }
 
@@ -1981,23 +2157,41 @@ pub(crate) async fn download_file_to_downloads_impl(
     downloads_dir: &std::path::Path,
 ) -> Result<String, String> {
     let hash = hash.to_ascii_lowercase();
-    if crate::storage::blob_tracker::is_quarantined(&state.db, &hash).unwrap_or(false) {
-        return Err("Security restriction: Downloading this file is blocked because it has been quarantined by community safety reports.".to_string());
-    }
-    if crate::storage::blob_tracker::is_blob_blocked(&state.db, &hash).unwrap_or(false) {
-        return Err("Security restriction: Downloading this file is blocked because it is on your local blocklist.".to_string());
-    }
-
     let parsed_hash = hash
         .parse::<iroh_blobs::Hash>()
         .map_err(|e| format!("invalid hash '{hash}': {e}"))?;
 
     let fallback = format!("{}-{}", &hash[..hash.len().min(8)], "download");
     let name = safe_file_name(file_name.as_deref().unwrap_or(&fallback), &fallback);
-    let target = unique_destination(downloads_dir, &name);
 
-    let blob_meta = get_blob(&state.db, &hash).ok().flatten();
-    let blob_size = blob_meta.as_ref().map(|b| b.size_bytes).unwrap_or(0);
+    let db_meta = state.db.clone();
+    let hash_meta = hash.clone();
+    let downloads_owned = downloads_dir.to_path_buf();
+    let name_for_dest = name.clone();
+    let (is_quarantined, is_blocked, blob_size, target) =
+        tokio::task::spawn_blocking(move || {
+            let q = crate::storage::blob_tracker::is_quarantined(&db_meta, &hash_meta)
+                .unwrap_or(false);
+            let b = crate::storage::blob_tracker::is_blob_blocked(&db_meta, &hash_meta)
+                .unwrap_or(false);
+            let sz = get_blob(&db_meta, &hash_meta)
+                .ok()
+                .flatten()
+                .map(|r| r.size_bytes)
+                .unwrap_or(0);
+            let target = unique_destination(&downloads_owned, &name_for_dest);
+            (q, b, sz, target)
+        })
+        .await
+        .map_err(|e| sanitize_ipc_error("Prepare download destination", e))?;
+
+    if is_quarantined {
+        return Err("Security restriction: Downloading this file is blocked because it has been quarantined by community safety reports.".to_string());
+    }
+    if is_blocked {
+        return Err("Security restriction: Downloading this file is blocked because it is on your local blocklist.".to_string());
+    }
+
     let store_opt = resolve_local_store(state).await;
     let mut cached_size = if let Some(store) = store_opt.as_ref() {
         crate::storage::hosting_worker::get_cached_blob_size(store, &parsed_hash).await
@@ -2006,8 +2200,8 @@ pub(crate) async fn download_file_to_downloads_impl(
     };
 
     // If the blob is cloud-only and we are online, download it into the local `FsStore` first
-    // (streaming to disk inside `iroh-blobs` without buffering in RAM) so large >256 MiB files
-    // take the streamed export path cleanly on the very first download click.
+    // (streaming to disk inside `iroh-blobs` without buffering in RAM) so non-image/non-archive
+    // files take the streamed export path cleanly on the very first download click.
     if cached_size.is_none() {
         cached_size = ensure_blob_cached_from_peers(state, &hash, parsed_hash).await;
     }
@@ -2015,8 +2209,13 @@ pub(crate) async fn download_file_to_downloads_impl(
     let mut streamed = false;
     if let (Some(store), Some(actual_size)) = (store_opt.as_ref(), cached_size) {
         let effective_size = actual_size.max(blob_size);
-        if crate::commands::backup_cmds::can_stream_large_export(&name, effective_size) {
-            let _ = crate::storage::blob_tracker::touch_blob(&state.db, &hash);
+        if can_stream_export_extension(&name) {
+            let db_touch = state.db.clone();
+            let hash_touch = hash.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = crate::storage::blob_tracker::touch_blob(&db_touch, &hash_touch);
+            })
+            .await;
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             let mut reader = store.blobs().reader(parsed_hash);
             let mut header = [0u8; 4096];
@@ -2039,15 +2238,18 @@ pub(crate) async fn download_file_to_downloads_impl(
                 }
                 // Fall through to buffered path for EXIF/XMP metadata stripping.
             } else {
-                std::fs::create_dir_all(downloads_dir)
+                tokio::fs::create_dir_all(downloads_dir)
+                    .await
                     .map_err(|e| sanitize_ipc_error("Create Downloads folder", e))?;
                 let mut out_file = tokio::fs::File::create(&target)
                     .await
                     .map_err(|e| sanitize_ipc_error("Save downloaded file", e))?;
-                if let Err(e) = out_file.write_all(&header[..header_len]).await {
-                    drop(out_file);
-                    let _ = tokio::fs::remove_file(&target).await;
-                    return Err(sanitize_ipc_error("Save downloaded file", e));
+                if header_len > 0 {
+                    if let Err(e) = out_file.write_all(&header[..header_len]).await {
+                        drop(out_file);
+                        let _ = tokio::fs::remove_file(&target).await;
+                        return Err(sanitize_ipc_error("Save downloaded file", e));
+                    }
                 }
                 let mut buf = vec![0u8; 64 * 1024];
                 loop {
@@ -2078,22 +2280,40 @@ pub(crate) async fn download_file_to_downloads_impl(
 
     if !streamed {
         let data = load_or_fetch_blob_bytes(state, &hash, MAX_IN_MEMORY_READ_BYTES).await?;
+        let target_write = target.clone();
+        let downloads_write = downloads_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            if is_executable_masquerading_as_doc(&target_write, &data) {
+                return Err("Security alert: This file claims to be a document or image, but contains executable binary headers (masquerading attack). Download blocked.".to_string());
+            }
 
-        if is_executable_masquerading_as_doc(&target, &data) {
-            return Err("Security alert: This file claims to be a document or image, but contains executable binary headers (masquerading attack). Download blocked.".to_string());
-        }
+            let safe_data = crate::storage::metadata_stripper::strip_metadata_strict(&data)?;
+            std::fs::create_dir_all(&downloads_write)
+                .map_err(|e| sanitize_ipc_error("Create Downloads folder", e))?;
+            std::fs::write(&target_write, safe_data)
+                .map_err(|e| sanitize_ipc_error("Save downloaded file", e))?;
 
-        let safe_data = crate::storage::metadata_stripper::strip_metadata_strict(&data)?;
-        std::fs::create_dir_all(downloads_dir)
-            .map_err(|e| sanitize_ipc_error("Create Downloads folder", e))?;
-        std::fs::write(&target, safe_data)
-            .map_err(|e| sanitize_ipc_error("Save downloaded file", e))?;
+            if let Err(e) = attach_windows_zone_identifier_export(&target_write) {
+                let _ = std::fs::remove_file(&target_write);
+                return Err(format!("Security restriction: {e}. Downloaded file removed."));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| sanitize_ipc_error("Save downloaded file", e))??;
+    } else {
+        let target_motw = target.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            if let Err(e) = attach_windows_zone_identifier_export(&target_motw) {
+                let _ = std::fs::remove_file(&target_motw);
+                return Err(format!("Security restriction: {e}. Downloaded file removed."));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| sanitize_ipc_error("Finalize downloaded file", e))??;
     }
 
-    if let Err(e) = attach_windows_zone_identifier_export(&target) {
-        let _ = std::fs::remove_file(&target);
-        return Err(format!("Security restriction: {e}. Downloaded file removed."));
-    }
     Ok(target.to_string_lossy().to_string())
 }
 

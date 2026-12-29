@@ -3,7 +3,6 @@
 // Discovers swarm peers on the same local network within seconds, completely
 // offline without any external server dependency.
 
-use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -16,6 +15,7 @@ use crate::p2p::network_profile::{
     get_cached_or_detect_ssid, get_sanitized_our_addr, is_campus_stealth_active,
     resolve_network_profile, NetworkProfile,
 };
+use crate::p2p::rate_limit::BoundedTtlMap;
 use crate::p2p::rendezvous::{
     connect_and_sync_discovered_peer, deobfuscate_ticket, derive_rendezvous_topic,
     get_active_peer_count, is_valid_announcement_timestamp, obfuscate_ticket,
@@ -58,30 +58,23 @@ fn should_drop_packet(profile: NetworkProfile, stealth_flag: bool, from_addr: So
 
 /// Returns true if `canonical_peer` was dialed within `LAN_DIAL_COOLDOWN`.
 fn is_peer_in_cooldown(
-    peer_cooldowns: &HashMap<String, Instant>,
+    peer_cooldowns: &BoundedTtlMap<String, ()>,
     canonical_peer: &str,
     now: Instant,
 ) -> bool {
     peer_cooldowns
-        .get(canonical_peer)
-        .is_some_and(|last| now.duration_since(*last) < LAN_DIAL_COOLDOWN)
+        .get_strict_remaining_at(canonical_peer, now)
+        .is_some()
 }
 
 /// Record a peer dial timestamp in the bounded cooldown map (max `MAX_COOLDOWN_ENTRIES`).
 /// Evicts expired entries when at capacity; returns `false` if still full after eviction.
 fn record_peer_cooldown(
-    peer_cooldowns: &mut HashMap<String, Instant>,
+    peer_cooldowns: &mut BoundedTtlMap<String, ()>,
     canonical_peer: String,
     now: Instant,
 ) -> bool {
-    if peer_cooldowns.len() >= MAX_COOLDOWN_ENTRIES {
-        peer_cooldowns.retain(|_, t| now.duration_since(*t) < LAN_DIAL_COOLDOWN);
-        if peer_cooldowns.len() >= MAX_COOLDOWN_ENTRIES {
-            return false;
-        }
-    }
-    peer_cooldowns.insert(canonical_peer, now);
-    true
+    peer_cooldowns.try_insert_strict_at(canonical_peer, (), now)
 }
 
 /// Returns true when the active discovery socket should be rebound because either
@@ -308,7 +301,8 @@ pub fn start_lan_discovery(
         const MAX_CONCURRENT_LAN_DIALS: usize = 4;
 
         let dial_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_LAN_DIALS));
-        let mut peer_cooldowns: HashMap<String, Instant> = HashMap::new();
+        let mut peer_cooldowns: BoundedTtlMap<String, ()> =
+            BoundedTtlMap::new(LAN_DIAL_COOLDOWN, MAX_COOLDOWN_ENTRIES);
         let mut buf = [0u8; 4096];
         loop {
             let recv_socket = recv_socket_state.read().await.1.clone();
@@ -522,7 +516,7 @@ mod tests {
     #[test]
     fn cooldown_blocks_within_30s_and_expires_at_30s() {
         let t0 = Instant::now();
-        let mut cooldowns = HashMap::new();
+        let mut cooldowns = BoundedTtlMap::new(LAN_DIAL_COOLDOWN, MAX_COOLDOWN_ENTRIES);
 
         assert!(!is_peer_in_cooldown(&cooldowns, "peer-a", t0));
         assert!(record_peer_cooldown(&mut cooldowns, "peer-a".to_string(), t0));
@@ -548,7 +542,7 @@ mod tests {
     #[test]
     fn cooldown_map_caps_at_256_active_entries_and_evicts_expired() {
         let t0 = Instant::now();
-        let mut cooldowns = HashMap::new();
+        let mut cooldowns = BoundedTtlMap::new(LAN_DIAL_COOLDOWN, MAX_COOLDOWN_ENTRIES);
 
         // Fill to 256 entries: first 100 at t0, remaining 156 at t0 + 10s.
         for i in 0..100 {
@@ -576,7 +570,7 @@ mod tests {
             t20
         ));
         assert_eq!(cooldowns.len(), MAX_COOLDOWN_ENTRIES);
-        assert!(!cooldowns.contains_key("overflow-peer"));
+        assert!(cooldowns.get_strict_remaining_at("overflow-peer", t20).is_none());
 
         // At t0 + 30s, the first 100 entries have expired (>= 30s) while the 156 recent entries
         // are still active (20s old). Recording a new peer evicts the 100 expired entries and succeeds.
@@ -587,9 +581,9 @@ mod tests {
             t30
         ));
         assert_eq!(cooldowns.len(), 156 + 1);
-        assert!(cooldowns.contains_key("new-peer"));
-        assert!(!cooldowns.contains_key("old-peer-0"));
-        assert!(cooldowns.contains_key("recent-peer-0"));
+        assert!(cooldowns.get_strict_remaining_at("new-peer", t30).is_some());
+        assert!(cooldowns.get_strict_remaining_at("old-peer-0", t30).is_none());
+        assert!(cooldowns.get_strict_remaining_at("recent-peer-0", t30).is_some());
     }
 
     #[test]

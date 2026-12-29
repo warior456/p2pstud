@@ -1823,7 +1823,7 @@ export default function App() {
     setSelectedHashes((prev) => (prev.length === 0 ? prev : []));
   }, []);
 
-  const handleDownload = useCallback(async (hash: string) => {
+  const downloadFileInternal = useCallback(async (hash: string, skipRefresh: boolean) => {
     if (downloadingHashesRef.current.has(hash)) return;
     const file = filesByHashRef.current.get(hash);
     if (!file) return;
@@ -1843,15 +1843,23 @@ export default function App() {
         fileName: file.name,
       });
       enqueueToast(`Saved "${file.name}" to ${savedPath}`, { variant: 'success' });
-      refetchStats();
+      if (!skipRefresh) {
+        refetchStats();
+      }
     } catch (err) {
       console.error('Download error:', err);
       enqueueToast(`Download failed for "${file.name}": ${err}`, { variant: 'error' });
     } finally {
       downloadingHashesRef.current.delete(hash);
-      await loadWorkspaceFiles();
+      if (!skipRefresh) {
+        await loadWorkspaceFiles();
+      }
     }
   }, [refetchStats, loadWorkspaceFiles, enqueueToast]);
+
+  const handleDownload = useCallback(async (hash: string) => {
+    await downloadFileInternal(hash, false);
+  }, [downloadFileInternal]);
 
   const handleBatchDelete = useCallback(async (hashes: string[]) => {
     if (!hashes || hashes.length === 0) return;
@@ -1951,8 +1959,11 @@ export default function App() {
     // SECURITY (AUDIT-50): Enforce quarantine skipping and dangerous-extension confirmation
     // on batch downloads just like single-file actions.
     const byHash = filesByHashRef.current;
+    const seen = new Set<string>();
     const selectedFiles: FileEntry[] = [];
     for (const h of hashes) {
+      if (seen.has(h)) continue;
+      seen.add(h);
       const file = byHash.get(h);
       if (file) selectedFiles.push(file);
     }
@@ -1988,10 +1999,24 @@ export default function App() {
       id: 'batch-download',
       variant: 'info',
     });
-    for (const file of safeCandidates) {
-      await handleDownload(file.hash);
+
+    const BATCH_DOWNLOAD_CONCURRENCY = 3;
+    let nextIndex = 0;
+    const workerCount = Math.min(BATCH_DOWNLOAD_CONCURRENCY, safeCandidates.length);
+    try {
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (nextIndex < safeCandidates.length) {
+            const current = safeCandidates[nextIndex++];
+            await downloadFileInternal(current.hash, true);
+          }
+        })
+      );
+    } finally {
+      await loadWorkspaceFiles();
+      refetchStats();
     }
-  }, [handleDownload, enqueueToast]);
+  }, [downloadFileInternal, loadWorkspaceFiles, refetchStats, enqueueToast]);
 
   const handleDelete = useCallback(async (hash: string) => {
     const file = filesByHashRef.current.get(hash);

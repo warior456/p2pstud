@@ -260,10 +260,10 @@ pub fn derive_swarm_master_key(secret: &str) -> [u8; 32] {
     if let Ok(mut guard) = CACHE.lock() {
         if let Some(pos) = guard.iter().position(|(id, _)| *id == cache_id) {
             let (_, mut prev_key) = guard.remove(pos);
-            crate::p2p::identity::zeroize_bytes(&mut prev_key);
+            zeroize::Zeroize::zeroize(&mut prev_key);
         } else if guard.len() >= MAX_CACHED_SWARM_KEYS {
             let (_, mut evicted_key) = guard.remove(0);
-            crate::p2p::identity::zeroize_bytes(&mut evicted_key);
+            zeroize::Zeroize::zeroize(&mut evicted_key);
         }
         guard.push((cache_id, master));
     }
@@ -305,11 +305,9 @@ fn derive_ticket_keys(secret: &str) -> ([u8; 32], [u8; 32]) {
 /// Authenticated encryption for ticket payloads using per-announcement 24-byte CSPRNG nonce,
 /// BLAKE3-XOF stream cipher, and Encrypt-then-MAC keyed BLAKE3 tag (AUDIT-42).
 pub fn obfuscate_ticket(ticket: &str, secret: &str) -> String {
+    use rand::RngExt;
     let (enc_key, mac_key) = derive_ticket_keys(secret);
-    // 24-byte CSPRNG nonce from OS entropy via SecretKey::generate()
-    let raw_rand = SecretKey::generate().to_bytes();
-    let mut nonce = [0u8; 24];
-    nonce.copy_from_slice(&raw_rand[..24]);
+    let nonce: [u8; 24] = rand::rng().random();
 
     let plaintext = ticket.as_bytes();
     let mut keystream = vec![0u8; plaintext.len()];

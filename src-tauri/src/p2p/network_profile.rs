@@ -51,6 +51,22 @@ pub fn get_cached_or_detect_ssid() -> Option<String> {
     fresh
 }
 
+/// Async-safe SSID lookup: returns immediately on warm cache hit, otherwise offloads
+/// OS Wi-Fi probing (`netsh`/`iwgetid`) to Tokio's blocking thread pool.
+pub async fn get_cached_or_detect_ssid_async() -> Option<String> {
+    if let Ok(guard) = CACHED_SSID.read() {
+        if let Some((ref ssid, instant)) = *guard {
+            if instant.elapsed().as_secs() < CACHE_TTL_SECS {
+                return ssid.clone();
+            }
+        }
+    }
+    tokio::task::spawn_blocking(get_cached_or_detect_ssid)
+        .await
+        .ok()
+        .flatten()
+}
+
 /// Invalidate cached SSID to force an immediate re-detection.
 pub fn invalidate_ssid_cache() {
     if let Ok(mut guard) = CACHED_SSID.write() {
@@ -63,13 +79,7 @@ pub fn invalidate_ssid_cache() {
 pub fn wait_for_os_network_change() {
     #[cfg(target_os = "windows")]
     {
-        #[link(name = "iphlpapi")]
-        extern "system" {
-            fn NotifyAddrChange(
-                handle: *mut std::ffi::c_void,
-                overlapped: *mut std::ffi::c_void,
-            ) -> u32;
-        }
+        use windows_sys::Win32::NetworkManagement::IpHelper::NotifyAddrChange;
 
         unsafe {
             // Blocks until an IP address or interface change occurs on the system
@@ -79,36 +89,23 @@ pub fn wait_for_os_network_change() {
 
     #[cfg(target_os = "linux")]
     {
-        #[repr(C)]
-        struct SockAddrNl {
-            nl_family: u16,
-            nl_pad: u16,
-            nl_pid: u32,
-            nl_groups: u32,
-        }
-
-        extern "C" {
-            fn socket(domain: i32, type_: i32, protocol: i32) -> i32;
-            fn bind(sockfd: i32, addr: *const SockAddrNl, addrlen: u32) -> i32;
-            fn recv(sockfd: i32, buf: *mut u8, len: usize, flags: i32) -> isize;
-            fn close(fd: i32) -> i32;
-        }
-
         unsafe {
-            // AF_NETLINK = 16, SOCK_RAW = 3, NETLINK_ROUTE = 0
-            let fd = socket(16, 3, 0);
+            let fd = libc::socket(libc::AF_NETLINK, libc::SOCK_RAW, libc::NETLINK_ROUTE);
             if fd >= 0 {
-                let addr = SockAddrNl {
-                    nl_family: 16,
-                    nl_pad: 0,
-                    nl_pid: 0,
-                    nl_groups: 1 | 0x10 | 0x100, // RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR
-                };
-                if bind(fd, &addr, std::mem::size_of::<SockAddrNl>() as u32) == 0 {
+                let mut addr: libc::sockaddr_nl = std::mem::zeroed();
+                addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+                addr.nl_groups =
+                    (libc::RTMGRP_LINK | libc::RTMGRP_IPV4_IFADDR | libc::RTMGRP_IPV6_IFADDR) as u32;
+                if libc::bind(
+                    fd,
+                    (&raw const addr).cast::<libc::sockaddr>(),
+                    std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+                ) == 0
+                {
                     let mut buf = [0u8; 4096];
-                    let _ = recv(fd, buf.as_mut_ptr(), buf.len(), 0);
+                    let _ = libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0);
                 }
-                close(fd);
+                libc::close(fd);
             } else {
                 std::thread::sleep(Duration::from_secs(60));
             }
@@ -314,33 +311,21 @@ pub fn resolve_network_profile(
 pub fn is_running_on_battery() -> bool {
     #[cfg(target_os = "windows")]
     {
-        #[repr(C)]
-        struct SystemPowerStatus {
-            ac_line_status: u8,
-            battery_flag: u8,
-            battery_life_percent: u8,
-            system_status_flag: u8,
-            battery_life_time: u32,
-            battery_full_life_time: u32,
-        }
+        use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 
-        extern "system" {
-            fn GetSystemPowerStatus(lpSystemPowerStatus: *mut SystemPowerStatus) -> i32;
-        }
-
-        let mut status = SystemPowerStatus {
-            ac_line_status: 255,
-            battery_flag: 255,
-            battery_life_percent: 255,
-            system_status_flag: 0,
-            battery_life_time: 0,
-            battery_full_life_time: 0,
+        let mut status = SYSTEM_POWER_STATUS {
+            ACLineStatus: 255,
+            BatteryFlag: 255,
+            BatteryLifePercent: 255,
+            SystemStatusFlag: 0,
+            BatteryLifeTime: 0,
+            BatteryFullLifeTime: 0,
         };
 
         let result = unsafe { GetSystemPowerStatus(&mut status) };
         if result != 0 {
             // ACLineStatus: 0 = Offline (battery), 1 = Online (AC), 255 = Unknown
-            return status.ac_line_status == 0;
+            return status.ACLineStatus == 0;
         }
         false
     }
@@ -583,7 +568,18 @@ pub fn sanitize_endpoint_addr(
     fallback_relays: impl IntoIterator<Item = RelayUrl>,
 ) -> EndpointAddr {
     let ssid = get_cached_or_detect_ssid();
-    let (profile, _) = resolve_network_profile(db, ssid.as_deref());
+    sanitize_endpoint_addr_with_ssid(db, ssid.as_deref(), addr, fallback_relays)
+}
+
+/// Sanitize an `EndpointAddr` using an already-resolved SSID (avoids OS subprocess calls
+/// on Tokio async workers when paired with [`get_cached_or_detect_ssid_async`]).
+pub fn sanitize_endpoint_addr_with_ssid(
+    db: &Database,
+    ssid: Option<&str>,
+    addr: EndpointAddr,
+    fallback_relays: impl IntoIterator<Item = RelayUrl>,
+) -> EndpointAddr {
+    let (profile, _) = resolve_network_profile(db, ssid);
 
     if profile == NetworkProfile::Campus {
         let mut clean = EndpointAddr::from(addr.id);
@@ -637,6 +633,19 @@ pub fn sanitize_endpoint_addr(
         }
         clean
     }
+}
+
+/// Async-safe variant of [`sanitize_endpoint_addr`] that offloads both cold OS SSID probing
+/// and SQLite profile lookups to Tokio's blocking thread pool.
+pub async fn sanitize_endpoint_addr_async(
+    db: Arc<Database>,
+    addr: EndpointAddr,
+    fallback_relays: Vec<RelayUrl>,
+) -> EndpointAddr {
+    let fallback_addr = addr.clone();
+    tokio::task::spawn_blocking(move || sanitize_endpoint_addr(&db, addr, fallback_relays))
+        .await
+        .unwrap_or(fallback_addr)
 }
 
 /// Build our own node's `EndpointAddr` for announcements/tickets.

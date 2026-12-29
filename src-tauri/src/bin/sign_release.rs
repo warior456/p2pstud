@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use iroh::{PublicKey, SecretKey, Signature};
+use zeroize::Zeroizing;
 
 const SIGNING_DOMAIN: &str = "p2pstud-release-v1";
 const ENV_SECRET_KEY: &str = "P2PSTUD_RELEASE_SIGNING_KEY";
@@ -52,45 +53,17 @@ enum Command {
     },
 }
 
-fn zeroize_bytes(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        // SAFETY: `b` is a valid, aligned, mutable reference within `buf`.
-        unsafe { std::ptr::write_volatile(b, 0) };
-    }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-}
-
-/// RAII wrapper that scrubs sensitive UTF-8 string bytes on drop (even on early error return).
-struct ZeroizingString(String);
-
-impl ZeroizingString {
-    fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl Drop for ZeroizingString {
-    fn drop(&mut self) {
-        // SAFETY: Setting every byte to 0x00 leaves valid UTF-8 before `String`'s destructor frees it.
-        unsafe { zeroize_bytes(self.0.as_bytes_mut()) };
-    }
-}
-
 fn parse_secret_key_hex(raw: &str) -> Result<SecretKey> {
-    let mut bytes = hex::decode(raw.trim()).context("secret key must be valid hex")?;
+    let bytes = Zeroizing::new(hex::decode(raw.trim()).context("secret key must be valid hex")?);
     if bytes.len() != 32 {
-        zeroize_bytes(&mut bytes);
         bail!(
             "secret key must be 32 bytes (64 hex chars), got {} bytes",
             bytes.len()
         );
     }
-    let mut arr = [0u8; 32];
+    let mut arr = Zeroizing::new([0u8; 32]);
     arr.copy_from_slice(&bytes);
-    zeroize_bytes(&mut bytes);
-    let key = SecretKey::from_bytes(&arr);
-    zeroize_bytes(&mut arr);
-    Ok(key)
+    Ok(SecretKey::from_bytes(&arr))
 }
 
 fn ensure_regular_non_symlink(path: &Path, label: &str) -> Result<std::fs::Metadata> {
@@ -265,9 +238,9 @@ fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Keygen => {
             let secret_key = SecretKey::generate();
-            let mut raw = secret_key.to_bytes();
-            let secret_hex = ZeroizingString(hex::encode(raw));
-            zeroize_bytes(&mut raw);
+            let raw = Zeroizing::new(secret_key.to_bytes());
+            let secret_hex = Zeroizing::new(hex::encode(*raw));
+            drop(raw);
             let pubkey_str = secret_key.public().to_string();
 
             println!("# Add to GitHub -> Settings -> Secrets and variables -> Actions:");
@@ -279,7 +252,7 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Sign { files } => {
-            let secret_raw = ZeroizingString(
+            let secret_raw = Zeroizing::new(
                 std::env::var(ENV_SECRET_KEY)
                     .with_context(|| format!("{ENV_SECRET_KEY} environment variable is not set"))?,
             );

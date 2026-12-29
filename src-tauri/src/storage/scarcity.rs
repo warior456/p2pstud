@@ -91,16 +91,14 @@ async fn find_endangered_blob_and_cached_bytes(
 
     let threshold = now - 300; // Active seeds seen in the last 5 minutes
     let mut current_cached_bytes = 0u64;
-    let mut candidates = Vec::new();
+    let mut uncached_blobs = Vec::new();
 
     for blob in all_blobs {
         if db.network_generation() != start_gen {
             return Ok((None, 0));
         }
-        let hash_str = &blob.hash;
-
         // 1. Skip if already cached locally in the iroh-blobs store, accounting verified bytes
-        if let Ok(hash) = hash_str.parse::<iroh_blobs::Hash>() {
+        if let Ok(hash) = blob.hash.parse::<iroh_blobs::Hash>() {
             if let Some(actual_size) =
                 crate::storage::hosting_worker::get_cached_blob_size(store, &hash).await
             {
@@ -108,23 +106,41 @@ async fn find_endangered_blob_and_cached_bytes(
                 continue;
             }
         }
+        uncached_blobs.push(blob);
+    }
 
-        if db.network_generation() != start_gen {
-            return Ok((None, 0));
+    if uncached_blobs.is_empty() {
+        return Ok((None, current_cached_bytes));
+    }
+
+    if db.network_generation() != start_gen {
+        return Ok((None, 0));
+    }
+
+    // 2. Count active online remote seeds for all blobs in a single grouped SQL query (eliminates N+1 scans).
+    let Some(online_seeds_by_hash) = db.with_conn_for_gen(start_gen, |conn| {
+        let mut counts = std::collections::HashMap::<String, i64>::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT hash, COUNT(DISTINCT peer_node_id) FROM file_seeds
+             WHERE peer_node_id != ?1 AND last_seen_at > ?2
+             GROUP BY hash",
+        ) {
+            if let Ok(rows) = stmt.query_map(rusqlite::params![our_node_id, threshold], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            }) {
+                for (hash, count) in rows.flatten() {
+                    counts.insert(hash, count);
+                }
+            }
         }
+        counts
+    }) else {
+        return Ok((None, 0));
+    };
 
-        // 2. Count active online remote seeds
-        let Some(online_seeds) = db.with_conn_for_gen(start_gen, |conn| {
-            conn.query_row(
-                "SELECT COUNT(DISTINCT peer_node_id) FROM file_seeds
-                 WHERE hash = ?1 AND peer_node_id != ?2 AND last_seen_at > ?3",
-                rusqlite::params![hash_str, our_node_id, threshold],
-                |r| r.get::<_, i64>(0),
-            )
-            .unwrap_or(0)
-        }) else {
-            return Ok((None, 0));
-        };
+    let mut candidates = Vec::new();
+    for blob in uncached_blobs {
+        let online_seeds = online_seeds_by_hash.get(&blob.hash).copied().unwrap_or(0);
 
         // A file is endangered if exactly 1 peer is online seeding it
         if online_seeds == 1 {
@@ -394,15 +410,24 @@ pub fn spawn_scarcity_worker(
                 continue;
             }
 
-            // 0. Battery power check
-            if crate::p2p::network_profile::should_pause_on_battery(&db) {
+            // 0. Battery power check (offloaded off Tokio worker pool)
+            let db_power = db.clone();
+            let (paused_on_battery, eco_mode) = tokio::task::spawn_blocking(move || {
+                (
+                    crate::p2p::network_profile::should_pause_on_battery(&db_power),
+                    crate::p2p::network_profile::is_battery_eco_mode(&db_power),
+                )
+            })
+            .await
+            .unwrap_or((false, false));
+
+            if paused_on_battery {
                 tracing::debug!("Scarcity worker pass skipped: running on battery power");
                 continue;
             }
 
             // Eco mode keeps protecting scarcity, but only one file at a time and
             // never more than once per 90 seconds at ≤128 KB/s.
-            let eco_mode = crate::p2p::network_profile::is_battery_eco_mode(&db);
             if should_skip_eco_pass(eco_mode, last_eco_replication.map(|last| last.elapsed())) {
                 tracing::debug!(
                     "Scarcity worker eco pass skipped: waiting for the 90s replication window"

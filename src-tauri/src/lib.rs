@@ -93,7 +93,7 @@ pub struct AppState {
     /// Backend-only single-use allowlist of paths approved via native `rfd` dialogs,
     /// scoped by `ApprovalPurpose`, canonicalized, and bounded by `PATH_APPROVAL_TTL` (AUDIT-09, F-10).
     approved_paths:
-        std::sync::Mutex<std::collections::HashMap<(ApprovalPurpose, String), std::time::Instant>>,
+        std::sync::Mutex<crate::p2p::rate_limit::BoundedTtlMap<(ApprovalPurpose, String), ()>>,
     /// True only while the frontend Explorer view is active with no blocking modal/overlay open.
     /// Prevents `WindowEvent::DragDrop::Drop` from approving dangling OS paths while the user
     /// is in Onboarding, Settings, a viewer, or a modal dialog.
@@ -116,7 +116,10 @@ impl AppState {
             bandwidth,
             data_dir,
             disk_size_cache,
-            approved_paths: std::sync::Mutex::new(std::collections::HashMap::new()),
+            approved_paths: std::sync::Mutex::new(crate::p2p::rate_limit::BoundedTtlMap::new(
+                PATH_APPROVAL_TTL,
+                MAX_APPROVED_PATHS,
+            )),
             native_drop_enabled: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -155,19 +158,12 @@ impl AppState {
             return;
         }
         if let Ok(mut map) = self.approved_paths.lock() {
-            let now = std::time::Instant::now();
-            map.retain(|_, ts| now.saturating_duration_since(*ts) <= PATH_APPROVAL_TTL);
-            let key = (purpose, normalized);
-            if !map.contains_key(&key) && map.len() >= MAX_APPROVED_PATHS {
-                if let Some(oldest_key) = map
-                    .iter()
-                    .min_by_key(|(_, ts)| **ts)
-                    .map(|(k, _)| k.clone())
-                {
-                    map.remove(&oldest_key);
-                }
-            }
-            map.insert(key, approved_at);
+            map.insert_evicting_oldest_at(
+                (purpose, normalized),
+                (),
+                approved_at,
+                std::time::Instant::now(),
+            );
         }
     }
 
@@ -208,10 +204,8 @@ impl AppState {
             return None;
         }
         if let Ok(mut map) = self.approved_paths.lock() {
-            let now = std::time::Instant::now();
-            map.retain(|_, ts| now.saturating_duration_since(*ts) <= PATH_APPROVAL_TTL);
-            map.remove(&(purpose, normalized))
-                .filter(|ts| now.saturating_duration_since(*ts) <= PATH_APPROVAL_TTL)
+            map.remove_valid_at(&(purpose, normalized), std::time::Instant::now())
+                .map(|(_, ts)| ts)
         } else {
             None
         }
@@ -232,10 +226,8 @@ impl AppState {
         }
         if let Ok(mut map) = self.approved_paths.lock() {
             let now = std::time::Instant::now();
-            map.retain(|_, ts| now.saturating_duration_since(*ts) <= PATH_APPROVAL_TTL);
-            map.get(&(purpose, normalized))
-                .map(|ts| now.saturating_duration_since(*ts) <= PATH_APPROVAL_TTL)
-                .unwrap_or(false)
+            map.prune_expired_at(now);
+            map.get_at(&(purpose, normalized), now).is_some()
         } else {
             false
         }
@@ -275,7 +267,10 @@ impl AppState {
             bandwidth: Arc::new(BandwidthTracker::new()),
             data_dir,
             disk_size_cache: Arc::new(DiskSizeCache::new()),
-            approved_paths: std::sync::Mutex::new(std::collections::HashMap::new()),
+            approved_paths: std::sync::Mutex::new(crate::p2p::rate_limit::BoundedTtlMap::new(
+                PATH_APPROVAL_TTL,
+                MAX_APPROVED_PATHS,
+            )),
             native_drop_enabled: std::sync::atomic::AtomicBool::new(false),
         };
         (state, temp_dir)

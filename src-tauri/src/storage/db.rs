@@ -423,8 +423,6 @@ const MIGRATIONS: &[&str] = &[
     // Migration 0025 — Normalize any pre-existing uppercase blob hashes to canonical lowercase
     // while deduplicating primary-key collisions and retaining stricter blocked/quarantined state.
     r#"
-    BEGIN IMMEDIATE;
-
     -- 1. local_blobs: merge case-variant rows into canonical lowercase, retaining stricter
     -- quarantine state, pinned protection, and local presence.
     CREATE TEMP TABLE _mig25_local_blobs AS
@@ -696,8 +694,6 @@ const MIGRATIONS: &[&str] = &[
 
     -- 12. seeding_receipts: hash is not part of a UNIQUE constraint, so direct lowercase update is safe.
     UPDATE seeding_receipts SET hash = LOWER(hash) WHERE hash != LOWER(hash);
-
-    COMMIT;
     "#,
     // Migration 0026 — Track owner_node_id on virtual_folders for remote ownership & per-peer quotas
     r#"
@@ -713,7 +709,56 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX IF NOT EXISTS idx_deleted_blobs_local_origin_deleted_at
         ON deleted_blobs(is_local_origin, deleted_at);
     "#,
+    // Migration 0028 — Partial expression index on uncached remote catalog rows for O(log N) per-owner cap checks
+    r#"
+    CREATE INDEX IF NOT EXISTS idx_local_blobs_uncached_owner_norm
+        ON local_blobs(LOWER(TRIM(owner_node_id)))
+        WHERE written_at IS NULL OR written_at = 0;
+    "#,
 ];
+
+fn apply_migration_step_in_tx(
+    conn: &Connection,
+    migration_num: usize,
+    sql: &str,
+) -> Result<()> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    if migration_num == 26 {
+        let has_owner_col: bool = tx
+            .prepare("PRAGMA table_info(virtual_folders)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .any(|col| col == "owner_node_id");
+        if !has_owner_col {
+            tx.execute_batch("ALTER TABLE virtual_folders ADD COLUMN owner_node_id TEXT;")?;
+        }
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_virtual_folders_owner ON virtual_folders(owner_node_id);",
+        )?;
+    } else if migration_num == 27 {
+        let has_local_origin_col: bool = tx
+            .prepare("PRAGMA table_info(deleted_blobs)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .any(|col| col == "is_local_origin");
+        if !has_local_origin_col {
+            tx.execute_batch(
+                "ALTER TABLE deleted_blobs ADD COLUMN is_local_origin INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_deleted_blobs_deleted_at \
+                 ON deleted_blobs(deleted_at DESC, hash ASC);\n\
+             CREATE INDEX IF NOT EXISTS idx_deleted_blobs_local_origin_deleted_at \
+                 ON deleted_blobs(is_local_origin, deleted_at);",
+        )?;
+    } else {
+        tx.execute_batch(sql)?;
+    }
+    tx.execute_batch(&format!("PRAGMA user_version = {migration_num}"))?;
+    tx.commit()?;
+    Ok(())
+}
 
 fn apply_migrations_to_conn(conn: &Connection) -> Result<()> {
     conn.set_prepared_statement_cache_capacity(64);
@@ -726,43 +771,8 @@ fn apply_migrations_to_conn(conn: &Connection) -> Result<()> {
         for (i, sql) in pending.iter().enumerate() {
             let migration_num = current_ver + i + 1;
             tracing::info!("Running DB migration {}", migration_num);
-            if migration_num == 26 {
-                let has_owner_col: bool = conn
-                    .prepare("PRAGMA table_info(virtual_folders)")?
-                    .query_map([], |r| r.get::<_, String>(1))?
-                    .filter_map(|r| r.ok())
-                    .any(|col| col == "owner_node_id");
-                if !has_owner_col {
-                    conn.execute_batch(
-                        "ALTER TABLE virtual_folders ADD COLUMN owner_node_id TEXT;",
-                    )?;
-                }
-                conn.execute_batch(
-                    "CREATE INDEX IF NOT EXISTS idx_virtual_folders_owner ON virtual_folders(owner_node_id);",
-                )?;
-            } else if migration_num == 27 {
-                let has_local_origin_col: bool = conn
-                    .prepare("PRAGMA table_info(deleted_blobs)")?
-                    .query_map([], |r| r.get::<_, String>(1))?
-                    .filter_map(|r| r.ok())
-                    .any(|col| col == "is_local_origin");
-                if !has_local_origin_col {
-                    conn.execute_batch(
-                        "ALTER TABLE deleted_blobs ADD COLUMN is_local_origin INTEGER NOT NULL DEFAULT 0;",
-                    )?;
-                }
-                conn.execute_batch(
-                    "CREATE INDEX IF NOT EXISTS idx_deleted_blobs_deleted_at \
-                         ON deleted_blobs(deleted_at DESC, hash ASC);\n\
-                     CREATE INDEX IF NOT EXISTS idx_deleted_blobs_local_origin_deleted_at \
-                         ON deleted_blobs(is_local_origin, deleted_at);",
-                )?;
-            } else {
-                conn.execute_batch(sql)?;
-            }
+            apply_migration_step_in_tx(conn, migration_num, sql)?;
         }
-        let new_version = MIGRATIONS.len() as i64;
-        conn.execute_batch(&format!("PRAGMA user_version = {new_version}"))?;
     }
     Ok(())
 }
@@ -5256,5 +5266,58 @@ mod tests {
                 "legacy SQLite key {key} must be scrubbed even when updater_state.json is a symlink"
             );
         }
+    }
+
+    #[test]
+    fn wave2_migration_step_rolls_back_atomically_on_error_and_indexes_uncached_owner() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Database::open(&dir.path().join("wave2_mig.db")).unwrap();
+        let initial_version = MIGRATIONS.len() as i64;
+
+        let conn = db.lock();
+        // 1. Failing migration step rolls back all partial DDL/DML and preserves PRAGMA user_version.
+        let failing_sql = "
+            CREATE TABLE _should_roll_back (id INTEGER PRIMARY KEY);
+            INSERT INTO _should_roll_back(id) VALUES (1);
+            SELECT * FROM definitely_nonexistent_table_xyz;
+        ";
+        assert!(
+            apply_migration_step_in_tx(&conn, MIGRATIONS.len() + 1, failing_sql).is_err(),
+            "failing migration must return Err"
+        );
+        let version_after_fail: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            version_after_fail, initial_version,
+            "PRAGMA user_version must remain unchanged when a migration step rolls back"
+        );
+        let rolled_back_table: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = '_should_roll_back'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            rolled_back_table, 0,
+            "DDL executed before the failing statement must be rolled back"
+        );
+
+        // 2. Migration 0028 partial expression index exists and is selected by SQLite for per-owner uncached cap counts.
+        let plan: Vec<String> = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM local_blobs \
+                 WHERE LOWER(TRIM(owner_node_id)) = ?1 AND (written_at IS NULL OR written_at = 0)",
+            )
+            .unwrap()
+            .query_map(params!["abc"], |r| r.get::<_, String>(3))
+            .unwrap()
+            .filter_map(|r| r.ok())
+            .collect();
+        assert!(
+            plan.iter().any(|line| line.contains("idx_local_blobs_uncached_owner_norm")),
+            "expected SQLite query planner to use idx_local_blobs_uncached_owner_norm, got: {plan:?}"
+        );
     }
 }

@@ -159,8 +159,15 @@ pub async fn run_hosting_fill_pass(
     bandwidth: Option<&Arc<BandwidthTracker>>,
 ) -> Result<usize> {
     let start_gen = db.network_generation();
-    let paused_on_battery = crate::p2p::network_profile::should_pause_on_battery(db);
-    let eco_mode = crate::p2p::network_profile::is_battery_eco_mode(db);
+    let db_power = Arc::clone(db);
+    let (paused_on_battery, eco_mode) = tokio::task::spawn_blocking(move || {
+        (
+            crate::p2p::network_profile::should_pause_on_battery(&db_power),
+            crate::p2p::network_profile::is_battery_eco_mode(&db_power),
+        )
+    })
+    .await
+    .unwrap_or((false, false));
     let my_node_id = engine.node_id().to_string();
 
     run_hosting_fill_pass_with_store(
@@ -174,39 +181,26 @@ pub async fn run_hosting_fill_pass(
             let db = Arc::clone(db);
             let engine = engine.clone();
             async move {
-                for seeder in candidate_seeders {
+                let peer_ids: Vec<iroh::EndpointId> = candidate_seeders
+                    .into_iter()
+                    .filter_map(|s| s.parse::<iroh::EndpointId>().ok())
+                    .collect();
+                if crate::p2p::sync::download_blob_from_peers_batched(
+                    &engine.endpoint,
+                    &engine.store,
+                    &db,
+                    parsed_hash,
+                    &peer_ids,
+                    Some(start_gen),
+                    Duration::from_secs(120),
+                )
+                .await
+                .is_some()
+                {
                     if db.network_generation() != start_gen {
                         return None;
                     }
-                    if let Ok(seeder_id) = seeder.parse::<iroh::EndpointId>() {
-                        crate::p2p::sync::ensure_private_swarm_auth(
-                            &engine.endpoint,
-                            &db,
-                            seeder_id,
-                        )
-                        .await;
-                        if db.network_generation() != start_gen {
-                            return None;
-                        }
-                        let downloader = engine.store.downloader(&engine.endpoint);
-                        if matches!(
-                            tokio::time::timeout(
-                                Duration::from_secs(120),
-                                downloader.download(parsed_hash, vec![seeder_id]),
-                            )
-                            .await,
-                            Ok(Ok(_))
-                        ) {
-                            if db.network_generation() != start_gen {
-                                return None;
-                            }
-                            if let Some(actual_size) =
-                                get_cached_blob_size(&engine.store, &parsed_hash).await
-                            {
-                                return Some(actual_size);
-                            }
-                        }
-                    }
+                    return get_cached_blob_size(&engine.store, &parsed_hash).await;
                 }
                 None
             }
@@ -319,6 +313,24 @@ where
             .then_with(|| a.size_bytes.cmp(&b.size_bytes))
     });
 
+    // Batch-fetch remote seeders for all hashes once per pass (eliminates N+1 per-blob SQLite scans).
+    let Some(seeders_by_hash_res) = db.with_conn_for_gen(start_gen, |conn| {
+        let mut stmt = conn.prepare(
+            "SELECT hash, peer_node_id FROM file_seeds WHERE peer_node_id != ?1 ORDER BY hash ASC, last_seen_at DESC",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![my_node_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut map = std::collections::HashMap::<String, Vec<String>>::new();
+        for (hash, peer_id) in rows.flatten() {
+            map.entry(hash).or_default().push(peer_id);
+        }
+        Ok::<std::collections::HashMap<String, Vec<String>>, rusqlite::Error>(map)
+    }) else {
+        return Ok(0);
+    };
+    let seeders_by_hash = seeders_by_hash_res.unwrap_or_default();
+
     let mut downloaded_count = 0;
 
     for missing in missing_blobs {
@@ -341,24 +353,10 @@ where
                 candidate_seeders.push(owner.clone());
             }
         }
-        let Some(seed_res) = db.with_conn_for_gen(start_gen, |conn| {
-            let mut stmt = conn.prepare(
-                "SELECT peer_node_id FROM file_seeds WHERE hash = ?1 AND peer_node_id != ?2 ORDER BY last_seen_at DESC",
-            )?;
-            let rows =
-                stmt.query_map(rusqlite::params![&missing.hash, my_node_id], |r| r.get(0))?;
-            let mut list = Vec::new();
-            for r in rows.flatten() {
-                list.push(r);
-            }
-            Ok::<Vec<String>, rusqlite::Error>(list)
-        }) else {
-            break;
-        };
-        if let Ok(list) = seed_res {
+        if let Some(list) = seeders_by_hash.get(&missing.hash) {
             for r in list {
-                if !candidate_seeders.contains(&r) {
-                    candidate_seeders.push(r);
+                if !candidate_seeders.contains(r) {
+                    candidate_seeders.push(r.clone());
                 }
             }
         }

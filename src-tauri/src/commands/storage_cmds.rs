@@ -97,76 +97,89 @@ impl std::fmt::Debug for AppSettings {
 
 /// Core implementation of `get_storage_stats` (testable without `tauri::State`).
 pub async fn get_storage_stats_inner(state: &AppState) -> Result<StorageStats, String> {
-    let db_bytes = total_bytes(&state.db).map_err(|e| sanitize_ipc_error("Read storage stats", e))?;
-    let blob_dir = state.db.resolve_blob_dir();
-    let disk_bytes = state.disk_size_cache.get_or_trigger_refresh(blob_dir);
-    // Reflect actual disk consumption so displayed cache matches Windows Explorer
-    let used_bytes = disk_bytes.max(db_bytes);
-    let pinned_bytes = total_pinned_bytes(&state.db).map_err(|e| sanitize_ipc_error("Read pinned storage stats", e))?;
-
-    let full_mirror = state
-        .db
-        .get_setting("full_mirror")
-        .map_err(|e| sanitize_ipc_error("Read full_mirror setting", e))?
-        .unwrap_or_default()
-        .eq_ignore_ascii_case("true");
-
-    let quota_bytes: u64 = if full_mirror {
-        u64::MAX
-    } else {
-        state
-            .db
-            .get_setting("cache_limit_bytes")
-            .map_err(|e| sanitize_ipc_error("Read cache_limit_bytes setting", e))?
-            .unwrap_or_else(|| "5368709120".to_string())
-            .parse()
-            .unwrap_or(5_368_709_120)
-    };
-
-    let (peer_count, relay_connected) = match state.snapshot_engine().await {
+    let (my_id_opt, relay_connected) = match state.snapshot_engine().await {
         Some(engine) => {
             let mut home_status = engine.endpoint.home_relay_status();
             let active_relays = home_status.get();
-            let relay_connected = !active_relays.is_empty();
-            let my_id = engine.node_id().to_string();
-            let fifteen_mins_ago = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as i64 - 900;
-            let count: i64 = {
-                let conn = state.db.lock();
-                conn.query_row(
-                    "SELECT COUNT(DISTINCT peer_node_id) FROM file_seeds WHERE peer_node_id != ?1 AND last_seen_at >= ?2",
-                    rusqlite::params![&my_id, fifteen_mins_ago],
-                    |r| r.get(0),
-                ).unwrap_or(0)
-            };
-            (count.max(0) as usize, relay_connected)
+            (Some(engine.node_id().to_string()), !active_relays.is_empty())
         }
-        None => (0, false),
+        None => (None, false),
     };
 
-    let is_online = relay_connected || peer_count > 0;
     let (upload_bytes_per_sec, download_bytes_per_sec) = state.bandwidth.get_rates();
-    let current_version = env!("CARGO_PKG_VERSION");
-    let version_info = crate::storage::blob_tracker::calculate_swarm_median_version(&state.db, current_version);
-    let (db_file_bytes, wal_file_bytes) = state.db.get_database_sizes();
+    let db = state.db.clone();
+    let disk_size_cache = state.disk_size_cache.clone();
 
-    Ok(StorageStats {
-        used_bytes,
-        quota_bytes,
-        pinned_bytes,
-        peer_count,
-        full_mirror,
-        upload_bytes_per_sec,
-        download_bytes_per_sec,
-        current_version: current_version.to_string(),
-        swarm_median_version: Some(version_info.median_version),
-        is_online,
-        relay_connected,
-        db_bytes: db_file_bytes,
-        wal_bytes: wal_file_bytes,
+    tokio::task::spawn_blocking(move || {
+        let db_bytes = total_bytes(&db).map_err(|e| sanitize_ipc_error("Read storage stats", e))?;
+        let blob_dir = db.resolve_blob_dir();
+        let disk_bytes = disk_size_cache.get_or_trigger_refresh(blob_dir);
+        // Reflect actual disk consumption so displayed cache matches Windows Explorer
+        let used_bytes = disk_bytes.max(db_bytes);
+        let pinned_bytes =
+            total_pinned_bytes(&db).map_err(|e| sanitize_ipc_error("Read pinned storage stats", e))?;
+
+        let full_mirror = db
+            .get_setting("full_mirror")
+            .map_err(|e| sanitize_ipc_error("Read full_mirror setting", e))?
+            .unwrap_or_default()
+            .eq_ignore_ascii_case("true");
+
+        let quota_bytes: u64 = if full_mirror {
+            u64::MAX
+        } else {
+            db.get_setting("cache_limit_bytes")
+                .map_err(|e| sanitize_ipc_error("Read cache_limit_bytes setting", e))?
+                .unwrap_or_else(|| "5368709120".to_string())
+                .parse()
+                .unwrap_or(5_368_709_120)
+        };
+
+        let peer_count = match my_id_opt {
+            Some(my_id) => {
+                let fifteen_mins_ago = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs() as i64
+                    - 900;
+                let count: i64 = {
+                    let conn = db.lock();
+                    conn.query_row(
+                        "SELECT COUNT(DISTINCT peer_node_id) FROM file_seeds WHERE peer_node_id != ?1 AND last_seen_at >= ?2",
+                        rusqlite::params![&my_id, fifteen_mins_ago],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0)
+                };
+                count.max(0) as usize
+            }
+            None => 0,
+        };
+
+        let is_online = relay_connected || peer_count > 0;
+        let current_version = env!("CARGO_PKG_VERSION");
+        let version_info =
+            crate::storage::blob_tracker::calculate_swarm_median_version(&db, current_version);
+        let (db_file_bytes, wal_file_bytes) = db.get_database_sizes();
+
+        Ok(StorageStats {
+            used_bytes,
+            quota_bytes,
+            pinned_bytes,
+            peer_count,
+            full_mirror,
+            upload_bytes_per_sec,
+            download_bytes_per_sec,
+            current_version: current_version.to_string(),
+            swarm_median_version: Some(version_info.median_version),
+            is_online,
+            relay_connected,
+            db_bytes: db_file_bytes,
+            wal_bytes: wal_file_bytes,
+        })
     })
+    .await
+    .map_err(|e| sanitize_ipc_error("Read storage stats", e))?
 }
 
 /// Return current storage statistics to the frontend.

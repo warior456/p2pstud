@@ -1418,9 +1418,31 @@ struct UpsertBlobParams<'a> {
     is_bulk_quota: bool,
 }
 
+/// In-transaction counter cache for uncached remote catalog caps during batch ingestion.
+/// Eliminates repeated `SELECT COUNT(*)` table/index scans across a `SYNC_BATCH_CHUNK_SIZE`
+/// transaction while remaining exact under inserts and mid-batch deletions.
+#[derive(Default)]
+struct UncachedCapCache {
+    total_uncached: Option<i64>,
+    owner_uncached: std::collections::HashMap<String, i64>,
+    sender_uncached: std::collections::HashMap<String, i64>,
+}
+
+impl UncachedCapCache {
+    fn clear(&mut self) {
+        self.total_uncached = None;
+        self.owner_uncached.clear();
+        self.sender_uncached.clear();
+    }
+}
+
 /// Execute all blocklist, tombstone, collision, AUDIT-05, AUDIT-29, quota, and upsert SQL
 /// checks on an existing SQLite connection or transaction using cached prepared statements.
-fn upsert_blob_on_conn(conn: &rusqlite::Connection, p: UpsertBlobParams<'_>) -> Result<()> {
+fn upsert_blob_on_conn(
+    conn: &rusqlite::Connection,
+    p: UpsertBlobParams<'_>,
+    mut cap_cache: Option<&mut UncachedCapCache>,
+) -> Result<()> {
     let hash = p.hash;
 
     // If this file has been locally blocked by the user, ignore all upsert attempts
@@ -1532,12 +1554,21 @@ fn upsert_blob_on_conn(conn: &rusqlite::Connection, p: UpsertBlobParams<'_>) -> 
 
         // SECURITY: Cap global, per-owner, and per-sender uncached catalog inserts to prevent
         // catalog flooding, ownerless NULL bypasses, and forged-owner exhaustion.
-        let total_uncached: i64 = conn
-            .prepare_cached(
-                "SELECT COUNT(*) FROM local_blobs WHERE written_at IS NULL OR written_at = 0",
-            )?
-            .query_row([], |r| r.get(0))
-            .unwrap_or(0);
+        let total_uncached: i64 = match cap_cache.as_deref_mut().and_then(|c| c.total_uncached) {
+            Some(v) => v,
+            None => {
+                let v: i64 = conn
+                    .prepare_cached(
+                        "SELECT COUNT(*) FROM local_blobs WHERE written_at IS NULL OR written_at = 0",
+                    )?
+                    .query_row([], |r| r.get(0))
+                    .unwrap_or(0);
+                if let Some(c) = cap_cache.as_deref_mut() {
+                    c.total_uncached = Some(v);
+                }
+                v
+            }
+        };
         if total_uncached >= MAX_UNCACHED_TOTAL {
             tracing::warn!(
                 total_uncached,
@@ -1546,13 +1577,25 @@ fn upsert_blob_on_conn(conn: &rusqlite::Connection, p: UpsertBlobParams<'_>) -> 
             return Ok(());
         }
 
-        // Per-owner uncached insert cap (AUDIT-29)
-        let owner_uncached: i64 = conn
-            .prepare_cached(
-                "SELECT COUNT(*) FROM local_blobs WHERE LOWER(TRIM(owner_node_id)) = ?1 AND (written_at IS NULL OR written_at = 0)",
-            )?
-            .query_row(params![&effective_owner], |r| r.get(0))
-            .unwrap_or(0);
+        // Per-owner uncached insert cap (AUDIT-29, uses idx_local_blobs_uncached_owner_norm)
+        let owner_uncached: i64 = match cap_cache
+            .as_deref_mut()
+            .and_then(|c| c.owner_uncached.get(&effective_owner).copied())
+        {
+            Some(v) => v,
+            None => {
+                let v: i64 = conn
+                    .prepare_cached(
+                        "SELECT COUNT(*) FROM local_blobs WHERE LOWER(TRIM(owner_node_id)) = ?1 AND (written_at IS NULL OR written_at = 0)",
+                    )?
+                    .query_row(params![&effective_owner], |r| r.get(0))
+                    .unwrap_or(0);
+                if let Some(c) = cap_cache.as_deref_mut() {
+                    c.owner_uncached.insert(effective_owner.clone(), v);
+                }
+                v
+            }
+        };
         if owner_uncached >= MAX_UNCACHED_PER_OWNER {
             tracing::warn!(
                 owner = %effective_owner,
@@ -1562,14 +1605,26 @@ fn upsert_blob_on_conn(conn: &rusqlite::Connection, p: UpsertBlobParams<'_>) -> 
         }
 
         // Per-sender uncached insert cap (bounds relayed/forged-owner flooding)
-        let sender_uncached: i64 = conn
-            .prepare_cached(
-                "SELECT COUNT(*) FROM catalog_entry_senders s
-                 JOIN local_blobs b ON b.hash = s.hash
-                 WHERE s.sender_peer_id = ?1 AND (b.written_at IS NULL OR b.written_at = 0)",
-            )?
-            .query_row(params![&effective_sender], |r| r.get(0))
-            .unwrap_or(0);
+        let sender_uncached: i64 = match cap_cache
+            .as_deref_mut()
+            .and_then(|c| c.sender_uncached.get(&effective_sender).copied())
+        {
+            Some(v) => v,
+            None => {
+                let v: i64 = conn
+                    .prepare_cached(
+                        "SELECT COUNT(*) FROM catalog_entry_senders s
+                         JOIN local_blobs b ON b.hash = s.hash
+                         WHERE s.sender_peer_id = ?1 AND (b.written_at IS NULL OR b.written_at = 0)",
+                    )?
+                    .query_row(params![&effective_sender], |r| r.get(0))
+                    .unwrap_or(0);
+                if let Some(c) = cap_cache.as_deref_mut() {
+                    c.sender_uncached.insert(effective_sender.clone(), v);
+                }
+                v
+            }
+        };
         if sender_uncached >= MAX_UNCACHED_PER_SENDER {
             tracing::warn!(
                 sender = %effective_sender,
@@ -1637,6 +1692,23 @@ fn upsert_blob_on_conn(conn: &rusqlite::Connection, p: UpsertBlobParams<'_>) -> 
             )?
             .execute(params![hash, sender]);
     }
+    if is_new_record && !p.locally_present {
+        if let Some(c) = cap_cache {
+            if let Some(total) = c.total_uncached.as_mut() {
+                *total += 1;
+            }
+            if let Some(owner) = bound_owner.as_deref() {
+                if let Some(cnt) = c.owner_uncached.get_mut(owner) {
+                    *cnt += 1;
+                }
+            }
+            if let Some(sender) = bound_sender.as_deref() {
+                if let Some(cnt) = c.sender_uncached.get_mut(sender) {
+                    *cnt += 1;
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1668,6 +1740,7 @@ fn upsert_blob_internal(
             collision_policy: NameCollisionPolicy::Error,
             is_bulk_quota: false,
         },
+        None,
     )
 }
 
@@ -1852,6 +1925,7 @@ pub fn ingest_remote_catalog_batch(
             break;
         }
         let tx = conn.transaction()?;
+        let mut cap_cache = UncachedCapCache::default();
 
         for rec in chunk {
             let hash = rec.hash.as_str();
@@ -1874,6 +1948,7 @@ pub fn ingest_remote_catalog_batch(
                     collision_policy: NameCollisionPolicy::Skip,
                     is_bulk_quota: true,
                 },
+                Some(&mut cap_cache),
             )?;
 
             // SECURITY (F-06): Skip vote and peer-seed writes whenever the blob was
@@ -1901,7 +1976,12 @@ pub fn ingest_remote_catalog_batch(
                         MAX_VOTES_GLOBAL,
                         false,
                     )?;
-                    let _ = evaluate_deletion_schedule_tx(&tx, hash, now, is_open_swarm);
+                    if matches!(
+                        evaluate_deletion_schedule_tx(&tx, hash, now, is_open_swarm),
+                        Ok(DeletionScheduleStatus::ExpiredAndDeleted)
+                    ) {
+                        cap_cache.clear();
+                    }
                 }
 
                 if rec.has_keep_vote {
@@ -1915,7 +1995,12 @@ pub fn ingest_remote_catalog_batch(
                         MAX_VOTES_GLOBAL,
                         false,
                     )?;
-                    let _ = evaluate_deletion_schedule_tx(&tx, hash, now, is_open_swarm);
+                    if matches!(
+                        evaluate_deletion_schedule_tx(&tx, hash, now, is_open_swarm),
+                        Ok(DeletionScheduleStatus::ExpiredAndDeleted)
+                    ) {
+                        cap_cache.clear();
+                    }
                 }
 
                 if rec.is_cached {
