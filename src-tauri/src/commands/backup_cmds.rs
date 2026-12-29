@@ -217,25 +217,40 @@ pub struct UpdateDownloadProgress {
     pub percentage: f64,
 }
 
-/// Prompt native save dialog for exporting workspace backup archive.
-#[tauri::command]
-pub async fn pick_backup_save_dialog(state: State<'_, AppState>) -> Result<Option<String>, String> {
-    let now = chrono::Local::now().format("%Y%m%d_%H%M%S");
-    let default_name = format!("p2pstud_backup_{now}.zip");
+async fn pick_zip_save_dialog(
+    state: &AppState,
+    default_name: &str,
+    title: &str,
+    purpose: crate::ApprovalPurpose,
+) -> Result<Option<String>, String> {
     let file = rfd::AsyncFileDialog::new()
         .add_filter("ZIP Archives", &["zip"])
-        .set_file_name(&default_name)
-        .set_title("Export Workspace Backup ZIP")
+        .set_file_name(default_name)
+        .set_title(title)
         .save_file()
         .await;
 
     if let Some(h) = file {
         let p = h.path().to_string_lossy().to_string();
-        state.approve_path_for(crate::ApprovalPurpose::WriteBackupExport, &p);
+        state.approve_path_for(purpose, &p);
         Ok(Some(p))
     } else {
         Ok(None)
     }
+}
+
+/// Prompt native save dialog for exporting workspace backup archive.
+#[tauri::command]
+pub async fn pick_backup_save_dialog(state: State<'_, AppState>) -> Result<Option<String>, String> {
+    let now = chrono::Local::now().format("%Y%m%d_%H%M%S");
+    let default_name = format!("p2pstud_backup_{now}.zip");
+    pick_zip_save_dialog(
+        &state,
+        &default_name,
+        "Export Workspace Backup ZIP",
+        crate::ApprovalPurpose::WriteBackupExport,
+    )
+    .await
 }
 
 /// Prompt native file dialog for selecting a backup ZIP archive to restore.
@@ -993,6 +1008,31 @@ pub(crate) async fn restore_app_backup_with_options_impl(
     }
 }
 
+fn collect_folder_blobs(
+    db: &crate::storage::db::Database,
+    virtual_path: &str,
+) -> Result<(String, Vec<crate::storage::blob_tracker::BlobRecord>), String> {
+    let clean = virtual_path.trim().trim_matches('/');
+    let prefix = if clean.is_empty() {
+        String::new()
+    } else {
+        format!("{clean}/")
+    };
+
+    let blobs = crate::storage::blob_tracker::list_all_blobs(db)
+        .map_err(|e| sanitize_ipc_error("Read folder catalog", e))?;
+
+    let folder_blobs = blobs
+        .into_iter()
+        .filter(|b| match &b.name {
+            Some(n) => prefix.is_empty() || n.starts_with(&prefix),
+            None => false,
+        })
+        .collect();
+
+    Ok((prefix, folder_blobs))
+}
+
 /// Prompt native save dialog for exporting a virtual folder as a ZIP archive.
 #[tauri::command]
 pub async fn pick_folder_export_save_dialog(
@@ -1000,20 +1040,13 @@ pub async fn pick_folder_export_save_dialog(
     state: State<'_, AppState>,
 ) -> Result<Option<String>, String> {
     let name = default_name.unwrap_or_else(|| "folder_export.zip".to_string());
-    let file = rfd::AsyncFileDialog::new()
-        .add_filter("ZIP Archives", &["zip"])
-        .set_file_name(&name)
-        .set_title("Save Folder ZIP Archive")
-        .save_file()
-        .await;
-
-    if let Some(h) = file {
-        let p = h.path().to_string_lossy().to_string();
-        state.approve_path_for(crate::ApprovalPurpose::WriteFolderExport, &p);
-        Ok(Some(p))
-    } else {
-        Ok(None)
-    }
+    pick_zip_save_dialog(
+        &state,
+        &name,
+        "Save Folder ZIP Archive",
+        crate::ApprovalPurpose::WriteFolderExport,
+    )
+    .await
 }
 
 /// Calculate how many files in a folder are cached locally vs need to be fetched from peers.
@@ -1029,23 +1062,7 @@ pub(crate) async fn export_folder_zip_preflight_impl(
     state: &AppState,
     virtual_path: String,
 ) -> Result<ExportPreflightInfo, String> {
-    let clean = virtual_path.trim().trim_matches('/');
-    let prefix = if clean.is_empty() {
-        String::new()
-    } else {
-        format!("{clean}/")
-    };
-
-    let blobs = crate::storage::blob_tracker::list_all_blobs(&state.db)
-        .map_err(|e| sanitize_ipc_error("Read folder catalog", e))?;
-
-    let folder_blobs: Vec<_> = blobs
-        .into_iter()
-        .filter(|b| match &b.name {
-            Some(n) => prefix.is_empty() || n.starts_with(&prefix),
-            None => false,
-        })
-        .collect();
+    let (_prefix, folder_blobs) = collect_folder_blobs(&state.db, &virtual_path)?;
 
     let store = match state.snapshot_engine().await {
         Some(engine) => engine.store,
@@ -1117,23 +1134,7 @@ pub(crate) async fn export_folder_zip_impl(
         return Err("Directory traversal '..' detected in destination path".to_string());
     }
 
-    let clean = virtual_path.trim().trim_matches('/');
-    let prefix = if clean.is_empty() {
-        String::new()
-    } else {
-        format!("{clean}/")
-    };
-
-    let blobs = crate::storage::blob_tracker::list_all_blobs(&state.db)
-        .map_err(|e| sanitize_ipc_error("Read folder catalog", e))?;
-
-    let folder_blobs: Vec<_> = blobs
-        .into_iter()
-        .filter(|b| match &b.name {
-            Some(n) => prefix.is_empty() || n.starts_with(&prefix),
-            None => false,
-        })
-        .collect();
+    let (prefix, folder_blobs) = collect_folder_blobs(&state.db, &virtual_path)?;
 
     // SECURITY (AUDIT-38): Clone store handle and drop engine_lock.read() before disk/ZIP I/O.
     // Fall back to the preloaded local store when the network engine is offline/uninitialized.
@@ -2501,6 +2502,79 @@ pub(crate) async fn verify_staged_installer_for_install(
     Ok((canonical_installer, actual_sha256))
 }
 
+#[cfg(any(target_os = "windows", test))]
+const WINDOWS_UPDATER_PS_PRELUDE: &str =
+    "$Host.UI.RawUI.WindowTitle = 'P2P Campus Workspace Updater'; \
+     Clear-Host; \
+     Write-Host 'Closing running P2PStud process...' -ForegroundColor Yellow; \
+     try { Stop-Process -Id ([int]$env:P2PSTUD_PID) -Force -ErrorAction SilentlyContinue } catch {}; \
+     Start-Sleep -Milliseconds 600; \
+     Get-Process -Name 'p2pstud' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; \
+     Start-Sleep -Milliseconds 600; \
+     $h = (Get-FileHash -LiteralPath $env:P2PSTUD_INSTALLER -Algorithm SHA256).Hash; \
+     if ($h -ne $env:P2PSTUD_EXPECTED_SHA256) { Write-Host 'ABORT: Installer hash changed (TOCTOU detected)!' -ForegroundColor Red; exit 1 }; ";
+
+#[cfg(any(target_os = "windows", test))]
+const WINDOWS_UPDATER_PS_RELAUNCH_TRAILER: &str =
+    "Remove-Item -LiteralPath $env:P2PSTUD_INSTALLER -Force -ErrorAction SilentlyContinue; \
+     Start-Sleep -Milliseconds 800; \
+     $f1 = [System.Environment]::GetFolderPath('LocalApplicationData') + '\\p2pstud\\p2pstud.exe'; \
+     $f2 = [System.Environment]::GetFolderPath('LocalApplicationData') + '\\Programs\\p2pstud\\p2pstud.exe'; \
+     $target = $env:P2PSTUD_CURRENT_EXE; \
+     if (Test-Path -LiteralPath $f1) { $target = $f1 } elseif (Test-Path -LiteralPath $f2) { $target = $f2 }; \
+     if (Test-Path -LiteralPath $target) { Start-Process -FilePath $target }";
+
+/// Build the Windows updater PowerShell command for `.msi`, `-setup.exe`, or standalone `.exe` installers.
+/// SECURITY (AUDIT-23 & AUDIT-24): Never interpolate file paths into PowerShell `-Command`.
+/// All paths and expected SHA-256 are supplied strictly via environment variables (`P2PSTUD_INSTALLER`,
+/// `P2PSTUD_CURRENT_EXE`, `P2PSTUD_PID`, `P2PSTUD_EXPECTED_SHA256`).
+#[cfg(any(target_os = "windows", test))]
+fn build_windows_updater_script(installer_path: &str) -> String {
+    let lower_installer = installer_path.to_lowercase();
+    let mut script = String::from(WINDOWS_UPDATER_PS_PRELUDE);
+    if lower_installer.ends_with(".msi") {
+        script.push_str(
+            "Write-Host 'Applying MSI update silently...' -ForegroundColor Green; \
+             $msiArg = '\"' + $env:P2PSTUD_INSTALLER + '\"'; \
+             $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList '/i', $msiArg, '/quiet', '/norestart' -Wait -PassThru; \
+             Write-Host \"Installer finished with exit code $($proc.ExitCode).\" -ForegroundColor Cyan; ",
+        );
+        script.push_str(WINDOWS_UPDATER_PS_RELAUNCH_TRAILER);
+    } else if lower_installer.ends_with("-setup.exe") {
+        script.push_str(
+            "Write-Host 'Applying update silently...' -ForegroundColor Green; \
+             $proc = Start-Process -FilePath $env:P2PSTUD_INSTALLER -ArgumentList '/S' -Wait -PassThru; \
+             Write-Host \"Setup completed (Exit code: $($proc.ExitCode)).\" -ForegroundColor Cyan; ",
+        );
+        script.push_str(WINDOWS_UPDATER_PS_RELAUNCH_TRAILER);
+    } else {
+        script.push_str(
+            "$target = $env:P2PSTUD_CURRENT_EXE; \
+             $f1 = [System.Environment]::GetFolderPath('LocalApplicationData') + '\\p2pstud\\p2pstud.exe'; \
+             $f2 = [System.Environment]::GetFolderPath('LocalApplicationData') + '\\Programs\\p2pstud\\p2pstud.exe'; \
+             if (Test-Path -LiteralPath $f1) { $target = $f1 } elseif (Test-Path -LiteralPath $f2) { $target = $f2 }; \
+             $replaced = $false; \
+             for ($i = 0; $i -lt 20; $i++) { \
+                 try { \
+                     Copy-Item -LiteralPath $env:P2PSTUD_INSTALLER -Destination $target -Force; \
+                     $replaced = $true; \
+                     break; \
+                 } catch { \
+                     Start-Sleep -Milliseconds 300; \
+                 } \
+             }; \
+             if ($replaced) { \
+                 Remove-Item -LiteralPath $env:P2PSTUD_INSTALLER -Force -ErrorAction SilentlyContinue; \
+                 Start-Process -FilePath $target; \
+             } else { \
+                 Start-Sleep -Seconds 2; \
+                 if (Test-Path -LiteralPath $target) { Start-Process -FilePath $target }; \
+             }",
+        );
+    }
+    script
+}
+
 /// Apply the pending update by spawning the installer and exiting the app.
 #[tauri::command]
 pub async fn install_app_update(_app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
@@ -2537,83 +2611,7 @@ pub async fn install_app_update(_app: AppHandle, state: State<'_, AppState>) -> 
         validate_updater_exec_path(&clean_installer_str)?;
         validate_updater_exec_path(&current_exe)?;
 
-        // SECURITY (AUDIT-23 & AUDIT-24): Never interpolate file paths into PowerShell `-Command`.
-        // Pass all paths and expected SHA-256 via environment variables and re-verify SHA-256
-        // inside PowerShell immediately before execution to defeat TOCTOU swaps.
-        let lower_installer = clean_installer_str.to_lowercase();
-        let script: &str = if lower_installer.ends_with(".msi") {
-            "$Host.UI.RawUI.WindowTitle = 'P2P Campus Workspace Updater'; \
-             Clear-Host; \
-             Write-Host 'Closing running P2PStud process...' -ForegroundColor Yellow; \
-             try { Stop-Process -Id ([int]$env:P2PSTUD_PID) -Force -ErrorAction SilentlyContinue } catch {}; \
-             Start-Sleep -Milliseconds 600; \
-             Get-Process -Name 'p2pstud' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; \
-             Start-Sleep -Milliseconds 600; \
-             $h = (Get-FileHash -LiteralPath $env:P2PSTUD_INSTALLER -Algorithm SHA256).Hash; \
-             if ($h -ne $env:P2PSTUD_EXPECTED_SHA256) { Write-Host 'ABORT: Installer hash changed (TOCTOU detected)!' -ForegroundColor Red; exit 1 }; \
-             Write-Host 'Applying MSI update silently...' -ForegroundColor Green; \
-             $msiArg = '\"' + $env:P2PSTUD_INSTALLER + '\"'; \
-             $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList '/i', $msiArg, '/quiet', '/norestart' -Wait -PassThru; \
-             Write-Host \"Installer finished with exit code $($proc.ExitCode).\" -ForegroundColor Cyan; \
-             Remove-Item -LiteralPath $env:P2PSTUD_INSTALLER -Force -ErrorAction SilentlyContinue; \
-             Start-Sleep -Milliseconds 800; \
-             $f1 = [System.Environment]::GetFolderPath('LocalApplicationData') + '\\p2pstud\\p2pstud.exe'; \
-             $f2 = [System.Environment]::GetFolderPath('LocalApplicationData') + '\\Programs\\p2pstud\\p2pstud.exe'; \
-             $target = $env:P2PSTUD_CURRENT_EXE; \
-             if (Test-Path -LiteralPath $f1) { $target = $f1 } elseif (Test-Path -LiteralPath $f2) { $target = $f2 }; \
-             if (Test-Path -LiteralPath $target) { Start-Process -FilePath $target }"
-        } else if lower_installer.ends_with("-setup.exe") {
-            "$Host.UI.RawUI.WindowTitle = 'P2P Campus Workspace Updater'; \
-             Clear-Host; \
-             Write-Host 'Closing running P2PStud process...' -ForegroundColor Yellow; \
-             try { Stop-Process -Id ([int]$env:P2PSTUD_PID) -Force -ErrorAction SilentlyContinue } catch {}; \
-             Start-Sleep -Milliseconds 600; \
-             Get-Process -Name 'p2pstud' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; \
-             Start-Sleep -Milliseconds 600; \
-             $h = (Get-FileHash -LiteralPath $env:P2PSTUD_INSTALLER -Algorithm SHA256).Hash; \
-             if ($h -ne $env:P2PSTUD_EXPECTED_SHA256) { Write-Host 'ABORT: Installer hash changed (TOCTOU detected)!' -ForegroundColor Red; exit 1 }; \
-             Write-Host 'Applying update silently...' -ForegroundColor Green; \
-             $proc = Start-Process -FilePath $env:P2PSTUD_INSTALLER -ArgumentList '/S' -Wait -PassThru; \
-             Write-Host \"Setup completed (Exit code: $($proc.ExitCode)).\" -ForegroundColor Cyan; \
-             Remove-Item -LiteralPath $env:P2PSTUD_INSTALLER -Force -ErrorAction SilentlyContinue; \
-             Start-Sleep -Milliseconds 800; \
-             $f1 = [System.Environment]::GetFolderPath('LocalApplicationData') + '\\p2pstud\\p2pstud.exe'; \
-             $f2 = [System.Environment]::GetFolderPath('LocalApplicationData') + '\\Programs\\p2pstud\\p2pstud.exe'; \
-             $target = $env:P2PSTUD_CURRENT_EXE; \
-             if (Test-Path -LiteralPath $f1) { $target = $f1 } elseif (Test-Path -LiteralPath $f2) { $target = $f2 }; \
-             if (Test-Path -LiteralPath $target) { Start-Process -FilePath $target }"
-        } else {
-            "$Host.UI.RawUI.WindowTitle = 'P2P Campus Workspace Updater'; \
-             Clear-Host; \
-             Write-Host 'Closing running P2PStud process...' -ForegroundColor Yellow; \
-             try { Stop-Process -Id ([int]$env:P2PSTUD_PID) -Force -ErrorAction SilentlyContinue } catch {}; \
-             Start-Sleep -Milliseconds 600; \
-             Get-Process -Name 'p2pstud' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; \
-             Start-Sleep -Milliseconds 600; \
-             $h = (Get-FileHash -LiteralPath $env:P2PSTUD_INSTALLER -Algorithm SHA256).Hash; \
-             if ($h -ne $env:P2PSTUD_EXPECTED_SHA256) { Write-Host 'ABORT: Installer hash changed (TOCTOU detected)!' -ForegroundColor Red; exit 1 }; \
-             $target = $env:P2PSTUD_CURRENT_EXE; \
-             $f1 = [System.Environment]::GetFolderPath('LocalApplicationData') + '\\p2pstud\\p2pstud.exe'; \
-             $f2 = [System.Environment]::GetFolderPath('LocalApplicationData') + '\\Programs\\p2pstud\\p2pstud.exe'; \
-             if (Test-Path -LiteralPath $f1) { $target = $f1 } elseif (Test-Path -LiteralPath $f2) { $target = $f2 }; \
-             $replaced = $false; \
-             for ($i = 0; $i -lt 20; $i++) { \
-                 try { \
-                     Copy-Item -LiteralPath $env:P2PSTUD_INSTALLER -Destination $target -Force; \
-                     $replaced = $true; \
-                     break; \
-                 } catch { \
-                     Start-Sleep -Milliseconds 300; \
-                 } \
-             }; \
-             if ($replaced) { \
-                 Remove-Item -LiteralPath $env:P2PSTUD_INSTALLER -Force -ErrorAction SilentlyContinue; \
-                 Start-Process -FilePath $target; \
-             } else { \
-                 Start-Sleep -Seconds 2; \
-                 if (Test-Path -LiteralPath $target) { Start-Process -FilePath $target }; \
-             }"
-        };
+        let script = build_windows_updater_script(&clean_installer_str);
 
         // SECURITY (F-05): Resolve absolute Windows PowerShell executable via Win32
         // GetWindowsDirectoryW so CWD/PATH binary planting cannot hijack the updater.
@@ -5196,5 +5194,82 @@ mod tests {
             msg.contains("catalog database only"),
             "expected catalog-only message, got: {msg}"
         );
+    }
+
+    #[test]
+    fn build_windows_updater_script_generates_expected_variants_without_path_interpolation() {
+        let msi_path = r"C:\Users\alice\AppData\Local\p2pstud\updates\p2pstud_1.2.3_x64.MSI";
+        let msi_script = build_windows_updater_script(msi_path);
+        assert!(msi_script.starts_with(WINDOWS_UPDATER_PS_PRELUDE));
+        assert!(msi_script.ends_with(WINDOWS_UPDATER_PS_RELAUNCH_TRAILER));
+        assert!(msi_script.contains("Stop-Process -Id ([int]$env:P2PSTUD_PID)"));
+        assert!(msi_script.contains("Get-FileHash -LiteralPath $env:P2PSTUD_INSTALLER -Algorithm SHA256"));
+        assert!(msi_script.contains("$h -ne $env:P2PSTUD_EXPECTED_SHA256"));
+        assert!(msi_script.contains("Start-Process -FilePath 'msiexec.exe' -ArgumentList '/i', $msiArg, '/quiet', '/norestart' -Wait -PassThru"));
+        assert!(!msi_script.contains(msi_path));
+        assert!(!msi_script.contains("p2pstud_1.2.3_x64"));
+
+        let setup_path = r"C:\Users\alice\AppData\Local\p2pstud\updates\p2pstud_1.2.3_x64-SETUP.EXE";
+        let setup_script = build_windows_updater_script(setup_path);
+        assert!(setup_script.starts_with(WINDOWS_UPDATER_PS_PRELUDE));
+        assert!(setup_script.ends_with(WINDOWS_UPDATER_PS_RELAUNCH_TRAILER));
+        assert!(setup_script.contains("Start-Process -FilePath $env:P2PSTUD_INSTALLER -ArgumentList '/S' -Wait -PassThru"));
+        assert!(!setup_script.contains("msiexec.exe"));
+        assert!(!setup_script.contains(setup_path));
+        assert!(!setup_script.contains("p2pstud_1.2.3_x64-SETUP"));
+
+        let standalone_path = r"C:\Users\alice\AppData\Local\p2pstud\updates\p2pstud_portable.exe";
+        let standalone_script = build_windows_updater_script(standalone_path);
+        assert!(standalone_script.starts_with(WINDOWS_UPDATER_PS_PRELUDE));
+        assert!(!standalone_script.ends_with(WINDOWS_UPDATER_PS_RELAUNCH_TRAILER));
+        assert!(standalone_script.contains("for ($i = 0; $i -lt 20; $i++)"));
+        assert!(standalone_script.contains("Copy-Item -LiteralPath $env:P2PSTUD_INSTALLER -Destination $target -Force"));
+        assert!(standalone_script.contains("Start-Sleep -Seconds 2; if (Test-Path -LiteralPath $target) { Start-Process -FilePath $target };"));
+        assert!(!standalone_script.contains("msiexec.exe"));
+        assert!(!standalone_script.contains("ArgumentList '/S'"));
+        assert!(!standalone_script.contains(standalone_path));
+        assert!(!standalone_script.contains("p2pstud_portable"));
+    }
+
+    #[tokio::test]
+    async fn collect_folder_blobs_normalizes_prefixes_and_filters_edge_cases() {
+        let (state, _dir) = AppState::new_for_test().await;
+
+        let seed = [
+            ("aaaa0001", Some("math101/week1/notes.txt"), 100u64),
+            ("aaaa0002", Some("math101/syllabus.pdf"), 200u64),
+            ("aaaa0003", Some("math1010/other.txt"), 300u64),
+            ("aaaa0004", Some("physics/lab/report.pdf"), 400u64),
+            ("aaaa0005", None, 500u64),
+        ];
+        for (hash, name, size) in seed {
+            crate::storage::blob_tracker::upsert_blob(&state.db, hash, name, size, false, None)
+                .unwrap();
+        }
+
+        // Empty, whitespace, and slash-only paths return an empty prefix and include all named blobs,
+        // excluding unnamed (None) blobs.
+        for empty_input in ["", "   ", "/", "///", "  ///  "] {
+            let (prefix, blobs) = collect_folder_blobs(&state.db, empty_input).unwrap();
+            assert_eq!(prefix, "", "input={empty_input:?}");
+            let names: Vec<&str> = blobs.iter().filter_map(|b| b.name.as_deref()).collect();
+            assert_eq!(names.len(), 4, "input={empty_input:?}");
+            assert!(blobs.iter().all(|b| b.name.is_some()));
+        }
+
+        // Leading/trailing slashes and whitespace normalize identically and do not match sibling prefix `math1010/`.
+        for variant in ["math101", "/math101/", "  ///math101///  "] {
+            let (prefix, blobs) = collect_folder_blobs(&state.db, variant).unwrap();
+            assert_eq!(prefix, "math101/");
+            let mut names: Vec<&str> = blobs.iter().filter_map(|b| b.name.as_deref()).collect();
+            names.sort_unstable();
+            assert_eq!(names, vec!["math101/syllabus.pdf", "math101/week1/notes.txt"]);
+        }
+
+        // Nested folder prefix matches only files inside that nested subfolder.
+        let (nested_prefix, nested_blobs) = collect_folder_blobs(&state.db, "/physics/lab/").unwrap();
+        assert_eq!(nested_prefix, "physics/lab/");
+        let nested_names: Vec<&str> = nested_blobs.iter().filter_map(|b| b.name.as_deref()).collect();
+        assert_eq!(nested_names, vec!["physics/lab/report.pdf"]);
     }
 }
