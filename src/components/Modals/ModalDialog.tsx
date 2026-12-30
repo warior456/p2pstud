@@ -18,6 +18,17 @@ function normalizeOverlayClasses(backdropClassName: string): string {
   return backdropClassName.replace(/\bbackdrop:/g, '').trim();
 }
 
+function isInsideSonnerToast(target: EventTarget | null): boolean {
+  if (!target || typeof target !== 'object') return false;
+  const el =
+    'closest' in target && typeof (target as Element).closest === 'function'
+      ? (target as Element)
+      : 'parentElement' in target
+        ? (target as Node).parentElement
+        : null;
+  return Boolean(el?.closest('[data-sonner-toast], [data-sonner-toaster]'));
+}
+
 export const ModalDialog: React.FC<ModalDialogProps> = ({
   isOpen,
   onClose,
@@ -85,12 +96,24 @@ export const ModalDialog: React.FC<ModalDialogProps> = ({
             }
           }}
           onPointerDownOutside={(event) => {
-            if (!dismissible) {
+            const originalTarget = (event as CustomEvent<{ originalEvent?: Event }>).detail
+              ?.originalEvent?.target ?? null;
+            if (
+              !dismissible ||
+              isInsideSonnerToast(event.target) ||
+              isInsideSonnerToast(originalTarget)
+            ) {
               event.preventDefault();
             }
           }}
           onInteractOutside={(event) => {
-            if (!dismissible) {
+            const originalTarget = (event as CustomEvent<{ originalEvent?: Event }>).detail
+              ?.originalEvent?.target ?? null;
+            if (
+              !dismissible ||
+              isInsideSonnerToast(event.target) ||
+              isInsideSonnerToast(originalTarget)
+            ) {
               event.preventDefault();
             }
           }}

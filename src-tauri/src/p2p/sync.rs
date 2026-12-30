@@ -380,21 +380,22 @@ async fn apply_remote_tombstones(
 
 /// Derive a dedicated 32-byte keyed-BLAKE3 authentication key from `network_secret`
 /// backed by the 64 MiB Argon2id swarm master key (F-01 / R2.17).
-pub fn derive_swarm_auth_key(secret: &str) -> [u8; 32] {
-    let master = zeroize::Zeroizing::new(crate::p2p::rendezvous::derive_swarm_master_key(
-        secret.trim(),
-    ));
-    blake3::derive_key("p2pstud-swarm-auth-v3", &*master)
+pub fn derive_swarm_auth_key(secret: &str) -> zeroize::Zeroizing<[u8; 32]> {
+    let master = crate::p2p::rendezvous::derive_swarm_master_key(secret.trim());
+    zeroize::Zeroizing::new(blake3::derive_key("p2pstud-swarm-auth-v3", &*master))
 }
 
 /// Async-safe wrapper around `derive_swarm_auth_key` that offloads Argon2id to Tokio's
 /// blocking thread pool so async worker threads are never starved (F-01 / R2.17).
 /// Fails closed if the blocking KDF task fails rather than falling back to open-swarm keys.
-pub async fn derive_swarm_auth_key_async(secret: String) -> Result<[u8; 32]> {
-    let master = zeroize::Zeroizing::new(
-        crate::p2p::rendezvous::derive_swarm_master_key_async(secret).await?,
-    );
-    Ok(blake3::derive_key("p2pstud-swarm-auth-v3", &*master))
+pub async fn derive_swarm_auth_key_async(
+    secret: String,
+) -> Result<zeroize::Zeroizing<[u8; 32]>> {
+    let master = crate::p2p::rendezvous::derive_swarm_master_key_async(secret).await?;
+    Ok(zeroize::Zeroizing::new(blake3::derive_key(
+        "p2pstud-swarm-auth-v3",
+        &*master,
+    )))
 }
 
 /// Compute a keyed-BLAKE3 MAC using a precomputed Argon2id-derived `auth_key` (zero KDF cost per stream).
@@ -568,7 +569,7 @@ pub fn get_network_domain(db: &Database) -> String {
         let trimmed = secret.trim();
         if !trimmed.is_empty() {
             let master = crate::p2p::rendezvous::derive_swarm_master_key(trimmed);
-            let domain_bytes = blake3::derive_key("p2pstud-network-domain-v3", &master);
+            let domain_bytes = blake3::derive_key("p2pstud-network-domain-v3", &*master);
             return format!("/p2pstud/domain/2/{}", &hex::encode(domain_bytes)[..32]);
         }
     }
@@ -634,7 +635,7 @@ pub struct CatalogSyncHandler {
     expected_alpn: Vec<u8>,
     expected_gen: u64,
     is_private: bool,
-    auth_key: Option<[u8; 32]>,
+    auth_key: Option<Arc<zeroize::Zeroizing<[u8; 32]>>>,
     shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
@@ -649,7 +650,7 @@ impl CatalogSyncHandler {
         let is_private = !trimmed.is_empty();
         let expected_alpn = derive_sync_alpn(trimmed);
         let auth_key = if is_private {
-            Some(derive_swarm_auth_key(trimmed))
+            Some(Arc::new(derive_swarm_auth_key(trimmed)))
         } else {
             None
         };
@@ -673,7 +674,7 @@ impl CatalogSyncHandler {
         our_node_id: String,
         expected_gen: u64,
         expected_alpn: Vec<u8>,
-        auth_key: Option<[u8; 32]>,
+        auth_key: Option<Arc<zeroize::Zeroizing<[u8; 32]>>>,
     ) -> Self {
         let is_private = auth_key.is_some();
         let swarm_id = db.swarm_id();
@@ -695,7 +696,7 @@ impl CatalogSyncHandler {
     }
 
     pub fn auth_key(&self) -> Option<&[u8; 32]> {
-        self.auth_key.as_ref()
+        self.auth_key.as_deref().map(|k| &**k)
     }
 
     pub fn with_shutdown_rx(mut self, shutdown_rx: tokio::sync::watch::Receiver<bool>) -> Self {
@@ -1321,7 +1322,7 @@ impl CatalogSyncHandler {
                 let Some(peer_id) = sender_peer_id else {
                     anyhow::bail!("Missing authenticated sender_peer_id for SwarmAuthChallenge");
                 };
-                let Some(auth_key) = self.auth_key.as_ref() else {
+                let Some(auth_key) = self.auth_key.as_deref() else {
                     anyhow::bail!("SwarmAuthChallenge rejected on open swarm");
                 };
                 if self.db.network_generation() != self.expected_gen {
@@ -1894,7 +1895,7 @@ impl ProtocolHandler for MultiPrivateCatalogSyncHandler {
                                     .filter(|n| n.len() == 32)
                                     .and_then(|nonce| {
                                         this.workspaces.iter().fold(None, |acc, ws| {
-                                            let Some(key) = ws.auth_key.as_ref() else {
+                                            let Some(key) = ws.auth_key.as_deref() else {
                                                 return acc;
                                             };
                                             let ok = verify_swarm_auth_mac_with_key(
@@ -2883,6 +2884,19 @@ pub fn invalidate_authenticated_swarm_peer(peer_id: iroh::EndpointId, swarm_id: 
     }
 }
 
+/// Typed outcome of a private-swarm authentication pre-check / handshake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrivateAuthOutcome {
+    /// Active workspace is the open public swarm (no private-swarm auth required).
+    OpenSwarm,
+    /// Skipped the network handshake because a fresh cached auth entry existed for `(peer, swarm, gen)`.
+    Cached,
+    /// Completed a fresh mutual `SwarmAuthChallenge` handshake with the peer just now.
+    Authenticated,
+    /// Private-swarm authentication failed (key derivation error, network switch, connect/handshake failure, or timeout).
+    Failed,
+}
+
 /// On private swarms (`network_secret` set), perform a mutual `SwarmAuthChallenge` handshake
 /// over the active private `sync_alpn` before dialing `iroh_blobs::ALPN`, so both peers verify
 /// knowledge of `network_secret` even for transitive seeders or after a peer restart.
@@ -2893,8 +2907,8 @@ pub async fn ensure_private_swarm_auth(
     endpoint: &Endpoint,
     db: &Database,
     peer_id: iroh::EndpointId,
-) {
-    ensure_private_swarm_auth_with_mode(endpoint, db, peer_id, false).await;
+) -> PrivateAuthOutcome {
+    ensure_private_swarm_auth_with_mode(endpoint, db, peer_id, false).await
 }
 
 /// Perform `ensure_private_swarm_auth`, optionally bypassing the local TTL cache (`force_refresh`)
@@ -2904,7 +2918,7 @@ async fn ensure_private_swarm_auth_with_mode(
     db: &Database,
     peer_id: iroh::EndpointId,
     force_refresh: bool,
-) -> bool {
+) -> PrivateAuthOutcome {
     let start_gen = db.network_generation();
     let swarm_id = db.swarm_id();
     let secret = db
@@ -2912,18 +2926,18 @@ async fn ensure_private_swarm_auth_with_mode(
         .unwrap_or_default()
         .unwrap_or_default();
     if secret.trim().is_empty() {
-        return false;
+        return PrivateAuthOutcome::OpenSwarm;
     }
     if !force_refresh && is_peer_authenticated_for_swarm(peer_id, swarm_id, start_gen) {
-        return true;
+        return PrivateAuthOutcome::Cached;
     }
     let alpn = derive_sync_alpn(&secret);
     let Ok(auth_key) = derive_swarm_auth_key_async(secret).await else {
         tracing::warn!("Failed to derive private swarm auth key; aborting auth handshake");
-        return false;
+        return PrivateAuthOutcome::Failed;
     };
     if db.network_generation() != start_gen {
-        return false;
+        return PrivateAuthOutcome::Failed;
     }
     let ssid = crate::p2p::network_profile::get_cached_or_detect_ssid_async().await;
     let peer_addr = crate::p2p::network_profile::sanitize_endpoint_addr_with_ssid(
@@ -2934,11 +2948,14 @@ async fn ensure_private_swarm_auth_with_mode(
     );
     let handshake_timeout = std::time::Duration::from_secs(5);
     let our_id = endpoint.id();
-    let _ = tokio::time::timeout(handshake_timeout, async move {
-        if let Ok(conn) = endpoint.connect(peer_addr, &alpn).await {
+    let authenticated = matches!(
+        tokio::time::timeout(handshake_timeout, async move {
+            let Ok(conn) = endpoint.connect(peer_addr, &alpn).await else {
+                return false;
+            };
             if db.network_generation() != start_gen {
                 conn.close(4u32.into(), b"network_switched");
-                return;
+                return false;
             }
             if perform_private_swarm_auth_with_key(
                 &conn,
@@ -2951,13 +2968,20 @@ async fn ensure_private_swarm_auth_with_mode(
             .is_ok()
             {
                 record_authenticated_swarm_peer_for_gen(peer_id, start_gen, db);
+                true
             } else {
                 conn.close(2u32.into(), b"unauthorized_swarm_peer");
+                false
             }
-        }
-    })
-    .await;
-    false
+        })
+        .await,
+        Ok(true)
+    );
+    if authenticated {
+        PrivateAuthOutcome::Authenticated
+    } else {
+        PrivateAuthOutcome::Failed
+    }
 }
 
 /// Default batch size when querying candidate seeders concurrently for a blob download.
@@ -3002,8 +3026,11 @@ pub async fn download_blob_from_peers_batched(
                         return None;
                     }
                 }
-                let used_cached_auth =
+                let auth_outcome =
                     ensure_private_swarm_auth_with_mode(&ep, &db_clone, peer_id, false).await;
+                if auth_outcome == PrivateAuthOutcome::Failed {
+                    return None;
+                }
                 if let Some(gen) = expected_gen {
                     if db_clone.network_generation() != gen {
                         return None;
@@ -3023,15 +3050,20 @@ pub async fn download_blob_from_peers_batched(
                 }
 
                 // If we skipped the auth handshake via the local TTL cache and the remote peer
-                // restarted (forgetting our auth), invalidate the cache entry and retry once.
-                if is_private && used_cached_auth {
+                // restarted (forgetting our auth), invalidate the cache entry and retry once
+                // ONLY if the forced re-auth handshake succeeds.
+                if is_private && auth_outcome == PrivateAuthOutcome::Cached {
                     if let Some(gen) = expected_gen {
                         if db_clone.network_generation() != gen {
                             return None;
                         }
                     }
                     invalidate_authenticated_swarm_peer(peer_id, swarm_id);
-                    ensure_private_swarm_auth_with_mode(&ep, &db_clone, peer_id, true).await;
+                    let reauth_outcome =
+                        ensure_private_swarm_auth_with_mode(&ep, &db_clone, peer_id, true).await;
+                    if reauth_outcome != PrivateAuthOutcome::Authenticated {
+                        return None;
+                    }
                     if let Some(gen) = expected_gen {
                         if db_clone.network_generation() != gen {
                             return None;
@@ -3828,7 +3860,7 @@ async fn broadcast_catalog_event_with_db_handles(
         None
     } else {
         match derive_swarm_auth_key_async(secret).await {
-            Ok(key) => Some(key),
+            Ok(key) => Some(Arc::new(key)),
             Err(e) => {
                 tracing::warn!(error = %e, "Failed to derive private swarm auth key; skipping broadcast");
                 return Vec::new();
@@ -3877,7 +3909,7 @@ async fn broadcast_catalog_event_with_db_and_wait(
 
 async fn broadcast_catalog_event_inner(
     endpoint: &Endpoint,
-    auth_key: Option<[u8; 32]>,
+    auth_key: Option<Arc<zeroize::Zeroizing<[u8; 32]>>>,
     expected_gen: Option<u64>,
     swarm_id: Option<SwarmId>,
     alpn: &[u8],
@@ -3915,7 +3947,7 @@ async fn broadcast_catalog_event_inner(
         let ep = endpoint.clone();
         let payload = bytes.clone();
         let proto = alpn_vec.clone();
-        let key_opt = auth_key;
+        let key_opt = auth_key.clone();
         let sem = broadcast_sem.clone();
         handles.push(tokio::spawn(async move {
             let Ok(_permit) = sem.acquire_owned().await else {
@@ -6550,10 +6582,10 @@ mod tests {
         assert_eq!(derive_sync_alpn("   "), DEFAULT_SYNC_ALPN);
 
         let legacy_fast_key = blake3::derive_key("p2pstud-swarm-auth-v1", secret.as_bytes());
-        assert_ne!(derive_swarm_auth_key(secret), legacy_fast_key);
+        assert_ne!(&*derive_swarm_auth_key(secret), &legacy_fast_key);
         assert_ne!(
-            derive_swarm_auth_key(secret),
-            derive_swarm_auth_key("other-secret-999")
+            &*derive_swarm_auth_key(secret),
+            &*derive_swarm_auth_key("other-secret-999")
         );
 
         let attacker = SecretKey::generate().public();
@@ -7314,5 +7346,104 @@ mod tests {
         assert!(is_peer_authenticated_for_swarm(peer_id, swarm_id, gen));
         invalidate_authenticated_swarm_peer(peer_id, swarm_id);
         assert!(!is_peer_authenticated_for_swarm(peer_id, swarm_id, gen));
+    }
+
+    #[tokio::test]
+    async fn private_auth_outcome_transitions_open_cached_authenticated_and_failed() {
+        let _guard = global_sync_state_test_lock().lock().await;
+        clear_active_peers();
+
+        let dir_open = TempDir::new().unwrap();
+        let dir_priv = TempDir::new().unwrap();
+        let dir_server = TempDir::new().unwrap();
+        let dir_wrong = TempDir::new().unwrap();
+
+        let db_open = Arc::new(Database::open(&dir_open.path().join("p2pstud.db")).unwrap());
+        let db_priv = Arc::new(Database::open(&dir_priv.path().join("p2pstud.db")).unwrap());
+        db_priv.set_setting("network_profile_override", "trusted").unwrap();
+        db_priv.set_setting("network_secret", "outcome-test-secret").unwrap();
+
+        let db_server = Arc::new(Database::open(&dir_server.path().join("p2pstud.db")).unwrap());
+        db_server.set_setting("network_profile_override", "trusted").unwrap();
+        db_server.set_setting("network_secret", "outcome-test-secret").unwrap();
+
+        let server_ep = Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .relay_mode(iroh::RelayMode::Disabled)
+            .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
+            .bind()
+            .await
+            .unwrap();
+        let server_addr = server_ep.addr();
+        let server_id = server_ep.id();
+        let server_handler = Arc::new(CatalogSyncHandler::new(
+            db_server.clone(),
+            None,
+            server_id.to_string(),
+        ));
+        let server_router = iroh::protocol::Router::builder(server_ep.clone())
+            .accept(PRIVATE_SYNC_ALPN, server_handler)
+            .spawn();
+
+        let lookup = iroh::address_lookup::MemoryLookup::new();
+        lookup.add_endpoint_info(server_addr);
+        let client_ep = Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .relay_mode(iroh::RelayMode::Disabled)
+            .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
+            .address_lookup(lookup)
+            .bind()
+            .await
+            .unwrap();
+
+        // 1. Open swarm returns OpenSwarm immediately without dialing.
+        assert_eq!(
+            ensure_private_swarm_auth(&client_ep, &db_open, server_id).await,
+            PrivateAuthOutcome::OpenSwarm
+        );
+
+        // 2. First private-swarm auth performs handshake -> Authenticated and caches peer.
+        assert_eq!(
+            ensure_private_swarm_auth(&client_ep, &db_priv, server_id).await,
+            PrivateAuthOutcome::Authenticated
+        );
+        assert!(is_peer_authenticated_for_swarm(
+            server_id,
+            db_priv.swarm_id(),
+            db_priv.network_generation()
+        ));
+
+        // 3. Subsequent call hits local TTL cache -> Cached.
+        assert_eq!(
+            ensure_private_swarm_auth(&client_ep, &db_priv, server_id).await,
+            PrivateAuthOutcome::Cached
+        );
+
+        // 4. Invalidation + forced re-auth re-runs handshake -> Authenticated.
+        invalidate_authenticated_swarm_peer(server_id, db_priv.swarm_id());
+        assert!(!is_peer_authenticated_for_swarm(
+            server_id,
+            db_priv.swarm_id(),
+            db_priv.network_generation()
+        ));
+        assert_eq!(
+            ensure_private_swarm_auth_with_mode(&client_ep, &db_priv, server_id, true).await,
+            PrivateAuthOutcome::Authenticated
+        );
+
+        // 5. Wrong secret fails handshake -> Failed (and does not cache).
+        let db_wrong = Arc::new(Database::open(&dir_wrong.path().join("p2pstud.db")).unwrap());
+        db_wrong.set_setting("network_profile_override", "trusted").unwrap();
+        db_wrong.set_setting("network_secret", "wrong-secret-xyz").unwrap();
+        assert_eq!(
+            ensure_private_swarm_auth(&client_ep, &db_wrong, server_id).await,
+            PrivateAuthOutcome::Failed
+        );
+        assert!(!is_peer_authenticated_for_swarm(
+            server_id,
+            db_wrong.swarm_id(),
+            db_wrong.network_generation()
+        ));
+
+        let _ = server_router.shutdown().await;
+        client_ep.close().await;
     }
 }

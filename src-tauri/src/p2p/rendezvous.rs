@@ -222,21 +222,22 @@ impl RendezvousAnnouncement {
 /// in static memory, serialized with a single-flight mutex to avoid duplicate 64 MiB Argon2id
 /// allocations on concurrent cache misses, bounded to 16 simultaneous workspaces, and
 /// zeroizes evicted master keys.
-pub fn derive_swarm_master_key(secret: &str) -> [u8; 32] {
+pub fn derive_swarm_master_key(secret: &str) -> zeroize::Zeroizing<[u8; 32]> {
     use std::sync::Mutex;
+    type CachedSwarmKeyEntry = ([u8; 32], zeroize::Zeroizing<[u8; 32]>);
     const MAX_CACHED_SWARM_KEYS: usize = 16;
-    static CACHE: Mutex<Vec<([u8; 32], [u8; 32])>> = Mutex::new(Vec::new());
+    static CACHE: Mutex<Vec<CachedSwarmKeyEntry>> = Mutex::new(Vec::new());
     static DERIVE_GUARD: Mutex<()> = Mutex::new(());
 
     let clean = secret.trim();
     if clean.is_empty() {
-        return blake3::derive_key("p2pstud-open-master-v3", b"open");
+        return zeroize::Zeroizing::new(blake3::derive_key("p2pstud-open-master-v3", b"open"));
     }
     let cache_id = blake3::derive_key("p2pstud-swarm-cache-id-v3", clean.as_bytes());
     if let Ok(mut guard) = CACHE.lock() {
         if let Some(pos) = guard.iter().position(|(id, _)| *id == cache_id) {
             let entry = guard.remove(pos);
-            let key = entry.1;
+            let key = entry.1.clone();
             guard.push(entry);
             return key;
         }
@@ -246,7 +247,7 @@ pub fn derive_swarm_master_key(secret: &str) -> [u8; 32] {
     if let Ok(mut guard) = CACHE.lock() {
         if let Some(pos) = guard.iter().position(|(id, _)| *id == cache_id) {
             let entry = guard.remove(pos);
-            let key = entry.1;
+            let key = entry.1.clone();
             guard.push(entry);
             return key;
         }
@@ -254,18 +255,16 @@ pub fn derive_swarm_master_key(secret: &str) -> [u8; 32] {
 
     let params = argon2::Params::new(65_536, 3, 4, Some(32)).expect("valid argon2 params");
     let kdf = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
-    let mut master = [0u8; 32];
-    kdf.hash_password_into(clean.as_bytes(), b"p2pstud-swarm-kdf-salt-v3", &mut master)
+    let mut master = zeroize::Zeroizing::new([0u8; 32]);
+    kdf.hash_password_into(clean.as_bytes(), b"p2pstud-swarm-kdf-salt-v3", &mut *master)
         .expect("argon2id derivation");
     if let Ok(mut guard) = CACHE.lock() {
         if let Some(pos) = guard.iter().position(|(id, _)| *id == cache_id) {
-            let (_, mut prev_key) = guard.remove(pos);
-            zeroize::Zeroize::zeroize(&mut prev_key);
+            let _ = guard.remove(pos);
         } else if guard.len() >= MAX_CACHED_SWARM_KEYS {
-            let (_, mut evicted_key) = guard.remove(0);
-            zeroize::Zeroize::zeroize(&mut evicted_key);
+            let _ = guard.remove(0);
         }
-        guard.push((cache_id, master));
+        guard.push((cache_id, master.clone()));
     }
     master
 }
@@ -273,7 +272,9 @@ pub fn derive_swarm_master_key(secret: &str) -> [u8; 32] {
 /// Async-safe wrapper around `derive_swarm_master_key` that offloads private Argon2id
 /// derivation to Tokio's blocking thread pool so async worker threads never stall.
 /// Fails closed on `JoinError` instead of falling back to open-swarm `""`.
-pub async fn derive_swarm_master_key_async(secret: String) -> anyhow::Result<[u8; 32]> {
+pub async fn derive_swarm_master_key_async(
+    secret: String,
+) -> anyhow::Result<zeroize::Zeroizing<[u8; 32]>> {
     if secret.trim().is_empty() {
         return Ok(derive_swarm_master_key(""));
     }
@@ -296,7 +297,7 @@ pub async fn derive_rendezvous_topic_async(swarm_secret: String) -> anyhow::Resu
 
 /// Derive a 32-byte XChaCha20-Poly1305 AEAD key from the cached Argon2id swarm master key (Wave 4.1).
 fn derive_ticket_aead_key(secret: &str) -> zeroize::Zeroizing<[u8; 32]> {
-    let master = zeroize::Zeroizing::new(derive_swarm_master_key(secret));
+    let master = derive_swarm_master_key(secret);
     zeroize::Zeroizing::new(blake3::derive_key("p2pstud-ticket-aead-v3", &*master))
 }
 
@@ -350,7 +351,7 @@ pub fn derive_rendezvous_topic(swarm_secret: &str) -> String {
     let bytes = if clean.is_empty() {
         *iroh_blobs::Hash::new(b"p2pstud-open-swarm-topic-v1").as_bytes()
     } else {
-        let master = zeroize::Zeroizing::new(derive_swarm_master_key(clean));
+        let master = derive_swarm_master_key(clean);
         blake3::derive_key("p2pstud-private-topic-v3", &*master)
     };
     let hex = hex::encode(bytes);
@@ -1070,11 +1071,12 @@ pub(crate) async fn connect_and_sync_discovered_peer_on_topic(
         EndpointAddr::from(expected_id)
     };
 
-    let addr = crate::p2p::network_profile::sanitize_endpoint_addr(
-        db,
+    let addr = crate::p2p::network_profile::sanitize_endpoint_addr_async(
+        db.clone(),
         raw_addr,
-        endpoint.addr().relay_urls().cloned(),
-    );
+        endpoint.addr().relay_urls().cloned().collect(),
+    )
+    .await;
 
     // Connect using swarm sync ALPN with shared cooldown and in-flight deduplication
     match sync_catalog_with_peer_if_due(endpoint, db, Some(store), addr.clone()).await {
@@ -1276,8 +1278,8 @@ mod tests {
 
     fn make_legacy_v2_blake3_ticket(ticket: &str, secret: &str) -> String {
         let master = derive_swarm_master_key(secret);
-        let enc_key = blake3::derive_key("p2pstud-ticket-enc-v3", &master);
-        let mac_key = blake3::derive_key("p2pstud-ticket-mac-v3", &master);
+        let enc_key = blake3::derive_key("p2pstud-ticket-enc-v3", &*master);
+        let mac_key = blake3::derive_key("p2pstud-ticket-mac-v3", &*master);
         let nonce = [0x42u8; 24];
         let mut keystream = vec![0u8; ticket.len()];
         let mut xof = blake3::Hasher::new_keyed(&enc_key);

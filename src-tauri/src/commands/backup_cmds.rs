@@ -1146,29 +1146,30 @@ async fn try_download_blob_into_store_for_export(
         };
     }
 
-    for peer in candidates {
-        let Ok(peer_id) = peer.parse::<iroh::EndpointId>() else {
-            continue;
-        };
-        crate::p2p::sync::ensure_private_swarm_auth(&engine.endpoint, &state.db, peer_id).await;
-        let downloader = engine.store.downloader(&engine.endpoint);
-        if matches!(
-            tokio::time::timeout(
-                std::time::Duration::from_secs(120),
-                downloader.download(parsed_hash, vec![peer_id]),
-            )
-            .await,
-            Ok(Ok(_))
-        ) {
-            if let Some(actual_size) =
-                crate::storage::hosting_worker::get_cached_blob_size(&engine.store, &parsed_hash)
-                    .await
-            {
-                let _ = crate::storage::blob_tracker::mark_blob_local(&state.db, &hash_lower);
-                state.bandwidth.record_download(actual_size);
-                state.disk_size_cache.mark_dirty();
-                return true;
-            }
+    let candidate_ids: Vec<iroh::EndpointId> = candidates
+        .into_iter()
+        .filter_map(|peer| peer.parse::<iroh::EndpointId>().ok())
+        .collect();
+
+    if crate::p2p::sync::download_blob_from_peers_batched(
+        &engine.endpoint,
+        &engine.store,
+        &state.db,
+        parsed_hash,
+        &candidate_ids,
+        None,
+        std::time::Duration::from_secs(120),
+    )
+    .await
+    .is_some()
+    {
+        if let Some(actual_size) =
+            crate::storage::hosting_worker::get_cached_blob_size(&engine.store, &parsed_hash).await
+        {
+            let _ = crate::storage::blob_tracker::mark_blob_local(&state.db, &hash_lower);
+            state.bandwidth.record_download(actual_size);
+            state.disk_size_cache.mark_dirty();
+            return true;
         }
     }
 
@@ -1701,9 +1702,9 @@ fn validate_update_download_url(raw: &str) -> Result<reqwest::Url, String> {
 /// `tauri.conf.json` (`plugins.updater.pubkey`). Returns `None` for unsigned local/dev builds.
 fn resolve_updater_pubkey(env_pubkey: Option<&str>, config_pubkey: Option<&str>) -> Option<String> {
     env_pubkey
-        .or(config_pubkey)
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .or_else(|| config_pubkey.map(str::trim).filter(|s| !s.is_empty()))
         .map(str::to_string)
 }
 
@@ -1911,6 +1912,65 @@ pub async fn check_app_update(
     check_and_stage_app_update(&app, &state, force.unwrap_or(false)).await
 }
 
+/// RAII guard preventing concurrent `download_app_update` calls from starting duplicate downloads.
+struct UpdateDownloadInFlightGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl UpdateDownloadInFlightGuard {
+    fn try_acquire(flag: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> Option<Self> {
+        flag.compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .ok()
+        .map(|_| Self(flag.clone()))
+    }
+}
+
+impl Drop for UpdateDownloadInFlightGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+enum UpdateDownloadAbort<E> {
+    Oversized,
+    Updater(E),
+}
+
+/// Race a streaming update download future against an oversized-payload `Notify` signal
+/// and an overall wall-clock timeout so oversized or stalled responses abort before OOM.
+async fn run_bounded_update_download<T, E, Fut>(
+    download_fut: Fut,
+    oversized: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    oversized_notify: &std::sync::Arc<tokio::sync::Notify>,
+    overall_timeout: std::time::Duration,
+) -> Result<T, Result<UpdateDownloadAbort<E>, tokio::time::error::Elapsed>>
+where
+    Fut: std::future::Future<Output = Result<T, E>>,
+{
+    match tokio::time::timeout(overall_timeout, async {
+        tokio::select! {
+            biased;
+            _ = oversized_notify.notified() => Err(UpdateDownloadAbort::Oversized),
+            res = download_fut => {
+                if oversized.load(std::sync::atomic::Ordering::SeqCst) {
+                    Err(UpdateDownloadAbort::Oversized)
+                } else {
+                    res.map_err(UpdateDownloadAbort::Updater)
+                }
+            }
+        }
+    })
+    .await
+    {
+        Ok(Ok(val)) => Ok(val),
+        Ok(Err(abort)) => Err(Ok(abort)),
+        Err(elapsed) => Err(Err(elapsed)),
+    }
+}
+
 /// Download and cryptographically verify (Minisign) an application update via `tauri-plugin-updater`,
 /// emitting `update-download-progress` events and staging the verified bytes in `AppState` for restart.
 #[tauri::command]
@@ -1918,6 +1978,10 @@ pub async fn download_app_update(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
+    let _in_flight_guard =
+        UpdateDownloadInFlightGuard::try_acquire(&state.update_download_in_flight)
+            .ok_or_else(|| "An application update download is already in progress.".to_string())?;
+
     let pubkey = require_updater_pubkey(&state.db, configured_updater_pubkey(&app))?;
     let current_version = env!("CARGO_PKG_VERSION");
 
@@ -1932,13 +1996,17 @@ pub async fn download_app_update(
     }
 
     let updater = build_native_updater(&app, &pubkey, std::time::Duration::from_secs(120))?;
-    let Some(update) = updater
+    let Some(mut update) = updater
         .check()
         .await
         .map_err(|e| sanitize_ipc_error("Check for update before download", e))?
     else {
         return Err("No newer update is currently available.".to_string());
     };
+
+    // `tauri-plugin-updater` sets `update.timeout = None` in `update_from_release` (ignoring
+    // `UpdaterBuilder::timeout`), so explicitly enforce a 120s per-request download timeout.
+    update.timeout = Some(std::time::Duration::from_secs(120));
 
     if !is_version_newer(&update.version, current_version) {
         return Err("Your application is already up to date.".to_string());
@@ -1959,46 +2027,78 @@ pub async fn download_app_update(
     let downloaded_acc = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let total_acc = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let last_pct_bucket = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let oversized = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let oversized_notify = std::sync::Arc::new(tokio::sync::Notify::new());
     let app_for_progress = app.clone();
     let dl_cb = downloaded_acc.clone();
     let tot_cb = total_acc.clone();
     let pct_cb = last_pct_bucket.clone();
+    let oversized_cb = oversized.clone();
+    let notify_cb = oversized_notify.clone();
 
-    let bytes = update
-        .download(
-            move |chunk_len, content_len| {
-                let downloaded = dl_cb
-                    .fetch_add(chunk_len as u64, std::sync::atomic::Ordering::Relaxed)
-                    .saturating_add(chunk_len as u64);
-                let total = content_len.unwrap_or_else(|| {
-                    tot_cb.load(std::sync::atomic::Ordering::Relaxed)
-                });
-                if let Some(cl) = content_len {
-                    tot_cb.store(cl, std::sync::atomic::Ordering::Relaxed);
-                }
-                let pct = if total > 0 {
-                    ((downloaded as f64 / total as f64) * 100.0).min(100.0)
-                } else {
-                    0.0
-                };
-                let bucket = pct.floor() as u64;
-                let prev = pct_cb.load(std::sync::atomic::Ordering::Relaxed);
-                if bucket > prev || (total > 0 && downloaded >= total) {
-                    pct_cb.store(bucket, std::sync::atomic::Ordering::Relaxed);
-                    let _ = app_for_progress.emit(
-                        "update-download-progress",
-                        UpdateDownloadProgress {
-                            downloaded_bytes: downloaded,
-                            total_bytes: total,
-                            percentage: pct,
-                        },
-                    );
-                }
-            },
-            || {},
-        )
-        .await
-        .map_err(|e| sanitize_ipc_error("Download and verify application update", e))?;
+    let download_fut = update.download(
+        move |chunk_len, content_len| {
+            let downloaded = dl_cb
+                .fetch_add(chunk_len as u64, std::sync::atomic::Ordering::Relaxed)
+                .saturating_add(chunk_len as u64);
+            if content_len.is_some_and(|cl| cl > MAX_UPDATE_INSTALLER_BYTES)
+                || downloaded > MAX_UPDATE_INSTALLER_BYTES
+            {
+                oversized_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+                notify_cb.notify_one();
+                return;
+            }
+            let total = content_len.unwrap_or_else(|| {
+                tot_cb.load(std::sync::atomic::Ordering::Relaxed)
+            });
+            if let Some(cl) = content_len {
+                tot_cb.store(cl, std::sync::atomic::Ordering::Relaxed);
+            }
+            let pct = if total > 0 {
+                ((downloaded as f64 / total as f64) * 100.0).min(100.0)
+            } else {
+                0.0
+            };
+            let bucket = pct.floor() as u64;
+            let prev = pct_cb.load(std::sync::atomic::Ordering::Relaxed);
+            if bucket > prev || (total > 0 && downloaded >= total) {
+                pct_cb.store(bucket, std::sync::atomic::Ordering::Relaxed);
+                let _ = app_for_progress.emit(
+                    "update-download-progress",
+                    UpdateDownloadProgress {
+                        downloaded_bytes: downloaded,
+                        total_bytes: total,
+                        percentage: pct,
+                    },
+                );
+            }
+        },
+        || {},
+    );
+
+    let bytes = match run_bounded_update_download(
+        download_fut,
+        &oversized,
+        &oversized_notify,
+        std::time::Duration::from_secs(180),
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(Ok(UpdateDownloadAbort::Oversized)) => {
+            clear_staged_update_settings(&state.db);
+            return Err("Update download aborted: exceeded 250 MB safety limit".to_string());
+        }
+        Err(Ok(UpdateDownloadAbort::Updater(e))) => {
+            return Err(sanitize_ipc_error("Download and verify application update", e));
+        }
+        Err(Err(_elapsed)) => {
+            clear_staged_update_settings(&state.db);
+            return Err(
+                "Update download timed out after 180 seconds. Please try again.".to_string(),
+            );
+        }
+    };
 
     let size_bytes = bytes.len() as u64;
     if size_bytes > MAX_UPDATE_INSTALLER_BYTES {
@@ -2041,6 +2141,43 @@ pub async fn download_app_update(
     Ok("Update downloaded and cryptographically verified. Ready to apply.".to_string())
 }
 
+/// Reopen `FsStore` and restart `IrohEngine` if `install_app_update` fails after
+/// `prepare_app_restart_impl` tore down P2P/storage handles so the running app recovers cleanly.
+async fn recover_p2p_after_failed_install(state: &AppState) {
+    let blob_dir = state.db.resolve_blob_dir();
+    match crate::p2p::engine::IrohEngine::load_store(&blob_dir).await {
+        Ok(reopened) => {
+            *state.store.write().await = Some(reopened.clone());
+            match crate::p2p::engine::IrohEngine::start(
+                &state.data_dir,
+                state.db.clone(),
+                reopened,
+            )
+            .await
+            {
+                Ok(restarted_engine) => {
+                    *state.engine.write().await = Some(restarted_engine);
+                    tracing::info!(
+                        "Recovered FsStore and IrohEngine after failed native update install"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "Failed to restart IrohEngine after failed native update install"
+                    );
+                }
+            }
+        }
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "Failed to reopen FsStore after failed native update install"
+            );
+        }
+    }
+}
+
 /// Apply the staged native update via `tauri-plugin-updater` after cleanly releasing
 /// `IrohEngine`, `FsStore` (`blobs.db`), and SQLite WAL locks (`prepare_app_restart_impl`).
 #[tauri::command]
@@ -2060,25 +2197,41 @@ pub async fn install_app_update(app: AppHandle, state: State<'_, AppState>) -> R
     // checkpoint SQLite WAL BEFORE launching the native installer / restarting the process.
     let _ = prepare_app_restart_impl(&state).await;
 
-    if let Err(e) = staged.update.install(&staged.bytes) {
-        let size_str = staged.size_bytes.to_string();
-        let version = staged.version.clone();
-        *state.staged_update.lock().await = Some(staged);
-        let _ = state.db.update_global_updater_settings(&[
-            ("update_target_version", Some(&version)),
-            ("update_asset_size", Some(&size_str)),
-            ("update_pending", Some("true")),
-        ]);
-        if let Ok(reopened) =
-            crate::p2p::engine::IrohEngine::load_store(&state.db.resolve_blob_dir()).await
-        {
-            *state.store.write().await = Some(reopened);
-        }
-        return Err(sanitize_ipc_error("Install application update", e));
-    }
+    let install_res =
+        tokio::task::spawn_blocking(move || -> Result<(), Box<(StagedNativeUpdate, String)>> {
+            match staged.update.install(&staged.bytes) {
+                Ok(()) => Ok(()),
+                Err(e) => Err(Box::new((
+                    staged,
+                    sanitize_ipc_error("Install application update", e),
+                ))),
+            }
+        })
+        .await;
 
-    // On macOS/Linux (and if Windows install returns), restart cleanly into the new version.
-    app.restart();
+    match install_res {
+        Ok(Ok(())) => {
+            // On macOS/Linux (and if Windows install returns), restart cleanly into the new version.
+            app.restart();
+        }
+        Ok(Err(boxed)) => {
+            let (staged, sanitized_err) = *boxed;
+            let size_str = staged.size_bytes.to_string();
+            let version = staged.version.clone();
+            *state.staged_update.lock().await = Some(staged);
+            let _ = state.db.update_global_updater_settings(&[
+                ("update_target_version", Some(&version)),
+                ("update_asset_size", Some(&size_str)),
+                ("update_pending", Some("true")),
+            ]);
+            recover_p2p_after_failed_install(&state).await;
+            Err(sanitized_err)
+        }
+        Err(join_err) => {
+            recover_p2p_after_failed_install(&state).await;
+            Err(sanitize_ipc_error("Install application update", join_err))
+        }
+    }
 }
 
 /// Dismiss the update notification for the current session.
@@ -2206,9 +2359,97 @@ mod tests {
             Some("config-pubkey")
         );
         assert_eq!(
-            resolve_updater_pubkey(Some(""), Some("config-pubkey")),
-            None,
-            "explicit empty env key should not silently fall back unless None"
+            resolve_updater_pubkey(Some(""), Some("config-pubkey")).as_deref(),
+            Some("config-pubkey"),
+            "empty env var (e.g. unset GitHub Actions var) must fall back to config pubkey"
+        );
+        assert_eq!(
+            resolve_updater_pubkey(Some("   "), Some("  config-pubkey  ")).as_deref(),
+            Some("config-pubkey"),
+            "whitespace-only env var must fall back to config pubkey"
+        );
+    }
+
+    #[test]
+    fn wave4_tauri_conf_updater_deserializes_with_require_signed_version() {
+        let raw = include_str!("../../tauri.conf.json");
+        let root: serde_json::Value =
+            serde_json::from_str(raw).expect("tauri.conf.json must be valid JSON");
+        let updater_val = root
+            .get("plugins")
+            .and_then(|p| p.get("updater"))
+            .expect("tauri.conf.json must define plugins.updater")
+            .clone();
+        let config: tauri_plugin_updater::Config = serde_json::from_value(updater_val)
+            .expect("plugins.updater must deserialize directly into tauri_plugin_updater::Config");
+        assert!(
+            config.require_signed_version,
+            "requireSignedVersion must be true to prevent unsigned-manifest downgrade pairing"
+        );
+        assert!(
+            config.pubkey.is_empty(),
+            "committed tauri.conf.json pubkey must remain empty placeholder (injected at release time)"
+        );
+        assert_eq!(
+            config.endpoints.first().map(|u| u.as_str()),
+            Some(UPDATER_MANIFEST_ENDPOINT)
+        );
+    }
+
+    #[test]
+    fn wave4_update_download_in_flight_guard_deduplicates_and_resets_on_drop() {
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let guard = UpdateDownloadInFlightGuard::try_acquire(&flag)
+            .expect("first acquire must succeed");
+        assert!(
+            UpdateDownloadInFlightGuard::try_acquire(&flag).is_none(),
+            "concurrent second acquire must be rejected while download is in flight"
+        );
+        drop(guard);
+        let guard2 = UpdateDownloadInFlightGuard::try_acquire(&flag)
+            .expect("acquire must succeed again after previous guard drops");
+        drop(guard2);
+        assert!(!flag.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn wave4_bounded_update_download_aborts_on_oversized_and_timeout() {
+        // 1. Oversized notification aborts a hanging download future immediately.
+        let oversized = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let notify = std::sync::Arc::new(tokio::sync::Notify::new());
+        let oversized_clone = oversized.clone();
+        let notify_clone = notify.clone();
+        let hanging_download = async move {
+            oversized_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+            notify_clone.notify_one();
+            std::future::pending::<Result<Vec<u8>, &'static str>>().await
+        };
+        let res = run_bounded_update_download(
+            hanging_download,
+            &oversized,
+            &notify,
+            std::time::Duration::from_secs(5),
+        )
+        .await;
+        assert!(
+            matches!(res, Err(Ok(UpdateDownloadAbort::Oversized))),
+            "oversized stream must abort immediately without waiting for timeout"
+        );
+
+        // 2. Overall wall-clock timeout aborts a stalled download future.
+        let oversized2 = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let notify2 = std::sync::Arc::new(tokio::sync::Notify::new());
+        let stalled = std::future::pending::<Result<Vec<u8>, &'static str>>();
+        let res2 = run_bounded_update_download(
+            stalled,
+            &oversized2,
+            &notify2,
+            std::time::Duration::from_millis(30),
+        )
+        .await;
+        assert!(
+            matches!(res2, Err(Err(_))),
+            "stalled update download must hit overall timeout"
         );
     }
 

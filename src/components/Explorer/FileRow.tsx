@@ -282,6 +282,7 @@ export const FileRow: React.FC<FileRowProps> = React.memo(({
   // Wave 3.4: Build menu items lazily only when ActionMenu is opened.
   const getMenuItems = (): ActionMenuEntry[] => {
     const menuItems: ActionMenuEntry[] = [];
+    const requiresSafetyConfirm = Boolean(file.is_quarantined || isDangerousFile(file.name));
 
     if (file.is_dir) {
       menuItems.push({
@@ -297,6 +298,7 @@ export const FileRow: React.FC<FileRowProps> = React.memo(({
           label: 'Export Folder as ZIP',
           icon: <Archive className="w-3.5 h-3.5 text-amber-600" />,
           title: 'Export this folder as a compressed ZIP archive',
+          restoreFocus: false,
           onSelect: () => onExportFolderZip(file.name),
         });
       }
@@ -325,6 +327,7 @@ export const FileRow: React.FC<FileRowProps> = React.memo(({
         id: 'download',
         label: 'Save to Downloads Folder',
         icon: <Download className="w-3.5 h-3.5" />,
+        ...(requiresSafetyConfirm ? { restoreFocus: false } : {}),
         onSelect: () => {
           void handleSafeAction(() => onDownload(file.hash), 'Download');
         },
@@ -334,6 +337,7 @@ export const FileRow: React.FC<FileRowProps> = React.memo(({
           id: 'save-as',
           label: 'Save As...',
           icon: <HardDriveDownload className="w-3.5 h-3.5 text-blue-600" />,
+          ...(requiresSafetyConfirm ? { restoreFocus: false } : {}),
           onSelect: () => {
             void handleSafeAction(() => onSaveAs(file.hash), 'Save As');
           },
@@ -345,6 +349,7 @@ export const FileRow: React.FC<FileRowProps> = React.memo(({
           label: 'Open with System Viewer',
           icon: <Eye className="w-3.5 h-3.5 text-indigo-600" />,
           title: "Open this file in your operating system's default application",
+          ...(requiresSafetyConfirm ? { restoreFocus: false } : {}),
           onSelect: () => {
             void handleSafeAction(() => onOpenExternal(file.hash), 'Open');
           },
@@ -538,6 +543,7 @@ export const FileRow: React.FC<FileRowProps> = React.memo(({
             className: 'hover:bg-amber-50 text-amber-800 font-medium',
             title:
               'Vote to delete this file. Requires 3 community votes and >= 86% ratio to schedule deletion.',
+            restoreFocus: false,
             onSelect: () => {
               if (onVoteDelete) onVoteDelete(file.hash);
             },

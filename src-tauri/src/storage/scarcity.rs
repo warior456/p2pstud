@@ -596,21 +596,22 @@ pub fn spawn_scarcity_worker(
             // and measure actual stored bytes from FsStore status rather than trusting catalog size_bytes.
             let start_time = tokio::time::Instant::now();
             let download_res = async {
-                crate::p2p::sync::ensure_private_swarm_auth(&engine.endpoint, &db, seeder_node_id)
-                    .await;
-                if db.network_generation() != start_gen {
-                    anyhow::bail!("Workspace switched during scarcity auth");
-                }
-                let downloader = engine.store.downloader(&engine.endpoint);
-                tokio::time::timeout(
+                let winner = crate::p2p::sync::download_blob_from_peers_batched(
+                    &engine.endpoint,
+                    &engine.store,
+                    &db,
+                    target_hash,
+                    &[seeder_node_id],
+                    Some(start_gen),
                     Duration::from_secs(120),
-                    downloader.download(target_hash, vec![seeder_node_id]),
                 )
-                .await
-                .map_err(|_| anyhow::anyhow!("Scarcity download timed out"))??;
+                .await;
 
                 if db.network_generation() != start_gen {
                     anyhow::bail!("Workspace switched during scarcity download");
+                }
+                if winner.is_none() {
+                    anyhow::bail!("Scarcity download failed or timed out");
                 }
 
                 let actual_size = crate::storage::hosting_worker::get_cached_blob_size(

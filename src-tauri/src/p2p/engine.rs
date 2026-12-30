@@ -153,7 +153,7 @@ fn blobs_peer_conn_tracker() -> &'static Arc<crate::p2p::sync::PeerConcurrencyTr
 /// Pre-warm Argon2id private-swarm auth keys off Tokio worker threads for all enabled workspaces (HIGH-4).
 pub async fn prewarm_enabled_workspace_keys(
     db: &Database,
-) -> HashMap<SwarmId, [u8; 32]> {
+) -> HashMap<SwarmId, zeroize::Zeroizing<[u8; 32]>> {
     let mut keys = HashMap::new();
     for secret in db.enabled_sync_secrets() {
         let trimmed = secret.trim();
@@ -759,7 +759,7 @@ fn mount_multi_workspace_router(
     expected_gen: u64,
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
     battery_pause_override: Option<bool>,
-    precomputed_keys: &HashMap<SwarmId, [u8; 32]>,
+    precomputed_keys: &HashMap<SwarmId, zeroize::Zeroizing<[u8; 32]>>,
 ) -> (Arc<BlobsProtocol>, Router) {
     let enabled = primary_db.enabled_sync_workspaces();
     let mut scopes = Vec::with_capacity(enabled.len());
@@ -791,7 +791,7 @@ fn mount_multi_workspace_router(
         } else {
             let auth_key = precomputed_keys
                 .get(&swarm_id)
-                .copied()
+                .cloned()
                 .unwrap_or_else(|| crate::p2p::sync::derive_swarm_auth_key(trimmed));
             private_swarm_ids.push(swarm_id);
             private_handlers.push(Arc::new(
@@ -801,7 +801,7 @@ fn mount_multi_workspace_router(
                     node_id_str.clone(),
                     expected_gen,
                     PRIVATE_SYNC_ALPN.to_vec(),
-                    Some(auth_key),
+                    Some(Arc::new(auth_key)),
                 )
                 .with_shutdown_rx(shutdown_rx.clone()),
             ));
@@ -873,7 +873,7 @@ impl IrohEngine {
     pub async fn update_network_alpn_with_keys(
         &mut self,
         db: Arc<Database>,
-        precomputed_keys: &HashMap<SwarmId, [u8; 32]>,
+        precomputed_keys: &HashMap<SwarmId, zeroize::Zeroizing<[u8; 32]>>,
     ) {
         // SECURITY (AUDIT-27, F-03): Immediately signal all open pre-switch `iroh_blobs` AND
         // `CatalogSyncHandler` connections to close and clear the authenticated peer set.
@@ -1105,11 +1105,12 @@ impl IrohEngine {
                         let trimmed = bootstrap.trim();
                         if !trimmed.is_empty() {
                             if let Ok(addr) = crate::commands::peer_cmds::parse_peer_address(trimmed, None) {
-                                let sanitized = crate::p2p::network_profile::sanitize_endpoint_addr(
-                                    &bg_db,
+                                let sanitized = crate::p2p::network_profile::sanitize_endpoint_addr_async(
+                                    bg_db.clone(),
                                     addr,
-                                    local_relays.iter().cloned(),
-                                );
+                                    local_relays.clone(),
+                                )
+                                .await;
                                 let _ = tokio::time::timeout(
                                     std::time::Duration::from_secs(30),
                                     sync_catalog_with_peer_if_due(&bg_endpoint, &ws_db, Some(&bg_store), sanitized),
@@ -1121,19 +1122,23 @@ impl IrohEngine {
 
                     // Maintain periodic catalog synchronization with active peers in this workspace swarm
                     let swarm_id = ws_db.swarm_id();
-                    let active_addrs: Vec<EndpointAddr> =
+                    let active_peer_ids: Vec<EndpointId> =
                         crate::p2p::sync::get_active_peer_ids_for_swarm(swarm_id, current_gen)
                             .into_iter()
                             .filter(|peer_id| *peer_id != bg_endpoint.id())
-                            .map(|peer_id| {
-                                let addr = EndpointAddr::from(peer_id);
-                                crate::p2p::network_profile::sanitize_endpoint_addr(
-                                    &bg_db,
-                                    addr,
-                                    local_relays.iter().cloned(),
-                                )
-                            })
                             .collect();
+                    let mut active_addrs = Vec::with_capacity(active_peer_ids.len());
+                    for peer_id in active_peer_ids {
+                        let addr = EndpointAddr::from(peer_id);
+                        active_addrs.push(
+                            crate::p2p::network_profile::sanitize_endpoint_addr_async(
+                                bg_db.clone(),
+                                addr,
+                                local_relays.clone(),
+                            )
+                            .await,
+                        );
+                    }
                     crate::p2p::sync::sync_catalog_with_peers_if_due(
                         &bg_endpoint,
                         &ws_db,

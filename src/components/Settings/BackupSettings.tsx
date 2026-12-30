@@ -231,8 +231,10 @@ export function SoftwareUpdatesCard() {
             indicatorClassName="bg-indigo-600 h-2 rounded-full transition-all duration-150"
           />
           <div className="text-[11px] text-indigo-700 font-mono">
-            {(downloadProgress.downloaded_bytes / (1024 * 1024)).toFixed(1)} MB /{' '}
-            {(downloadProgress.total_bytes / (1024 * 1024)).toFixed(1)} MB
+            {(downloadProgress.downloaded_bytes / (1024 * 1024)).toFixed(1)} MB
+            {downloadProgress.total_bytes > 0
+              ? ` / ${(downloadProgress.total_bytes / (1024 * 1024)).toFixed(1)} MB`
+              : ''}
           </div>
         </div>
       )}

@@ -180,6 +180,11 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
           <img
             src={objectUrl}
             alt={fileName}
+            onError={() =>
+              setError(
+                `Could not decode image "${fileName}". The file may be corrupted or not a valid image.`
+              )
+            }
             style={{ transform: `scale(${zoom})`, transformOrigin: 'center center' }}
             className="max-w-full max-h-full object-contain rounded shadow-lg transition-transform"
           />

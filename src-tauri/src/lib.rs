@@ -102,6 +102,9 @@ pub struct AppState {
     /// for installation on restart/quit (Wave 4.3).
     pub staged_update:
         Arc<tokio::sync::Mutex<Option<commands::backup_cmds::StagedNativeUpdate>>>,
+    /// In-flight deduplication guard for `download_app_update` so concurrent IPC calls
+    /// cannot start duplicate installer downloads.
+    pub update_download_in_flight: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl AppState {
@@ -126,6 +129,7 @@ impl AppState {
             )),
             native_drop_enabled: std::sync::atomic::AtomicBool::new(false),
             staged_update: Arc::new(tokio::sync::Mutex::new(None)),
+            update_download_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -282,6 +286,7 @@ impl AppState {
             )),
             native_drop_enabled: std::sync::atomic::AtomicBool::new(false),
             staged_update: Arc::new(tokio::sync::Mutex::new(None)),
+            update_download_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         (state, temp_dir)
     }

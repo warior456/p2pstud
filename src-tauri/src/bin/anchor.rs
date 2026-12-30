@@ -237,6 +237,10 @@ const MAX_ANCHOR_CONCURRENT_CONNS_PER_PEER: usize = 4;
 /// group of peers cannot permanently hold all concurrency permits.
 const PUBLIC_ANCHOR_MAX_CONN_LIFETIME: Duration = Duration::from_secs(30 * 60);
 
+/// Maximum idle duration (no QUIC stream frames sent or received) on an incoming anchor
+/// `iroh_blobs` connection before closing it and releasing concurrency permits.
+const ANCHOR_BLOB_CONN_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Maximum number of tracked `connection_id -> EndpointId` entries in `build_hardened_anchor_blobs_protocol`.
 const MAX_ANCHOR_TRACKED_BLOB_CONNECTIONS: usize = 1024;
 
@@ -508,6 +512,7 @@ struct AnchorBlobsProtocol {
     conn_semaphore: Arc<Semaphore>,
     peer_conns: Arc<PeerConcurrencyTracker>,
     public_max_conn_lifetime: Duration,
+    idle_timeout: Duration,
 }
 
 impl AnchorBlobsProtocol {
@@ -525,12 +530,19 @@ impl AnchorBlobsProtocol {
                 MAX_ANCHOR_CONCURRENT_CONNS_PER_PEER,
             )),
             public_max_conn_lifetime: PUBLIC_ANCHOR_MAX_CONN_LIFETIME,
+            idle_timeout: ANCHOR_BLOB_CONN_IDLE_TIMEOUT,
         }
     }
 
     #[cfg(test)]
     fn with_public_max_conn_lifetime(mut self, max_lifetime: Duration) -> Self {
         self.public_max_conn_lifetime = max_lifetime;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_idle_timeout(mut self, idle_timeout: Duration) -> Self {
+        self.idle_timeout = idle_timeout;
         self
     }
 }
@@ -582,37 +594,68 @@ impl ProtocolHandler for AnchorBlobsProtocol {
                 connection.close(5u32.into(), b"server_busy");
                 return Ok(());
             };
-            // SECURITY (F-08): Evict long-lived multiplexed QUIC connections when credential TTL
-            // expires (private anchor) or max public connection lifetime elapses (public anchor).
+            // SECURITY (F-08): Evict silent idle connections (60s with zero QUIC stream frames)
+            // and long-lived multiplexed QUIC connections when credential TTL expires (private
+            // anchor) or max public connection lifetime elapses (public anchor).
             let conn_for_close = connection.clone();
+            let conn_for_idle = connection.clone();
+            let (conn_ttl, is_auth_ttl) = match remaining_auth_ttl {
+                Some(ttl) => (ttl, true),
+                None => (this.public_max_conn_lifetime, false),
+            };
+            let ttl_fut = tokio::time::sleep(conn_ttl);
+            let idle_timeout = this.idle_timeout;
+            let idle_fut = async move {
+                let check_interval = (idle_timeout / 4).clamp(
+                    Duration::from_millis(25),
+                    Duration::from_secs(10),
+                );
+                let mut last_stream_frames = {
+                    let s = conn_for_idle.stats();
+                    s.frame_rx.stream.saturating_add(s.frame_tx.stream)
+                };
+                let mut last_activity = tokio::time::Instant::now();
+                loop {
+                    tokio::time::sleep(check_interval).await;
+                    let s = conn_for_idle.stats();
+                    let cur_stream_frames = s.frame_rx.stream.saturating_add(s.frame_tx.stream);
+                    if cur_stream_frames != last_stream_frames {
+                        last_stream_frames = cur_stream_frames;
+                        last_activity = tokio::time::Instant::now();
+                    } else if last_activity.elapsed() >= idle_timeout {
+                        break;
+                    }
+                }
+            };
+
             let mut inner_fut = std::pin::pin!(this.inner.accept(connection));
-            if let Some(ttl) = remaining_auth_ttl {
-                match tokio::time::timeout(ttl, &mut inner_fut).await {
-                    Ok(res) => res,
-                    Err(_) => {
+            tokio::select! {
+                res = &mut inner_fut => res,
+                _ = idle_fut => {
+                    tracing::info!(
+                        remote = %remote_id,
+                        "Closing idle anchor blob connection after timeout"
+                    );
+                    conn_for_close.close(5u32.into(), b"idle_timeout");
+                    let _ = tokio::time::timeout(Duration::from_millis(250), &mut inner_fut).await;
+                    Ok(())
+                }
+                _ = ttl_fut => {
+                    if is_auth_ttl {
                         tracing::info!(
                             remote = %remote_id,
                             "Closing anchor blob connection after workspace auth TTL expiry"
                         );
                         conn_for_close.close(6u32.into(), b"auth_expired");
-                        let _ = tokio::time::timeout(Duration::from_millis(250), &mut inner_fut)
-                            .await;
-                        Ok(())
-                    }
-                }
-            } else {
-                match tokio::time::timeout(this.public_max_conn_lifetime, &mut inner_fut).await {
-                    Ok(res) => res,
-                    Err(_) => {
+                    } else {
                         tracing::info!(
                             remote = %remote_id,
                             "Closing public anchor blob connection after max lifetime"
                         );
                         conn_for_close.close(5u32.into(), b"conn_lifetime_expired");
-                        let _ = tokio::time::timeout(Duration::from_millis(250), &mut inner_fut)
-                            .await;
-                        Ok(())
                     }
+                    let _ = tokio::time::timeout(Duration::from_millis(250), &mut inner_fut).await;
+                    Ok(())
                 }
             }
         }
@@ -645,9 +688,7 @@ impl AnchorWorkspaceAuthHandler {
         auth_state: Arc<AnchorAuthState>,
         rate_limiter: Arc<AnchorRateLimiter>,
     ) -> Self {
-        let auth_key = Arc::new(zeroize::Zeroizing::new(derive_swarm_auth_key(
-            &workspace_secret,
-        )));
+        let auth_key = Arc::new(derive_swarm_auth_key(&workspace_secret));
         Self {
             auth_key,
             our_node_id: Arc::new(our_node_id),
@@ -1949,6 +1990,35 @@ mod tests {
         assert_close_code(conn, 4, b"rate_limited").await;
 
         let _ = router.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn anchor_blobs_closes_silent_idle_connection_after_idle_timeout() -> Result<()> {
+        let dir = tempfile::TempDir::new()?;
+        let anchor_store = BlobStore::load(dir.path().join("blobs")).await?;
+        let anchor_ep = bind_loopback_endpoint(None).await?;
+        let anchor_addr = anchor_ep.addr();
+
+        let blobs = build_hardened_anchor_blobs_protocol(&anchor_store);
+        let conn_limiter = Arc::new(AnchorRateLimiter::default_limits());
+        let guarded_blobs = AnchorBlobsProtocol::new(blobs, None, conn_limiter)
+            .with_idle_timeout(Duration::from_millis(200));
+        let router = Router::builder(anchor_ep)
+            .accept(iroh_blobs::ALPN, guarded_blobs)
+            .spawn();
+
+        let peer_ep = bind_loopback_endpoint(None).await?;
+        let conn = tokio::time::timeout(
+            Duration::from_secs(10),
+            peer_ep.connect(anchor_addr, iroh_blobs::ALPN),
+        )
+        .await??;
+
+        assert_close_code(conn, 5, b"idle_timeout").await;
+
+        let _ = router.shutdown().await;
+        peer_ep.close().await;
         Ok(())
     }
 }

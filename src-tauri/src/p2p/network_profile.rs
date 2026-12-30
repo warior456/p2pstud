@@ -635,17 +635,28 @@ pub fn sanitize_endpoint_addr_with_ssid(
     }
 }
 
+/// Construct a fail-closed relay-only `EndpointAddr` containing only `EU_RELAY_URL`
+/// and zero direct IP addresses, used if an async sanitization worker fails or panics.
+fn fail_closed_relay_only_addr(peer_id: iroh::EndpointId) -> EndpointAddr {
+    let mut clean = EndpointAddr::from(peer_id);
+    if let Ok(relay) = crate::p2p::relay::EU_RELAY_URL.parse::<RelayUrl>() {
+        clean = clean.with_relay_url(relay);
+    }
+    clean
+}
+
 /// Async-safe variant of [`sanitize_endpoint_addr`] that offloads both cold OS SSID probing
 /// and SQLite profile lookups to Tokio's blocking thread pool.
+/// Fails closed to a relay-only `EU_RELAY_URL` address if the blocking task fails.
 pub async fn sanitize_endpoint_addr_async(
     db: Arc<Database>,
     addr: EndpointAddr,
     fallback_relays: Vec<RelayUrl>,
 ) -> EndpointAddr {
-    let fallback_addr = addr.clone();
+    let peer_id = addr.id;
     tokio::task::spawn_blocking(move || sanitize_endpoint_addr(&db, addr, fallback_relays))
         .await
-        .unwrap_or(fallback_addr)
+        .unwrap_or_else(|_| fail_closed_relay_only_addr(peer_id))
 }
 
 /// Build our own node's `EndpointAddr` for announcements/tickets.
@@ -1201,6 +1212,43 @@ mod tests {
         assert!(
             is_campus_stealth_active(),
             "same-SSID re-evaluation on Campus Wi-Fi must keep campus stealth flag active"
+        );
+    }
+
+    #[test]
+    fn test_fail_closed_relay_only_addr_strips_ips_and_pins_eu_relay() {
+        let peer_id = iroh::SecretKey::generate().public();
+        let eu_relay: RelayUrl = crate::p2p::relay::EU_RELAY_URL.parse().unwrap();
+
+        let fallback = fail_closed_relay_only_addr(peer_id);
+        assert_eq!(fallback.id, peer_id);
+        assert_eq!(fallback.ip_addrs().count(), 0);
+        assert_eq!(
+            fallback.relay_urls().cloned().collect::<Vec<_>>(),
+            vec![eu_relay]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_sanitize_endpoint_addr_async_strips_ips_in_campus_mode() {
+        let (_dir, db) = make_test_db();
+        db.set_setting("network_profile_override", "campus").unwrap();
+
+        let secret = iroh::SecretKey::generate();
+        let direct_ip: std::net::SocketAddr = "192.168.1.55:44444".parse().unwrap();
+        let peer_relay: RelayUrl = "https://untrusted-peer.example.com/".parse().unwrap();
+        let eu_relay: RelayUrl = crate::p2p::relay::EU_RELAY_URL.parse().unwrap();
+
+        let raw_addr = EndpointAddr::from(secret.public())
+            .with_ip_addr(direct_ip)
+            .with_relay_url(peer_relay);
+
+        let sanitized = sanitize_endpoint_addr_async(db, raw_addr, Vec::new()).await;
+        assert_eq!(sanitized.id, secret.public());
+        assert_eq!(sanitized.ip_addrs().count(), 0);
+        assert_eq!(
+            sanitized.relay_urls().cloned().collect::<Vec<_>>(),
+            vec![eu_relay]
         );
     }
 }

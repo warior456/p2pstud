@@ -15,6 +15,7 @@ let inFlightProfilePromise: Promise<NetworkProfileInfo | null> | null = null;
 const profileSubscribers = new Set<(val: NetworkProfileInfo | null) => void>();
 let profileEventUnlisten: (() => void) | null = null;
 let profileEventInitInFlight = false;
+let profileEventEpoch = 0;
 
 function emitProfile(next: NetworkProfileInfo | null) {
   if (areShallowEqual(sharedProfile, next)) return;
@@ -63,34 +64,43 @@ export async function refreshSharedNetworkProfile(force = false): Promise<Networ
 
 function ensureProfileEventSubscription() {
   if (profileEventUnlisten || profileEventInitInFlight) return;
+  const epoch = profileEventEpoch;
   profileEventInitInFlight = true;
   listen<NetworkProfileInfo>('network-profile-changed', (e) => {
-    if (profileSubscribers.size === 0) return;
+    if (epoch !== profileEventEpoch || profileSubscribers.size === 0) return;
     setSharedNetworkProfile(e.payload);
   })
     .then((unlisten) => {
-      profileEventInitInFlight = false;
-      if (profileSubscribers.size === 0) {
+      if (epoch === profileEventEpoch) {
+        profileEventInitInFlight = false;
+      }
+      if (
+        epoch !== profileEventEpoch ||
+        profileSubscribers.size === 0 ||
+        profileEventUnlisten !== null
+      ) {
         unlisten();
       } else {
         profileEventUnlisten = unlisten;
       }
     })
     .catch(() => {
-      profileEventInitInFlight = false;
+      if (epoch === profileEventEpoch) {
+        profileEventInitInFlight = false;
+      }
     });
 }
 
 function resetProfileStoreIfUnused() {
   if (profileSubscribers.size > 0) return;
+  profileEventEpoch += 1;
   if (profileEventUnlisten) {
     profileEventUnlisten();
     profileEventUnlisten = null;
   }
   profileEventInitInFlight = false;
   sharedProfile = null;
-  profileReqSeq = 0;
-  profileAppliedSeq = 0;
+  profileAppliedSeq = ++profileReqSeq;
   inFlightProfilePromise = null;
 }
 
@@ -178,8 +188,7 @@ export async function refreshSharedWorkspaces(force = false): Promise<NetworkDat
 function resetWorkspacesStoreIfUnused() {
   if (workspaceSubscribers.size > 0) return;
   sharedWorkspaces = [];
-  workspacesReqSeq = 0;
-  workspacesAppliedSeq = 0;
+  workspacesAppliedSeq = ++workspacesReqSeq;
   inFlightWorkspacesPromise = null;
 }
 
@@ -188,9 +197,7 @@ export function useSharedWorkspaces() {
 
   useEffect(() => {
     workspaceSubscribers.add(setWorkspaces);
-    if (sharedWorkspaces.length > 0) {
-      setWorkspaces(sharedWorkspaces);
-    }
+    setWorkspaces(sharedWorkspaces);
     return () => {
       workspaceSubscribers.delete(setWorkspaces);
       resetWorkspacesStoreIfUnused();

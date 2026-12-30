@@ -143,8 +143,11 @@ export const OverlayStack: React.FC<OverlayStackProps> = ({
                 <div className="mt-2.5 p-2 bg-slate-800/80 rounded-lg space-y-1">
                   <div className="flex justify-between text-[10px] text-blue-300 font-mono">
                     <span>
-                      Downloading: {(downloadProgress.downloaded_bytes / (1024 * 1024)).toFixed(1)} /{' '}
-                      {(downloadProgress.total_bytes / (1024 * 1024)).toFixed(1)} MB
+                      Downloading: {(downloadProgress.downloaded_bytes / (1024 * 1024)).toFixed(1)}
+                      {downloadProgress.total_bytes > 0
+                        ? ` / ${(downloadProgress.total_bytes / (1024 * 1024)).toFixed(1)}`
+                        : ''}{' '}
+                      MB
                     </span>
                     <span>{downloadProgress.percentage.toFixed(0)}%</span>
                   </div>

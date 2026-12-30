@@ -132,6 +132,13 @@ export const ActionMenu: React.FC<ActionMenuProps> = ({
                   event.preventDefault();
                   return;
                 }
+                if (
+                  typeof document !== 'undefined' &&
+                  document.querySelector('[aria-modal="true"]')
+                ) {
+                  event.preventDefault();
+                  return;
+                }
                 if (triggerRef.current?.isConnected) {
                   event.preventDefault();
                   triggerRef.current.focus();

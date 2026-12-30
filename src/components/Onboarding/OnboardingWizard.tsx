@@ -70,15 +70,16 @@ export function OnboardingWizard({
             : initialPassphrase;
 
       const secretChanged = effectiveNetworkSecret !== initialPassphrase;
-      if (hasActiveTransfer && (secretChanged || Boolean(settings.workspaceName?.trim()))) {
+      const hasWorkspaceNameChange = Boolean(settings.workspaceName?.trim());
+      if (hasActiveTransfer && (secretChanged || hasWorkspaceNameChange)) {
         setSaveError(ACTIVE_TRANSFER_WORKSPACE_GUARD_MSG);
         return;
       }
 
-      if (effectiveNetworkSecret) {
+      if (secretChanged || hasWorkspaceNameChange) {
         const res = await joinOrSaveWorkspaceSecret({
           secret: effectiveNetworkSecret,
-          name: settings.workspaceName,
+          name: effectiveNetworkSecret ? settings.workspaceName : undefined,
           hasActiveTransfer,
         });
         if (!res.ok) {

@@ -538,6 +538,7 @@ fn check_read_file_access(db: &crate::storage::db::Database, hash: &str) -> Resu
 /// Attempt to download a blob from candidate peers in order, reading the blob
 /// bytes from the local store once after a peer download succeeds, and propagating
 /// hard safety errors (such as in-memory size cap violations) immediately.
+#[cfg(test)]
 async fn download_blob_single_read_bounded<FDown, FutDown, FRead, FutRead>(
     candidates: &[String],
     mut download_from_peer: FDown,
@@ -1606,6 +1607,14 @@ pub(crate) async fn export_file_impl(
         .unwrap_or_default()
         .to_string();
 
+    let mut is_image_export = matches!(
+        std::path::Path::new(&target_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref(),
+        Some("jpg" | "jpeg" | "png" | "webp" | "gif" | "tif" | "tiff")
+    );
     let mut use_buffered = !can_stream_export_extension(&target_name);
     if !use_buffered {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1632,6 +1641,7 @@ pub(crate) async fn export_file_impl(
             if actual_size > crate::storage::metadata_stripper::MAX_STRIPPABLE_IMAGE_BYTES {
                 return Err("Image exceeds 100 MB metadata-stripping safety limit.".to_string());
             }
+            is_image_export = true;
             use_buffered = true;
         } else {
             let mut out_file = tokio::fs::File::create(&target)
@@ -1661,22 +1671,42 @@ pub(crate) async fn export_file_impl(
                     return Err(sanitize_ipc_error("Write exported file", e));
                 }
             }
-            out_file
-                .flush()
-                .await
-                .map_err(|e| sanitize_ipc_error("Write exported file", e))?;
+            if let Err(e) = out_file.flush().await {
+                drop(out_file);
+                let _ = tokio::fs::remove_file(&target).await;
+                return Err(sanitize_ipc_error("Write exported file", e));
+            }
         }
     }
 
     if use_buffered {
-        let data = store
-            .blobs()
-            .get_bytes(parsed_hash)
-            .await
-            .map(|b| b.to_vec())
-            .map_err(|_| {
-                "File is not cached locally. Open or download it once before exporting.".to_string()
-            })?;
+        let max_buffered_bytes = if is_image_export {
+            crate::storage::metadata_stripper::MAX_STRIPPABLE_IMAGE_BYTES
+        } else {
+            MAX_IN_MEMORY_READ_BYTES
+        };
+        if blob_size > max_buffered_bytes {
+            return Err(if is_image_export {
+                "Image exceeds 100 MB metadata-stripping safety limit.".to_string()
+            } else {
+                format_in_memory_limit_error(blob_size, max_buffered_bytes)
+            });
+        }
+        let data = match read_store_blob_bytes_bounded(&store, parsed_hash, max_buffered_bytes).await {
+            Ok(Some(b)) => b.to_vec(),
+            Ok(None) => {
+                return Err(
+                    "File is not cached locally. Open or download it once before exporting."
+                        .to_string(),
+                );
+            }
+            Err(err) => {
+                if is_image_export {
+                    return Err("Image exceeds 100 MB metadata-stripping safety limit.".to_string());
+                }
+                return Err(err);
+            }
+        };
 
         let target_write = target.clone();
         tokio::task::spawn_blocking(move || -> Result<(), String> {
@@ -1850,42 +1880,39 @@ async fn fetch_blob_from_peers(
     let blob_rec = get_blob(&state.db, hash).ok().flatten();
 
     let mut owner_candidates = Vec::new();
+    let mut owner_ids: Vec<iroh::EndpointId> = Vec::new();
     if let Some(owner) = blob_rec.as_ref().and_then(|r| r.owner_node_id.clone()) {
         if !crate::storage::db::is_matching_node_id(&owner, &my_node_id) {
+            if let Ok(owner_id) = owner.parse::<iroh::EndpointId>() {
+                owner_ids.push(owner_id);
+            }
             owner_candidates.push(owner);
         }
     }
 
-    let db_ref: &crate::storage::db::Database = &state.db;
     let store_ref = &engine.store;
-    if let Some((bytes, owner)) = download_blob_single_read_bounded(
-        &owner_candidates,
-        |peer| {
-            let peer = peer.to_string();
-            let engine = &engine;
-            async move {
-                if let Ok(owner_id) = peer.parse::<iroh::EndpointId>() {
-                    crate::p2p::sync::ensure_private_swarm_auth(&engine.endpoint, db_ref, owner_id)
-                        .await;
-                    let downloader = engine.store.downloader(&engine.endpoint);
-                    downloader.download(parsed_hash, vec![owner_id]).await.is_ok()
-                } else {
-                    false
-                }
-            }
-        },
-        || async move { read_store_blob_bytes_bounded(store_ref, parsed_hash, max_bytes).await },
+    if let Some(winning_owner) = crate::p2p::sync::download_blob_from_peers_batched(
+        &engine.endpoint,
+        &engine.store,
+        &state.db,
+        parsed_hash,
+        &owner_ids,
+        None,
+        std::time::Duration::from_secs(120),
     )
-    .await?
+    .await
     {
-        let actual_hash = iroh_blobs::Hash::new(&bytes);
-        if actual_hash != parsed_hash {
-            tracing::error!(expected = %parsed_hash, actual = %actual_hash, "Corrupted/poisoned chunk received from peer!");
-            return Err("Data integrity failure: downloaded payload does not match expected BLAKE3 hash.".to_string());
+        if let Some(bytes) = read_store_blob_bytes_bounded(store_ref, parsed_hash, max_bytes).await?
+        {
+            let actual_hash = iroh_blobs::Hash::new(&bytes);
+            if actual_hash != parsed_hash {
+                tracing::error!(expected = %parsed_hash, actual = %actual_hash, "Corrupted/poisoned chunk received from peer!");
+                return Err("Data integrity failure: downloaded payload does not match expected BLAKE3 hash.".to_string());
+            }
+            let _ = crate::storage::blob_tracker::mark_blob_local(&state.db, hash);
+            state.disk_size_cache.mark_dirty();
+            return Ok((Vec::from(bytes), winning_owner.to_string()));
         }
-        let _ = crate::storage::blob_tracker::mark_blob_local(&state.db, hash);
-        state.disk_size_cache.mark_dirty();
-        return Ok((Vec::from(bytes), owner));
     }
 
     let mut seeder_ids: Vec<iroh::EndpointId> = Vec::new();
@@ -6120,6 +6147,98 @@ mod tests {
 
         let oversized = format!("https://example.com/{}", "a".repeat(2050));
         assert!(validate_external_https_url(&oversized).is_err());
+    }
+
+    #[tokio::test]
+    async fn export_file_impl_enforces_bounded_memory_caps_for_images_and_archives() {
+        let (state, dir) = AppState::new_for_test().await;
+        let downloads_dir = dir.path().join("downloads");
+        let store = resolve_local_store(&state).await.expect("store");
+
+        // 1. Oversized image (>100 MB) is rejected before buffering.
+        let jpeg = minimal_jpeg_with_exif();
+        let img_tag = store
+            .blobs()
+            .add_bytes(bytes::Bytes::copy_from_slice(&jpeg))
+            .await
+            .unwrap();
+        let img_hash = img_tag.hash.to_hex().to_string();
+        upsert_blob(
+            &state.db,
+            &img_hash,
+            Some("huge_photo.jpg"),
+            105 * 1024 * 1024,
+            false,
+            None,
+        )
+        .unwrap();
+        let img_err = export_file_impl(
+            &state,
+            img_hash,
+            "huge_photo.jpg".to_string(),
+            Some(&downloads_dir),
+        )
+        .await
+        .unwrap_err();
+        assert!(img_err.contains("100 MB"), "got: {img_err}");
+        assert!(!downloads_dir.join("huge_photo.jpg").exists());
+
+        // 2. Oversized buffered archive (>256 MB) is rejected before buffering.
+        let zip_payload = b"PK\x03\x04dummy-zip";
+        let zip_tag = store
+            .blobs()
+            .add_bytes(bytes::Bytes::from_static(zip_payload))
+            .await
+            .unwrap();
+        let zip_hash = zip_tag.hash.to_hex().to_string();
+        upsert_blob(
+            &state.db,
+            &zip_hash,
+            Some("huge_notes.zip"),
+            300 * 1024 * 1024,
+            false,
+            None,
+        )
+        .unwrap();
+        let zip_err = export_file_impl(
+            &state,
+            zip_hash,
+            "huge_notes.zip".to_string(),
+            Some(&downloads_dir),
+        )
+        .await
+        .unwrap_err();
+        assert!(zip_err.contains("256 MB"), "got: {zip_err}");
+        assert!(!downloads_dir.join("huge_notes.zip").exists());
+
+        // 3. Normal-sized image still exports cleanly with EXIF stripped.
+        let normal_jpeg = minimal_jpeg_with_exif();
+        let ok_img_tag = store
+            .blobs()
+            .add_bytes(bytes::Bytes::copy_from_slice(&normal_jpeg))
+            .await
+            .unwrap();
+        let ok_img_hash = ok_img_tag.hash.to_hex().to_string();
+        upsert_blob(
+            &state.db,
+            &ok_img_hash,
+            Some("lecture_board.jpg"),
+            normal_jpeg.len() as u64,
+            false,
+            None,
+        )
+        .unwrap();
+        export_file_impl(
+            &state,
+            ok_img_hash,
+            "lecture_board.jpg".to_string(),
+            Some(&downloads_dir),
+        )
+        .await
+        .expect("normal image export must succeed");
+        let exported = std::fs::read(downloads_dir.join("lecture_board.jpg")).unwrap();
+        assert!(exported.starts_with(&[0xFF, 0xD8]));
+        assert!(!exported.windows(17).any(|w| w == b"CAMERA_GPS_SECRET"));
     }
 }
 

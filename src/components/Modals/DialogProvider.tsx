@@ -26,15 +26,19 @@ export interface PromptDialogOptions {
 
 type DialogRequest =
   | {
+      id: number;
       kind: 'confirm';
       options: ConfirmDialogOptions;
       resolve: (accepted: boolean) => void;
     }
   | {
+      id: number;
       kind: 'prompt';
       options: PromptDialogOptions;
       resolve: (value: string | null) => void;
     };
+
+let nextDialogRequestId = 1;
 
 export interface DialogContextValue {
   confirm: (options: ConfirmDialogOptions) => Promise<boolean>;
@@ -59,15 +63,9 @@ const ActiveDialogView: React.FC<ActiveDialogViewProps> = ({
   const descriptionId = useId();
   const inputRef = useRef<HTMLInputElement>(null);
   const confirmButtonRef = useRef<HTMLButtonElement>(null);
-  const [draft, setDraft] = useState<string>('');
-  const lastRequestRef = useRef<DialogRequest | null>(null);
-
-  if (request !== lastRequestRef.current) {
-    lastRequestRef.current = request;
-    if (request?.kind === 'prompt') {
-      setDraft(request.options.defaultValue ?? '');
-    }
-  }
+  const [draft, setDraft] = useState<string>(() =>
+    request?.kind === 'prompt' ? (request.options.defaultValue ?? '') : ''
+  );
 
   if (!request) return null;
 
@@ -243,46 +241,66 @@ const ActiveDialogView: React.FC<ActiveDialogViewProps> = ({
 
 function useDialogQueueState() {
   const [queue, setQueue] = useState<DialogRequest[]>([]);
+  const queueRef = useRef<DialogRequest[]>([]);
+  queueRef.current = queue;
+  const resolvedIdsRef = useRef<Set<number>>(new Set());
+
+  useEffect(() => {
+    if (queue.length === 0 && resolvedIdsRef.current.size > 0) {
+      resolvedIdsRef.current.clear();
+    }
+  }, [queue.length]);
 
   const confirm = useCallback((options: ConfirmDialogOptions): Promise<boolean> => {
     return new Promise<boolean>((resolve) => {
-      setQueue((prev) => [...prev, { kind: 'confirm', options, resolve }]);
+      const request: DialogRequest = {
+        id: nextDialogRequestId++,
+        kind: 'confirm',
+        options,
+        resolve,
+      };
+      setQueue((prev) => [...prev, request]);
     });
   }, []);
 
   const prompt = useCallback((options: PromptDialogOptions): Promise<string | null> => {
     return new Promise<string | null>((resolve) => {
-      setQueue((prev) => [...prev, { kind: 'prompt', options, resolve }]);
+      const request: DialogRequest = {
+        id: nextDialogRequestId++,
+        kind: 'prompt',
+        options,
+        resolve,
+      };
+      setQueue((prev) => [...prev, request]);
     });
   }, []);
 
   const activeRequest = queue[0] ?? null;
 
-  const handleResolveConfirm = useCallback((accepted: boolean) => {
-    setQueue((prev) => {
-      const [current, ...rest] = prev;
-      if (current?.kind === 'confirm') {
-        current.resolve(accepted);
-      }
-      return rest;
-    });
+  const handleResolveConfirm = useCallback((requestId: number, accepted: boolean) => {
+    if (resolvedIdsRef.current.has(requestId)) return;
+    const current = queueRef.current.find((item) => item.id === requestId);
+    if (!current || current.kind !== 'confirm') return;
+    resolvedIdsRef.current.add(requestId);
+    setQueue((prev) => prev.filter((item) => item.id !== requestId));
+    current.resolve(accepted);
   }, []);
 
-  const handleResolvePrompt = useCallback((value: string | null) => {
-    setQueue((prev) => {
-      const [current, ...rest] = prev;
-      if (current?.kind === 'prompt') {
-        current.resolve(value);
-      }
-      return rest;
-    });
+  const handleResolvePrompt = useCallback((requestId: number, value: string | null) => {
+    if (resolvedIdsRef.current.has(requestId)) return;
+    const current = queueRef.current.find((item) => item.id === requestId);
+    if (!current || current.kind !== 'prompt') return;
+    resolvedIdsRef.current.add(requestId);
+    setQueue((prev) => prev.filter((item) => item.id !== requestId));
+    current.resolve(value);
   }, []);
 
   const dialogElement = activeRequest ? (
     <ActiveDialogView
+      key={activeRequest.id}
       request={activeRequest}
-      onResolveConfirm={handleResolveConfirm}
-      onResolvePrompt={handleResolvePrompt}
+      onResolveConfirm={(accepted) => handleResolveConfirm(activeRequest.id, accepted)}
+      onResolvePrompt={(value) => handleResolvePrompt(activeRequest.id, value)}
     />
   ) : null;
 

@@ -161,6 +161,9 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           TAURI_SIGNING_PUBKEY: ${{ vars.TAURI_SIGNING_PUBKEY }}
         run: |
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" ]; then
+            unset TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+          fi
           if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then
             npm run tauri -- build --config '{"build":{"beforeBuildCommand":""},"bundle":{"createUpdaterArtifacts":true}}' -- --locked
           else
@@ -282,7 +285,7 @@ jobs:
             ! -path '*.AppDir/*' \
             ! -path '*.app/*' \
             \( \
-              -name 'p2pstud_*.deb' -o -name 'p2pstud_*.AppImage' -o -name 'p2pstud_*.AppImage.sig' -o \
+              -name 'p2pstud_*.deb' -o -name 'p2pstud_*.deb.sig' -o -name 'p2pstud_*.AppImage' -o -name 'p2pstud_*.AppImage.sig' -o \
               -name 'p2pstud_*.msi' -o -name 'p2pstud_*.msi.sig' -o \
               -name 'p2pstud_*-setup.exe' -o -name 'p2pstud_*-setup.exe.sig' -o \
               -name 'p2pstud_*.dmg' -o -name 'p2pstud*.tar.gz' -o -name 'p2pstud*.tar.gz.sig' -o \
@@ -311,6 +314,20 @@ jobs:
             const files = fs.readdirSync(dir);
             const baseUrl = `https://github.com/warior456/p2pstud/releases/download/${tag}`;
 
+            const verifySignedVersion = (sigFile, signature) => {
+              const decoded = Buffer.from(signature, "base64").toString("utf8");
+              const trustedLine = decoded
+                .split(/\r?\n/)
+                .find((line) => line.startsWith("trusted comment:"));
+              const tokens = trustedLine
+                ? trustedLine.slice("trusted comment:".length).trim().split(/\s+/)
+                : [];
+              if (!tokens.includes(`version:${version}`)) {
+                console.error(`::error::Signature ${sigFile} trusted comment is missing required version:${version} token (requireSignedVersion=true).`);
+                process.exit(1);
+              }
+            };
+
             const findSigned = (predicate) => {
               const asset = files.find((f) => !f.endsWith(".sig") && predicate(f));
               if (!asset) return null;
@@ -318,21 +335,33 @@ jobs:
               if (!files.includes(sigFile)) return null;
               const signature = fs.readFileSync(path.join(dir, sigFile), "utf8").trim();
               if (!signature) return null;
-              return { signature, url: `${baseUrl}/${asset}` };
+              verifySignedVersion(sigFile, signature);
+              return { signature, url: `${baseUrl}/${encodeURIComponent(asset)}` };
             };
 
             const platforms = {};
             const win = findSigned((f) => f.startsWith("p2pstud_") && f.endsWith("-setup.exe"));
             if (win) platforms["windows-x86_64"] = win;
-            const linux = findSigned((f) => f.startsWith("p2pstud_") && f.endsWith(".AppImage"));
-            if (linux) platforms["linux-x86_64"] = linux;
+            const linuxAppImage = findSigned((f) => f.startsWith("p2pstud_") && f.endsWith(".AppImage"));
+            if (linuxAppImage) platforms["linux-x86_64-appimage"] = linuxAppImage;
+            const linuxDeb = findSigned((f) => f.startsWith("p2pstud_") && f.endsWith(".deb"));
+            if (linuxDeb) platforms["linux-x86_64-deb"] = linuxDeb;
             const mac = findSigned((f) => f.startsWith("p2pstud") && f.endsWith(".app.tar.gz"));
             if (mac) platforms["darwin-aarch64"] = mac;
 
+            const expectedPlatforms = [
+              "windows-x86_64",
+              "linux-x86_64-appimage",
+              "linux-x86_64-deb",
+              "darwin-aarch64",
+            ];
             const platformCount = Object.keys(platforms).length;
-            if (process.env.TAURI_SIGNING_PUBKEY && platformCount === 0) {
-              console.error("::error::TAURI_SIGNING_PUBKEY is configured, but no signed Tauri updater artifacts (.sig) were produced.");
-              process.exit(1);
+            if (process.env.TAURI_SIGNING_PUBKEY) {
+              const missing = expectedPlatforms.filter((p) => !platforms[p]);
+              if (missing.length > 0) {
+                console.error(`::error::TAURI_SIGNING_PUBKEY is configured, but signed updater artifacts are missing for platform(s): ${missing.join(", ")}`);
+                process.exit(1);
+              }
             }
             if (platformCount > 0) {
               const manifest = {

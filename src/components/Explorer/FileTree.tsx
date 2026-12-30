@@ -365,6 +365,23 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
   }, [selectedFilesList]);
 
   const favoritesActive = onToggleAllFavorites ? showAllFavorites : starredOnly;
+  const rowVirtualizerRef = useRef(rowVirtualizer);
+  rowVirtualizerRef.current = rowVirtualizer;
+
+  useEffect(() => {
+    rowVirtualizerRef.current.scrollToOffset(0);
+    if (listScrollRef.current) {
+      listScrollRef.current.scrollTop = 0;
+    }
+  }, [
+    workspaceKey,
+    workspaceResetNonce,
+    currentFolderName,
+    isRoot,
+    offlineOnly,
+    favoritesActive,
+    activeFilterName,
+  ]);
   const handleToggleFavoriteFilter = () => {
     if (onToggleAllFavorites) {
       onToggleAllFavorites();

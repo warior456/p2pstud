@@ -65,13 +65,20 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
   const [content, setContent] = useState<string>(initialContent);
   const [saving, setSaving] = useState<boolean>(false);
   const [saved, setSaved] = useState<boolean>(true);
-  const [loading, setLoading] = useState<boolean>(false);
+  const [loading, setLoading] = useState<boolean>(Boolean(hash));
   const [loadError, setLoadError] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [linkNotice, setLinkNotice] = useState<string | null>(null);
 
   const onSaveRef = useRef(onSave);
   onSaveRef.current = onSave;
+  const fileNameRef = useRef(fileName);
+  fileNameRef.current = fileName;
+  const hashRef = useRef(hash);
+  hashRef.current = hash;
+  const loadingRef = useRef<boolean>(Boolean(hash));
+  const loadErrorRef = useRef<string | null>(null);
+  const hasLoadedInitialRef = useRef<boolean>(!hash);
   const contentRef = useRef<string>(initialContent);
   contentRef.current = content;
   const lastSavedContentRef = useRef<string>(initialContent);
@@ -86,6 +93,9 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
 
   const loadFileByHash = useRef((targetHash: string) => {
     const requestId = ++loadRequestIdRef.current;
+    loadingRef.current = true;
+    loadErrorRef.current = null;
+    hasLoadedInitialRef.current = false;
     setLoading(true);
     setLoadError(null);
     readFileBytes(targetHash)
@@ -99,16 +109,20 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
           setSaved(true);
           setSaveError(null);
         }
+        hasLoadedInitialRef.current = true;
+        loadingRef.current = false;
+        loadErrorRef.current = null;
         setLoading(false);
       })
       .catch((err) => {
         if (!isMountedRef.current || loadRequestIdRef.current !== requestId) return;
         console.error('Failed to load markdown file:', err);
-        setLoadError(
-          `Could not load "${fileName || 'this note'}": ${
-            err instanceof Error ? err.message : String(err)
-          }`
-        );
+        const errorMsg = `Could not load "${fileNameRef.current || 'this note'}": ${
+          err instanceof Error ? err.message : String(err)
+        }`;
+        loadingRef.current = false;
+        loadErrorRef.current = errorMsg;
+        setLoadError(errorMsg);
         setLoading(false);
       });
   });
@@ -128,7 +142,14 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
 
   // Load content if hash provided, skipping reloads triggered by our own auto-saves
   useEffect(() => {
-    if (!hash) return;
+    if (!hash) {
+      hasLoadedInitialRef.current = true;
+      loadingRef.current = false;
+      loadErrorRef.current = null;
+      setLoading(false);
+      setLoadError(null);
+      return;
+    }
 
     if (hash === lastSavedHashRef.current || savedHashesRef.current.has(hash)) {
       return;
@@ -156,6 +177,13 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
   }, [hash]);
 
   const flushSave = async () => {
+    if (
+      loadingRef.current ||
+      Boolean(loadErrorRef.current) ||
+      (Boolean(hashRef.current) && !hasLoadedInitialRef.current)
+    ) {
+      return;
+    }
     if (saveInFlightRef.current) {
       pendingSaveRef.current = true;
       return;
@@ -214,6 +242,13 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
   };
 
   const handleChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
+    if (
+      loadingRef.current ||
+      Boolean(loadErrorRef.current) ||
+      (Boolean(hashRef.current) && !hasLoadedInitialRef.current)
+    ) {
+      return;
+    }
     const text = e.target.value;
     contentRef.current = text;
     setContent(text);
@@ -242,6 +277,7 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
   };
 
   const isPlainText = Boolean(fileName?.toLowerCase().endsWith('.txt'));
+  const isEditorReadOnly = loading || Boolean(loadError);
 
   // SECURITY (AUDIT-49, TRACK-3): Memoize and cap Markdown preview size to prevent synchronous parsing DoS.
   const renderedHtml = useMemo(() => {
@@ -400,9 +436,14 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
             <textarea
               {...controlProps}
               value={content}
+              readOnly={isEditorReadOnly}
               onChange={handleChange}
               placeholder="Type markdown notes here..."
-              className="flex-1 p-4 font-mono text-sm resize-none focus-ring-inset focus:ring-2 focus:ring-inset focus:ring-blue-500 leading-relaxed text-gray-800"
+              className={`flex-1 p-4 font-mono text-sm resize-none focus-ring-inset focus:ring-2 focus:ring-inset focus:ring-blue-500 leading-relaxed ${
+                isEditorReadOnly
+                  ? 'bg-gray-50 text-gray-400 cursor-not-allowed'
+                  : 'text-gray-800'
+              }`}
             />
           )}
         </FormField>

@@ -12,52 +12,76 @@ import {
 import { readFileBytes } from '../../utils/readFileBytes';
 import { StatusBanner } from '../ui';
 
-const MAX_CODE_PREVIEW_CHARS = 250_000;
-const MAX_CSV_PREVIEW_ROWS = 500;
+export const MAX_CODE_PREVIEW_CHARS = 250_000;
+export const MAX_CSV_PREVIEW_ROWS = 500;
+export const MAX_CSV_PREVIEW_COLS = 100;
 
-function parseCsvRows(text: string): string[][] {
+export interface ParsedCsvPreview {
+  rows: string[][];
+  rowsTruncated: boolean;
+  colsTruncated: boolean;
+}
+
+export function parseCsvRows(text: string): ParsedCsvPreview {
   const rows: string[][] = [];
   let row: string[] = [];
   let cell = '';
   let inQuotes = false;
+  let rowColTruncated = false;
+  let colsTruncated = false;
+  let rowsTruncated = false;
 
   for (let i = 0; i < text.length; i++) {
     const ch = text[i];
     if (inQuotes) {
       if (ch === '"') {
         if (text[i + 1] === '"') {
-          cell += '"';
+          if (!rowColTruncated) cell += '"';
           i += 1;
         } else {
           inQuotes = false;
         }
-      } else {
+      } else if (!rowColTruncated) {
         cell += ch;
       }
     } else if (ch === '"') {
       inQuotes = true;
     } else if (ch === ',') {
-      row.push(cell);
+      if (!rowColTruncated) {
+        row.push(cell);
+        if (row.length >= MAX_CSV_PREVIEW_COLS) {
+          colsTruncated = true;
+          rowColTruncated = true;
+        }
+      }
       cell = '';
     } else if (ch === '\n' || ch === '\r') {
       if (ch === '\r' && text[i + 1] === '\n') {
         i += 1;
       }
-      row.push(cell);
+      if (!rowColTruncated) {
+        row.push(cell);
+      }
       rows.push(row);
       row = [];
       cell = '';
-      if (rows.length >= MAX_CSV_PREVIEW_ROWS + 1) break;
-    } else {
+      rowColTruncated = false;
+      if (rows.length >= MAX_CSV_PREVIEW_ROWS + 1) {
+        rowsTruncated = i + 1 < text.length;
+        break;
+      }
+    } else if (!rowColTruncated) {
       cell += ch;
     }
   }
 
-  if (cell.length > 0 || row.length > 0) {
-    row.push(cell);
+  if ((cell.length > 0 || row.length > 0) && rows.length < MAX_CSV_PREVIEW_ROWS + 1) {
+    if (!rowColTruncated) {
+      row.push(cell);
+    }
     rows.push(row);
   }
-  return rows;
+  return { rows, rowsTruncated, colsTruncated };
 }
 
 export interface CodePreviewViewerProps {
@@ -98,14 +122,22 @@ export const CodePreviewViewer: React.FC<CodePreviewViewerProps> = ({
     readFileBytes(hash)
       .then((bytes) => {
         if (requestIdRef.current !== reqId) return;
-        const decoded = bytes && bytes.length > 0 ? new TextDecoder().decode(bytes) : '';
-        if (decoded.length > MAX_CODE_PREVIEW_CHARS) {
+        const maxBytes = MAX_CODE_PREVIEW_CHARS * 4;
+        const byteTruncated = Boolean(bytes && bytes.byteLength > maxBytes);
+        const bytesToDecode =
+          bytes && bytes.length > 0
+            ? byteTruncated
+              ? bytes.subarray(0, maxBytes)
+              : bytes
+            : null;
+        const decoded = bytesToDecode ? new TextDecoder().decode(bytesToDecode) : '';
+        const charTruncated = decoded.length > MAX_CODE_PREVIEW_CHARS;
+        if (charTruncated) {
           setRawText(decoded.slice(0, MAX_CODE_PREVIEW_CHARS));
-          setTruncated(true);
         } else {
           setRawText(decoded);
-          setTruncated(false);
         }
+        setTruncated(byteTruncated || charTruncated);
         setLoading(false);
       })
       .catch((err) => {
@@ -132,11 +164,14 @@ export const CodePreviewViewer: React.FC<CodePreviewViewerProps> = ({
     }
   }, [isJson, viewMode, rawText]);
 
-  const csvRows = useMemo(() => {
+  const csvPreview = useMemo(() => {
     if (!isCsv || viewMode !== 'formatted' || !rawText.trim()) return null;
-    const rows = parseCsvRows(rawText);
-    return rows.length > 0 ? rows : null;
+    const parsed = parseCsvRows(rawText);
+    return parsed.rows.length > 0 ? parsed : null;
   }, [isCsv, viewMode, rawText]);
+
+  const csvRows = csvPreview?.rows ?? null;
+  const isCsvTruncated = Boolean(csvPreview && (csvPreview.colsTruncated || csvPreview.rowsTruncated));
 
   const handleCopy = async () => {
     try {
@@ -154,9 +189,13 @@ export const CodePreviewViewer: React.FC<CodePreviewViewerProps> = ({
         <div className="flex items-center gap-2 min-w-0">
           <Code className="w-4 h-4 text-blue-600 shrink-0" aria-hidden="true" />
           <h2 className="text-sm font-semibold text-gray-800 truncate">{fileName}</h2>
-          {truncated && (
+          {(truncated || isCsvTruncated) && (
             <span className="text-[10px] font-medium px-2 py-0.5 rounded bg-amber-100 text-amber-800 shrink-0">
-              Truncated at 250 KB
+              {truncated
+                ? 'Truncated at 250 KB'
+                : csvPreview?.colsTruncated
+                  ? `Preview capped at ${MAX_CSV_PREVIEW_COLS} columns`
+                  : `Preview capped at ${MAX_CSV_PREVIEW_ROWS} rows`}
             </span>
           )}
         </div>

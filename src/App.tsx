@@ -224,6 +224,8 @@ function AppContent() {
   const [uploadQueue, setUploadQueue] = useState<UploadItem[]>([]);
   const uploadQueueRef = useRef<UploadItem[]>([]);
   uploadQueueRef.current = uploadQueue;
+  const [activeUploadCount, setActiveUploadCount] = useState<number>(0);
+  const activeUploadCountRef = useRef<number>(0);
   const [selectedHash, setSelectedHash] = useState<string | null>(null);
   const [currentView, setCurrentView] = useState<
     'explorer' | 'pdf' | 'markdown' | 'image' | 'code' | 'office' | 'settings'
@@ -535,12 +537,13 @@ function AppContent() {
   );
   const hasActiveTransfer = useMemo(
     () =>
+      activeUploadCount > 0 ||
       uploadQueue.some((item) => isActiveUploadStage(item.status)) ||
       importingZip ||
       importProgress?.status === 'importing' ||
       showZipModal ||
       pendingZipFile !== null,
-    [uploadQueue, importingZip, importProgress, showZipModal, pendingZipFile]
+    [activeUploadCount, uploadQueue, importingZip, importProgress, showZipModal, pendingZipFile]
   );
 
   useEffect(() => {
@@ -913,74 +916,82 @@ function AppContent() {
 
       if (regularFiles.length === 0) return;
 
-      const newItems: UploadItem[] = regularFiles.map((f) => {
-        const entryName = adapter.getName(f);
-        return {
-          id: `${entryName}-${Date.now()}-${Math.random()}`,
-          name: effectivePrefix ? `${effectivePrefix}${entryName}` : entryName,
-          size_bytes: adapter.getSize(f),
-          status: 'preparing',
-          workspaceDbFile,
-          targetFolderPrefix: effectivePrefix,
-        };
-      });
+      activeUploadCountRef.current += 1;
+      setActiveUploadCount(activeUploadCountRef.current);
 
-      setUploadQueue((prev) => [...prev, ...newItems]);
+      try {
+        const newItems: UploadItem[] = regularFiles.map((f) => {
+          const entryName = adapter.getName(f);
+          return {
+            id: `${entryName}-${Date.now()}-${Math.random()}`,
+            name: effectivePrefix ? `${effectivePrefix}${entryName}` : entryName,
+            size_bytes: adapter.getSize(f),
+            status: 'preparing',
+            workspaceDbFile,
+            targetFolderPrefix: effectivePrefix,
+          };
+        });
 
-      for (let i = 0; i < regularFiles.length; i++) {
-        if (isStale()) return;
-        const entry = regularFiles[i];
-        const item = newItems[i];
-        const targetName = item.name;
-        const markUploading = () => {
-          setUploadQueue((prev) =>
-            prev.map((q) => (q.id === item.id ? { ...q, status: 'uploading' } : q))
-          );
-        };
+        setUploadQueue((prev) => [...prev, ...newItems]);
 
-        try {
-          const completed = await adapter.uploadEntry(entry, targetName, markUploading, isStale);
-          if (!completed || isStale()) return;
-          setUploadQueue((prev) =>
-            prev.map((q) =>
-              q.id === item.id
-                ? adapter.clearRetryFieldsOnComplete
-                  ? {
-                      ...q,
-                      status: 'completed',
-                      error: undefined,
-                      retryFile: undefined,
-                      retryBytes: undefined,
-                    }
-                  : { ...q, status: 'completed', error: undefined }
-                : q
-            )
-          );
-        } catch (err) {
-          console.error(adapter.errorLogPrefix, err);
+        for (let i = 0; i < regularFiles.length; i++) {
           if (isStale()) return;
-          setUploadQueue((prev) =>
-            prev.map((q) => {
-              if (q.id !== item.id) return q;
-              const retryPatch = adapter.getRetryPatchOnError?.(prev, entry, item.id);
-              return {
-                ...q,
-                status: 'error',
-                error: String(err),
-                ...retryPatch,
-              };
-            })
-          );
+          const entry = regularFiles[i];
+          const item = newItems[i];
+          const targetName = item.name;
+          const markUploading = () => {
+            setUploadQueue((prev) =>
+              prev.map((q) => (q.id === item.id ? { ...q, status: 'uploading' } : q))
+            );
+          };
+
+          try {
+            const completed = await adapter.uploadEntry(entry, targetName, markUploading, isStale);
+            if (!completed || isStale()) return;
+            setUploadQueue((prev) =>
+              prev.map((q) =>
+                q.id === item.id
+                  ? adapter.clearRetryFieldsOnComplete
+                    ? {
+                        ...q,
+                        status: 'completed',
+                        error: undefined,
+                        retryFile: undefined,
+                        retryBytes: undefined,
+                      }
+                    : { ...q, status: 'completed', error: undefined }
+                  : q
+              )
+            );
+          } catch (err) {
+            console.error(adapter.errorLogPrefix, err);
+            if (isStale()) return;
+            setUploadQueue((prev) =>
+              prev.map((q) => {
+                if (q.id !== item.id) return q;
+                const retryPatch = adapter.getRetryPatchOnError?.(prev, entry, item.id);
+                return {
+                  ...q,
+                  status: 'error',
+                  error: String(err),
+                  ...retryPatch,
+                };
+              })
+            );
+          }
         }
-      }
 
-      if (adapter.resetFileInputIfNoZips && fileInputRef.current && zipFiles.length === 0) {
-        fileInputRef.current.value = '';
-      }
+        if (adapter.resetFileInputIfNoZips && fileInputRef.current && zipFiles.length === 0) {
+          fileInputRef.current.value = '';
+        }
 
-      if (isStale()) return;
-      await loadWorkspaceFiles();
-      refetchStats();
+        if (isStale()) return;
+        await loadWorkspaceFiles();
+        refetchStats();
+      } finally {
+        activeUploadCountRef.current = Math.max(0, activeUploadCountRef.current - 1);
+        setActiveUploadCount(activeUploadCountRef.current);
+      }
     },
     [currentPrefix, loadWorkspaceFiles, refetchStats, enqueueToast]
   );
@@ -1046,6 +1057,8 @@ function AppContent() {
       }
     } catch (err) {
       console.warn('Native file picker dialog error, falling back to input:', err);
+      pendingRetryDismissIdRef.current = null;
+      pendingRetryPrefixRef.current = undefined;
       fileInputRef.current?.click();
     }
   }, [handleUploadSelectedFiles]);
@@ -1249,6 +1262,8 @@ function AppContent() {
   const handleExecuteUploadAsZip = async () => {
     if (!pendingZipFile || zipActionInFlightRef.current) return;
     zipActionInFlightRef.current = true;
+    activeUploadCountRef.current += 1;
+    setActiveUploadCount(activeUploadCountRef.current);
     const gen = workspaceGenRef.current;
     const workspaceDbFile = activeWorkspaceRef.current?.db_file;
     const target = pendingZipFile;
@@ -1332,6 +1347,8 @@ function AppContent() {
         );
       }
     } finally {
+      activeUploadCountRef.current = Math.max(0, activeUploadCountRef.current - 1);
+      setActiveUploadCount(activeUploadCountRef.current);
       zipActionInFlightRef.current = false;
       setPendingZipFile(null);
       if (zipInputRef.current) {
@@ -1673,6 +1690,7 @@ function AppContent() {
       if (switchingWorkspaceRef.current !== null || togglingSyncDb !== null) return;
 
       const hasActiveUpload =
+        activeUploadCountRef.current > 0 ||
         uploadQueueRef.current.some((item) => isActiveUploadStage(item.status)) ||
         importingZip ||
         importProgress?.status === 'importing' ||
@@ -1821,6 +1839,8 @@ function AppContent() {
     }
 
     retryingIdsRef.current.add(id);
+    activeUploadCountRef.current += 1;
+    setActiveUploadCount(activeUploadCountRef.current);
     const gen = workspaceGenRef.current;
 
     try {
@@ -1903,6 +1923,8 @@ function AppContent() {
         fileInputRef.current?.click();
       }
     } finally {
+      activeUploadCountRef.current = Math.max(0, activeUploadCountRef.current - 1);
+      setActiveUploadCount(activeUploadCountRef.current);
       retryingIdsRef.current.delete(id);
     }
   }, [handleUploadSelectedFiles, loadWorkspaceFiles, refetchStats, enqueueToast]);
@@ -2315,64 +2337,93 @@ function AppContent() {
     setViewerRetryKey((prev) => prev + 1);
   }, []);
 
-  const handleSelectFile = useCallback(async (file: FileEntry) => {
-    setSelectedHash(file.hash);
-    const lowerName = file.name.toLowerCase();
-    if (lowerName.endsWith('.pdf')) {
-      const requestId = ++pdfLoadRequestIdRef.current;
-      setPdfFile(file);
-      setPdfLoadError(null);
-      setCurrentView('pdf');
-      setPdfData(null);
-      setPdfLoading(true);
-      try {
-        const bytes = await readFileBytes(file.hash);
-        if (pdfLoadRequestIdRef.current !== requestId) return;
-        if (bytes.length > 0) {
-          setPdfData(bytes);
-        } else {
-          const message = `"${file.name}" is empty or could not be read.`;
-          setPdfLoadError(message);
-          enqueueToast(message, { variant: 'warning' });
+  const handleSelectFile = useCallback(
+    async (file: FileEntry, options?: { skipSafetyConfirm?: boolean }) => {
+      const canonicalFile = filesByHashRef.current.get(file.hash) ?? file;
+
+      if (!canonicalFile.is_dir && !options?.skipSafetyConfirm) {
+        if (canonicalFile.is_quarantined) {
+          const proceed = await confirm({
+            title: 'Quarantined File Security Alert',
+            message: `SECURITY ALERT: "${canonicalFile.name}" is currently QUARANTINED by community safety consensus.\n\nAre you sure you want to proceed?`,
+            confirmLabel: 'Proceed Anyway',
+            cancelLabel: 'Cancel',
+            variant: 'danger',
+          });
+          if (!proceed) return;
         }
-      } catch (err) {
-        if (pdfLoadRequestIdRef.current !== requestId) return;
-        console.error(err);
-        const message = `Could not open "${file.name}". It may not be cached and no peers are online.`;
-        setPdfLoadError(message);
-        enqueueToast(message, { variant: 'error' });
-      } finally {
-        if (pdfLoadRequestIdRef.current === requestId) {
-          setPdfLoading(false);
+
+        if (isDangerousFile(canonicalFile.name)) {
+          const proceed = await confirm({
+            title: 'Executable or Script Security Warning',
+            message: `SECURITY WARNING: "${canonicalFile.name}" is an executable or script (Preview). Running untrusted software downloaded over P2P may harm your computer.\n\nDo you want to proceed?`,
+            confirmLabel: 'Proceed Anyway',
+            cancelLabel: 'Cancel',
+            variant: 'warning',
+          });
+          if (!proceed) return;
         }
       }
-    } else if (lowerName.endsWith('.md') || lowerName.endsWith('.txt')) {
-      setMarkdownHash(file.hash);
-      setMarkdownName(file.name);
-      setCurrentView('markdown');
-    } else if (IMAGE_PREVIEW_EXTENSIONS.some((ext) => lowerName.endsWith(ext))) {
-      setPreviewFile(file);
-      setCurrentView('image');
-    } else if (CODE_PREVIEW_EXTENSIONS.some((ext) => lowerName.endsWith(ext))) {
-      setPreviewFile(file);
-      setCurrentView('code');
-    } else if (OFFICE_DOCUMENT_EXTENSIONS.some((ext) => lowerName.endsWith(ext))) {
-      setPreviewFile(file);
-      setCurrentView('office');
-    } else {
-      enqueueToast(`Preview is not available for "${file.name}". Use Download to save it.`, { variant: 'info' });
-    }
-  }, [enqueueToast]);
+
+      setSelectedHash(canonicalFile.hash);
+      const lowerName = canonicalFile.name.toLowerCase();
+      if (lowerName.endsWith('.pdf')) {
+        const requestId = ++pdfLoadRequestIdRef.current;
+        setPdfFile(canonicalFile);
+        setPdfLoadError(null);
+        setCurrentView('pdf');
+        setPdfData(null);
+        setPdfLoading(true);
+        try {
+          const bytes = await readFileBytes(canonicalFile.hash);
+          if (pdfLoadRequestIdRef.current !== requestId) return;
+          if (bytes.length > 0) {
+            setPdfData(bytes);
+          } else {
+            const message = `"${canonicalFile.name}" is empty or could not be read.`;
+            setPdfLoadError(message);
+            enqueueToast(message, { variant: 'warning' });
+          }
+        } catch (err) {
+          if (pdfLoadRequestIdRef.current !== requestId) return;
+          console.error(err);
+          const message = `Could not open "${canonicalFile.name}". It may not be cached and no peers are online.`;
+          setPdfLoadError(message);
+          enqueueToast(message, { variant: 'error' });
+        } finally {
+          if (pdfLoadRequestIdRef.current === requestId) {
+            setPdfLoading(false);
+          }
+        }
+      } else if (lowerName.endsWith('.md') || lowerName.endsWith('.txt')) {
+        setMarkdownHash(canonicalFile.hash);
+        setMarkdownName(canonicalFile.name);
+        setCurrentView('markdown');
+      } else if (IMAGE_PREVIEW_EXTENSIONS.some((ext) => lowerName.endsWith(ext))) {
+        setPreviewFile(canonicalFile);
+        setCurrentView('image');
+      } else if (CODE_PREVIEW_EXTENSIONS.some((ext) => lowerName.endsWith(ext))) {
+        setPreviewFile(canonicalFile);
+        setCurrentView('code');
+      } else if (OFFICE_DOCUMENT_EXTENSIONS.some((ext) => lowerName.endsWith(ext))) {
+        setPreviewFile(canonicalFile);
+        setCurrentView('office');
+      } else {
+        enqueueToast(`Preview is not available for "${canonicalFile.name}". Use Download to save it.`, { variant: 'info' });
+      }
+    },
+    [confirm, enqueueToast]
+  );
 
   const handleRetryPdfLoad = useCallback(() => {
     if (pdfFile) {
-      void handleSelectFile(pdfFile);
+      void handleSelectFile(pdfFile, { skipSafetyConfirm: true });
     }
   }, [pdfFile, handleSelectFile]);
 
   const handlePreview = useCallback((hash: string) => {
     const f = filesByHashRef.current.get(hash);
-    if (f) handleSelectFile(f);
+    if (f) void handleSelectFile(f, { skipSafetyConfirm: true });
   }, [handleSelectFile]);
 
   const runPinMutation = useCallback(
