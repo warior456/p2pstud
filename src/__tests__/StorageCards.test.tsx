@@ -76,7 +76,6 @@ describe('StorageCards workflows', () => {
   it('handles purge_unpinned_cache cancel, confirm, and error paths', async () => {
     const user = userEvent.setup();
     const onStatsUpdated = vi.fn();
-    const confirmSpy = vi.spyOn(window, 'confirm');
 
     render(<CacheAllocationCard stats={MOCK_STATS} onStatsUpdated={onStatsUpdated} />);
 
@@ -87,16 +86,16 @@ describe('StorageCards workflows', () => {
     const purgeBtn = screen.getByRole('button', { name: /Purge Unpinned Cache/i });
 
     // Cancel confirmation -> does not invoke purge_unpinned_cache
-    confirmSpy.mockReturnValueOnce(false);
     await user.click(purgeBtn);
+    expect(await screen.findByRole('alertdialog', { name: /Purge Unpinned Cache/i })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /^Cancel$/i }));
 
-    expect(confirmSpy).toHaveBeenCalledTimes(1);
     expect(harness.getCalls('purge_unpinned_cache')).toHaveLength(0);
     expect(onStatsUpdated).not.toHaveBeenCalled();
 
     // Confirm -> invokes purge_unpinned_cache, displays freed MB, and triggers onStatsUpdated
-    confirmSpy.mockReturnValueOnce(true);
     await user.click(purgeBtn);
+    await user.click(await screen.findByRole('button', { name: /^Purge Cache$/i }));
 
     await waitFor(() => {
       expect(screen.getByText(/Purged unpinned cache! Freed 128\.0 MB\./i)).toBeInTheDocument();
@@ -106,8 +105,8 @@ describe('StorageCards workflows', () => {
 
     // Error -> renders assertive error banner
     harness.failNext('purge_unpinned_cache', 'Cache directory busy');
-    confirmSpy.mockReturnValueOnce(true);
     await user.click(purgeBtn);
+    await user.click(await screen.findByRole('button', { name: /^Purge Cache$/i }));
 
     await waitFor(() => {
       expect(screen.getByRole('alert')).toHaveTextContent(/Failed to purge cache:.*Cache directory busy/i);

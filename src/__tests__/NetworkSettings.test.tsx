@@ -127,9 +127,8 @@ describe('NetworkSettings workflows', () => {
     expect(harness.state.ssidRules.some((r) => r.ssid === 'HomeFiber5G')).toBe(false);
   });
 
-  it('alerts with a safe label rather than raw passphrase when switching networks', async () => {
+  it('notifies with a safe label rather than raw passphrase when switching networks', async () => {
     const user = userEvent.setup();
-    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
 
     render(<NetworkSettings />);
 
@@ -141,19 +140,21 @@ describe('NetworkSettings workflows', () => {
     await user.click(screen.getByRole('button', { name: /Switch Network/i }));
 
     await waitFor(() => {
-      expect(alertSpy).toHaveBeenCalledWith('Switched active network to: Private Network');
+      expect(
+        screen.getByText('Switched active network to: Private Network')
+      ).toBeInTheDocument();
     });
 
-    // Ensure raw secret was never exposed in any alert call
-    for (const [msg] of alertSpy.mock.calls) {
-      expect(String(msg)).not.toContain('super-secret-cohort-2026');
-    }
+    // Ensure raw secret was never exposed
+    expect(screen.queryByText(/super-secret-cohort-2026/)).not.toBeInTheDocument();
 
     // Switch back to Default Open Network
     await user.click(screen.getByRole('button', { name: /Switch Network/i }));
 
     await waitFor(() => {
-      expect(alertSpy).toHaveBeenLastCalledWith('Switched active network to: Default Open Network');
+      expect(
+        screen.getByText('Switched active network to: Default Open Network')
+      ).toBeInTheDocument();
     });
   });
 
@@ -259,7 +260,6 @@ describe('NetworkSettings workflows', () => {
 
   it('masks plaintext private passphrases in WorkspacesCard and delete confirmation dialogs (AUDIT-57)', async () => {
     const user = userEvent.setup();
-    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
 
     harness = createTauriIpcHarness({
       settings: {
@@ -297,9 +297,10 @@ describe('NetworkSettings workflows', () => {
     const deleteBtn = screen.getByRole('button', { name: /Delete Database/i });
     await user.click(deleteBtn);
 
-    expect(confirmSpy).toHaveBeenCalledTimes(1);
-    expect(confirmSpy.mock.calls[0][0]).toContain('Private Workspace');
-    expect(confirmSpy.mock.calls[0][0]).not.toContain('ultra-secret-passphrase-99');
+    const dialog = await screen.findByRole('alertdialog', { name: /Delete Workspace Database/i });
+    expect(dialog).toHaveTextContent('Private Workspace');
+    expect(dialog.textContent).not.toContain('ultra-secret-passphrase-99');
+    await user.click(screen.getByRole('button', { name: /^Cancel$/i }));
   });
 
   it('triggers swarm discovery on demand and displays both success and error feedback', async () => {
@@ -413,7 +414,6 @@ describe('NetworkSettings workflows', () => {
 
   it('saves network secrets with and without a workspace name and handles errors', async () => {
     const user = userEvent.setup();
-    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
 
     render(<NetworkSettings />);
 
@@ -431,9 +431,9 @@ describe('NetworkSettings workflows', () => {
     await user.click(saveSecretBtn);
 
     await waitFor(() => {
-      expect(alertSpy).toHaveBeenCalledWith(
-        'P2P Network Secret saved! Active workspace database switched.'
-      );
+      expect(
+        screen.getByText('P2P Network Secret saved! Active workspace database switched.')
+      ).toBeInTheDocument();
     });
     expect(harness.getCalls('set_network_secret')).toHaveLength(1);
     expect(harness.getCalls('set_network_secret')[0].args).toEqual({
@@ -461,16 +461,14 @@ describe('NetworkSettings workflows', () => {
     await user.click(saveSecretBtn);
 
     await waitFor(() => {
-      expect(alertSpy).toHaveBeenLastCalledWith(
-        expect.stringMatching(/Failed to save network secret:.*Key derivation failed/i)
-      );
+      expect(
+        screen.getByText(/Failed to save network secret:.*Key derivation failed/i)
+      ).toBeInTheDocument();
     });
   });
 
   it('handles delete_network_database cancel, confirm, and error paths', async () => {
     const user = userEvent.setup();
-    const confirmSpy = vi.spyOn(window, 'confirm');
-    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
 
     render(<NetworkSettings />);
 
@@ -481,29 +479,30 @@ describe('NetworkSettings workflows', () => {
     const deleteBtn = screen.getByRole('button', { name: /Delete Database/i });
 
     // Cancel -> does not invoke delete_network_database
-    confirmSpy.mockReturnValueOnce(false);
     await user.click(deleteBtn);
+    await user.click(await screen.findByRole('button', { name: /^Cancel$/i }));
 
-    expect(confirmSpy).toHaveBeenCalledTimes(1);
     expect(harness.getCalls('delete_network_database')).toHaveLength(0);
     expect(screen.getByText('CS Cohort 2026')).toBeInTheDocument();
 
-    // Error -> alerts user and keeps database listed
+    // Error -> notifies user and keeps database listed
     harness.failNext('delete_network_database', 'Database file in use');
-    confirmSpy.mockReturnValueOnce(true);
     await user.click(deleteBtn);
+    const errDialog = await screen.findByRole('alertdialog', { name: /Delete Workspace Database/i });
+    await user.click(within(errDialog).getByRole('button', { name: /^Delete Database$/i }));
 
     await waitFor(() => {
-      expect(alertSpy).toHaveBeenCalledWith(
-        expect.stringMatching(/Failed to delete database:.*Database file in use/i)
-      );
+      expect(
+        screen.getByText(/Failed to delete database:.*Database file in use/i)
+      ).toBeInTheDocument();
     });
     expect(harness.getCalls('delete_network_database')).toHaveLength(1);
     expect(screen.getByText('CS Cohort 2026')).toBeInTheDocument();
 
     // Confirm -> deletes database and refreshes list
-    confirmSpy.mockReturnValueOnce(true);
     await user.click(deleteBtn);
+    const okDialog = await screen.findByRole('alertdialog', { name: /Delete Workspace Database/i });
+    await user.click(within(okDialog).getByRole('button', { name: /^Delete Database$/i }));
 
     await waitFor(() => {
       expect(screen.queryByText('CS Cohort 2026')).not.toBeInTheDocument();
@@ -516,8 +515,6 @@ describe('NetworkSettings workflows', () => {
 
   it('handles clear_active_database cancel, confirm, and error paths', async () => {
     const user = userEvent.setup();
-    const confirmSpy = vi.spyOn(window, 'confirm');
-    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
 
     render(<NetworkSettings />);
 
@@ -528,40 +525,40 @@ describe('NetworkSettings workflows', () => {
     const clearBtn = screen.getByRole('button', { name: /Clear Database/i });
 
     // Cancel -> does not invoke clear_active_database
-    confirmSpy.mockReturnValueOnce(false);
     await user.click(clearBtn);
+    await user.click(await screen.findByRole('button', { name: /^Cancel$/i }));
 
-    expect(confirmSpy).toHaveBeenCalledTimes(1);
     expect(harness.getCalls('clear_active_database')).toHaveLength(0);
     expect(screen.getByText(/6 total file\(s\)/i)).toBeInTheDocument();
 
-    // Error -> alerts failure
+    // Error -> notifies failure
     harness.failNext('clear_active_database', 'SQLite database busy');
-    confirmSpy.mockReturnValueOnce(true);
     await user.click(clearBtn);
+    const errDialog = await screen.findByRole('alertdialog', { name: /Clear Active Workspace Database/i });
+    await user.click(within(errDialog).getByRole('button', { name: /^Clear Database$/i }));
 
     await waitFor(() => {
-      expect(alertSpy).toHaveBeenCalledWith(
-        expect.stringMatching(/Failed to clear database:.*SQLite database busy/i)
-      );
+      expect(
+        screen.getByText(/Failed to clear database:.*SQLite database busy/i)
+      ).toBeInTheDocument();
     });
     expect(harness.getCalls('clear_active_database')).toHaveLength(1);
     expect(screen.getByText(/6 total file\(s\)/i)).toBeInTheDocument();
 
     // Confirm -> clears active database and resets count to 0
-    confirmSpy.mockReturnValueOnce(true);
     await user.click(clearBtn);
+    const okDialog = await screen.findByRole('alertdialog', { name: /Clear Active Workspace Database/i });
+    await user.click(within(okDialog).getByRole('button', { name: /^Clear Database$/i }));
 
     await waitFor(() => {
-      expect(alertSpy).toHaveBeenLastCalledWith('Active network database has been cleared.');
+      expect(screen.getByText('Active network database has been cleared.')).toBeInTheDocument();
       expect(screen.getByText(/0 total file\(s\)/i)).toBeInTheDocument();
     });
     expect(harness.getCalls('clear_active_database')).toHaveLength(2);
   });
 
-  it('saves custom relay URLs, supports preset reset, and alerts on set_relay_url errors', async () => {
+  it('saves custom relay URLs, supports preset reset, and surfaces set_relay_url errors', async () => {
     const user = userEvent.setup();
-    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
 
     render(<NetworkSettings />);
 
@@ -579,9 +576,9 @@ describe('NetworkSettings workflows', () => {
     await user.click(saveRelayBtn);
 
     await waitFor(() => {
-      expect(alertSpy).toHaveBeenCalledWith(
-        'Relay URL saved. Active connection will use the new relay.'
-      );
+      expect(
+        screen.getByText('Relay URL saved. Active connection will use the new relay.')
+      ).toBeInTheDocument();
     });
     expect(harness.getCalls('set_relay_url')).toHaveLength(1);
     expect(harness.getCalls('set_relay_url')[0].args).toEqual({
@@ -598,9 +595,9 @@ describe('NetworkSettings workflows', () => {
     await user.click(saveRelayBtn);
 
     await waitFor(() => {
-      expect(alertSpy).toHaveBeenLastCalledWith(
-        expect.stringMatching(/Failed to save relay URL:.*Invalid relay URL scheme/i)
-      );
+      expect(
+        screen.getByText(/Failed to save relay URL:.*Invalid relay URL scheme/i)
+      ).toBeInTheDocument();
     });
     expect(harness.getCalls('set_relay_url')).toHaveLength(2);
   });

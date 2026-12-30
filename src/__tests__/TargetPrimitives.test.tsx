@@ -217,7 +217,7 @@ describe('Target-size UI Primitives', () => {
 
     it('applies IconButton to UploadQueueDrawer dismiss button and target-min to TelemetryBar & SecurityDetailsModal', async () => {
       const onDismiss = vi.fn();
-      render(
+      const { unmount } = render(
         <>
           <UploadQueueDrawer
             queue={[
@@ -225,7 +225,7 @@ describe('Target-size UI Primitives', () => {
                 id: 'u1',
                 name: 'slides.pdf',
                 size_bytes: 1024,
-                status: 'uploading',
+                status: 'completed',
               },
             ]}
             onDismiss={onDismiss}
@@ -250,24 +250,8 @@ describe('Target-size UI Primitives', () => {
               lecture_throttle_active: false,
             }}
           />
-          <SecurityDetailsModal
-            isOpen={true}
-            file={{
-              name: 'flagged.pdf',
-              hash: 'deadbeef1234',
-              size_bytes: 1024,
-              is_dir: false,
-              sync_state: 'cloud_only',
-              quarantine_report_count: 2,
-            }}
-            onClose={vi.fn()}
-          />
         </>
       );
-
-      await waitFor(() => {
-        expect(screen.queryByText('Loading reports...')).not.toBeInTheDocument();
-      });
 
       const dismissBtn = screen.getByTitle('Dismiss');
       expect(dismissBtn).toHaveClass('min-w-6', 'min-h-6');
@@ -276,6 +260,27 @@ describe('Target-size UI Primitives', () => {
 
       expect(screen.getByRole('button', { name: /Campus Stealth/i })).toHaveClass('target-min');
       expect(screen.getByTitle(/Click to view host cache settings/i)).toHaveClass('target-min');
+      unmount();
+
+      render(
+        <SecurityDetailsModal
+          isOpen={true}
+          file={{
+            name: 'flagged.pdf',
+            hash: 'deadbeef1234',
+            size_bytes: 1024,
+            is_dir: false,
+            sync_state: 'cloud_only',
+            quarantine_report_count: 2,
+          }}
+          onClose={vi.fn()}
+        />
+      );
+
+      await waitFor(() => {
+        expect(screen.queryByText('Loading reports...')).not.toBeInTheDocument();
+      });
+
       expect(screen.getByRole('button', { name: /Copy/i })).toHaveClass('target-min');
       expect(screen.getByRole('button', { name: /Submit your own report/i })).toHaveClass('target-min');
     });

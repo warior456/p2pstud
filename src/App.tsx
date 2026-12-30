@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback, lazy, Suspense } from 'react';
+import * as Dialog from '@radix-ui/react-dialog';
 import { 
   FolderGit2, 
   Settings, 
@@ -24,7 +25,6 @@ import {
   ZipImportSummary, 
   SelectedFileInfo,
   NativeFileDropPayload,
-  NetworkProfileInfo, 
   NetworkDatabaseInfo,
   ImportProgress,
   UpdateInfo,
@@ -38,15 +38,24 @@ import { useStorageStats } from './hooks/useStorageStats';
 import { usePeerStatus } from './hooks/usePeerStatus';
 import { useConnectionStatus } from './hooks/useConnectionStatus';
 import { useInterval } from './hooks/useInterval';
-import { useToastQueue } from './hooks/useToastQueue';
 import { useSoleSeedFiles } from './hooks/useSoleSeedFiles';
-import { areFileEntriesEqual, areShallowEqual, areStringArraysEqual } from './utils/equality';
+import {
+  useSharedNetworkProfile,
+  useSharedWorkspaces,
+} from './hooks/useSharedWorkspaceState';
+import { areFileEntriesEqual, areStringArraysEqual } from './utils/equality';
 import { toggleSelectionHash } from './utils/selection';
+import {
+  switchWorkspaceDatabase,
+  setWorkspaceSyncEnabled,
+  renameWorkspaceDatabase,
+} from './utils/workspaceController';
 import { Breadcrumbs } from './components/Explorer/Breadcrumbs';
 import { ExplorerCommandToolbar, SearchScope } from './components/Explorer/ExplorerCommandToolbar';
 import { FileTree } from './components/Explorer/FileTree';
 import { isDangerousFile } from './components/Explorer/FileRow';
 import { ViewerErrorBoundary } from './components/Viewers/ViewerErrorBoundary';
+import { OfficeDocumentPreview } from './components/Viewers/OfficeDocumentPreview';
 import { SettingsWorkbench } from './components/Settings/SettingsWorkbench';
 import type { SettingsSectionId } from './components/Settings/settingsRegistry';
 import { TelemetryBar } from './components/Footer/TelemetryBar';
@@ -62,6 +71,7 @@ import { OnboardingWizard } from './components/Onboarding/OnboardingWizard';
 import { ZipImportModal, ZipFileItem } from './components/Explorer/ZipImportModal';
 import { SecurityDetailsModal } from './components/Modals/SecurityDetailsModal';
 import { ModalDialog } from './components/Modals/ModalDialog';
+import { DialogProvider, useDialog } from './components/Modals/DialogProvider';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { isSameNodeId, toCanonicalHexNodeId } from './utils/nodeId';
@@ -128,6 +138,14 @@ const DEFAULT_QUICK_FILTERS: QuickFilter[] = [
   { id: 'media', name: 'Media', extensions: ['.png', '.jpg', '.jpeg', '.gif', '.svg', '.webp', '.mp4', '.mp3'] },
 ];
 
+const IMAGE_PREVIEW_EXTENSIONS = ['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp'];
+const CODE_PREVIEW_EXTENSIONS = [
+  '.json', '.csv', '.ts', '.tsx', '.js', '.jsx', '.py', '.rs', '.c', '.cpp',
+  '.h', '.hpp', '.java', '.go', '.toml', '.yaml', '.yml', '.xml', '.sql', '.css',
+  '.sh', '.log', '.ini',
+];
+const OFFICE_DOCUMENT_EXTENSIONS = ['.docx', '.pptx', '.xlsx', '.odt', '.ods', '.odp', '.rtf'];
+
 const loadPdfViewer = () =>
   import('./components/Viewers/PdfViewer').then((module) => ({
     default: module.PdfViewer,
@@ -138,8 +156,20 @@ const loadMarkdownEditor = () =>
     default: module.MarkdownEditor,
   }));
 
+const loadImageViewer = () =>
+  import('./components/Viewers/ImageViewer').then((module) => ({
+    default: module.ImageViewer,
+  }));
+
+const loadCodePreviewViewer = () =>
+  import('./components/Viewers/CodePreviewViewer').then((module) => ({
+    default: module.CodePreviewViewer,
+  }));
+
 let LazyPdfViewer = lazy(loadPdfViewer);
 let LazyMarkdownEditor = lazy(loadMarkdownEditor);
+let LazyImageViewer = lazy(loadImageViewer);
+let LazyCodePreviewViewer = lazy(loadCodePreviewViewer);
 
 function ViewerLoadingFallback({ label }: { label: string }) {
   return (
@@ -155,9 +185,22 @@ function ViewerLoadingFallback({ label }: { label: string }) {
 }
 
 export default function App() {
+  return (
+    <DialogProvider>
+      <AppContent />
+    </DialogProvider>
+  );
+}
+
+function AppContent() {
+  const { confirm, prompt, notify: enqueueToast } = useDialog();
   const [onboardingComplete, setOnboardingComplete] = useState<boolean | null>(null);
   const [showOnboardingModal, setShowOnboardingModal] = useState<boolean>(false);
-  const [workspaces, setWorkspaces] = useState<NetworkDatabaseInfo[]>([]);
+  const {
+    workspaces,
+    refreshWorkspaces: loadWorkspaces,
+    setWorkspaces,
+  } = useSharedWorkspaces();
   const [switchingWorkspaceDb, setSwitchingWorkspaceDb] = useState<string | null>(null);
   const [togglingSyncDb, setTogglingSyncDb] = useState<string | null>(null);
   const [renamingWorkspaceDb, setRenamingWorkspaceDb] = useState<string | null>(null);
@@ -170,6 +213,7 @@ export default function App() {
   const downloadingHashesRef = useRef<Set<string>>(new Set());
   const retryingIdsRef = useRef<Set<string>>(new Set());
   const pendingRetryDismissIdRef = useRef<string | null>(null);
+  const pendingRetryPrefixRef = useRef<string | undefined>(undefined);
   const zipActionInFlightRef = useRef<boolean>(false);
   const [paths, setPaths] = useState<string[]>(['Default Network (Open Swarm)']);
   const [files, setFiles] = useState<FileEntry[]>([]);
@@ -181,18 +225,24 @@ export default function App() {
   const uploadQueueRef = useRef<UploadItem[]>([]);
   uploadQueueRef.current = uploadQueue;
   const [selectedHash, setSelectedHash] = useState<string | null>(null);
-  const [currentView, setCurrentView] = useState<'explorer' | 'pdf' | 'markdown' | 'settings'>('explorer');
+  const [currentView, setCurrentView] = useState<
+    'explorer' | 'pdf' | 'markdown' | 'image' | 'code' | 'office' | 'settings'
+  >('explorer');
   const [settingsSection, setSettingsSection] = useState<SettingsSectionId>('storage-cache');
+  const [settingsCardId, setSettingsCardId] = useState<string | null>(null);
   const [settingsSectionNonce, setSettingsSectionNonce] = useState<number>(0);
-  const openSettingsSection = useCallback((section: SettingsSectionId) => {
+  const openSettingsSection = useCallback((section: SettingsSectionId, cardId?: string | null) => {
     setCurrentView('settings');
     setSettingsSection(section);
+    setSettingsCardId(cardId ?? null);
     setSettingsSectionNonce((n) => n + 1);
   }, []);
   const [searchQuery, setSearchQuery] = useState('');
   const [searchScope, setSearchScope] = useState<SearchScope>('folder');
   const searchInputRef = useRef<HTMLInputElement>(null);
   const [showAllFavorites, setShowAllFavorites] = useState(false);
+  const [soleSeedFilterHashes, setSoleSeedFilterHashes] = useState<Set<string> | null>(null);
+  const [showPendingDeletionOnly, setShowPendingDeletionOnly] = useState<boolean>(false);
   const [activeFilterId, setActiveFilterId] = useState<string | null>(null);
   const [customQuickFilters, setCustomQuickFilters] = useState<QuickFilter[]>(() => {
     try {
@@ -216,17 +266,13 @@ export default function App() {
   const [markdownName, setMarkdownName] = useState<string>('');
   const markdownNameRef = useRef<string>('');
   markdownNameRef.current = markdownName;
+  const [previewFile, setPreviewFile] = useState<FileEntry | null>(null);
   const [viewerRetryKey, setViewerRetryKey] = useState(0);
   const pdfLoadRequestIdRef = useRef(0);
-  const [networkProfile, setNetworkProfile] = useState<NetworkProfileInfo | null>(null);
   const {
-    visibleToasts,
-    queuedCount: queuedToastCount,
-    enqueueToast,
-    dismissToast,
-    pauseToast,
-    resumeToast,
-  } = useToastQueue();
+    networkProfile,
+    refreshNetworkProfile,
+  } = useSharedNetworkProfile();
   const {
     soleSeedFiles,
     isDismissed: isSoleSeedDismissed,
@@ -314,28 +360,6 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!isNavDrawerOpen) return;
-
-    const focusTarget =
-      navCloseButtonRef.current ||
-      navDrawerRef.current?.querySelector<HTMLElement>('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])');
-    focusTarget?.focus();
-
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        if (document.querySelector('dialog[open]') || renamingWorkspaceDb !== null) {
-          return;
-        }
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        closeNavDrawer(true);
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown, true);
-    return () => window.removeEventListener('keydown', handleKeyDown, true);
-  }, [isNavDrawerOpen, closeNavDrawer, renamingWorkspaceDb]);
-
-  useEffect(() => {
     if (typeof window.matchMedia !== 'function') return;
     const mql = window.matchMedia('(min-width: 768px)');
     const handleChange = (e: MediaQueryListEvent) => {
@@ -369,8 +393,6 @@ export default function App() {
   customFoldersRef.current = customFolders;
   const selectedHashesRef = useRef<string[]>(selectedHashes);
   selectedHashesRef.current = selectedHashes;
-  const networkProfileRef = useRef<NetworkProfileInfo | null>(networkProfile);
-  networkProfileRef.current = networkProfile;
 
   // Save custom quick filters to localStorage
   useEffect(() => {
@@ -500,18 +522,6 @@ export default function App() {
     };
   }, []);
 
-  const loadWorkspaces = useCallback(async (): Promise<NetworkDatabaseInfo[]> => {
-    try {
-      const list = await invoke<NetworkDatabaseInfo[]>('list_network_databases');
-      const normalized = Array.isArray(list) ? list : [];
-      setWorkspaces(normalized);
-      return normalized;
-    } catch (err) {
-      console.warn('Failed to load network databases:', err);
-      return [];
-    }
-  }, []);
-
   const activeWorkspace = useMemo(
     () => workspaces.find((w) => w.is_active) ?? null,
     [workspaces]
@@ -534,25 +544,14 @@ export default function App() {
   );
 
   useEffect(() => {
-    loadWorkspaces();
+    void loadWorkspaces(false);
   }, [loadWorkspaces]);
 
-  // Fetch network profile
-  const refreshNetworkProfile = useCallback(async () => {
-    try {
-      const profile = await invoke<NetworkProfileInfo>('get_network_profile');
-      if (!areShallowEqual(networkProfileRef.current, profile)) {
-        networkProfileRef.current = profile;
-        setNetworkProfile(profile);
-      }
-    } catch (err) {
-      console.warn('Failed to load network profile:', err);
-    }
-  }, []);
-
   useEffect(() => {
-    refreshNetworkProfile();
-    const onFocus = () => refreshNetworkProfile();
+    void refreshNetworkProfile(false);
+    const onFocus = () => {
+      void refreshNetworkProfile(true);
+    };
     window.addEventListener('focus', onFocus);
     return () => {
       window.removeEventListener('focus', onFocus);
@@ -560,7 +559,9 @@ export default function App() {
   }, [refreshNetworkProfile]);
 
   // Low-frequency safety poll (60s), paused when hidden
-  useInterval(refreshNetworkProfile, 60000);
+  useInterval(() => {
+    void refreshNetworkProfile(true);
+  }, 60000);
 
   const runQuitCheck = useCallback(
     async (options: { trackVerifying: boolean; onError: 'open-modal' | 'exit' }) => {
@@ -613,14 +614,8 @@ export default function App() {
     };
 
     trackUnlisten(
-      listen<NetworkProfileInfo>('network-profile-changed', (e) => {
-        setNetworkProfile(e.payload);
-      })
-    );
-
-    trackUnlisten(
       listen<{ ssid: string }>('network-new-ssid', (e) => {
-        refreshNetworkProfile();
+        void refreshNetworkProfile(true);
         enqueueToast(`Connected to new network: ${e.payload.ssid}`, { variant: 'info' });
       })
     );
@@ -650,6 +645,7 @@ export default function App() {
         uploadQueueRef.current = [];
         setUploadQueue([]);
         pendingRetryDismissIdRef.current = null;
+        pendingRetryPrefixRef.current = undefined;
         setShowZipModal(false);
         setPendingZipFile(null);
         setSecurityModalTarget(null);
@@ -659,6 +655,8 @@ export default function App() {
         setSearchScope('folder');
         setActiveFilterId(null);
         setShowAllFavorites(false);
+        setSoleSeedFilterHashes(null);
+        setShowPendingDeletionOnly(false);
         setSelectedHash(null);
         setSelectedHashes([]);
         pdfLoadRequestIdRef.current += 1;
@@ -668,9 +666,18 @@ export default function App() {
         setPdfLoading(false);
         setMarkdownHash(null);
         setMarkdownName('');
-        setCurrentView((prev) => (prev === 'pdf' || prev === 'markdown' ? 'explorer' : prev));
+        setPreviewFile(null);
+        setCurrentView((prev) =>
+          prev === 'pdf' ||
+          prev === 'markdown' ||
+          prev === 'image' ||
+          prev === 'code' ||
+          prev === 'office'
+            ? 'explorer'
+            : prev
+        );
 
-        const updatedWorkspaces = await loadWorkspaces();
+        const updatedWorkspaces = await loadWorkspaces(true);
         if (workspaceGenRef.current !== gen) return;
 
         const nextActive = updatedWorkspaces.find((w) => w.is_active) ?? null;
@@ -681,7 +688,7 @@ export default function App() {
         loadWorkspaceFiles();
         loadWorkspaceFolders();
         refetchStats();
-        refreshNetworkProfile();
+        void refreshNetworkProfile(true);
 
         if (nextActive) {
           const modeLabel = nextActive.network_secret ? 'Private' : 'Public';
@@ -694,7 +701,7 @@ export default function App() {
 
     trackUnlisten(
       listen('workspace-sync-updated', () => {
-        loadWorkspaces();
+        void loadWorkspaces(true);
       })
     );
 
@@ -879,12 +886,15 @@ export default function App() {
         clearRetryFieldsOnComplete?: boolean;
         getRetryPatchOnError?: (queue: UploadItem[], entry: T, itemId: string) => Partial<UploadItem>;
         resetFileInputIfNoZips?: boolean;
+        overridePrefix?: string;
       }
     ) => {
       if (entries.length === 0) return;
 
       const gen = workspaceGenRef.current;
       const workspaceDbFile = activeWorkspaceRef.current?.db_file;
+      const effectivePrefix =
+        adapter.overridePrefix !== undefined ? adapter.overridePrefix : currentPrefix;
       const isStale = () => workspaceGenRef.current !== gen;
 
       const zipFiles = entries.filter((f) => adapter.getName(f).toLowerCase().endsWith('.zip'));
@@ -907,10 +917,11 @@ export default function App() {
         const entryName = adapter.getName(f);
         return {
           id: `${entryName}-${Date.now()}-${Math.random()}`,
-          name: currentPrefix ? `${currentPrefix}${entryName}` : entryName,
+          name: effectivePrefix ? `${effectivePrefix}${entryName}` : entryName,
           size_bytes: adapter.getSize(f),
           status: 'preparing',
           workspaceDbFile,
+          targetFolderPrefix: effectivePrefix,
         };
       });
 
@@ -975,7 +986,7 @@ export default function App() {
   );
 
   const handleUploadSelectedFiles = useCallback(
-    async (selected: SelectedFileInfo[]) => {
+    async (selected: SelectedFileInfo[], overridePrefix?: string) => {
       if (!selected || selected.length === 0) return;
       await runUploadPipeline(selected, {
         getName: (f) => f.name,
@@ -991,6 +1002,7 @@ export default function App() {
           return true;
         },
         errorLogPrefix: 'Failed to upload file by path:',
+        overridePrefix,
       });
     },
     [runUploadPipeline]
@@ -1039,7 +1051,7 @@ export default function App() {
   }, [handleUploadSelectedFiles]);
 
   const handleUploadFiles = useCallback(
-    async (selectedFiles: FileList | File[]) => {
+    async (selectedFiles: FileList | File[], overridePrefix?: string) => {
       if (!selectedFiles || selectedFiles.length === 0) return;
       const fileList: File[] = [];
       for (let i = 0; i < selectedFiles.length; i++) {
@@ -1071,10 +1083,25 @@ export default function App() {
           retryBytes: undefined,
         }),
         resetFileInputIfNoZips: true,
+        overridePrefix,
       });
     },
     [runUploadPipeline]
   );
+
+  // Wave 3.10: Clear pending retry dismissal/prefix if the native <input type="file"> dialog is cancelled.
+  useEffect(() => {
+    const input = fileInputRef.current;
+    if (!input) return;
+    const handleCancel = () => {
+      pendingRetryDismissIdRef.current = null;
+      pendingRetryPrefixRef.current = undefined;
+    };
+    input.addEventListener('cancel', handleCancel);
+    return () => {
+      input.removeEventListener('cancel', handleCancel);
+    };
+  }, []);
 
   const handleExplorerHtmlDrop = useCallback(
     (droppedFiles: FileList | File[]) => {
@@ -1088,13 +1115,15 @@ export default function App() {
   );
 
   const handleFileInputChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const dismissId = pendingRetryDismissIdRef.current;
+    const retryPrefix = pendingRetryPrefixRef.current;
+    pendingRetryDismissIdRef.current = null;
+    pendingRetryPrefixRef.current = undefined;
     if (e.target.files && e.target.files.length > 0) {
-      const dismissId = pendingRetryDismissIdRef.current;
-      pendingRetryDismissIdRef.current = null;
       if (dismissId) {
         setUploadQueue((prev) => prev.filter((q) => q.id !== dismissId));
       }
-      await handleUploadFiles(e.target.files);
+      await handleUploadFiles(e.target.files, retryPrefix);
     }
   };
 
@@ -1203,7 +1232,7 @@ export default function App() {
       setTimeout(() => {
         setImportProgress((curr) => (curr?.status === 'error' ? null : curr));
       }, 5000);
-      alert(`ZIP import failed: ${err}`);
+      enqueueToast(`ZIP import failed: ${err}`, { variant: 'error' });
     } finally {
       zipActionInFlightRef.current = false;
       setImportingZip(false);
@@ -1235,6 +1264,7 @@ export default function App() {
         size_bytes: target.size_bytes || 0,
         status: 'preparing',
         workspaceDbFile,
+        targetFolderPrefix: currentPrefix,
       },
     ]);
 
@@ -1327,18 +1357,25 @@ export default function App() {
       });
 
       if (preflight.locally_available === 0 && preflight.needs_download === 0) {
-        alert(`Folder "${folderNameOrPath}" contains no files to export.`);
+        enqueueToast(`Folder "${folderNameOrPath}" contains no files to export.`, {
+          variant: 'info',
+        });
         return;
       }
 
       if (preflight.needs_download > 0) {
         const total = preflight.locally_available + preflight.needs_download;
-        const proceed = window.confirm(
-          `Export folder "${folderNameOrPath}" (${total} files total):\n\n` +
-          `• ${preflight.locally_available} file(s) are cached locally.\n` +
-          `• ${preflight.needs_download} file(s) must be downloaded from swarm peers.\n\n` +
-          `Do you want to proceed with downloading and exporting?`
-        );
+        const proceed = await confirm({
+          title: 'Download & Export Folder as ZIP',
+          message:
+            `Export folder "${folderNameOrPath}" (${total} files total):\n\n` +
+            `• ${preflight.locally_available} file(s) are cached locally.\n` +
+            `• ${preflight.needs_download} file(s) must be downloaded from swarm peers.\n\n` +
+            `Do you want to proceed with downloading and exporting?`,
+          confirmLabel: 'Download & Export',
+          cancelLabel: 'Cancel',
+          variant: 'default',
+        });
         if (!proceed) return;
       }
 
@@ -1381,9 +1418,8 @@ export default function App() {
         id: 'export-zip',
         variant: 'error',
       });
-      alert(`Folder export failed: ${err}`);
     }
-  }, [currentPrefix, enqueueToast]);
+  }, [currentPrefix, confirm, enqueueToast]);
 
   const handleExportCurrentFolderZip = useCallback(() => {
     if (!currentFolderVirtualPath) return;
@@ -1394,13 +1430,13 @@ export default function App() {
     async (ssid: string, profile: 'campus' | 'trusted') => {
       try {
         await invoke('add_ssid_rule', { ssid, profile });
-        await refreshNetworkProfile();
+        await refreshNetworkProfile(true);
         enqueueToast(
           `Network "${ssid}" classified as ${profile === 'campus' ? 'Campus Stealth' : 'Trusted'}.`,
           { variant: 'success' }
         );
       } catch (err) {
-        alert(`Failed to save network rule: ${err}`);
+        enqueueToast(`Failed to save network rule: ${err}`, { variant: 'error' });
       }
     },
     [refreshNetworkProfile, enqueueToast]
@@ -1439,13 +1475,41 @@ export default function App() {
         durationMs: null,
       });
       await invoke('download_app_update');
+      setIsUpdatePending(true);
+      setDownloadProgress(null);
+
+      // Wave 3.6: Always verify sole-seed files before restarting to apply an update.
+      let soleSeeds: SoleSeedFile[] = [];
+      try {
+        const fetched = await invoke<SoleSeedFile[]>('get_sole_seed_files');
+        if (Array.isArray(fetched)) {
+          soleSeeds = fetched;
+        }
+      } catch (soleErr) {
+        enqueueToast(
+          `Update downloaded, but could not verify sole-seed files before restart: ${soleErr}`,
+          { id: 'app-update', variant: 'error' }
+        );
+        setAvailableUpdate(null);
+        return;
+      }
+
+      if (soleSeeds.length > 0) {
+        setSoleSeedsOnQuit(soleSeeds);
+        setAvailableUpdate(null);
+        setShowQuitModal(true);
+        enqueueToast(
+          `Update ready — confirm restart below (${soleSeeds.length} sole-seeded file(s) active).`,
+          { id: 'app-update', variant: 'warning' }
+        );
+        return;
+      }
+
       enqueueToast('Download verified! Applying update...', {
         id: 'app-update',
         variant: 'info',
         durationMs: null,
       });
-      setIsUpdatePending(true);
-      setDownloadProgress(null);
       await invoke('confirm_app_exit', { installUpdate: true });
     } catch (err) {
       setDownloadProgress(null);
@@ -1462,7 +1526,9 @@ export default function App() {
     setAvailableUpdate(null);
     try {
       await invoke('dismiss_app_update');
-    } catch (_) {}
+    } catch (err) {
+      enqueueToast(`Failed to dismiss update notification: ${err}`, { variant: 'error' });
+    }
   };
 
   const handleRequestQuit = () =>
@@ -1472,14 +1538,21 @@ export default function App() {
     setShowQuitModal(false);
     try {
       await invoke('hide_main_window');
-    } catch (_) {}
+    } catch (err) {
+      enqueueToast(`Could not minimize to tray: ${err}`, { variant: 'error' });
+    }
   };
 
   const handleConfirmExit = async (installUpdate: boolean) => {
     setShowQuitModal(false);
     try {
       await invoke('confirm_app_exit', { installUpdate });
-    } catch (_) {}
+    } catch (err) {
+      enqueueToast(
+        installUpdate ? `Failed to install update and restart: ${err}` : `Failed to exit application: ${err}`,
+        { variant: 'error' }
+      );
+    }
   };
 
   const handleCancelZipModal = () => {
@@ -1494,7 +1567,16 @@ export default function App() {
   };
 
   const handleCreateFolder = useCallback(async () => {
-    const folderName = prompt('Enter folder name:');
+    const folderName = await prompt({
+      title: 'Create New Folder',
+      message: currentPrefix
+        ? `Enter a folder name inside "${currentPrefix.replace(/\/$/, '')}":`
+        : 'Enter a name for the new folder:',
+      label: 'Folder name',
+      placeholder: 'e.g. Week 04, Labs, Past Exams',
+      confirmLabel: 'Create Folder',
+      required: true,
+    });
     if (!folderName || !folderName.trim()) return;
     const cleanName = folderName.trim().replace(/[\/\\]/g, '-');
     const fullFolderPath = currentPrefix ? `${currentPrefix}${cleanName}` : cleanName;
@@ -1503,11 +1585,12 @@ export default function App() {
       await invoke('create_folder', { folderPath: fullFolderPath });
       setCustomFolders((prev) => (prev.includes(fullFolderPath) ? prev : [...prev, fullFolderPath]));
       await loadWorkspaceFiles();
+      enqueueToast(`Created folder "${cleanName}".`, { variant: 'success' });
     } catch (err) {
       console.error('Failed to create folder:', err);
-      alert(`Failed to create folder: ${err}`);
+      enqueueToast(`Failed to create folder: ${err}`, { variant: 'error' });
     }
-  }, [currentPrefix, loadWorkspaceFiles]);
+  }, [currentPrefix, prompt, loadWorkspaceFiles, enqueueToast]);
 
   const handleDeleteFolder = useCallback(async (folderNameOrPath: string, isFullVirtualPath = false) => {
     const targetFolder = isFullVirtualPath
@@ -1532,13 +1615,17 @@ export default function App() {
       return;
     }
 
-    if (containedFiles.length > 0) {
-      if (!confirm(`Folder "${folderNameOrPath}" contains ${containedFiles.length} file(s).\n\nAre you sure you want to permanently delete this folder and all ${containedFiles.length} file(s) inside it?`)) {
-        return;
-      }
-    } else {
-      if (!confirm(`Are you sure you want to delete folder "${folderNameOrPath}"?`)) return;
-    }
+    const accepted = await confirm({
+      title: 'Delete Folder',
+      message:
+        containedFiles.length > 0
+          ? `Folder "${folderNameOrPath}" contains ${containedFiles.length} file(s).\n\nAre you sure you want to permanently delete this folder and all ${containedFiles.length} file(s) inside it?`
+          : `Are you sure you want to delete folder "${folderNameOrPath}"?`,
+      confirmLabel: 'Delete Folder',
+      cancelLabel: 'Cancel',
+      variant: 'danger',
+    });
+    if (!accepted) return;
 
     try {
       await invoke('delete_folder', { folderPath: targetFolder, recursive: true });
@@ -1553,7 +1640,7 @@ export default function App() {
     } catch (err) {
       enqueueToast(`Failed to delete folder: ${err}`, { variant: 'error' });
     }
-  }, [currentPrefix, nodeId, loadWorkspaceFiles, loadWorkspaceFolders, refetchStats, enqueueToast]);
+  }, [currentPrefix, nodeId, confirm, loadWorkspaceFiles, loadWorkspaceFolders, refetchStats, enqueueToast]);
 
   const handleDeleteCurrentFolder = useCallback(() => {
     if (!currentFolderVirtualPath) return;
@@ -1573,6 +1660,8 @@ export default function App() {
     } else {
       setPaths(breadcrumbPaths.slice(0, index + 1));
     }
+    setSoleSeedFilterHashes(null);
+    setShowPendingDeletionOnly(false);
     setSearchScope('folder');
     setSelectedHash(null);
     setSelectedHashes([]);
@@ -1602,12 +1691,16 @@ export default function App() {
       switchingWorkspaceRef.current = dbKey;
       setSwitchingWorkspaceDb(dbKey);
       try {
-        await invoke('switch_network_database', { secret: workspace.network_secret });
+        const res = await switchWorkspaceDatabase({
+          secret: workspace.network_secret,
+          hasActiveTransfer: hasActiveUpload,
+        });
+        if (!res.ok) {
+          enqueueToast(`Failed to switch workspace: ${res.error}`, { variant: 'error' });
+          return;
+        }
         setCurrentView('explorer');
         closeNavDrawer(true);
-        await loadWorkspaces();
-      } catch (err) {
-        enqueueToast(`Failed to switch workspace: ${err}`, { variant: 'error' });
       } finally {
         switchingWorkspaceRef.current = null;
         setSwitchingWorkspaceDb(null);
@@ -1620,7 +1713,6 @@ export default function App() {
       showZipModal,
       pendingZipFile,
       closeNavDrawer,
-      loadWorkspaces,
       enqueueToast,
     ]
   );
@@ -1633,14 +1725,16 @@ export default function App() {
       const safeLabel = getSafeWorkspaceLabel(workspace);
       setTogglingSyncDb(dbKey);
       try {
-        const updated = await invoke<NetworkDatabaseInfo[]>('set_workspace_sync_enabled', {
+        const res = await setWorkspaceSyncEnabled({
           secret: workspace.network_secret,
           enabled: nextEnabled,
         });
-        if (Array.isArray(updated)) {
-          setWorkspaces(updated);
-        } else {
-          await loadWorkspaces();
+        if (!res.ok) {
+          enqueueToast(`Failed to update workspace sync: ${res.error}`, { variant: 'error' });
+          return;
+        }
+        if (Array.isArray(res.databases)) {
+          setWorkspaces(res.databases);
         }
         enqueueToast(
           nextEnabled
@@ -1648,13 +1742,11 @@ export default function App() {
             : `Background sync paused for ${safeLabel}`,
           { variant: 'info' }
         );
-      } catch (err) {
-        enqueueToast(`Failed to update workspace sync: ${err}`, { variant: 'error' });
       } finally {
         setTogglingSyncDb(null);
       }
     },
-    [togglingSyncDb, loadWorkspaces, enqueueToast]
+    [togglingSyncDb, setWorkspaces, enqueueToast]
   );
 
   const handleStartRenameWorkspace = useCallback((workspace: NetworkDatabaseInfo) => {
@@ -1674,14 +1766,16 @@ export default function App() {
       if (!workspace.network_secret || savingWorkspaceRename) return;
       setSavingWorkspaceRename(true);
       try {
-        const updated = await invoke<NetworkDatabaseInfo[]>('set_workspace_name', {
+        const res = await renameWorkspaceDatabase({
           secret: workspace.network_secret,
           name: renameWorkspaceDraft,
         });
-        if (Array.isArray(updated)) {
-          setWorkspaces(updated);
-        } else {
-          await loadWorkspaces();
+        if (!res.ok) {
+          enqueueToast(`Failed to rename workspace: ${res.error}`, { variant: 'error' });
+          return;
+        }
+        if (Array.isArray(res.databases)) {
+          setWorkspaces(res.databases);
         }
         const trimmed = renameWorkspaceDraft.trim();
         setRenamingWorkspaceDb(null);
@@ -1690,13 +1784,11 @@ export default function App() {
           trimmed ? `Renamed workspace to "${trimmed}"` : 'Reset workspace name to default',
           { variant: 'success' }
         );
-      } catch (err) {
-        enqueueToast(`Failed to rename workspace: ${err}`, { variant: 'error' });
       } finally {
         setSavingWorkspaceRename(false);
       }
     },
-    [savingWorkspaceRename, renameWorkspaceDraft, loadWorkspaces, enqueueToast]
+    [savingWorkspaceRename, renameWorkspaceDraft, setWorkspaces, enqueueToast]
   );
 
   const handleNavigateUp = useCallback(() => {
@@ -1709,6 +1801,7 @@ export default function App() {
   const handleDismissUpload = (id: string) => {
     if (pendingRetryDismissIdRef.current === id) {
       pendingRetryDismissIdRef.current = null;
+      pendingRetryPrefixRef.current = undefined;
     }
     setUploadQueue((prev) => prev.filter((item) => item.id !== id));
   };
@@ -1788,17 +1881,25 @@ export default function App() {
 
       // Native path uploads consume their one-time AUDIT-09 approval token on the first attempt;
       // re-open the native picker so the student can re-select the file without weakening path security.
+      // Wave 3.10: Preserve the original target folder prefix across retries even if the user navigated away.
+      const originalPrefix =
+        item.targetFolderPrefix !== undefined
+          ? item.targetFolderPrefix
+          : item.name.includes('/')
+            ? item.name.slice(0, item.name.lastIndexOf('/') + 1)
+            : '';
       try {
         const selected = await invoke<SelectedFileInfo[] | null>('pick_files_dialog');
         if (workspaceGenRef.current !== gen) return;
         if (selected && selected.length > 0) {
           setUploadQueue((prev) => prev.filter((q) => q.id !== id));
-          await handleUploadSelectedFiles(selected);
+          await handleUploadSelectedFiles(selected, originalPrefix);
         }
       } catch (err) {
         console.warn('Native file picker dialog error during retry, falling back to input:', err);
         if (workspaceGenRef.current !== gen) return;
         pendingRetryDismissIdRef.current = id;
+        pendingRetryPrefixRef.current = originalPrefix;
         fileInputRef.current?.click();
       }
     } finally {
@@ -1808,6 +1909,7 @@ export default function App() {
 
   const handleClearUploadQueue = () => {
     pendingRetryDismissIdRef.current = null;
+    pendingRetryPrefixRef.current = undefined;
     setUploadQueue([]);
   };
 
@@ -1884,7 +1986,14 @@ export default function App() {
       confirmMsg = `Vote to mark ${community.length} file(s) for deletion?\n\nThis records your vote for community consensus.`;
     }
 
-    if (!confirm(confirmMsg)) return;
+    const accepted = await confirm({
+      title: owned.length > 0 ? 'Confirm Batch Delete' : 'Confirm Batch Delete Vote',
+      message: confirmMsg,
+      confirmLabel: owned.length > 0 ? 'Delete / Vote' : 'Cast Delete Votes',
+      cancelLabel: 'Cancel',
+      variant: 'danger',
+    });
+    if (!accepted) return;
 
     try {
       const deleted = await invoke<string[]>('batch_delete_files', { hashes });
@@ -1896,12 +2005,12 @@ export default function App() {
       await loadWorkspaceFiles();
       refetchStats();
     } catch (err) {
-      alert(`Batch delete error: ${err}`);
+      enqueueToast(`Batch delete error: ${err}`, { variant: 'error' });
     }
-  }, [nodeId, loadWorkspaceFiles, refetchStats, enqueueToast]);
+  }, [nodeId, confirm, loadWorkspaceFiles, refetchStats, enqueueToast]);
 
   const promptMoveDestination = useCallback(
-    (promptTitle: string, emptyFolderFallback: string): string | null => {
+    async (promptTitle: string, emptyFolderFallback: string): Promise<string | null> => {
       const knownFolders = new Set<string>();
       for (const f of filesRef.current) {
         if (f.name.includes('/')) {
@@ -1921,20 +2030,27 @@ export default function App() {
       const folderList = Array.from(knownFolders).sort();
       const folderHelp =
         folderList.length > 0
-          ? `\n\nAvailable folders:\n- (leave empty for Root)\n` +
+          ? `Available folders:\n- (leave empty for Root)\n` +
             folderList.map((f) => `- ${f}`).join('\n')
-          : emptyFolderFallback;
+          : emptyFolderFallback.trim();
 
-      return prompt(`${promptTitle}${folderHelp}`, currentPrefix.replace(/\/$/, ''));
+      return prompt({
+        title: promptTitle,
+        message: folderHelp,
+        label: 'Destination folder path',
+        placeholder: 'Leave empty for Root, or e.g. Lectures/Week1',
+        defaultValue: currentPrefix.replace(/\/$/, ''),
+        confirmLabel: 'Move',
+      });
     },
-    [currentPrefix]
+    [currentPrefix, prompt]
   );
 
   const handleBatchMove = useCallback(async (hashes: string[]) => {
     if (!hashes || hashes.length === 0) return;
-    const destination = promptMoveDestination(
+    const destination = await promptMoveDestination(
       `Move ${hashes.length} selected file(s) to folder:`,
-      '\n\nEnter destination folder name (or leave empty for Root)'
+      'Enter destination folder name (or leave empty for Root)'
     );
 
     if (destination === null) return;
@@ -1949,7 +2065,7 @@ export default function App() {
       await loadWorkspaceFiles();
       await loadWorkspaceFolders();
     } catch (err) {
-      alert(`Batch move error: ${err}`);
+      enqueueToast(`Batch move error: ${err}`, { variant: 'error' });
     }
   }, [promptMoveDestination, loadWorkspaceFiles, loadWorkspaceFolders, enqueueToast]);
 
@@ -1986,10 +2102,15 @@ export default function App() {
         .slice(0, 3)
         .map((f) => f.name || f.hash.slice(0, 8))
         .join(', ');
-      const ok = window.confirm(
-        `Security Warning: ${dangerous.length} selected file(s) have executable, script, or macro-capable extensions (${sample}).\n\n` +
-          `Only download files from classmates you trust. Continue downloading all ${safeCandidates.length} file(s)?`
-      );
+      const ok = await confirm({
+        title: 'Security Warning: Executable or Macro Files',
+        message:
+          `Security Warning: ${dangerous.length} selected file(s) have executable, script, or macro-capable extensions (${sample}).\n\n` +
+          `Only download files from classmates you trust. Continue downloading all ${safeCandidates.length} file(s)?`,
+        confirmLabel: 'Download Anyway',
+        cancelLabel: 'Cancel',
+        variant: 'warning',
+      });
       if (!ok) return;
     }
 
@@ -2016,12 +2137,19 @@ export default function App() {
       await loadWorkspaceFiles();
       refetchStats();
     }
-  }, [downloadFileInternal, loadWorkspaceFiles, refetchStats, enqueueToast]);
+  }, [downloadFileInternal, confirm, loadWorkspaceFiles, refetchStats, enqueueToast]);
 
   const handleDelete = useCallback(async (hash: string) => {
     const file = filesByHashRef.current.get(hash);
     const fileName = file?.name || hash.slice(0, 8);
-    if (!confirm(`Are you sure you want to delete your file "${fileName}"?\n\nThis will remove it from the workspace.`)) {
+    const accepted = await confirm({
+      title: 'Delete File',
+      message: `Are you sure you want to delete your file "${fileName}"?\n\nThis will remove it from the workspace.`,
+      confirmLabel: 'Delete File',
+      cancelLabel: 'Cancel',
+      variant: 'danger',
+    });
+    if (!accepted) {
       return;
     }
 
@@ -2031,18 +2159,21 @@ export default function App() {
       refetchStats();
     } catch (err) {
       console.error('Delete error:', err);
-      alert(`Delete failed: ${err}`);
+      enqueueToast(`Delete failed: ${err}`, { variant: 'error' });
     }
-  }, [refetchStats]);
+  }, [confirm, refetchStats, enqueueToast]);
 
   const handleVoteDelete = useCallback(async (hash: string) => {
     const file = filesByHashRef.current.get(hash);
     const fileName = file?.name || hash.slice(0, 8);
-    if (
-      !confirm(
-        `Vote to mark "${fileName}" for deletion?\n\nThis records your vote. Deletion requires at least 3 delete votes and an 86% community consensus ratio. Once reached, a 24-hour grace period allows peers to defend/keep the file before permanent removal.`
-      )
-    ) {
+    const accepted = await confirm({
+      title: 'Vote to Delete File',
+      message: `Vote to mark "${fileName}" for deletion?\n\nThis records your vote. Deletion requires at least 3 delete votes and an 86% community consensus ratio. Once reached, a 24-hour grace period allows peers to defend/keep the file before permanent removal.`,
+      confirmLabel: 'Vote to Delete',
+      cancelLabel: 'Cancel',
+      variant: 'warning',
+    });
+    if (!accepted) {
       return;
     }
 
@@ -2052,9 +2183,9 @@ export default function App() {
       refetchStats();
     } catch (err) {
       console.error('Vote delete error:', err);
-      alert(`Vote failed: ${err}`);
+      enqueueToast(`Vote failed: ${err}`, { variant: 'error' });
     }
-  }, [loadWorkspaceFiles, refetchStats]);
+  }, [confirm, loadWorkspaceFiles, refetchStats, enqueueToast]);
 
   const handleUnvoteDelete = useCallback(async (hash: string) => {
     try {
@@ -2063,9 +2194,9 @@ export default function App() {
       refetchStats();
     } catch (err) {
       console.error('Unvote error:', err);
-      alert(`Unvote failed: ${err}`);
+      enqueueToast(`Unvote failed: ${err}`, { variant: 'error' });
     }
-  }, [loadWorkspaceFiles, refetchStats]);
+  }, [loadWorkspaceFiles, refetchStats, enqueueToast]);
 
   const handleVoteKeep = useCallback(async (hash: string) => {
     try {
@@ -2074,9 +2205,9 @@ export default function App() {
       refetchStats();
     } catch (err) {
       console.error('Vote keep error:', err);
-      alert(`Vote to keep failed: ${err}`);
+      enqueueToast(`Vote to keep failed: ${err}`, { variant: 'error' });
     }
-  }, [loadWorkspaceFiles, refetchStats]);
+  }, [loadWorkspaceFiles, refetchStats, enqueueToast]);
 
   const handleUnvoteKeep = useCallback(async (hash: string) => {
     try {
@@ -2085,15 +2216,16 @@ export default function App() {
       refetchStats();
     } catch (err) {
       console.error('Unvote keep error:', err);
-      alert(`Unvote keep failed: ${err}`);
+      enqueueToast(`Unvote keep failed: ${err}`, { variant: 'error' });
     }
-  }, [loadWorkspaceFiles, refetchStats]);
+  }, [loadWorkspaceFiles, refetchStats, enqueueToast]);
 
   const handleEvictLocal = useCallback(async (hash: string) => {
     const file = filesByHashRef.current.get(hash);
     if (file && (file.seeds_count ?? 1) <= 1) {
-      alert(
-        `Cannot remove "${file.name}" from local disk: You are currently the ONLY active seed in the swarm!\n\nIf you delete your copy, this file will be permanently lost for all students. Wait until at least one other peer caches it, or vote to delete the file if it is no longer needed.`
+      enqueueToast(
+        `Cannot remove "${file.name}" from local disk: You are currently the ONLY active seed in the swarm! Wait until another peer caches it, or vote to delete the file.`,
+        { variant: 'warning' }
       );
       return;
     }
@@ -2105,9 +2237,9 @@ export default function App() {
       );
       refetchStats();
     } catch (err) {
-      alert(`Failed to free local space: ${err}`);
+      enqueueToast(`Failed to free local space: ${err}`, { variant: 'error' });
     }
-  }, [refetchStats]);
+  }, [refetchStats, enqueueToast]);
 
   const handleMoveFile = useCallback(async (hash: string, targetFolderPath: string) => {
     const file = filesByHashRef.current.get(hash);
@@ -2124,17 +2256,17 @@ export default function App() {
       await loadWorkspaceFiles();
     } catch (err) {
       console.error('Move file error:', err);
-      alert(`Failed to move file: ${err}`);
+      enqueueToast(`Failed to move file: ${err}`, { variant: 'error' });
     }
-  }, [loadWorkspaceFiles]);
+  }, [loadWorkspaceFiles, enqueueToast]);
 
   const handlePromptMove = useCallback(async (hash: string) => {
     const file = filesByHashRef.current.get(hash);
     if (!file) return;
 
-    const destination = promptMoveDestination(
+    const destination = await promptMoveDestination(
       `Move "${file.name}" to folder:`,
-      '\n\nEnter folder name (or leave empty for Root)'
+      'Enter folder name (or leave empty for Root)'
     );
 
     if (destination === null) return;
@@ -2158,6 +2290,9 @@ export default function App() {
       setMarkdownHash(null);
       setMarkdownName('');
     }
+    if (currentView !== 'image' && currentView !== 'code' && currentView !== 'office') {
+      setPreviewFile(null);
+    }
   }, [currentView]);
 
   const handleRetryPdfViewer = useCallback(() => {
@@ -2167,6 +2302,16 @@ export default function App() {
 
   const handleRetryMarkdownEditor = useCallback(() => {
     LazyMarkdownEditor = lazy(loadMarkdownEditor);
+    setViewerRetryKey((prev) => prev + 1);
+  }, []);
+
+  const handleRetryImageViewer = useCallback(() => {
+    LazyImageViewer = lazy(loadImageViewer);
+    setViewerRetryKey((prev) => prev + 1);
+  }, []);
+
+  const handleRetryCodeViewer = useCallback(() => {
+    LazyCodePreviewViewer = lazy(loadCodePreviewViewer);
     setViewerRetryKey((prev) => prev + 1);
   }, []);
 
@@ -2205,6 +2350,15 @@ export default function App() {
       setMarkdownHash(file.hash);
       setMarkdownName(file.name);
       setCurrentView('markdown');
+    } else if (IMAGE_PREVIEW_EXTENSIONS.some((ext) => lowerName.endsWith(ext))) {
+      setPreviewFile(file);
+      setCurrentView('image');
+    } else if (CODE_PREVIEW_EXTENSIONS.some((ext) => lowerName.endsWith(ext))) {
+      setPreviewFile(file);
+      setCurrentView('code');
+    } else if (OFFICE_DOCUMENT_EXTENSIONS.some((ext) => lowerName.endsWith(ext))) {
+      setPreviewFile(file);
+      setCurrentView('office');
     } else {
       enqueueToast(`Preview is not available for "${file.name}". Use Download to save it.`, { variant: 'info' });
     }
@@ -2430,23 +2584,27 @@ export default function App() {
   const handleReportDangerous = useCallback(async (hash: string, reason: string) => {
     try {
       await invoke('report_dangerous', { hash, reason });
-      alert(`Security report submitted for file. Thank you for protecting the swarm!`);
+      enqueueToast(`Security report submitted for file. Thank you for protecting the swarm!`, {
+        variant: 'success',
+      });
       await loadWorkspaceFiles();
     } catch (err) {
-      alert(`Failed to submit report: ${err}`);
+      enqueueToast(`Failed to submit report: ${err}`, { variant: 'error' });
     }
-  }, [loadWorkspaceFiles]);
+  }, [loadWorkspaceFiles, enqueueToast]);
 
   const handleBlockFile = useCallback(async (hash: string) => {
     try {
       await invoke('block_file', { hash, reason: 'user_blocked' });
-      alert('File has been blocked locally and purged from your computer.');
+      enqueueToast('File has been blocked locally and purged from your computer.', {
+        variant: 'success',
+      });
       await loadWorkspaceFiles();
       await refetchStats();
     } catch (err) {
-      alert(`Failed to block file: ${err}`);
+      enqueueToast(`Failed to block file: ${err}`, { variant: 'error' });
     }
-  }, [loadWorkspaceFiles, refetchStats]);
+  }, [loadWorkspaceFiles, refetchStats, enqueueToast]);
 
   const handleInspectSecurity = useCallback((file: FileEntry) => {
     setSecurityModalTarget(file);
@@ -2472,6 +2630,8 @@ export default function App() {
     setSearchQuery('');
     setActiveFilterId(null);
     setShowAllFavorites(false);
+    setSoleSeedFilterHashes(null);
+    setShowPendingDeletionOnly(false);
     setSearchScope('folder');
   }, []);
 
@@ -2521,6 +2681,31 @@ export default function App() {
         return lower.includes(cleanExt);
       });
     };
+
+    if (soleSeedFilterHashes && soleSeedFilterHashes.size > 0) {
+      let result = files.filter((f) => soleSeedFilterHashes.has(f.hash));
+      if (searchQuery.trim()) {
+        const q = searchQuery.trim().toLowerCase();
+        result = result.filter(
+          (f) => f.name.toLowerCase().includes(q) || f.hash.toLowerCase().includes(q)
+        );
+      }
+      return result.sort((a, b) => a.name.localeCompare(b.name));
+    }
+
+    if (showPendingDeletionOnly) {
+      const nowSecs = Math.floor(Date.now() / 1000);
+      let result = files.filter(
+        (f) => !f.is_dir && f.deletion_scheduled_at && f.deletion_scheduled_at > nowSecs
+      );
+      if (searchQuery.trim()) {
+        const q = searchQuery.trim().toLowerCase();
+        result = result.filter(
+          (f) => f.name.toLowerCase().includes(q) || f.hash.toLowerCase().includes(q)
+        );
+      }
+      return result.sort((a, b) => a.name.localeCompare(b.name));
+    }
 
     if (showAllFavorites) {
       // Flattened favorites view: every starred file, regardless of current folder.
@@ -2626,25 +2811,50 @@ export default function App() {
     fileEntries.sort((a, b) => a.name.localeCompare(b.name));
 
     return [...folderEntries, ...fileEntries];
-  }, [files, customFolders, currentPrefix, searchQuery, searchScope, showAllFavorites, activeFilter]);
+  }, [
+    files,
+    customFolders,
+    currentPrefix,
+    searchQuery,
+    searchScope,
+    showAllFavorites,
+    soleSeedFilterHashes,
+    showPendingDeletionOnly,
+    activeFilter,
+  ]);
 
+  // Wave 3.12: Inspect pending deletions across ALL workspace files (including subfolders).
   const pendingDeletionFiles = useMemo(() => {
     const nowSecs = Math.floor(Date.now() / 1000);
-    return currentDisplayFiles.filter(
+    return files.filter(
       (f) => !f.is_dir && f.deletion_scheduled_at && f.deletion_scheduled_at > nowSecs
     );
-  }, [currentDisplayFiles]);
+  }, [files]);
 
+  // Wave 3.8: Track visible selected files in Explorer to keep OverlayStack clear of the batch bar.
+  const visibleSelectedExplorerCount = useMemo(() => {
+    if (currentView !== 'explorer' || selectedHashes.length === 0) return 0;
+    const visibleSet = new Set(currentDisplayFiles.filter((f) => !f.is_dir).map((f) => f.hash));
+    return selectedHashes.filter((h) => visibleSet.has(h)).length;
+  }, [currentView, selectedHashes, currentDisplayFiles]);
+
+  // Wave 3.12: Clear active filters/search and surface all sole-seed files (including subfolder items).
   const handleShowSoleSeeds = useCallback(async () => {
     try {
       const soleSeeds = await invoke<SoleSeedFile[]>('get_sole_seed_files');
       if (soleSeeds && soleSeeds.length > 0) {
+        const hashes = soleSeeds.map((s) => s.hash);
         setCurrentView('explorer');
         setPaths([activeWorkspaceName]);
-        const hashes = soleSeeds.map((s) => s.hash);
+        setSearchQuery('');
+        setActiveFilterId(null);
+        setShowAllFavorites(false);
+        setShowPendingDeletionOnly(false);
+        setSearchScope('all');
+        setSoleSeedFilterHashes(new Set(hashes));
         setSelectedHashes(hashes);
         enqueueToast(
-          `Highlighted ${soleSeeds.length} rare/sole-seeded file(s) across your workspace.`,
+          `Showing ${soleSeeds.length} rare/sole-seeded file(s) across your workspace.`,
           { variant: 'info' }
         );
       }
@@ -2652,6 +2862,19 @@ export default function App() {
       console.warn('Failed to display sole seeds:', err);
     }
   }, [activeWorkspaceName, enqueueToast]);
+
+  // Wave 3.12: Direct shortcut from Pending Community Deletion banner to review/defend files.
+  const handleShowPendingDeletions = useCallback(() => {
+    setCurrentView('explorer');
+    setPaths([activeWorkspaceName]);
+    setSearchQuery('');
+    setActiveFilterId(null);
+    setShowAllFavorites(false);
+    setSoleSeedFilterHashes(null);
+    setSearchScope('all');
+    setShowPendingDeletionOnly(true);
+    setSelectedHashes([]);
+  }, [activeWorkspaceName]);
 
   const handleSaveMarkdownNote = useCallback(
     async (newContent: string): Promise<string | void> => {
@@ -2700,7 +2923,7 @@ export default function App() {
             relayConnected={relayConnected}
             disconnectReason={disconnectReason}
             relayUrl={relayUrl}
-            onOpenSettings={() => openSettingsSection('network-peers')}
+            onOpenSettings={() => openSettingsSection('network-peers', 'swarm-relay')}
             extraActions={overflowSwitcher}
           />
         ),
@@ -2729,6 +2952,13 @@ export default function App() {
               </span>
             </div>
             <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={handleShowPendingDeletions}
+                className="px-2.5 py-1 bg-red-100 hover:bg-red-200 text-red-900 border border-red-300 rounded font-semibold text-xs transition cursor-pointer select-none"
+              >
+                Review Files
+              </button>
               <div className="flex items-center gap-1 font-semibold text-red-700 bg-red-100/80 px-2 py-0.5 rounded border border-red-300 shrink-0">
                 <Shield className="w-3.5 h-3.5 text-red-600" aria-hidden="true" />
                 <span>Grace Period Active</span>
@@ -2855,6 +3085,7 @@ export default function App() {
     soleSeedFiles,
     dismissSoleSeed,
     handleShowSoleSeeds,
+    handleShowPendingDeletions,
     handleClassifyNetwork,
     importProgress,
   ]);
@@ -2863,6 +3094,397 @@ export default function App() {
   if (onboardingComplete === false) {
     return <OnboardingWizard onComplete={() => setOnboardingComplete(true)} />;
   }
+
+  const sidebarNavContent = (
+    <>
+      <div className="space-y-6">
+        <div className="md:hidden flex items-center justify-between px-3 pb-2 border-b border-gray-200">
+          <span className="text-xs font-bold text-gray-900">Workspace Navigation</span>
+          <button
+            ref={navCloseButtonRef}
+            type="button"
+            aria-label="Close workspace navigation"
+            onClick={() => closeNavDrawer(true)}
+            className="target-min p-1 rounded-lg text-gray-600 hover:bg-gray-200 hover:text-gray-900 transition-colors cursor-pointer select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+          >
+            <X className="w-4 h-4" aria-hidden="true" />
+          </button>
+        </div>
+
+        <nav aria-label="Workspace navigation" className="space-y-6">
+          <div>
+            <div className="flex items-center justify-between px-3">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <span className="text-[11px] font-semibold tracking-wider text-fg-muted uppercase">
+                  Workspaces
+                </span>
+                {workspaces.filter((w) => w.is_active || w.sync_enabled).length > 1 && (
+                  <span
+                    className="px-1.5 py-0.5 text-[10px] font-semibold rounded-full bg-emerald-100 text-emerald-700 shrink-0"
+                    title="Multiple workspaces are syncing simultaneously in the background"
+                  >
+                    {workspaces.filter((w) => w.is_active || w.sync_enabled).length} syncing
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                aria-label="Join or create workspace"
+                onClick={() => {
+                  openSettingsSection('workspaces');
+                  closeNavDrawer(true);
+                }}
+                className="flex items-center gap-1 text-[11px] text-blue-600 hover:text-blue-700 font-semibold cursor-pointer select-none px-1 py-0.5 rounded hover:bg-blue-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+                title="Join or create a workspace"
+              >
+                <Plus className="w-3 h-3" aria-hidden="true" />
+                <span>Join</span>
+              </button>
+            </div>
+            <div className="mt-1.5 space-y-1 px-2">
+              {(workspaces.length > 0
+                ? workspaces
+                : [
+                    {
+                      network_secret: '',
+                      display_name: activeWorkspaceName,
+                      db_file: 'p2pstud.db',
+                      file_count: files.length,
+                      seedable_file_count: 0,
+                      is_active: true,
+                      sync_enabled: true,
+                    },
+                  ]
+              ).map((ws) => {
+                const isPrivate = ws.network_secret !== '';
+                const dbKey = ws.db_file || '__default__';
+                const safeLabel = getSafeWorkspaceLabel(ws);
+                const isPending = switchingWorkspaceDb === dbKey;
+                const isSwitchBusy = switchingWorkspaceDb !== null || togglingSyncDb !== null;
+                const isCurrentWorkspace = ws.is_active;
+                const isSyncing = Boolean(ws.is_active || ws.sync_enabled);
+                const isTogglingSync = togglingSyncDb === dbKey;
+                const isRenamingThis = isPrivate && renamingWorkspaceDb === dbKey;
+                if (isRenamingThis) {
+                  return (
+                    <form
+                      key={dbKey}
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        handleSaveRenameWorkspace(ws);
+                      }}
+                      className="flex items-center gap-1 rounded-lg border border-indigo-300 bg-white px-2 py-1.5"
+                    >
+                      <input
+                        type="text"
+                        aria-label="Workspace name"
+                        maxLength={64}
+                        autoFocus
+                        disabled={savingWorkspaceRename}
+                        value={renameWorkspaceDraft}
+                        onChange={(e) => setRenameWorkspaceDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Escape') {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            handleCancelRenameWorkspace();
+                          }
+                        }}
+                        placeholder="Workspace name"
+                        className="flex-1 min-w-0 text-xs bg-transparent text-slate-900 placeholder-slate-400"
+                      />
+                      <button
+                        type="submit"
+                        aria-label="Save workspace name"
+                        disabled={savingWorkspaceRename}
+                        className="p-1 rounded text-indigo-600 hover:bg-indigo-50 cursor-pointer disabled:opacity-50"
+                        title="Save workspace name"
+                      >
+                        <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        aria-label="Cancel rename"
+                        disabled={savingWorkspaceRename}
+                        onClick={handleCancelRenameWorkspace}
+                        className="p-1 rounded text-slate-400 hover:text-slate-600 hover:bg-slate-100 cursor-pointer disabled:opacity-50"
+                        title="Cancel"
+                      >
+                        <X className="w-3.5 h-3.5" aria-hidden="true" />
+                      </button>
+                    </form>
+                  );
+                }
+                return (
+                  <div
+                    key={dbKey}
+                    className={`flex items-center gap-1 rounded-lg border transition-colors ${
+                      isCurrentWorkspace
+                        ? 'bg-indigo-50/90 border-indigo-200/80'
+                        : isSyncing
+                          ? 'border-emerald-200/70 bg-emerald-50/30 hover:bg-emerald-50/60'
+                          : 'border-transparent hover:bg-gray-100'
+                    } ${isSwitchBusy && !isPending ? 'opacity-60' : ''}`}
+                  >
+                    <button
+                      type="button"
+                      disabled={isSwitchBusy}
+                      aria-current={
+                        isCurrentWorkspace && currentView === 'explorer' ? 'page' : undefined
+                      }
+                      onClick={() => {
+                        if (isCurrentWorkspace) {
+                          setCurrentView('explorer');
+                          handleNavigateBreadcrumbs(0);
+                          closeNavDrawer(true);
+                        } else {
+                          handleSwitchWorkspace(ws);
+                        }
+                      }}
+                      className="flex-1 min-w-0 text-left px-2.5 py-2 rounded-lg cursor-pointer select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-1 disabled:cursor-wait"
+                      title={
+                        isCurrentWorkspace
+                          ? `Active workspace: ${safeLabel} (${isPrivate ? 'Private' : 'Public'})`
+                          : `Switch to ${safeLabel} (${isPrivate ? 'Private' : 'Public'})`
+                      }
+                    >
+                      <div className="flex items-center justify-between gap-1.5">
+                        <div className="flex items-center gap-2 min-w-0">
+                          {isPending ? (
+                            <LoaderCircle
+                              className="w-3.5 h-3.5 text-indigo-600 animate-spin motion-reduce:animate-none shrink-0"
+                              aria-hidden="true"
+                            />
+                          ) : isPrivate ? (
+                            <Lock
+                              className={`w-3.5 h-3.5 shrink-0 ${
+                                isCurrentWorkspace ? 'text-indigo-600' : 'text-slate-500'
+                              }`}
+                              aria-hidden="true"
+                            />
+                          ) : (
+                            <Globe
+                              className={`w-3.5 h-3.5 shrink-0 ${
+                                isCurrentWorkspace ? 'text-indigo-600' : 'text-slate-500'
+                              }`}
+                              aria-hidden="true"
+                            />
+                          )}
+                          <span
+                            className={`text-xs truncate ${
+                              isCurrentWorkspace
+                                ? 'font-semibold text-indigo-700'
+                                : 'font-medium text-slate-700'
+                            }`}
+                          >
+                            {safeLabel}
+                          </span>
+                        </div>
+                        <span
+                          className={`px-1.5 py-0.5 text-[10px] font-medium rounded-full shrink-0 ${
+                            isPrivate
+                              ? isCurrentWorkspace
+                                ? 'bg-indigo-100 text-indigo-700'
+                                : 'bg-slate-200/80 text-slate-600'
+                              : 'bg-amber-100/80 text-amber-800'
+                          }`}
+                        >
+                          {isPrivate ? 'Private' : 'Public'}
+                        </span>
+                      </div>
+                      <div
+                        className={`pl-5 mt-0.5 text-[11px] flex items-center gap-1.5 ${
+                          isCurrentWorkspace ? 'text-slate-500' : 'text-slate-400'
+                        }`}
+                      >
+                        <span>
+                          {isPending
+                            ? 'Switching...'
+                            : `${ws.file_count} ${ws.file_count === 1 ? 'file' : 'files'}`}
+                        </span>
+                        {!isCurrentWorkspace && isSyncing && !isPending && (
+                          <span className="text-[10px] font-medium text-emerald-700">
+                            • Syncing
+                          </span>
+                        )}
+                      </div>
+                    </button>
+                    {isPrivate && (
+                      <button
+                        type="button"
+                        aria-label="Rename workspace"
+                        disabled={isSwitchBusy || savingWorkspaceRename}
+                        onClick={() => handleStartRenameWorkspace(ws)}
+                        className={`p-1.5 rounded-md transition-colors cursor-pointer shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:opacity-50 text-slate-400 hover:text-indigo-600 hover:bg-indigo-100/60 ${
+                          isCurrentWorkspace ? 'mr-1.5' : ''
+                        }`}
+                        title={`Rename ${safeLabel}`}
+                      >
+                        <Pencil className="w-3 h-3" aria-hidden="true" />
+                      </button>
+                    )}
+                    {!isCurrentWorkspace && (
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={isSyncing}
+                        aria-label={`${isSyncing ? 'Pause' : 'Enable'} background sync for ${safeLabel}`}
+                        disabled={isSwitchBusy}
+                        onClick={() => handleToggleWorkspaceSync(ws)}
+                        className={`mr-1.5 p-1.5 rounded-md transition-colors cursor-pointer shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:opacity-50 ${
+                          isSyncing
+                            ? 'text-emerald-600 bg-emerald-100/80 hover:bg-emerald-200/70'
+                            : 'text-slate-400 hover:text-slate-600 hover:bg-slate-200/60'
+                        }`}
+                        title={
+                          isSyncing
+                            ? `Background sync active for ${safeLabel} (click to pause)`
+                            : `Enable background sync for ${safeLabel}`
+                        }
+                      >
+                        <RefreshCw
+                          className={`w-3.5 h-3.5 ${
+                            isTogglingSync ? 'animate-spin motion-reduce:animate-none' : ''
+                          }`}
+                          aria-hidden="true"
+                        />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+          <div>
+            <div className="flex items-center justify-between px-3">
+              <span className="text-[11px] font-semibold tracking-wider text-fg-muted uppercase">
+                Quick Filters
+              </span>
+              <button
+                onClick={() => {
+                  closeNavDrawer(false);
+                  setShowAddFilterModal(true);
+                }}
+                className="flex items-center gap-1 text-[11px] text-blue-600 hover:text-blue-700 font-semibold cursor-pointer select-none px-1 py-0.5 rounded hover:bg-blue-50 transition-colors"
+                title="Add custom file filter"
+              >
+                <Plus className="w-3 h-3" />
+                <span>Add</span>
+              </button>
+            </div>
+            <div className="mt-1.5 space-y-0.5">
+              {allQuickFilters.map((filter) => {
+                const isActive = activeFilterId === filter.id && currentView === 'explorer';
+                return (
+                  <div
+                    key={filter.id}
+                    className="group flex items-center justify-between rounded-lg transition-colors"
+                  >
+                    <button
+                      type="button"
+                      aria-pressed={isActive}
+                      onClick={() => {
+                        setCurrentView('explorer');
+                        setSoleSeedFilterHashes(null);
+                        setShowPendingDeletionOnly(false);
+                        const nextFilterId = activeFilterId === filter.id ? null : filter.id;
+                        setActiveFilterId(nextFilterId);
+                        if (nextFilterId !== null) {
+                          setSearchScope('all');
+                        } else if (!showAllFavorites) {
+                          setSearchScope('folder');
+                        }
+                        closeNavDrawer(true);
+                      }}
+                      className={`flex-1 flex items-center gap-2 px-3 py-1.5 text-xs rounded-lg transition-colors text-left truncate cursor-pointer select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-1 ${
+                        isActive
+                          ? 'bg-blue-50 text-blue-700 font-semibold ring-1 ring-blue-200'
+                          : 'text-gray-600 hover:bg-gray-100'
+                      }`}
+                      title={
+                        isActive
+                          ? `Active: ${filter.name} (${filter.extensions.join(', ')}). Click to clear.`
+                          : `Filter by ${filter.extensions.join(', ')}`
+                      }
+                    >
+                      <Funnel className={`w-3.5 h-3.5 shrink-0 ${isActive ? 'text-blue-600' : 'text-fg-icon'}`} />
+                      <span className="truncate">{filter.name}</span>
+                      {isActive && (
+                        <span className="ml-auto text-[10px] bg-blue-100 text-blue-700 px-1.5 py-0.2 rounded font-mono">
+                          active
+                        </span>
+                      )}
+                    </button>
+                    {filter.isCustom && (
+                      <IconButton
+                        label={`Delete custom filter ${filter.name}`}
+                        title={`Delete custom filter "${filter.name}"`}
+                        onClick={(e) => handleDeleteCustomFilter(filter.id, filter.name, e)}
+                        className="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 text-fg-icon hover:text-rose-600 focus-visible:text-rose-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 focus-visible:ring-offset-1 rounded transition-opacity cursor-pointer select-none mr-1"
+                      >
+                        <Trash className="w-3 h-3" />
+                      </IconButton>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          <div>
+            <span className="px-3 text-[11px] font-semibold tracking-wider text-fg-muted uppercase">
+              Configuration
+            </span>
+            <div className="mt-1.5 space-y-0.5">
+              <button
+                type="button"
+                aria-current={currentView === 'settings' ? 'page' : undefined}
+                onClick={() => {
+                  openSettingsSection('storage-cache');
+                  closeNavDrawer(true);
+                }}
+                className={`w-full flex items-center gap-2.5 px-3 py-2 text-xs rounded-lg transition-colors cursor-pointer select-none ${
+                  currentView === 'settings'
+                    ? 'bg-blue-50 text-blue-700 font-semibold ring-1 ring-blue-200'
+                    : 'text-gray-600 hover:bg-gray-100'
+                }`}
+                title="Configure cache, bandwidth, network, workspaces, and backups"
+              >
+                <Settings className={`w-4 h-4 shrink-0 ${currentView === 'settings' ? 'text-blue-600' : 'text-fg-icon'}`} />
+                <span className="truncate">Settings</span>
+              </button>
+            </div>
+          </div>
+        </nav>
+      </div>
+
+      {/* Accessibility / Motion Preference Toggle */}
+      <div className="px-3 pt-4 mt-4 border-t border-gray-200">
+        <button
+          type="button"
+          role="switch"
+          aria-checked={reduceMotion}
+          onClick={() => setReduceMotion((prev) => !prev)}
+          className="w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg text-xs text-gray-700 hover:bg-gray-100 transition-colors cursor-pointer select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+          title="Stop all continuous animations and transitions across the workspace"
+        >
+          <span className="font-medium truncate">Reduce motion</span>
+          <span
+            aria-hidden="true"
+            className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${
+              reduceMotion ? 'bg-blue-600' : 'bg-gray-300'
+            }`}
+          >
+            <span
+              className={`inline-block h-3 w-3 transform rounded-full bg-white shadow transition-transform ${
+                reduceMotion ? 'translate-x-3.5' : 'translate-x-0.5'
+              }`}
+            />
+          </span>
+        </button>
+      </div>
+    </>
+  );
 
   return (
     <div className="flex flex-col min-h-screen w-full md:h-screen md:overflow-hidden bg-gray-50 text-gray-900">
@@ -2941,10 +3563,10 @@ export default function App() {
               } catch (err) {
                 console.warn('Failed to refresh swarm catalog:', err);
               }
-              await loadWorkspaces();
+              await loadWorkspaces(true);
               await loadWorkspaceFiles();
               await refetchStats();
-              await refreshNetworkProfile();
+              await refreshNetworkProfile(true);
               setIsRefreshing(false);
             }}
             className="p-1.5 hover:bg-gray-100 rounded-lg text-gray-500 hover:text-gray-700 transition-colors cursor-pointer select-none"
@@ -2980,413 +3602,63 @@ export default function App() {
 
       {/* Main Body */}
       <div className="flex-1 flex flex-col md:flex-row md:overflow-hidden relative">
-        {/* Narrow-viewport drawer backdrop */}
-        {isNavDrawerOpen && (
-          <div
-            aria-hidden="true"
-            onClick={() => closeNavDrawer(true)}
-            className="md:hidden fixed inset-0 bg-black/40 z-[45]"
-          />
+        {/* Left Sidebar (Desktop) & Radix Modal Navigation Drawer (Mobile) — Wave 3.2 */}
+        {isNavDrawerOpen ? (
+          <Dialog.Root
+            open={isNavDrawerOpen}
+            onOpenChange={(open) => {
+              if (!open) closeNavDrawer(true);
+            }}
+            modal
+          >
+            <Dialog.Portal>
+              <Dialog.Overlay className="md:hidden fixed inset-0 bg-black/40 z-[45]" />
+              <Dialog.Content
+                id="workspace-navigation-drawer"
+                ref={navDrawerRef as React.RefObject<HTMLDivElement>}
+                aria-modal="true"
+                aria-label="Workspace navigation"
+                aria-describedby={undefined}
+                onOpenAutoFocus={(event) => {
+                  event.preventDefault();
+                  navCloseButtonRef.current?.focus();
+                }}
+                onCloseAutoFocus={(event) => {
+                  if (navToggleRef.current?.isConnected) {
+                    event.preventDefault();
+                    navToggleRef.current.focus();
+                  }
+                }}
+                onEscapeKeyDown={(event) => {
+                  event.stopPropagation();
+                  if (renamingWorkspaceDb !== null) {
+                    event.preventDefault();
+                    handleCancelRenameWorkspace();
+                  }
+                }}
+                onKeyDown={(event) => {
+                  if (event.key !== 'Tab') {
+                    event.stopPropagation();
+                  }
+                }}
+                className="fixed inset-y-0 left-0 z-50 flex w-64 max-w-[85vw] shadow-xl bg-gray-50 border-r border-gray-200 flex-col justify-between py-4 shrink-0 overflow-y-auto"
+              >
+                <Dialog.Title className="sr-only" aria-hidden="true">
+                  Workspace Navigation
+                </Dialog.Title>
+                {sidebarNavContent}
+              </Dialog.Content>
+            </Dialog.Portal>
+          </Dialog.Root>
+        ) : (
+          <aside
+            id="workspace-navigation-drawer"
+            ref={navDrawerRef}
+            className="hidden md:static md:z-auto md:flex md:w-60 md:max-w-none md:shadow-none bg-gray-50 border-r border-gray-200 flex-col justify-between py-4 shrink-0 overflow-y-auto"
+          >
+            {sidebarNavContent}
+          </aside>
         )}
-
-        {/* Left Sidebar / Responsive Navigation Drawer */}
-        <aside
-          id="workspace-navigation-drawer"
-          ref={navDrawerRef}
-          role={isNavDrawerOpen ? 'dialog' : undefined}
-          aria-modal={isNavDrawerOpen ? 'true' : undefined}
-          aria-label={isNavDrawerOpen ? 'Workspace navigation' : undefined}
-          tabIndex={-1}
-          className={`${
-            isNavDrawerOpen
-              ? 'fixed inset-y-0 left-0 z-50 flex w-64 max-w-[85vw] shadow-xl'
-              : 'hidden'
-          } md:static md:z-auto md:flex md:w-60 md:max-w-none md:shadow-none bg-gray-50 border-r border-gray-200 flex-col justify-between py-4 shrink-0 overflow-y-auto`}
-        >
-          <div className="space-y-6">
-            <div className="md:hidden flex items-center justify-between px-3 pb-2 border-b border-gray-200">
-              <span className="text-xs font-bold text-gray-900">Workspace Navigation</span>
-              <button
-                ref={navCloseButtonRef}
-                type="button"
-                aria-label="Close workspace navigation"
-                onClick={() => closeNavDrawer(true)}
-                className="target-min p-1 rounded-lg text-gray-600 hover:bg-gray-200 hover:text-gray-900 transition-colors cursor-pointer select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
-              >
-                <X className="w-4 h-4" aria-hidden="true" />
-              </button>
-            </div>
-
-            <nav aria-label="Workspace navigation" className="space-y-6">
-              <div>
-                <div className="flex items-center justify-between px-3">
-                  <div className="flex items-center gap-1.5 min-w-0">
-                    <span className="text-[11px] font-semibold tracking-wider text-fg-muted uppercase">
-                      Workspaces
-                    </span>
-                    {workspaces.filter((w) => w.is_active || w.sync_enabled).length > 1 && (
-                      <span
-                        className="px-1.5 py-0.5 text-[10px] font-semibold rounded-full bg-emerald-100 text-emerald-700 shrink-0"
-                        title="Multiple workspaces are syncing simultaneously in the background"
-                      >
-                        {workspaces.filter((w) => w.is_active || w.sync_enabled).length} syncing
-                      </span>
-                    )}
-                  </div>
-                  <button
-                    type="button"
-                    aria-label="Join or create workspace"
-                    onClick={() => {
-                      openSettingsSection('workspaces');
-                      closeNavDrawer(true);
-                    }}
-                    className="flex items-center gap-1 text-[11px] text-blue-600 hover:text-blue-700 font-semibold cursor-pointer select-none px-1 py-0.5 rounded hover:bg-blue-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
-                    title="Join or create a workspace"
-                  >
-                    <Plus className="w-3 h-3" aria-hidden="true" />
-                    <span>Join</span>
-                  </button>
-                </div>
-                <div className="mt-1.5 space-y-1 px-2">
-                  {(workspaces.length > 0
-                    ? workspaces
-                    : [
-                        {
-                          network_secret: '',
-                          display_name: activeWorkspaceName,
-                          db_file: 'p2pstud.db',
-                          file_count: files.length,
-                          seedable_file_count: 0,
-                          is_active: true,
-                          sync_enabled: true,
-                        },
-                      ]
-                  ).map((ws) => {
-                    const isPrivate = ws.network_secret !== '';
-                    const dbKey = ws.db_file || '__default__';
-                    const safeLabel = getSafeWorkspaceLabel(ws);
-                    const isPending = switchingWorkspaceDb === dbKey;
-                    const isSwitchBusy = switchingWorkspaceDb !== null || togglingSyncDb !== null;
-                    const isCurrentWorkspace = ws.is_active;
-                    const isSyncing = Boolean(ws.is_active || ws.sync_enabled);
-                    const isTogglingSync = togglingSyncDb === dbKey;
-                    const isRenamingThis = isPrivate && renamingWorkspaceDb === dbKey;
-                    if (isRenamingThis) {
-                      return (
-                        <form
-                          key={dbKey}
-                          onSubmit={(e) => {
-                            e.preventDefault();
-                            handleSaveRenameWorkspace(ws);
-                          }}
-                          className="flex items-center gap-1 rounded-lg border border-indigo-300 bg-white px-2 py-1.5"
-                        >
-                          <input
-                            type="text"
-                            aria-label="Workspace name"
-                            maxLength={64}
-                            autoFocus
-                            disabled={savingWorkspaceRename}
-                            value={renameWorkspaceDraft}
-                            onChange={(e) => setRenameWorkspaceDraft(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Escape') {
-                                e.preventDefault();
-                                handleCancelRenameWorkspace();
-                              }
-                            }}
-                            placeholder="Workspace name"
-                            className="flex-1 min-w-0 text-xs bg-transparent text-slate-900 placeholder-slate-400"
-                          />
-                          <button
-                            type="submit"
-                            aria-label="Save workspace name"
-                            disabled={savingWorkspaceRename}
-                            className="p-1 rounded text-indigo-600 hover:bg-indigo-50 cursor-pointer disabled:opacity-50"
-                            title="Save workspace name"
-                          >
-                            <Check className="w-3.5 h-3.5" aria-hidden="true" />
-                          </button>
-                          <button
-                            type="button"
-                            aria-label="Cancel rename"
-                            disabled={savingWorkspaceRename}
-                            onClick={handleCancelRenameWorkspace}
-                            className="p-1 rounded text-slate-400 hover:text-slate-600 hover:bg-slate-100 cursor-pointer disabled:opacity-50"
-                            title="Cancel"
-                          >
-                            <X className="w-3.5 h-3.5" aria-hidden="true" />
-                          </button>
-                        </form>
-                      );
-                    }
-                    return (
-                      <div
-                        key={dbKey}
-                        className={`flex items-center gap-1 rounded-lg border transition-colors ${
-                          isCurrentWorkspace
-                            ? 'bg-indigo-50/90 border-indigo-200/80'
-                            : isSyncing
-                              ? 'border-emerald-200/70 bg-emerald-50/30 hover:bg-emerald-50/60'
-                              : 'border-transparent hover:bg-gray-100'
-                        } ${isSwitchBusy && !isPending ? 'opacity-60' : ''}`}
-                      >
-                        <button
-                          type="button"
-                          disabled={isSwitchBusy}
-                          aria-current={
-                            isCurrentWorkspace && currentView === 'explorer' ? 'page' : undefined
-                          }
-                          onClick={() => {
-                            if (isCurrentWorkspace) {
-                              setCurrentView('explorer');
-                              handleNavigateBreadcrumbs(0);
-                              closeNavDrawer(true);
-                            } else {
-                              handleSwitchWorkspace(ws);
-                            }
-                          }}
-                          className="flex-1 min-w-0 text-left px-2.5 py-2 rounded-lg cursor-pointer select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-1 disabled:cursor-wait"
-                          title={
-                            isCurrentWorkspace
-                              ? `Active workspace: ${safeLabel} (${isPrivate ? 'Private' : 'Public'})`
-                              : `Switch to ${safeLabel} (${isPrivate ? 'Private' : 'Public'})`
-                          }
-                        >
-                          <div className="flex items-center justify-between gap-1.5">
-                            <div className="flex items-center gap-2 min-w-0">
-                              {isPending ? (
-                                <LoaderCircle
-                                  className="w-3.5 h-3.5 text-indigo-600 animate-spin motion-reduce:animate-none shrink-0"
-                                  aria-hidden="true"
-                                />
-                              ) : isPrivate ? (
-                                <Lock
-                                  className={`w-3.5 h-3.5 shrink-0 ${
-                                    isCurrentWorkspace ? 'text-indigo-600' : 'text-slate-500'
-                                  }`}
-                                  aria-hidden="true"
-                                />
-                              ) : (
-                                <Globe
-                                  className={`w-3.5 h-3.5 shrink-0 ${
-                                    isCurrentWorkspace ? 'text-indigo-600' : 'text-slate-500'
-                                  }`}
-                                  aria-hidden="true"
-                                />
-                              )}
-                              <span
-                                className={`text-xs truncate ${
-                                  isCurrentWorkspace
-                                    ? 'font-semibold text-indigo-700'
-                                    : 'font-medium text-slate-700'
-                                }`}
-                              >
-                                {safeLabel}
-                              </span>
-                            </div>
-                            <span
-                              className={`px-1.5 py-0.5 text-[10px] font-medium rounded-full shrink-0 ${
-                                isPrivate
-                                  ? isCurrentWorkspace
-                                    ? 'bg-indigo-100 text-indigo-700'
-                                    : 'bg-slate-200/80 text-slate-600'
-                                  : 'bg-amber-100/80 text-amber-800'
-                              }`}
-                            >
-                              {isPrivate ? 'Private' : 'Public'}
-                            </span>
-                          </div>
-                          <div
-                            className={`pl-5 mt-0.5 text-[11px] flex items-center gap-1.5 ${
-                              isCurrentWorkspace ? 'text-slate-500' : 'text-slate-400'
-                            }`}
-                          >
-                            <span>
-                              {isPending
-                                ? 'Switching...'
-                                : `${ws.file_count} ${ws.file_count === 1 ? 'file' : 'files'}`}
-                            </span>
-                            {!isCurrentWorkspace && isSyncing && !isPending && (
-                              <span className="text-[10px] font-medium text-emerald-700">
-                                • Syncing
-                              </span>
-                            )}
-                          </div>
-                        </button>
-                        {isPrivate && (
-                          <button
-                            type="button"
-                            aria-label="Rename workspace"
-                            disabled={isSwitchBusy || savingWorkspaceRename}
-                            onClick={() => handleStartRenameWorkspace(ws)}
-                            className={`p-1.5 rounded-md transition-colors cursor-pointer shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:opacity-50 text-slate-400 hover:text-indigo-600 hover:bg-indigo-100/60 ${
-                              isCurrentWorkspace ? 'mr-1.5' : ''
-                            }`}
-                            title={`Rename ${safeLabel}`}
-                          >
-                            <Pencil className="w-3 h-3" aria-hidden="true" />
-                          </button>
-                        )}
-                        {!isCurrentWorkspace && (
-                          <button
-                            type="button"
-                            role="switch"
-                            aria-checked={isSyncing}
-                            aria-label={`${isSyncing ? 'Pause' : 'Enable'} background sync for ${safeLabel}`}
-                            disabled={isSwitchBusy}
-                            onClick={() => handleToggleWorkspaceSync(ws)}
-                            className={`mr-1.5 p-1.5 rounded-md transition-colors cursor-pointer shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:opacity-50 ${
-                              isSyncing
-                                ? 'text-emerald-600 bg-emerald-100/80 hover:bg-emerald-200/70'
-                                : 'text-slate-400 hover:text-slate-600 hover:bg-slate-200/60'
-                            }`}
-                            title={
-                              isSyncing
-                                ? `Background sync active for ${safeLabel} (click to pause)`
-                                : `Enable background sync for ${safeLabel}`
-                            }
-                          >
-                            <RefreshCw
-                              className={`w-3.5 h-3.5 ${
-                                isTogglingSync ? 'animate-spin motion-reduce:animate-none' : ''
-                              }`}
-                              aria-hidden="true"
-                            />
-                          </button>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-              <div>
-                <div className="flex items-center justify-between px-3">
-                  <span className="text-[11px] font-semibold tracking-wider text-fg-muted uppercase">
-                    Quick Filters
-                  </span>
-                  <button
-                    onClick={() => {
-                      closeNavDrawer(false);
-                      setShowAddFilterModal(true);
-                    }}
-                    className="flex items-center gap-1 text-[11px] text-blue-600 hover:text-blue-700 font-semibold cursor-pointer select-none px-1 py-0.5 rounded hover:bg-blue-50 transition-colors"
-                    title="Add custom file filter"
-                  >
-                    <Plus className="w-3 h-3" />
-                    <span>Add</span>
-                  </button>
-                </div>
-                <div className="mt-1.5 space-y-0.5">
-                  {allQuickFilters.map((filter) => {
-                    const isActive = activeFilterId === filter.id && currentView === 'explorer';
-                    return (
-                      <div
-                        key={filter.id}
-                        className="group flex items-center justify-between rounded-lg transition-colors"
-                      >
-                        <button
-                          type="button"
-                          aria-pressed={isActive}
-                          onClick={() => {
-                            setCurrentView('explorer');
-                            const nextFilterId = activeFilterId === filter.id ? null : filter.id;
-                            setActiveFilterId(nextFilterId);
-                            if (nextFilterId !== null) {
-                              setSearchScope('all');
-                            } else if (!showAllFavorites) {
-                              setSearchScope('folder');
-                            }
-                            closeNavDrawer(true);
-                          }}
-                          className={`flex-1 flex items-center gap-2 px-3 py-1.5 text-xs rounded-lg transition-colors text-left truncate cursor-pointer select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-1 ${
-                            isActive
-                              ? 'bg-blue-50 text-blue-700 font-semibold ring-1 ring-blue-200'
-                              : 'text-gray-600 hover:bg-gray-100'
-                          }`}
-                          title={
-                            isActive
-                              ? `Active: ${filter.name} (${filter.extensions.join(', ')}). Click to clear.`
-                              : `Filter by ${filter.extensions.join(', ')}`
-                          }
-                        >
-                          <Funnel className={`w-3.5 h-3.5 shrink-0 ${isActive ? 'text-blue-600' : 'text-fg-icon'}`} />
-                          <span className="truncate">{filter.name}</span>
-                          {isActive && (
-                            <span className="ml-auto text-[10px] bg-blue-100 text-blue-700 px-1.5 py-0.2 rounded font-mono">
-                              active
-                            </span>
-                          )}
-                        </button>
-                        {filter.isCustom && (
-                          <IconButton
-                            label={`Delete custom filter ${filter.name}`}
-                            title={`Delete custom filter "${filter.name}"`}
-                            onClick={(e) => handleDeleteCustomFilter(filter.id, filter.name, e)}
-                            className="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 text-fg-icon hover:text-rose-600 focus-visible:text-rose-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 focus-visible:ring-offset-1 rounded transition-opacity cursor-pointer select-none mr-1"
-                          >
-                            <Trash className="w-3 h-3" />
-                          </IconButton>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-
-              <div>
-                <span className="px-3 text-[11px] font-semibold tracking-wider text-fg-muted uppercase">
-                  Configuration
-                </span>
-                <div className="mt-1.5 space-y-0.5">
-                  <button
-                    type="button"
-                    aria-current={currentView === 'settings' ? 'page' : undefined}
-                    onClick={() => {
-                      openSettingsSection('storage-cache');
-                      closeNavDrawer(true);
-                    }}
-                    className={`w-full flex items-center gap-2.5 px-3 py-2 text-xs rounded-lg transition-colors cursor-pointer select-none ${
-                      currentView === 'settings'
-                        ? 'bg-blue-50 text-blue-700 font-semibold ring-1 ring-blue-200'
-                        : 'text-gray-600 hover:bg-gray-100'
-                    }`}
-                    title="Configure cache, bandwidth, network, workspaces, and backups"
-                  >
-                    <Settings className={`w-4 h-4 shrink-0 ${currentView === 'settings' ? 'text-blue-600' : 'text-fg-icon'}`} />
-                    <span className="truncate">Settings</span>
-                  </button>
-                </div>
-              </div>
-            </nav>
-          </div>
-
-          {/* Accessibility / Motion Preference Toggle */}
-          <div className="px-3 pt-4 mt-4 border-t border-gray-200">
-            <button
-              type="button"
-              role="switch"
-              aria-checked={reduceMotion}
-              onClick={() => setReduceMotion((prev) => !prev)}
-              className="w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg text-xs text-gray-700 hover:bg-gray-100 transition-colors cursor-pointer select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
-              title="Stop all continuous animations and transitions across the workspace"
-            >
-              <span className="font-medium truncate">Reduce motion</span>
-              <span
-                aria-hidden="true"
-                className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${
-                  reduceMotion ? 'bg-blue-600' : 'bg-gray-300'
-                }`}
-              >
-                <span
-                  className={`inline-block h-3 w-3 transform rounded-full bg-white shadow transition-transform ${
-                    reduceMotion ? 'translate-x-3.5' : 'translate-x-0.5'
-                  }`}
-                />
-              </span>
-            </button>
-          </div>
-        </aside>
 
         {/* Center / Content Area */}
         <main
@@ -3440,6 +3712,47 @@ export default function App() {
                     Retry
                   </button>
                 </StatusBanner>
+              )}
+              {soleSeedFilterHashes && soleSeedFilterHashes.size > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 bg-amber-50/90 border-b border-amber-200 text-xs">
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
+                    <span className="text-amber-900 font-semibold">
+                      Showing Sole-Seed Files across all folders
+                    </span>
+                    <span className="text-amber-700 text-[11px]">· {currentDisplayFiles.length} file(s)</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSoleSeedFilterHashes(null);
+                      setSearchScope('folder');
+                    }}
+                    className="text-xs text-amber-800 hover:text-amber-950 font-semibold cursor-pointer hover:underline"
+                  >
+                    ✕ Show All Files
+                  </button>
+                </div>
+              )}
+              {showPendingDeletionOnly && (
+                <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 bg-red-50/90 border-b border-red-200 text-xs">
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
+                    <Shield className="w-3.5 h-3.5 text-red-600 shrink-0" aria-hidden="true" />
+                    <span className="text-red-900 font-semibold">
+                      Reviewing Pending Community Deletion Files
+                    </span>
+                    <span className="text-red-700 text-[11px]">· {currentDisplayFiles.length} file(s)</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowPendingDeletionOnly(false);
+                      setSearchScope('folder');
+                    }}
+                    className="text-xs text-red-800 hover:text-red-950 font-semibold cursor-pointer hover:underline"
+                  >
+                    ✕ Show All Files
+                  </button>
+                </div>
               )}
               {activeFilter && (
                 <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 bg-blue-50/80 border-b border-blue-200/80 text-xs">
@@ -3576,6 +3889,52 @@ export default function App() {
             </ViewerErrorBoundary>
           )}
 
+          {currentView === 'image' && previewFile && (
+            <ViewerErrorBoundary
+              viewerName="Image viewer"
+              resetKey={`image-${previewFile.hash}-${viewerRetryKey}`}
+              onRetry={handleRetryImageViewer}
+              onClose={() => setCurrentView('explorer')}
+            >
+              <Suspense fallback={<ViewerLoadingFallback label="Loading image viewer..." />}>
+                <LazyImageViewer
+                  hash={previewFile.hash}
+                  fileName={previewFile.name}
+                  onDownload={() => void handleSaveAs(previewFile.hash)}
+                  onOpenExternal={() => void handleOpenExternal(previewFile.hash)}
+                  onClose={() => setCurrentView('explorer')}
+                />
+              </Suspense>
+            </ViewerErrorBoundary>
+          )}
+
+          {currentView === 'code' && previewFile && (
+            <ViewerErrorBoundary
+              viewerName="Code preview viewer"
+              resetKey={`code-${previewFile.hash}-${viewerRetryKey}`}
+              onRetry={handleRetryCodeViewer}
+              onClose={() => setCurrentView('explorer')}
+            >
+              <Suspense fallback={<ViewerLoadingFallback label="Loading code preview..." />}>
+                <LazyCodePreviewViewer
+                  hash={previewFile.hash}
+                  fileName={previewFile.name}
+                  onDownload={() => void handleSaveAs(previewFile.hash)}
+                  onClose={() => setCurrentView('explorer')}
+                />
+              </Suspense>
+            </ViewerErrorBoundary>
+          )}
+
+          {currentView === 'office' && previewFile && (
+            <OfficeDocumentPreview
+              file={previewFile}
+              onOpenExternal={() => void handleOpenExternal(previewFile.hash)}
+              onSaveAs={() => void handleSaveAs(previewFile.hash)}
+              onClose={() => setCurrentView('explorer')}
+            />
+          )}
+
           {currentView === 'settings' && (
             <SettingsWorkbench
               stats={stats}
@@ -3583,19 +3942,20 @@ export default function App() {
               onBackToFiles={() => setCurrentView('explorer')}
               onRerunOnboarding={() => setShowOnboardingModal(true)}
               targetSection={settingsSection}
+              targetCardId={settingsCardId}
               targetSectionNonce={settingsSectionNonce}
               hasActiveTransfer={hasActiveTransfer}
             />
           )}
         </main>
 
-        {/* Shared Bottom-Right Overlay Stack (Toasts, Update Card, Upload Queue) */}
+        {/* Shared Bottom-Right Overlay Stack (Update Card, Upload Queue; toasts rendered by Sonner) */}
         <OverlayStack
-          visibleToasts={visibleToasts}
-          queuedToastCount={queuedToastCount}
-          onDismissToast={dismissToast}
-          onPauseToast={pauseToast}
-          onResumeToast={resumeToast}
+          visibleToasts={[]}
+          queuedToastCount={0}
+          onDismissToast={() => {}}
+          onPauseToast={() => {}}
+          onResumeToast={() => {}}
           availableUpdate={availableUpdate}
           downloadProgress={downloadProgress}
           isUpdatingNow={isUpdatingNow}
@@ -3606,6 +3966,7 @@ export default function App() {
           onDismissUpload={handleDismissUpload}
           onRetryUpload={handleRetryUpload}
           onClearUploadQueue={handleClearUploadQueue}
+          bottomOffsetForBatchBar={visibleSelectedExplorerCount > 0}
         />
       </div>
 
@@ -3667,13 +4028,20 @@ export default function App() {
                   ? 'Sole Seed Shutdown Warning'
                   : 'Exit P2P Workspace'}
               </h3>
-              <p id="quit-modal-description" className="text-xs text-gray-600 mt-1 leading-relaxed">
-                {isUpdatePending
-                  ? 'A downloaded update is ready to install. Do you want to apply it now and restart, or close without installing?'
-                  : soleSeedsOnQuit.length > 0
-                  ? `Warning: You are currently the ONLY active online seed for ${soleSeedsOnQuit.length} course file(s). If you close the app now, these files will be unavailable to your peers until you return.`
-                  : 'Are you sure you want to exit P2PStud? Background seeding will stop.'}
-              </p>
+              <div id="quit-modal-description" className="text-xs text-gray-600 mt-1 leading-relaxed space-y-2">
+                <p>
+                  {isUpdatePending
+                    ? 'A downloaded update is ready to install. Do you want to apply it now and restart, or close without installing?'
+                    : soleSeedsOnQuit.length > 0
+                    ? `Warning: You are currently the ONLY active online seed for ${soleSeedsOnQuit.length} course file(s). If you close the app now, these files will be unavailable to your peers until you return.`
+                    : 'Are you sure you want to exit P2PStud? Background seeding will stop.'}
+                </p>
+                {isUpdatePending && soleSeedsOnQuit.length > 0 && (
+                  <p className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 font-medium">
+                    Warning: You are currently the ONLY active online seed for {soleSeedsOnQuit.length} course file(s). Restarting or closing now will make these files unavailable to your peers until you return.
+                  </p>
+                )}
+              </div>
             </div>
           </div>
 
@@ -3809,6 +4177,7 @@ export default function App() {
       {showOnboardingModal && (
         <OnboardingWizard
           isOpen={showOnboardingModal}
+          hasActiveTransfer={hasActiveTransfer}
           onComplete={() => {
             setShowOnboardingModal(false);
             setOnboardingComplete(true);

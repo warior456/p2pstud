@@ -25,6 +25,7 @@ import {
 import { getSafeWorkspaceLabel } from '../../types';
 import { ConnectionDoctor } from '../Onboarding/ConnectionDoctor';
 import { FormField, IconButton, PassphraseInput, StatusBanner } from '../ui';
+import { PublicSwarmSafetyNotice } from '../ui/PublicSwarmSafetyNotice';
 import { SaveStatusPill } from './SaveStatusPill';
 import { useNetworkSettingsData, type NetworkSettingsData } from './useNetworkSettingsData';
 
@@ -541,6 +542,7 @@ export const NetworkSecretCard: React.FC<{ data: NetworkSettingsData }> = ({ dat
     isWorkspaceBusy,
     hasActiveTransfer,
     workspaceGuardError,
+    secretFeedback,
     handleSaveSecret,
     secretInputRef,
   } = data;
@@ -611,6 +613,21 @@ export const NetworkSecretCard: React.FC<{ data: NetworkSettingsData }> = ({ dat
           )}
         </FormField>
 
+        <PublicSwarmSafetyNotice hasSecret={isPrivateSecret} theme="light" />
+
+        <StatusBanner
+          urgency={secretFeedback?.isError ? 'assertive' : 'polite'}
+          visible={Boolean(secretFeedback)}
+          keepMounted
+          className={`p-2.5 rounded-lg text-xs font-medium ${
+            secretFeedback?.isError
+              ? 'bg-red-50 text-red-700 border border-red-200'
+              : 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+          }`}
+        >
+          {secretFeedback?.msg}
+        </StatusBanner>
+
         <button
           type="submit"
           disabled={isWorkspaceBusy}
@@ -625,10 +642,10 @@ export const NetworkSecretCard: React.FC<{ data: NetworkSettingsData }> = ({ dat
 };
 
 export const SwarmRelayCard: React.FC<{ data: NetworkSettingsData }> = ({ data }) => {
-  const { relayUrl, setRelayUrl, savingRelay, handleSaveRelay, setPresetRelay } = data;
+  const { relayUrl, setRelayUrl, savingRelay, relayFeedback, handleSaveRelay, setPresetRelay } = data;
 
   return (
-    <div className="bg-white p-5 sm:p-6 rounded-xl border border-slate-200 shadow-xs space-y-4">
+    <div id="swarm-relay" className="bg-white p-5 sm:p-6 rounded-xl border border-slate-200 shadow-xs space-y-4 scroll-mt-4">
       <div className="flex items-center gap-2.5 border-b border-slate-100 pb-3">
         <Server className="w-5 h-5 text-blue-600" />
         <div>
@@ -664,6 +681,19 @@ export const SwarmRelayCard: React.FC<{ data: NetworkSettingsData }> = ({ data }
           )}
         </FormField>
 
+        <StatusBanner
+          urgency={relayFeedback?.isError ? 'assertive' : 'polite'}
+          visible={Boolean(relayFeedback)}
+          keepMounted
+          className={`p-2.5 rounded-lg text-xs font-medium ${
+            relayFeedback?.isError
+              ? 'bg-red-50 text-red-700 border border-red-200'
+              : 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+          }`}
+        >
+          {relayFeedback?.msg}
+        </StatusBanner>
+
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
@@ -695,6 +725,8 @@ export const WorkspacesCard: React.FC<{ data: NetworkSettingsData }> = ({ data }
     isWorkspaceBusy,
     hasActiveTransfer,
     workspaceGuardError,
+    workspaceFeedback,
+    dialogHost,
     transferSource,
     setTransferSource,
     transferTarget,
@@ -811,7 +843,7 @@ export const WorkspacesCard: React.FC<{ data: NetworkSettingsData }> = ({ data }
         <IconButton
           label="Refresh database list"
           title="Refresh workspaces"
-          onClick={fetchDatabases}
+          onClick={() => void fetchDatabases(true)}
           className="p-1.5 hover:bg-slate-100 rounded-lg text-slate-400 hover:text-slate-600 transition shrink-0"
         >
           <RefreshCw className="w-4 h-4" />
@@ -826,6 +858,19 @@ export const WorkspacesCard: React.FC<{ data: NetworkSettingsData }> = ({ data }
       >
         {workspaceGuardError ||
           'Workspace switching is paused while an upload or archive import is in progress.'}
+      </StatusBanner>
+
+      <StatusBanner
+        urgency={workspaceFeedback?.isError ? 'assertive' : 'polite'}
+        visible={Boolean(workspaceFeedback)}
+        keepMounted
+        className={`p-2.5 rounded-lg text-xs font-medium ${
+          workspaceFeedback?.isError
+            ? 'bg-red-50 text-red-700 border border-red-200'
+            : 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+        }`}
+      >
+        {workspaceFeedback?.msg}
       </StatusBanner>
 
       {databases.length === 0 ? (
@@ -848,7 +893,7 @@ export const WorkspacesCard: React.FC<{ data: NetworkSettingsData }> = ({ data }
             </button>
             <button
               type="button"
-              onClick={fetchDatabases}
+              onClick={() => void fetchDatabases(true)}
               className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition cursor-pointer shadow-2xs"
             >
               <RefreshCw className="w-3.5 h-3.5" />
@@ -1179,6 +1224,7 @@ export const WorkspacesCard: React.FC<{ data: NetworkSettingsData }> = ({ data }
           </button>
         </div>
       )}
+      {dialogHost}
     </div>
   );
 };

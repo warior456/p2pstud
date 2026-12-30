@@ -234,11 +234,10 @@ describe('FileTree & FileRow Selection Performance and Memoization', () => {
 
     render(<ControlledHarness />);
 
-    // Initial mount renders every row once
+    // Initial mount renders virtualized slice (fewer than all 50 rows, > 15 visible rows)
     expect(treeRenderCount).toBe(1);
-    for (const file of files) {
-      expect(rowRenderCounts.get(file.hash)).toBe(1);
-    }
+    expect(rowRenderCounts.size).toBeGreaterThan(15);
+    expect(rowRenderCounts.size).toBeLessThan(50);
 
     // Triggering unrelated parent state should NOT re-render FileTree or any FileRow
     rowRenderCounts.clear();
@@ -247,8 +246,8 @@ describe('FileTree & FileRow Selection Performance and Memoization', () => {
     expect(treeRenderCount).toBe(beforeUnrelatedTreeRenders);
     expect(rowRenderCounts.size).toBe(0);
 
-    // Toggling one checkbox should re-render ONLY that row (0 sibling re-renders)
-    const targetFile = files[17];
+    // Toggling one visible checkbox should re-render ONLY that row (0 sibling re-renders)
+    const targetFile = files[5];
     const checkbox = screen.getByRole('checkbox', { name: `Select ${targetFile.name}` });
     fireEvent.click(checkbox);
 
@@ -305,15 +304,18 @@ describe('FileTree & FileRow Selection Performance and Memoization', () => {
 
       const { container } = render(<BenchmarkHarness />);
 
-      // 1. Measure single-row toggle render count on 2,000 rows
+      // Verify virtualization: 2,000 files renders only the visible window (< 60 rows)
+      expect(rowRenderCounts.size).toBeLessThan(60);
+
+      // 1. Measure single-row toggle render count on 2,000 virtualized rows
       rowRenderCounts.clear();
-      const targetCheckbox = screen.getByRole('checkbox', { name: `Select ${files[1000].name}` });
+      const targetCheckbox = screen.getByRole('checkbox', { name: `Select ${files[5].name}` });
       const tToggle0 = performance.now();
       fireEvent.click(targetCheckbox);
       const singleToggleMs = performance.now() - tToggle0;
       const toggledRowsRendered = rowRenderCounts.size;
       expect(toggledRowsRendered).toBe(1);
-      expect(rowRenderCounts.get(files[1000].hash)).toBe(1);
+      expect(rowRenderCounts.get(files[5].hash)).toBe(1);
 
       // 2. Measure Select All atomic dispatch time & state update count on 2,000 files
       stateUpdateCount = 0;
@@ -367,7 +369,6 @@ describe('FileTree & FileRow Selection Performance and Memoization', () => {
   );
 
   it('resolves batch delete and batch download accurately in App using indexed lookups', async () => {
-    const confirmMock = vi.spyOn(window, 'confirm').mockReturnValue(true);
     const mockedInvoke = vi.mocked(invoke);
     const myNodeId = 'a'.repeat(64);
     const otherNodeId = 'b'.repeat(64);
@@ -457,18 +458,11 @@ describe('FileTree & FileRow Selection Performance and Memoization', () => {
       expect(downloadCalls).toHaveLength(2);
     });
 
-    // Batch Delete reports accurate owned (1) and community (2) counts
+    // Batch Delete reports accurate owned (1) and community (2) counts via Radix confirmation dialog
     fireEvent.click(screen.getByRole('button', { name: /Delete \(1 owned\)/i }));
-    await waitFor(() => {
-      expect(confirmMock).toHaveBeenCalledWith(
-        expect.stringContaining('1 owned file(s) will be PERMANENTLY DELETED')
-      );
-      expect(confirmMock).toHaveBeenCalledWith(
-        expect.stringContaining('2 community file(s) will receive your DELETE VOTE')
-      );
-    });
-
-    confirmMock.mockRestore();
+    const dialog = await screen.findByRole('alertdialog', { name: /Confirm Batch Delete/i });
+    expect(dialog).toHaveTextContent('1 owned file(s) will be PERMANENTLY DELETED');
+    expect(dialog).toHaveTextContent('2 community file(s) will receive your DELETE VOTE');
   });
 
   it('prevents regression to linear activeSelected.includes, hashes.includes, or files.find scans', () => {

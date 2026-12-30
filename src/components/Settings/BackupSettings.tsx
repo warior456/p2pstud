@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { BackupArchiveInfo, UpdateInfo, UpdateDownloadProgress } from '../../types';
+import { BackupArchiveInfo, SoleSeedFile, UpdateInfo, UpdateDownloadProgress } from '../../types';
 import {
   FormField,
   PassphraseInput,
@@ -23,6 +23,7 @@ import {
   StatusBanner,
   TargetCheckbox,
 } from '../ui';
+import { useDialog } from '../Modals/DialogProvider';
 
 const MIN_BACKUP_PASSPHRASE_LENGTH = 12;
 
@@ -33,6 +34,7 @@ export function SoftwareUpdatesCard() {
   const [isDownloadingUpdate, setIsDownloadingUpdate] = useState<boolean>(false);
   const [downloadProgress, setDownloadProgress] = useState<UpdateDownloadProgress | null>(null);
   const [updateActionMsg, setUpdateActionMsg] = useState<string | null>(null);
+  const { confirm, notify, dialogHost } = useDialog();
 
   const fetchUpdateStatus = useCallback(async (isActive: () => boolean = () => true) => {
     try {
@@ -48,8 +50,8 @@ export function SoftwareUpdatesCard() {
       if (swarmInfo?.median_version) {
         setSwarmMedian(swarmInfo.median_version);
       }
-    } catch {
-      // ignore
+    } catch (err) {
+      console.warn('Could not fetch swarm version info:', err);
     }
   }, []);
 
@@ -109,10 +111,31 @@ export function SoftwareUpdatesCard() {
 
   const handleInstallAndRestart = async () => {
     try {
+      const soleSeeds = await invoke<SoleSeedFile[]>('get_sole_seed_files');
+      if (Array.isArray(soleSeeds) && soleSeeds.length > 0) {
+        const proceed = await confirm({
+          title: 'Sole-Seed Warning Before Restart',
+          message: `Warning: You are currently the ONLY active online seed for ${soleSeeds.length} course file(s). Restarting to install the update will temporarily make those files unavailable to peers.\n\nDo you want to restart and install the update now?`,
+          confirmLabel: 'Restart & Install Anyway',
+          cancelLabel: 'Cancel',
+          variant: 'warning',
+        });
+        if (!proceed) return;
+      }
+    } catch (err) {
+      const msg = `Could not verify sole-seed files before update: ${String(err)}`;
+      setUpdateActionMsg(msg);
+      notify(msg, { variant: 'error' });
+      return;
+    }
+
+    try {
       setUpdateActionMsg('Launching setup installer in the foreground...');
       await invoke('install_app_update');
     } catch (err) {
-      setUpdateActionMsg(`Install and restart failed: ${String(err)}`);
+      const msg = `Install and restart failed: ${String(err)}`;
+      setUpdateActionMsg(msg);
+      notify(msg, { variant: 'error' });
     }
   };
 
@@ -213,13 +236,14 @@ export function SoftwareUpdatesCard() {
       )}
 
       <StatusBanner
-        urgency={updateActionMsg?.toLowerCase().includes('failed') ? 'assertive' : 'polite'}
+        urgency={updateActionMsg?.toLowerCase().includes('failed') || updateActionMsg?.toLowerCase().includes('could not') ? 'assertive' : 'polite'}
         visible={Boolean(updateActionMsg)}
         keepMounted
         className="p-3 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-800 font-medium"
       >
         {updateActionMsg}
       </StatusBanner>
+      {dialogHost}
     </div>
   );
 }
@@ -522,6 +546,7 @@ export function RestoreBackupCard() {
   const [restoreMessage, setRestoreMessage] = useState<string | null>(null);
   const [restoreSuccess, setRestoreSuccess] = useState<boolean>(false);
   const inspectReqIdRef = useRef<number>(0);
+  const { confirm, dialogHost } = useDialog();
 
   const handleBrowseRestorePath = async () => {
     try {
@@ -576,7 +601,14 @@ export function RestoreBackupCard() {
       ? 'Warning: Restoring will overwrite your current workspace catalog database and node identity key with the backup. A safety copy of your current database will be preserved. Do you wish to proceed?'
       : 'Warning: Restoring will overwrite your current workspace catalog database with the backup. Your current node identity key will be kept, and a safety copy of your current database will be preserved. Do you wish to proceed?';
 
-    if (!confirm(confirmText)) {
+    const accepted = await confirm({
+      title: 'Confirm Backup Restore',
+      message: confirmText,
+      confirmLabel: 'Restore Backup',
+      cancelLabel: 'Cancel',
+      variant: 'warning',
+    });
+    if (!accepted) {
       return;
     }
 
@@ -770,6 +802,7 @@ export function RestoreBackupCard() {
           <span>{restoreMessage}</span>
         </StatusBanner>
       )}
+      {dialogHost}
     </div>
   );
 }

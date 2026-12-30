@@ -2,17 +2,26 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import {
-  NetworkProfileInfo,
   SsidRule,
   PeerInfo,
-  NetworkDatabaseInfo,
   TransferSummary,
   AppSettings,
   getSafeWorkspaceLabel,
 } from '../../types';
 import { useInterval } from '../../hooks/useInterval';
 import { useAutoSaveSetting } from '../../hooks/useAutoSaveSetting';
+import {
+  useSharedNetworkProfile,
+  useSharedWorkspaces,
+} from '../../hooks/useSharedWorkspaceState';
 import { areArraysEqual, areShallowEqual } from '../../utils/equality';
+import { useDialog } from '../Modals/DialogProvider';
+import {
+  joinOrSaveWorkspaceSecret,
+  switchWorkspaceDatabase,
+  setWorkspaceSyncEnabled,
+  renameWorkspaceDatabase,
+} from '../../utils/workspaceController';
 
 export interface UseNetworkSettingsOptions {
   pollDynamic?: boolean;
@@ -26,14 +35,27 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
   const mountedRef = useRef<boolean>(true);
   const workspaceActionBusyRef = useRef<boolean>(false);
   const [workspaceGuardError, setWorkspaceGuardError] = useState<string | null>(null);
+  const [secretFeedback, setSecretFeedback] = useState<{ msg: string; isError: boolean } | null>(null);
+  const [workspaceFeedback, setWorkspaceFeedback] = useState<{ msg: string; isError: boolean } | null>(null);
+  const [relayFeedback, setRelayFeedback] = useState<{ msg: string; isError: boolean } | null>(null);
+  const { confirm, notify, dialogHost } = useDialog();
 
   useEffect(() => {
     if (!hasActiveTransfer) {
       setWorkspaceGuardError(null);
     }
   }, [hasActiveTransfer]);
-  // Network Profile & Stealth
-  const [profileInfo, setProfileInfo] = useState<NetworkProfileInfo | null>(null);
+
+  // Shared deduplicated Network Profile & Workspaces state (Wave 3.5)
+  const {
+    networkProfile: profileInfo,
+    refreshNetworkProfile,
+  } = useSharedNetworkProfile();
+  const {
+    workspaces: databases,
+    refreshWorkspaces,
+  } = useSharedWorkspaces();
+
   const [ssidRules, setSsidRules] = useState<SsidRule[]>([]);
   const [newSsid, setNewSsid] = useState<string>('');
   const [newProfile, setNewProfile] = useState<'campus' | 'trusted'>('campus');
@@ -63,7 +85,6 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
   const [discoveryMsg, setDiscoveryMsg] = useState<string | null>(null);
 
   // Network Databases & Multi-Swarm Workspaces
-  const [databases, setDatabases] = useState<NetworkDatabaseInfo[]>([]);
   const [switchingDb, setSwitchingDb] = useState<string | null>(null);
   const [togglingSyncDb, setTogglingSyncDb] = useState<string | null>(null);
   const [renamingDb, setRenamingDb] = useState<string | null>(null);
@@ -72,6 +93,12 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
   const [transferring, setTransferring] = useState<boolean>(false);
   const [transferSummary, setTransferSummary] = useState<TransferSummary | null>(null);
   const secretInputRef = useRef<HTMLInputElement>(null);
+
+  // Monotonic request-ID guards (Wave 3.5)
+  const rulesReqIdRef = useRef<number>(0);
+  const settingsReqIdRef = useRef<number>(0);
+  const staticIdentityReqIdRef = useRef<number>(0);
+  const dynamicNetworkReqIdRef = useRef<number>(0);
 
   const focusNetworkSecretInput = useCallback(() => {
     const input = secretInputRef.current;
@@ -87,47 +114,48 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
     initialValue: 'auto',
     onSave: async (mode) => {
       await invoke('set_network_profile_override', { profile: mode });
-      const info = await invoke<NetworkProfileInfo>('get_network_profile');
-      if (info) {
-        setProfileInfo(info);
-      }
+      await refreshNetworkProfile(true);
       const rules = await invoke<SsidRule[]>('list_ssid_rules');
-      setSsidRules(rules || []);
+      if (mountedRef.current) {
+        setSsidRules(rules || []);
+      }
     },
     formatError: (err) => `Failed to set override: ${String(err)}`,
   });
 
+  // Sync overrideSetting whenever shared profile updates
+  useEffect(() => {
+    if (profileInfo) {
+      overrideSetting.syncValue(profileInfo.override_active || 'auto');
+    }
+  }, [profileInfo, overrideSetting.syncValue]);
+
   const fetchProfileAndRules = useCallback(async () => {
+    const reqId = ++rulesReqIdRef.current;
     try {
-      const info = await invoke<NetworkProfileInfo>('get_network_profile');
-      if (!mountedRef.current) return;
+      const info = await refreshNetworkProfile(false);
+      if (!mountedRef.current || rulesReqIdRef.current !== reqId) return;
       if (info) {
-        setProfileInfo(info);
         overrideSetting.syncValue(info.override_active || 'auto');
       }
 
       const rules = await invoke<SsidRule[]>('list_ssid_rules');
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || rulesReqIdRef.current !== reqId) return;
       setSsidRules(rules || []);
     } catch (err) {
       console.warn('Failed to load profile and rules:', err);
     }
-  }, [overrideSetting.syncValue]);
+  }, [overrideSetting.syncValue, refreshNetworkProfile]);
 
-  const fetchDatabases = useCallback(async () => {
-    try {
-      const list = await invoke<NetworkDatabaseInfo[]>('list_network_databases');
-      if (!mountedRef.current) return;
-      setDatabases(Array.isArray(list) ? list : []);
-    } catch (err) {
-      console.warn('Failed to list network databases:', err);
-    }
-  }, []);
+  const fetchDatabases = useCallback(async (force = false) => {
+    await refreshWorkspaces(force);
+  }, [refreshWorkspaces]);
 
   const loadSettingsOnce = useCallback(async () => {
+    const reqId = ++settingsReqIdRef.current;
     try {
       const settings = await invoke<AppSettings>('get_app_settings');
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || settingsReqIdRef.current !== reqId) return;
       if (settings?.relay_url) setRelayUrl(settings.relay_url);
       if (settings?.network_secret !== undefined) setNetworkSecret(settings.network_secret);
     } catch {
@@ -147,11 +175,12 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
   peersRef.current = peers;
 
   const loadStaticIdentity = useCallback(async () => {
+    const reqId = ++staticIdentityReqIdRef.current;
     const [idResult, topicResult] = await Promise.allSettled([
       invoke<string>('get_node_id'),
       invoke<string>('get_rendezvous_topic'),
     ]);
-    if (!mountedRef.current) return;
+    if (!mountedRef.current || staticIdentityReqIdRef.current !== reqId) return;
 
     if (idResult.status === 'fulfilled' && idResult.value && nodeIdRef.current !== idResult.value) {
       nodeIdRef.current = idResult.value;
@@ -168,12 +197,13 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
   }, []);
 
   const loadDynamicNetworkInfo = useCallback(async () => {
+    const reqId = ++dynamicNetworkReqIdRef.current;
     const [ticketResult, addrResult, peersResult] = await Promise.allSettled([
       invoke<string>('get_node_ticket'),
       invoke<string>('get_node_addr'),
       invoke<PeerInfo[]>('list_peers'),
     ]);
-    if (!mountedRef.current) return;
+    if (!mountedRef.current || dynamicNetworkReqIdRef.current !== reqId) return;
 
     if (
       ticketResult.status === 'fulfilled' &&
@@ -225,7 +255,7 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
     let active = true;
     fetchProfileAndRules();
     loadSettingsOnce();
-    fetchDatabases();
+    fetchDatabases(false);
     loadNetworkInfo();
 
     let unlistenReady: (() => void) | undefined;
@@ -244,7 +274,7 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
       .catch(() => {});
 
     listen('network-database-switched', () => {
-      fetchDatabases();
+      fetchDatabases(true);
       loadSettingsOnce();
       loadStaticIdentity();
       loadDynamicNetworkInfo();
@@ -259,7 +289,7 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
       .catch(() => {});
 
     listen('workspace-sync-updated', () => {
-      fetchDatabases();
+      fetchDatabases(true);
     })
       .then((unlisten) => {
         if (!active) {
@@ -344,31 +374,34 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
 
   const handleSaveSecret = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (hasActiveTransferRef.current) {
-      const msg =
-        'Cannot switch workspaces or change network secret while an upload or import is in progress. Please wait for it to finish.';
-      setWorkspaceGuardError(msg);
-      alert(msg);
-      return;
-    }
     if (workspaceActionBusyRef.current) return;
     workspaceActionBusyRef.current = true;
     setWorkspaceGuardError(null);
+    setSecretFeedback(null);
     setSavingSecret(true);
     try {
-      const trimmedSecret = networkSecret.trim();
-      const trimmedName = workspaceName.trim();
-      if (trimmedSecret && trimmedName) {
-        await invoke('set_network_secret', { secret: trimmedSecret, name: trimmedName });
-      } else {
-        await invoke('set_network_secret', { secret: trimmedSecret });
+      const res = await joinOrSaveWorkspaceSecret({
+        secret: networkSecret,
+        name: workspaceName,
+        hasActiveTransfer: hasActiveTransferRef.current,
+      });
+      if (!res.ok) {
+        const msg = res.error || 'Failed to save network secret.';
+        if (hasActiveTransferRef.current) {
+          setWorkspaceGuardError(msg);
+          notify(msg, { variant: 'warning' });
+        } else {
+          const errMsg = `Failed to save network secret: ${msg}`;
+          setSecretFeedback({ msg: errMsg, isError: true });
+          notify(errMsg, { variant: 'error' });
+        }
+        return;
       }
       setWorkspaceName('');
-      await fetchDatabases();
       await loadStaticIdentity();
-      alert('P2P Network Secret saved! Active workspace database switched.');
-    } catch (err) {
-      alert(`Failed to save network secret: ${err}`);
+      const okMsg = 'P2P Network Secret saved! Active workspace database switched.';
+      setSecretFeedback({ msg: okMsg, isError: false });
+      notify(okMsg, { variant: 'success' });
     } finally {
       workspaceActionBusyRef.current = false;
       setSavingSecret(false);
@@ -376,26 +409,33 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
   };
 
   const handleSwitchDatabase = async (secret: string) => {
-    if (hasActiveTransferRef.current) {
-      const msg =
-        'Cannot switch workspaces while an upload or import is in progress. Please wait for it to finish.';
-      setWorkspaceGuardError(msg);
-      alert(msg);
-      return;
-    }
     if (workspaceActionBusyRef.current) return;
     workspaceActionBusyRef.current = true;
     setWorkspaceGuardError(null);
+    setWorkspaceFeedback(null);
     setSwitchingDb(secret);
     try {
-      await invoke('switch_network_database', { secret });
+      const res = await switchWorkspaceDatabase({
+        secret,
+        hasActiveTransfer: hasActiveTransferRef.current,
+      });
+      if (!res.ok) {
+        const msg = res.error || 'Failed to switch network.';
+        if (hasActiveTransferRef.current) {
+          setWorkspaceGuardError(msg);
+          notify(msg, { variant: 'warning' });
+        } else {
+          const errMsg = `Failed to switch network: ${msg}`;
+          setWorkspaceFeedback({ msg: errMsg, isError: true });
+          notify(errMsg, { variant: 'error' });
+        }
+        return;
+      }
       setNetworkSecret(secret);
-      await fetchDatabases();
       await loadNetworkInfo();
-      const safeLabel = secret ? 'Private Network' : 'Default Open Network';
-      alert(`Switched active network to: ${safeLabel}`);
-    } catch (err) {
-      alert(`Failed to switch network: ${err}`);
+      const okMsg = `Switched active network to: ${res.safeLabel}`;
+      setWorkspaceFeedback({ msg: okMsg, isError: false });
+      notify(okMsg, { variant: 'success' });
     } finally {
       workspaceActionBusyRef.current = false;
       setSwitchingDb(null);
@@ -405,19 +445,15 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
   const handleToggleWorkspaceSync = async (secret: string, enabled: boolean) => {
     if (workspaceActionBusyRef.current) return;
     workspaceActionBusyRef.current = true;
+    setWorkspaceFeedback(null);
     setTogglingSyncDb(secret);
     try {
-      const updated = await invoke<NetworkDatabaseInfo[]>('set_workspace_sync_enabled', {
-        secret,
-        enabled,
-      });
-      if (Array.isArray(updated)) {
-        setDatabases(updated);
-      } else {
-        await fetchDatabases();
+      const res = await setWorkspaceSyncEnabled({ secret, enabled });
+      if (!res.ok) {
+        const errMsg = `Failed to update workspace sync: ${res.error}`;
+        setWorkspaceFeedback({ msg: errMsg, isError: true });
+        notify(errMsg, { variant: 'error' });
       }
-    } catch (err) {
-      alert(`Failed to update workspace sync: ${err}`);
     } finally {
       workspaceActionBusyRef.current = false;
       setTogglingSyncDb(null);
@@ -434,18 +470,15 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
     workspaceActionBusyRef.current = true;
     setRenamingDb(secret);
     try {
-      const updated = await invoke<NetworkDatabaseInfo[]>('set_workspace_name', {
-        secret,
-        name,
-      });
-      if (Array.isArray(updated)) {
-        setDatabases(updated);
-      } else {
-        await fetchDatabases();
+      const res = await renameWorkspaceDatabase({ secret, name });
+      if (res.ok) {
+        const trimmed = name.trim();
+        notify(
+          trimmed ? `Renamed workspace to "${trimmed}"` : 'Reset workspace name to default',
+          { variant: 'success' }
+        );
       }
-      return { ok: true };
-    } catch (err) {
-      return { ok: false, error: String(err) };
+      return { ok: res.ok, error: res.error };
     } finally {
       workspaceActionBusyRef.current = false;
       setRenamingDb(null);
@@ -459,40 +492,59 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
       : secret
         ? 'Private Workspace'
         : 'Default Network (Open Swarm)';
-    if (
-      !confirm(
-        `Are you sure you want to permanently delete the database for "${label}"? This removes its catalog index and file records.`
-      )
-    )
-      return;
+    const accepted = await confirm({
+      title: 'Delete Workspace Database',
+      message: `Are you sure you want to permanently delete the database for "${label}"? This removes its catalog index and file records.`,
+      confirmLabel: 'Delete Database',
+      cancelLabel: 'Cancel',
+      variant: 'danger',
+    });
+    if (!accepted) return;
+    setWorkspaceFeedback(null);
     try {
       await invoke('delete_network_database', { secret });
-      await fetchDatabases();
+      await fetchDatabases(true);
+      const okMsg = `Deleted database for "${label}".`;
+      setWorkspaceFeedback({ msg: okMsg, isError: false });
+      notify(okMsg, { variant: 'success' });
     } catch (err) {
-      alert(`Failed to delete database: ${err}`);
+      const errMsg = `Failed to delete database: ${err}`;
+      setWorkspaceFeedback({ msg: errMsg, isError: true });
+      notify(errMsg, { variant: 'error' });
     }
   };
 
   const handleClearActiveDatabase = async () => {
-    if (
-      !confirm(
-        'Are you sure you want to clear all file records from this active network database?\n\nThis will reset the workspace file catalog for this network back to empty.'
-      )
-    )
-      return;
+    const accepted = await confirm({
+      title: 'Clear Active Workspace Database',
+      message:
+        'Are you sure you want to clear all file records from this active network database?\n\nThis will reset the workspace file catalog for this network back to empty.',
+      confirmLabel: 'Clear Database',
+      cancelLabel: 'Cancel',
+      variant: 'danger',
+    });
+    if (!accepted) return;
+    setWorkspaceFeedback(null);
     try {
       await invoke('clear_active_database');
-      await fetchDatabases();
-      alert('Active network database has been cleared.');
+      await fetchDatabases(true);
+      const okMsg = 'Active network database has been cleared.';
+      setWorkspaceFeedback({ msg: okMsg, isError: false });
+      notify(okMsg, { variant: 'success' });
     } catch (err) {
-      alert(`Failed to clear database: ${err}`);
+      const errMsg = `Failed to clear database: ${err}`;
+      setWorkspaceFeedback({ msg: errMsg, isError: true });
+      notify(errMsg, { variant: 'error' });
     }
   };
 
   const handleExecuteTransfer = async () => {
     if (transferSource === null) return;
+    setWorkspaceFeedback(null);
     if (transferSource.trim() === transferTarget.trim()) {
-      alert('Source and target network cannot be the same.');
+      const errMsg = 'Source and target network cannot be the same.';
+      setWorkspaceFeedback({ msg: errMsg, isError: true });
+      notify(errMsg, { variant: 'warning' });
       return;
     }
     setTransferring(true);
@@ -502,9 +554,11 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
         targetSecret: transferTarget.trim(),
       });
       setTransferSummary(summary);
-      await fetchDatabases();
+      await fetchDatabases(true);
     } catch (err) {
-      alert(`Transfer failed: ${err}`);
+      const errMsg = `Transfer failed: ${err}`;
+      setWorkspaceFeedback({ msg: errMsg, isError: true });
+      notify(errMsg, { variant: 'error' });
     } finally {
       setTransferring(false);
     }
@@ -513,11 +567,16 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
   const handleSaveRelay = async (e: React.FormEvent) => {
     e.preventDefault();
     setSavingRelay(true);
+    setRelayFeedback(null);
     try {
       await invoke('set_relay_url', { relayUrl: relayUrl.trim() });
-      alert('Relay URL saved. Active connection will use the new relay.');
+      const okMsg = 'Relay URL saved. Active connection will use the new relay.';
+      setRelayFeedback({ msg: okMsg, isError: false });
+      notify(okMsg, { variant: 'success' });
     } catch (err) {
-      alert(`Failed to save relay URL: ${err}`);
+      const errMsg = `Failed to save relay URL: ${err}`;
+      setRelayFeedback({ msg: errMsg, isError: true });
+      notify(errMsg, { variant: 'error' });
     } finally {
       setSavingRelay(false);
     }
@@ -583,6 +642,10 @@ export function useNetworkSettingsData(options: UseNetworkSettingsOptions = {}) 
     isWorkspaceBusy:
       switchingDb !== null || togglingSyncDb !== null || renamingDb !== null || savingSecret,
     workspaceGuardError,
+    secretFeedback,
+    workspaceFeedback,
+    relayFeedback,
+    dialogHost,
     transferSource,
     setTransferSource,
     transferTarget,

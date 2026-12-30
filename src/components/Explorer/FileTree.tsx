@@ -1,4 +1,36 @@
 import React, { useState, useMemo, useCallback, useEffect, useRef } from 'react';
+import { useVirtualizer, type Virtualizer } from '@tanstack/react-virtual';
+
+const DEFAULT_VIRTUAL_RECT = { width: 800, height: 900 };
+const DEFAULT_VIRTUAL_ROW_HEIGHT = 58;
+
+function measureVirtualRowElement(element: Element): number {
+  const height = element.getBoundingClientRect().height;
+  return height > 0 ? height : DEFAULT_VIRTUAL_ROW_HEIGHT;
+}
+
+function observeElementRectWithJsdomFallback(
+  instance: Virtualizer<HTMLDivElement, Element>,
+  cb: (rect: { width: number; height: number }) => void
+) {
+  const el = instance.scrollElement;
+  if (!el) return;
+  const measure = () => {
+    const rect = el.getBoundingClientRect();
+    if (rect.height > 0) {
+      cb({ width: rect.width, height: rect.height });
+    } else {
+      cb(DEFAULT_VIRTUAL_RECT);
+    }
+  };
+  measure();
+  if (typeof ResizeObserver !== 'undefined') {
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }
+  return undefined;
+}
 import { 
   CloudUpload, 
   Plus, 
@@ -156,6 +188,7 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
 
   const prevWorkspaceKeyRef = useRef<string | undefined>(workspaceKey);
   const prevWorkspaceResetNonceRef = useRef<number>(workspaceResetNonce);
+  const listScrollRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const keySwitched =
@@ -232,7 +265,19 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
 
   const selectableFiles = useMemo(() => filteredFiles.filter((f) => !f.is_dir), [filteredFiles]);
 
-  const selectedSet = useMemo(() => new Set(activeSelected), [activeSelected]);
+  // Wave 3.8: Scope active selection strictly to currently visible selectable files so batch
+  // actions can never target hidden/filtered-out rows.
+  const visibleSelectableHashSet = useMemo(
+    () => new Set(selectableFiles.map((f) => f.hash)),
+    [selectableFiles]
+  );
+
+  const visibleSelectedHashes = useMemo(
+    () => activeSelected.filter((h) => visibleSelectableHashSet.has(h)),
+    [activeSelected, visibleSelectableHashSet]
+  );
+
+  const selectedSet = useMemo(() => new Set(visibleSelectedHashes), [visibleSelectedHashes]);
 
   const allFilteredSelected = useMemo(
     () =>
@@ -301,8 +346,19 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
 
   const selectedFilesList = useMemo(() => {
     if (selectedSet.size === 0) return [];
-    return files.filter((f) => selectedSet.has(f.hash));
-  }, [files, selectedSet]);
+    return selectableFiles.filter((f) => selectedSet.has(f.hash));
+  }, [selectableFiles, selectedSet]);
+
+  // Wave 3.4: Virtualize file rows with @tanstack/react-virtual
+  const rowVirtualizer = useVirtualizer({
+    count: filteredFiles.length,
+    getScrollElement: () => listScrollRef.current,
+    estimateSize: () => DEFAULT_VIRTUAL_ROW_HEIGHT,
+    overscan: 10,
+    initialRect: DEFAULT_VIRTUAL_RECT,
+    observeElementRect: observeElementRectWithJsdomFallback,
+    measureElement: measureVirtualRowElement,
+  });
 
   const selectedFilesTotalBytes = useMemo(() => {
     return selectedFilesList.reduce((acc, f) => acc + (f.size_bytes || 0), 0);
@@ -341,7 +397,7 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
-      className={`flex-1 overflow-y-auto bg-white transition-colors flex flex-col ${
+      className={`flex-1 min-h-0 bg-white transition-colors flex flex-col ${
         isDragActive ? 'bg-blue-50/50 border-2 border-dashed border-blue-400' : ''
       }`}
     >
@@ -630,48 +686,79 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
           </p>
         </div>
       ) : (
-        <div className="divide-y divide-gray-100 flex-1">
-          {filteredFiles.map((file) => (
-            <FileRow
-              key={file.hash || file.name}
-              file={file}
-              isSelected={selectedSet.has(file.hash)}
-              onToggleSelect={handleToggleSelect}
-              currentUserId={currentUserId}
-              onClick={handleRowClick}
-              onPin={onPin}
-              onUnpin={onUnpin}
-              onDownload={onDownload}
-              onSaveAs={onSaveAs}
-              onOpenExternal={onOpenExternal}
-              onPreview={onPreview}
-              onDelete={onDelete}
-              onVoteDelete={onVoteDelete}
-              onUnvoteDelete={onUnvoteDelete}
-              onVoteKeep={onVoteKeep}
-              onUnvoteKeep={onUnvoteKeep}
-              onEvictLocal={onEvictLocal}
-              onMove={onMove}
-              onMoveToFolder={onMoveToFolder}
-              onRate={onRate}
-              onToggleStar={onToggleStar}
-              onReportDangerous={onReportDangerous}
-              onExportFolderZip={onExportFolderZip}
-              onDeleteFolder={onDeleteFolder}
-              onBlockFile={onBlockFile}
-              onInspectSecurity={onInspectSecurity}
-              onNotify={onNotify}
-            />
-          ))}
+        <div
+          ref={listScrollRef}
+          data-testid="file-tree-scroll-container"
+          className="flex-1 min-h-0 overflow-y-auto"
+        >
+          <div
+            style={{
+              height: `${rowVirtualizer.getTotalSize()}px`,
+              width: '100%',
+              position: 'relative',
+            }}
+          >
+            {rowVirtualizer.getVirtualItems().map((virtualRow) => {
+              const file = filteredFiles[virtualRow.index];
+              if (!file) return null;
+              return (
+                <div
+                  key={file.hash || file.name}
+                  data-index={virtualRow.index}
+                  ref={rowVirtualizer.measureElement}
+                  style={{
+                    position: 'absolute',
+                    top: 0,
+                    left: 0,
+                    width: '100%',
+                    transform: `translateY(${virtualRow.start}px)`,
+                  }}
+                >
+                  <FileRow
+                    file={file}
+                    isSelected={selectedSet.has(file.hash)}
+                    onToggleSelect={handleToggleSelect}
+                    currentUserId={currentUserId}
+                    onClick={handleRowClick}
+                    onPin={onPin}
+                    onUnpin={onUnpin}
+                    onDownload={onDownload}
+                    onSaveAs={onSaveAs}
+                    onOpenExternal={onOpenExternal}
+                    onPreview={onPreview}
+                    onDelete={onDelete}
+                    onVoteDelete={onVoteDelete}
+                    onUnvoteDelete={onUnvoteDelete}
+                    onVoteKeep={onVoteKeep}
+                    onUnvoteKeep={onUnvoteKeep}
+                    onEvictLocal={onEvictLocal}
+                    onMove={onMove}
+                    onMoveToFolder={onMoveToFolder}
+                    onRate={onRate}
+                    onToggleStar={onToggleStar}
+                    onReportDangerous={onReportDangerous}
+                    onExportFolderZip={onExportFolderZip}
+                    onDeleteFolder={onDeleteFolder}
+                    onBlockFile={onBlockFile}
+                    onInspectSecurity={onInspectSecurity}
+                    onNotify={onNotify}
+                  />
+                </div>
+              );
+            })}
+          </div>
         </div>
       )}
 
-      {/* Floating Sticky Batch Actions Toolbar */}
-      {activeSelected.length > 0 && (
-        <div className="sticky bottom-0 inset-x-0 bg-gray-900 text-white px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 shadow-2xl border-t border-gray-800 z-30 animate-in slide-in-from-bottom duration-200">
+      {/* Docked Batch Actions Toolbar (above overlays, scoped strictly to visible selected files) */}
+      {visibleSelectedHashes.length > 0 && (
+        <div
+          data-testid="batch-actions-toolbar"
+          className="shrink-0 bg-gray-900 text-white px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 shadow-2xl border-t border-gray-800 z-40 animate-in slide-in-from-bottom duration-200"
+        >
           <div className="flex items-center gap-2.5 text-xs">
             <span className="font-bold bg-blue-600 px-2 py-0.5 rounded-full text-[11px] tracking-wide">
-              {activeSelected.length} selected
+              {visibleSelectedHashes.length} selected
             </span>
             <span className="text-gray-300 text-xs hidden sm:inline">
               Total: {formatBytes(selectedFilesTotalBytes)}
@@ -679,25 +766,25 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <button
-              onClick={() => onBatchDownload && onBatchDownload(activeSelected)}
+              onClick={() => onBatchDownload && onBatchDownload(visibleSelectedHashes)}
               className="px-3 py-1 bg-gray-800 hover:bg-gray-700 text-gray-100 rounded-md text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer border border-gray-700 shadow-2xs"
               title="Download selected files"
             >
               <Download className="w-3.5 h-3.5 text-blue-400" />
-              <span>Download ({activeSelected.length})</span>
+              <span>Download ({visibleSelectedHashes.length})</span>
             </button>
 
             <button
-              onClick={() => onBatchMove && onBatchMove(activeSelected)}
+              onClick={() => onBatchMove && onBatchMove(visibleSelectedHashes)}
               className="px-3 py-1 bg-gray-800 hover:bg-gray-700 text-gray-100 rounded-md text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer border border-gray-700 shadow-2xs"
               title="Move selected files to another folder"
             >
               <FolderInput className="w-3.5 h-3.5 text-amber-400" />
-              <span>Move ({activeSelected.length})</span>
+              <span>Move ({visibleSelectedHashes.length})</span>
             </button>
 
             <button
-              onClick={() => onBatchDelete && onBatchDelete(activeSelected)}
+              onClick={() => onBatchDelete && onBatchDelete(visibleSelectedHashes)}
               className={`px-3 py-1 rounded-md text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer shadow-2xs ${
                 ownedSelectedCount > 0
                   ? 'bg-red-600/90 hover:bg-red-600 text-white'
@@ -706,14 +793,14 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(({
               title={
                 ownedSelectedCount > 0
                   ? `Delete ${ownedSelectedCount} file(s) owned by you`
-                  : `Vote to delete ${activeSelected.length} community file(s)`
+                  : `Vote to delete ${visibleSelectedHashes.length} community file(s)`
               }
             >
               <Trash className="w-3.5 h-3.5 text-red-400" />
               <span>
                 {ownedSelectedCount > 0
                   ? `Delete (${ownedSelectedCount} owned)`
-                  : `Vote Delete (${activeSelected.length})`}
+                  : `Vote Delete (${visibleSelectedHashes.length})`}
               </span>
             </button>
 

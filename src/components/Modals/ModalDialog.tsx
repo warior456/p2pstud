@@ -1,20 +1,5 @@
-import React, { useEffect, useLayoutEffect, useRef } from 'react';
-
-const FOCUSABLE_SELECTOR = [
-  'a[href]',
-  'area[href]',
-  'button:not([disabled])',
-  'input:not([disabled]):not([type="hidden"])',
-  'select:not([disabled])',
-  'textarea:not([disabled])',
-  '[tabindex]:not([tabindex="-1"])',
-].join(', ');
-
-function getFocusableElements(container: HTMLElement): HTMLElement[] {
-  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
-    (el) => !el.hasAttribute('hidden') && el.getAttribute('aria-hidden') !== 'true'
-  );
-}
+import React, { useRef } from 'react';
+import * as Dialog from '@radix-ui/react-dialog';
 
 export interface ModalDialogProps {
   isOpen: boolean;
@@ -29,6 +14,10 @@ export interface ModalDialogProps {
   children: React.ReactNode;
 }
 
+function normalizeOverlayClasses(backdropClassName: string): string {
+  return backdropClassName.replace(/\bbackdrop:/g, '').trim();
+}
+
 export const ModalDialog: React.FC<ModalDialogProps> = ({
   isOpen,
   onClose,
@@ -38,146 +27,88 @@ export const ModalDialog: React.FC<ModalDialogProps> = ({
   dismissible = true,
   initialFocusRef,
   className = '',
-  backdropClassName = 'backdrop:bg-black/50 backdrop:backdrop-blur-sm',
+  backdropClassName = 'bg-black/50 backdrop-blur-sm',
   children,
 }) => {
-  const dialogRef = useRef<HTMLDialogElement>(null);
-  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const triggerBeforeOpenRef = useRef<HTMLElement | null>(null);
   const wasOpenRef = useRef<boolean>(false);
-  const onCloseRef = useRef(onClose);
-  const dismissibleRef = useRef(dismissible);
-  const initialFocusRefHolder = useRef(initialFocusRef);
-  const isProgrammaticCloseRef = useRef(false);
 
-  onCloseRef.current = onClose;
-  dismissibleRef.current = dismissible;
-  initialFocusRefHolder.current = initialFocusRef;
-
-  // Capture the trigger element before DOM commit so child autoFocus cannot overwrite it.
+  // Capture trigger element synchronously before Radix mounts the portal
+  // so focus is restored reliably even when ModalDialog is conditionally mounted.
   if (isOpen && !wasOpenRef.current && typeof document !== 'undefined') {
     const active = document.activeElement;
-    if (active instanceof HTMLElement) {
-      previousFocusRef.current = active;
+    if (active instanceof HTMLElement && active !== document.body) {
+      triggerBeforeOpenRef.current = active;
     }
+    wasOpenRef.current = true;
+  } else if (!isOpen && wasOpenRef.current) {
+    wasOpenRef.current = false;
   }
 
-  useLayoutEffect(() => {
-    const dialog = dialogRef.current;
-    if (!isOpen || !dialog) {
-      wasOpenRef.current = false;
-      return;
+  const overlayClasses = normalizeOverlayClasses(backdropClassName);
+
+  const handleOpenChange = (nextOpen: boolean) => {
+    if (!nextOpen && dismissible) {
+      onClose?.();
     }
-
-    wasOpenRef.current = true;
-    isProgrammaticCloseRef.current = false;
-
-    if (!dialog.open) {
-      dialog.showModal();
-    }
-
-    const initialTarget = initialFocusRefHolder.current?.current;
-    if (initialTarget && typeof initialTarget.focus === 'function') {
-      initialTarget.focus();
-    } else {
-      dialog.focus();
-    }
-
-    return () => {
-      if (dialog.open) {
-        isProgrammaticCloseRef.current = true;
-        dialog.close();
-      }
-      const previousFocus = previousFocusRef.current;
-      if (previousFocus && previousFocus.isConnected && typeof previousFocus.focus === 'function') {
-        previousFocus.focus();
-      }
-    };
-  }, [isOpen]);
-
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!isOpen || !dialog) return;
-
-    const handleCancel = (event: Event) => {
-      // Keep React state as the single source of truth for closing.
-      event.preventDefault();
-      if (dismissibleRef.current) {
-        onCloseRef.current?.();
-      }
-    };
-
-    const handleClose = () => {
-      if (isProgrammaticCloseRef.current) {
-        isProgrammaticCloseRef.current = false;
-        return;
-      }
-      // Handle Chromium/WebView2 CloseWatcher double-Escape abuse prevention, which
-      // can close <dialog> without firing `cancel`.
-      if (!dismissibleRef.current) {
-        if (!dialog.open) {
-          dialog.showModal();
-        }
-      } else {
-        onCloseRef.current?.();
-      }
-    };
-
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Tab') {
-        // Prevent non-Tab keys (including Escape and viewer shortcuts) from bubbling
-        // out of the modal to background window keydown listeners.
-        event.stopPropagation();
-        return;
-      }
-
-      const focusable = getFocusableElements(dialog);
-      if (focusable.length === 0) {
-        event.preventDefault();
-        dialog.focus();
-        return;
-      }
-
-      const first = focusable[0];
-      const last = focusable[focusable.length - 1];
-      const active = document.activeElement;
-
-      if (event.shiftKey) {
-        if (active === first || active === dialog || !dialog.contains(active)) {
-          event.preventDefault();
-          last.focus();
-        }
-      } else {
-        if (active === last || !dialog.contains(active)) {
-          event.preventDefault();
-          first.focus();
-        }
-      }
-    };
-
-    dialog.addEventListener('cancel', handleCancel);
-    dialog.addEventListener('close', handleClose);
-    dialog.addEventListener('keydown', handleKeyDown);
-
-    return () => {
-      dialog.removeEventListener('cancel', handleCancel);
-      dialog.removeEventListener('close', handleClose);
-      dialog.removeEventListener('keydown', handleKeyDown);
-    };
-  }, [isOpen]);
-
-  if (!isOpen) return null;
+  };
 
   return (
-    <dialog
-      ref={dialogRef}
-      role={role === 'alertdialog' ? 'alertdialog' : undefined}
-      aria-modal="true"
-      aria-labelledby={titleId}
-      aria-describedby={descriptionId}
-      tabIndex={-1}
-      className={`p-0 m-auto bg-transparent border-0 max-h-[calc(100vh-2rem)] overflow-visible focus:outline-none w-[calc(100%-2rem)] ${backdropClassName} ${className}`.trim()}
-    >
-      {children}
-    </dialog>
+    <Dialog.Root open={isOpen} onOpenChange={handleOpenChange} modal>
+      <Dialog.Portal>
+        <Dialog.Overlay
+          className={`fixed inset-0 z-50 ${overlayClasses}`}
+        />
+        <Dialog.Content
+          role={role}
+          aria-modal="true"
+          aria-labelledby={titleId}
+          aria-describedby={descriptionId}
+          onOpenAutoFocus={(event) => {
+            const target = initialFocusRef?.current;
+            if (target && typeof target.focus === 'function') {
+              event.preventDefault();
+              target.focus();
+            }
+          }}
+          onCloseAutoFocus={(event) => {
+            const prev = triggerBeforeOpenRef.current;
+            if (prev && prev.isConnected && typeof prev.focus === 'function') {
+              event.preventDefault();
+              prev.focus();
+            }
+          }}
+          onEscapeKeyDown={(event) => {
+            event.stopPropagation();
+            if (!dismissible) {
+              event.preventDefault();
+            }
+          }}
+          onPointerDownOutside={(event) => {
+            if (!dismissible) {
+              event.preventDefault();
+            }
+          }}
+          onInteractOutside={(event) => {
+            if (!dismissible) {
+              event.preventDefault();
+            }
+          }}
+          onKeyDown={(event) => {
+            if (event.key !== 'Tab') {
+              // Prevent viewer/global shortcuts from firing while a modal is open.
+              event.stopPropagation();
+            }
+          }}
+          className={`fixed left-1/2 top-1/2 z-50 -translate-x-1/2 -translate-y-1/2 p-0 bg-transparent border-0 max-h-[calc(100vh-2rem)] overflow-visible focus:outline-none w-[calc(100%-2rem)] ${className}`.trim()}
+        >
+          {/* Satisfy Radix Dialog Title presence check while keeping aria-labelledby={titleId} authoritative */}
+          <Dialog.Title className="sr-only" aria-hidden="true">
+            Dialog
+          </Dialog.Title>
+          {children}
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
   );
 };

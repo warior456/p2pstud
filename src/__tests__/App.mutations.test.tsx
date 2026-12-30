@@ -56,11 +56,14 @@ describe('App folder CRUD, batch mutations, voting, eviction, and file actions',
 
   describe('Folder CRUD and ownership guard', () => {
     it('creates a sanitized folder via handleCreateFolder and skips empty prompts', async () => {
-      const promptSpy = vi.spyOn(window, 'prompt').mockReturnValueOnce('  Week 1/Notes  ');
       const { invokeMock } = setupTauriMock({ nodeId: MY_NODE_ID, files: [OWNED_FILE] });
 
       render(<App />);
       fireEvent.click(await screen.findByRole('button', { name: /New Folder/i }));
+
+      const input = await screen.findByLabelText('Folder name');
+      fireEvent.change(input, { target: { value: '  Week 1/Notes  ' } });
+      fireEvent.click(screen.getByRole('button', { name: /^Create Folder$/i }));
 
       await waitFor(() => {
         expect(invokeMock).toHaveBeenCalledWith('create_folder', {
@@ -70,8 +73,9 @@ describe('App folder CRUD, batch mutations, voting, eviction, and file actions',
 
       // Cancelled prompt does not invoke create_folder
       invokeMock.mockClear();
-      promptSpy.mockReturnValueOnce(null);
       fireEvent.click(screen.getByRole('button', { name: /New Folder/i }));
+      await screen.findByLabelText('Folder name');
+      fireEvent.click(screen.getByRole('button', { name: /^Cancel$/i }));
       expect(invokeMock).not.toHaveBeenCalledWith('create_folder', expect.anything());
     });
 
@@ -104,7 +108,6 @@ describe('App folder CRUD, batch mutations, voting, eviction, and file actions',
     });
 
     it('deletes an owned folder after confirmation and respects cancelled confirmation', async () => {
-      const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValueOnce(false);
       const { invokeMock } = setupTauriMock({
         nodeId: MY_NODE_ID,
         files: [
@@ -119,13 +122,15 @@ describe('App folder CRUD, batch mutations, voting, eviction, and file actions',
       fireEvent.click(await screen.findByRole('button', { name: 'Actions for MyCourse' }));
       fireEvent.click(screen.getByRole('menuitem', { name: 'Delete Folder' }));
 
-      expect(confirmSpy).toHaveBeenCalledTimes(1);
+      await screen.findByRole('alertdialog', { name: /Delete Folder/i });
+      fireEvent.click(screen.getByRole('button', { name: /^Cancel$/i }));
       expect(invokeMock).not.toHaveBeenCalledWith('delete_folder', expect.anything());
 
       // Now confirm deletion
-      confirmSpy.mockReturnValueOnce(true);
       fireEvent.click(screen.getByRole('button', { name: 'Actions for MyCourse' }));
       fireEvent.click(screen.getByRole('menuitem', { name: 'Delete Folder' }));
+      await screen.findByRole('alertdialog', { name: /Delete Folder/i });
+      fireEvent.click(screen.getByRole('button', { name: /^Delete Folder$/i }));
 
       await waitFor(() => {
         expect(invokeMock).toHaveBeenCalledWith('delete_folder', {
@@ -136,7 +141,6 @@ describe('App folder CRUD, batch mutations, voting, eviction, and file actions',
     });
 
     it('deletes the current empty top-level and nested subfolder without double-prefixing its path', async () => {
-      const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
       let folders = ['EmptyTop', 'CS101', 'CS101/EmptyWeek'];
 
       const { invokeMock } = setupTauriMock({
@@ -157,6 +161,8 @@ describe('App folder CRUD, batch mutations, voting, eviction, and file actions',
       // 1. Top-level empty folder: navigate in and click "Delete This Empty Folder"
       fireEvent.click(await screen.findByRole('button', { name: 'EmptyTop' }));
       fireEvent.click(await screen.findByRole('button', { name: /Delete This Empty Folder/i }));
+      await screen.findByRole('alertdialog', { name: /Delete Folder/i });
+      fireEvent.click(screen.getByRole('button', { name: /^Delete Folder$/i }));
 
       await waitFor(() => {
         expect(invokeMock).toHaveBeenCalledWith('delete_folder', {
@@ -172,6 +178,8 @@ describe('App folder CRUD, batch mutations, voting, eviction, and file actions',
       fireEvent.click(screen.getByRole('button', { name: 'CS101' }));
       fireEvent.click(await screen.findByRole('button', { name: 'EmptyWeek' }));
       fireEvent.click(await screen.findByRole('button', { name: /Delete This Empty Folder/i }));
+      await screen.findByRole('alertdialog', { name: /Delete Folder/i });
+      fireEvent.click(screen.getByRole('button', { name: /^Delete Folder$/i }));
 
       await waitFor(() => {
         expect(invokeMock).toHaveBeenCalledWith('delete_folder', {
@@ -179,7 +187,6 @@ describe('App folder CRUD, batch mutations, voting, eviction, and file actions',
           recursive: true,
         });
       });
-      expect(confirmSpy).toHaveBeenCalled();
       // Returned up one level to CS101 (now empty), NOT stuck in EmptyWeek
       expect(await screen.findByText('This Folder is Empty')).toBeInTheDocument();
     });
@@ -187,7 +194,6 @@ describe('App folder CRUD, batch mutations, voting, eviction, and file actions',
 
   describe('handleBatchDelete and handleBatchMove', () => {
     it('shows owned-only, community-only, and mixed confirmation messages in handleBatchDelete', async () => {
-      const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
       const { invokeMock } = setupTauriMock({
         nodeId: MY_NODE_ID,
         files: [OWNED_FILE, COMMUNITY_FILE],
@@ -202,28 +208,30 @@ describe('App folder CRUD, batch mutations, voting, eviction, and file actions',
       fireEvent.click(await screen.findByLabelText('Select my-notes.pdf'));
       fireEvent.click(screen.getByTitle('Delete 1 file(s) owned by you'));
 
+      const dlg1 = await screen.findByRole('alertdialog', { name: /Confirm Batch Delete/i });
+      expect(dlg1).toHaveTextContent('Are you sure you want to delete 1 file(s) owned by you?');
+      fireEvent.click(screen.getByRole('button', { name: /^Delete \/ Vote$/i }));
+
       await waitFor(() => {
         expect(invokeMock).toHaveBeenCalledWith('batch_delete_files', {
           hashes: [OWNED_FILE.hash],
         });
       });
-      expect(confirmSpy.mock.calls[0][0]).toContain(
-        'Are you sure you want to delete 1 file(s) owned by you?'
-      );
 
       // 2. Community-only selection
       invokeMock.mockClear();
       fireEvent.click(screen.getByLabelText('Select classmate-slides.pdf'));
       fireEvent.click(screen.getByTitle('Vote to delete 1 community file(s)'));
 
+      const dlg2 = await screen.findByRole('alertdialog', { name: /Confirm Batch Delete Vote/i });
+      expect(dlg2).toHaveTextContent('Vote to mark 1 file(s) for deletion?');
+      fireEvent.click(screen.getByRole('button', { name: /^Cast Delete Votes$/i }));
+
       await waitFor(() => {
         expect(invokeMock).toHaveBeenCalledWith('batch_delete_files', {
           hashes: [COMMUNITY_FILE.hash],
         });
       });
-      expect(confirmSpy.mock.calls[1][0]).toContain(
-        'Vote to mark 1 file(s) for deletion?'
-      );
 
       // 3. Mixed owned + community selection
       invokeMock.mockClear();
@@ -231,22 +239,22 @@ describe('App folder CRUD, batch mutations, voting, eviction, and file actions',
       fireEvent.click(screen.getByLabelText('Select classmate-slides.pdf'));
       fireEvent.click(screen.getByTitle('Delete 1 file(s) owned by you'));
 
+      const dlg3 = await screen.findByRole('alertdialog', { name: /Confirm Batch Delete/i });
+      expect(dlg3).toHaveTextContent('1 owned file(s) will be PERMANENTLY DELETED');
+      expect(dlg3).toHaveTextContent('1 community file(s) will receive your DELETE VOTE');
+      fireEvent.click(screen.getByRole('button', { name: /^Delete \/ Vote$/i }));
+
       await waitFor(() => {
         expect(invokeMock).toHaveBeenCalledWith('batch_delete_files', {
           hashes: [OWNED_FILE.hash, COMMUNITY_FILE.hash],
         });
       });
-      expect(confirmSpy.mock.calls[2][0]).toContain('1 owned file(s) will be PERMANENTLY DELETED');
-      expect(confirmSpy.mock.calls[2][0]).toContain(
-        '1 community file(s) will receive your DELETE VOTE'
-      );
       expect(
         await screen.findByText('Processed deletion/votes for 2 file(s).')
       ).toBeInTheDocument();
     });
 
     it('moves selected files via handleBatchMove and skips when prompt is cancelled', async () => {
-      const promptSpy = vi.spyOn(window, 'prompt').mockReturnValueOnce(null);
       const { invokeMock } = setupTauriMock({
         nodeId: MY_NODE_ID,
         files: [OWNED_FILE],
@@ -260,11 +268,14 @@ describe('App folder CRUD, batch mutations, voting, eviction, and file actions',
       fireEvent.click(await screen.findByLabelText('Select my-notes.pdf'));
       fireEvent.click(screen.getByTitle('Move selected files to another folder'));
 
-      expect(promptSpy).toHaveBeenCalledTimes(1);
+      await screen.findByLabelText('Destination folder path');
+      fireEvent.click(screen.getByRole('button', { name: /^Cancel$/i }));
       expect(invokeMock).not.toHaveBeenCalledWith('batch_move_files', expect.anything());
 
-      promptSpy.mockReturnValueOnce('Archive');
       fireEvent.click(screen.getByTitle('Move selected files to another folder'));
+      const moveInput = await screen.findByLabelText('Destination folder path');
+      fireEvent.change(moveInput, { target: { value: 'Archive' } });
+      fireEvent.click(screen.getByRole('button', { name: /^Move$/i }));
 
       await waitFor(() => {
         expect(invokeMock).toHaveBeenCalledWith('batch_move_files', {
@@ -278,7 +289,6 @@ describe('App folder CRUD, batch mutations, voting, eviction, and file actions',
 
   describe('handleMoveFile and handleEvictLocal', () => {
     it('moves a file via prompt menu and via drag-drop onto a folder row', async () => {
-      const promptSpy = vi.spyOn(window, 'prompt').mockReturnValue('Lectures');
       const { invokeMock } = setupTauriMock({
         nodeId: MY_NODE_ID,
         files: [OWNED_FILE],
@@ -290,6 +300,9 @@ describe('App folder CRUD, batch mutations, voting, eviction, and file actions',
       // Move via menu prompt
       fireEvent.click(await screen.findByRole('button', { name: 'Actions for my-notes.pdf' }));
       fireEvent.click(screen.getByRole('menuitem', { name: 'Move to Folder...' }));
+      const moveInput = await screen.findByLabelText('Destination folder path');
+      fireEvent.change(moveInput, { target: { value: 'Lectures' } });
+      fireEvent.click(screen.getByRole('button', { name: /^Move$/i }));
 
       await waitFor(() => {
         expect(invokeMock).toHaveBeenCalledWith('move_file', {
@@ -297,7 +310,6 @@ describe('App folder CRUD, batch mutations, voting, eviction, and file actions',
           newPath: 'Lectures/my-notes.pdf',
         });
       });
-      expect(promptSpy).toHaveBeenCalledTimes(1);
 
       // Move via drag-and-drop onto folder row (handleMoveToFolder -> handleMoveFile)
       invokeMock.mockClear();
@@ -317,7 +329,6 @@ describe('App folder CRUD, batch mutations, voting, eviction, and file actions',
     });
 
     it('blocks sole-seed eviction without invoking evict_local_file and allows eviction when seeds > 1', async () => {
-      const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
       const { invokeMock } = setupTauriMock({
         nodeId: MY_NODE_ID,
         files: [OWNED_FILE, COMMUNITY_FILE],
@@ -331,9 +342,9 @@ describe('App folder CRUD, batch mutations, voting, eviction, and file actions',
       );
       fireEvent.click(screen.getByRole('menuitem', { name: /Free Local Disk Space/i }));
 
-      expect(alertSpy).toHaveBeenCalledWith(
-        expect.stringContaining('You are currently the ONLY active seed in the swarm')
-      );
+      expect(
+        await screen.findByText(/You are currently the ONLY active seed in the swarm/i)
+      ).toBeInTheDocument();
       expect(invokeMock).not.toHaveBeenCalledWith('evict_local_file', expect.anything());
 
       // Close sole-seed menu (keepOpen is true for sole-seed eviction) before opening next row menu
@@ -352,7 +363,6 @@ describe('App folder CRUD, batch mutations, voting, eviction, and file actions',
 
   describe('Community vote handlers', () => {
     it('invokes vote_delete_file, unvote_delete_file, vote_keep_file, and unvote_keep_file', async () => {
-      const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
       let currentFile: MockBlobRecord = {
         ...COMMUNITY_FILE,
         delete_votes: [],
@@ -389,13 +399,14 @@ describe('App folder CRUD, batch mutations, voting, eviction, and file actions',
         await screen.findByRole('button', { name: 'Actions for classmate-slides.pdf' })
       );
       fireEvent.click(screen.getByRole('menuitem', { name: /Vote to Delete/i }));
+      await screen.findByRole('alertdialog', { name: /Vote to Delete File/i });
+      fireEvent.click(screen.getByRole('button', { name: /^Vote to Delete$/i }));
 
       await waitFor(() => {
         expect(invokeMock).toHaveBeenCalledWith('vote_delete_file', {
           hash: COMMUNITY_FILE.hash,
         });
       });
-      expect(confirmSpy).toHaveBeenCalledTimes(1);
 
       // Retract delete vote
       fireEvent.click(screen.getByRole('button', { name: 'Actions for classmate-slides.pdf' }));
@@ -431,10 +442,6 @@ describe('App folder CRUD, batch mutations, voting, eviction, and file actions',
 
   describe('Single-file mutation, rating, starring, and moderation handlers', () => {
     it('handles pin, unpin, save-as, open-external, rate, star, report, block, and single delete', async () => {
-      const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
-      const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
-      const promptSpy = vi.spyOn(window, 'prompt').mockReturnValue('suspicious macro');
-
       const { invokeMock } = setupTauriMock({
         nodeId: MY_NODE_ID,
         files: [OWNED_FILE, COMMUNITY_FILE],
@@ -510,37 +517,40 @@ describe('App folder CRUD, batch mutations, voting, eviction, and file actions',
       // Report Dangerous
       fireEvent.click(screen.getByRole('button', { name: 'Actions for classmate-slides.pdf' }));
       fireEvent.click(screen.getByRole('menuitem', { name: 'Report Dangerous / Malicious' }));
+      const reportInput = await screen.findByLabelText('Security report reason');
+      fireEvent.change(reportInput, { target: { value: 'suspicious macro' } });
+      fireEvent.click(screen.getByRole('button', { name: /^Submit Report$/i }));
       await waitFor(() => {
         expect(invokeMock).toHaveBeenCalledWith('report_dangerous', {
           hash: COMMUNITY_FILE.hash,
           reason: 'suspicious macro',
         });
       });
-      expect(promptSpy).toHaveBeenCalledTimes(1);
-      expect(alertSpy).toHaveBeenCalledWith(
-        expect.stringContaining('Security report submitted')
-      );
+      expect(await screen.findByText(/Security report submitted/i)).toBeInTheDocument();
 
       // Block File
       fireEvent.click(screen.getByRole('button', { name: 'Actions for classmate-slides.pdf' }));
       fireEvent.click(screen.getByRole('menuitem', { name: 'Block & Purge Locally' }));
+      await screen.findByRole('alertdialog', { name: /Block & Purge File Locally/i });
+      fireEvent.click(screen.getByRole('button', { name: /^Block & Purge$/i }));
       await waitFor(() => {
         expect(invokeMock).toHaveBeenCalledWith('block_file', {
           hash: COMMUNITY_FILE.hash,
           reason: 'user_blocked',
         });
       });
-      expect(alertSpy).toHaveBeenCalledWith(
-        'File has been blocked locally and purged from your computer.'
-      );
+      expect(
+        await screen.findByText('File has been blocked locally and purged from your computer.')
+      ).toBeInTheDocument();
 
       // Single-file Delete (owned)
       fireEvent.click(screen.getByRole('button', { name: 'Actions for my-notes.pdf' }));
       fireEvent.click(screen.getByRole('menuitem', { name: 'Delete My File' }));
+      await screen.findByRole('alertdialog', { name: /Delete File/i });
+      fireEvent.click(screen.getByRole('button', { name: /^Delete File$/i }));
       await waitFor(() => {
         expect(invokeMock).toHaveBeenCalledWith('delete_file', { hash: OWNED_FILE.hash });
       });
-      expect(confirmSpy).toHaveBeenCalled();
     });
   });
 });

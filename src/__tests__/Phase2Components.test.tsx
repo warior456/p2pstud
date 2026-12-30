@@ -194,8 +194,7 @@ describe('Phase 2 Components Test Suite', () => {
       expect(dummyProps.onToggleStar).toHaveBeenCalledWith('goodnotes123');
     });
 
-    it('prompts confirmation warning before downloading dangerous executable', () => {
-      const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
+    it('prompts confirmation warning before downloading dangerous executable', async () => {
       const exeFile: FileEntry = {
         name: 'install-tools.exe',
         hash: 'exehash999',
@@ -213,10 +212,12 @@ describe('Phase 2 Components Test Suite', () => {
       const downloadBtn = screen.getByText('Save to Downloads Folder');
       fireEvent.click(downloadBtn);
 
-      expect(confirmSpy).toHaveBeenCalledWith(expect.stringContaining('SECURITY WARNING'));
+      const dialog = await screen.findByRole('alertdialog', {
+        name: /Executable or Script Security Warning/i,
+      });
+      expect(dialog).toHaveTextContent('SECURITY WARNING');
+      fireEvent.click(screen.getByRole('button', { name: /^Cancel$/i }));
       expect(dummyProps.onDownload).not.toHaveBeenCalled();
-
-      confirmSpy.mockRestore();
     });
   });
 

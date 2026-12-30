@@ -1,4 +1,4 @@
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, it, expect, vi } from 'vitest';
 import { UploadQueueDrawer } from '../components/Explorer/UploadQueueDrawer';
@@ -171,19 +171,30 @@ describe('UploadQueueDrawer Component', () => {
     ).toHaveAttribute('aria-valuenow', '0');
   });
 
-  it('calls onDismiss when clicking dismiss button on item', () => {
+  it('requires confirmation to dismiss an active uploading item and dismisses completed items immediately', async () => {
     const onDismiss = vi.fn();
     render(
       <UploadQueueDrawer queue={mockQueue} onDismiss={onDismiss} onClearAll={vi.fn()} />
     );
 
     const dismissButtons = screen.getAllByTitle('Dismiss');
-    fireEvent.click(dismissButtons[0]);
+    // Dismissing completed item (Dataset.csv, index 1) calls onDismiss immediately
+    fireEvent.click(dismissButtons[1]);
+    expect(onDismiss).toHaveBeenCalledWith('item-2');
 
-    expect(onDismiss).toHaveBeenCalledWith('item-1');
+    // Dismissing active uploading item (LectureNotes.pdf, index 0) requires confirmation
+    onDismiss.mockClear();
+    fireEvent.click(dismissButtons[0]);
+    expect(onDismiss).not.toHaveBeenCalled();
+
+    const confirmBtn = await screen.findByRole('button', { name: /Hide Upload/i });
+    fireEvent.click(confirmBtn);
+    await waitFor(() => {
+      expect(onDismiss).toHaveBeenCalledWith('item-1');
+    });
   });
 
-  it('calls onClearAll when clicking dismiss all in header', () => {
+  it('requires confirmation when clicking dismiss all while active uploads are running', async () => {
     const onClearAll = vi.fn();
     render(
       <UploadQueueDrawer queue={mockQueue} onDismiss={vi.fn()} onClearAll={onClearAll} />
@@ -191,8 +202,13 @@ describe('UploadQueueDrawer Component', () => {
 
     const dismissAllBtn = screen.getByTitle('Dismiss all');
     fireEvent.click(dismissAllBtn);
+    expect(onClearAll).not.toHaveBeenCalled();
 
-    expect(onClearAll).toHaveBeenCalled();
+    const confirmBtn = await screen.findByRole('button', { name: /Dismiss Queue/i });
+    fireEvent.click(confirmBtn);
+    await waitFor(() => {
+      expect(onClearAll).toHaveBeenCalledTimes(1);
+    });
   });
 
   it('toggles drawer collapse/expand via keyboard with aria-expanded and aria-controls without nesting buttons', async () => {
@@ -228,19 +244,20 @@ describe('UploadQueueDrawer Component', () => {
     expect(toggleBtn).toHaveAttribute('aria-expanded', 'true');
     expect(screen.getByText('LectureNotes.pdf')).toBeInTheDocument();
 
-    // Sibling Dismiss all button works via keyboard without toggling collapse
+    // Sibling Dismiss all button works via keyboard without toggling collapse (confirms active queue)
     const dismissAllBtn = screen.getByRole('button', { name: /Dismiss all uploads/i });
     expect(dismissAllBtn).toHaveClass('focus-visible:ring-2');
     dismissAllBtn.focus();
     await user.keyboard('{Enter}');
+    await user.click(await screen.findByRole('button', { name: /Dismiss Queue/i }));
     expect(onClearAll).toHaveBeenCalledTimes(1);
     expect(toggleBtn).toHaveAttribute('aria-expanded', 'true');
 
-    // Individual item dismiss button works via keyboard
-    const dismissItemBtn = screen.getByRole('button', { name: /Dismiss LectureNotes\.pdf/i });
+    // Individual completed item dismiss button works via keyboard immediately
+    const dismissItemBtn = screen.getByRole('button', { name: /Dismiss Dataset\.csv/i });
     dismissItemBtn.focus();
     await user.keyboard('{Enter}');
-    expect(onDismiss).toHaveBeenCalledWith('item-1');
+    expect(onDismiss).toHaveBeenCalledWith('item-2');
   });
 });
 

@@ -4,6 +4,7 @@ import { UploadItem, isActiveUploadStage } from '../../types';
 import { formatBytes } from '../../utils/formatters';
 import { DisclosureHeader } from '../ui/DisclosureHeader';
 import { IconButton, ProgressBar, StatusBanner } from '../ui';
+import { useDialog } from '../Modals/DialogProvider';
 
 interface UploadQueueDrawerProps {
   queue: UploadItem[];
@@ -36,12 +37,41 @@ export const UploadQueueDrawer: React.FC<UploadQueueDrawerProps> = ({
 }) => {
   const [isCollapsed, setIsCollapsed] = useState(false);
   const drawerBodyId = useId();
+  const { confirm, dialogHost } = useDialog();
 
   if (queue.length === 0) return null;
 
   const activeCount = queue.filter((item) => isActiveUploadStage(item.status)).length;
   const errorCount = queue.filter((item) => item.status === 'error').length;
   const completedCount = queue.filter((item) => item.status === 'completed').length;
+
+  const handleDismissItem = async (item: UploadItem) => {
+    if (isActiveUploadStage(item.status)) {
+      const accepted = await confirm({
+        title: 'Dismiss Active Upload?',
+        message: `"${item.name}" is still uploading in the background. Dismissing it only hides its progress entry from the queue.\n\nHide this active upload?`,
+        confirmLabel: 'Hide Upload',
+        cancelLabel: 'Keep Visible',
+        variant: 'warning',
+      });
+      if (!accepted) return;
+    }
+    onDismiss(item.id);
+  };
+
+  const handleClearAll = async () => {
+    if (activeCount > 0) {
+      const accepted = await confirm({
+        title: 'Dismiss Upload Queue?',
+        message: `${activeCount} upload(s) are still in progress. Finished and failed entries can be cleared, while active transfers remain running in the background.\n\nClear finished entries and hide active transfers?`,
+        confirmLabel: 'Dismiss Queue',
+        cancelLabel: 'Keep Visible',
+        variant: 'warning',
+      });
+      if (!accepted) return;
+    }
+    onClearAll();
+  };
 
   const headerTitle =
     activeCount > 0 && errorCount > 0
@@ -83,7 +113,7 @@ export const UploadQueueDrawer: React.FC<UploadQueueDrawerProps> = ({
           <IconButton
             label="Dismiss all uploads"
             title="Dismiss all"
-            onClick={onClearAll}
+            onClick={() => void handleClearAll()}
             className="p-1 text-gray-400 hover:text-white rounded hover:bg-gray-800 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 focus-visible:ring-offset-1 focus-visible:ring-offset-gray-900"
           >
             <X className="w-4 h-4" />
@@ -147,7 +177,7 @@ export const UploadQueueDrawer: React.FC<UploadQueueDrawerProps> = ({
                       <IconButton
                         label={`Dismiss ${item.name}`}
                         title="Dismiss"
-                        onClick={() => onDismiss(item.id)}
+                        onClick={() => void handleDismissItem(item)}
                         className="text-fg-icon hover:text-gray-600 rounded transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
                       >
                         <X className="w-3.5 h-3.5" />
@@ -228,6 +258,7 @@ export const UploadQueueDrawer: React.FC<UploadQueueDrawerProps> = ({
           })}
         </div>
       )}
+      {dialogHost}
     </StatusBanner>
   );
 };

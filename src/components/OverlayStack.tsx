@@ -21,6 +21,8 @@ interface OverlayStackProps {
   onDismissUpload: (id: string) => void;
   onRetryUpload?: (id: string) => void;
   onClearUploadQueue: () => void;
+  /** Shifts overlay stack upward so it never obscures the docked Explorer batch actions bar. */
+  bottomOffsetForBatchBar?: boolean;
 }
 
 const TOAST_VARIANT_STYLES: Record<
@@ -61,6 +63,7 @@ export const OverlayStack: React.FC<OverlayStackProps> = ({
   onDismissUpload,
   onRetryUpload,
   onClearUploadQueue,
+  bottomOffsetForBatchBar = false,
 }) => {
   const hasVisibleContent =
     visibleToasts.length > 0 || Boolean(availableUpdate) || uploadQueue.length > 0;
@@ -68,7 +71,9 @@ export const OverlayStack: React.FC<OverlayStackProps> = ({
   return (
     <div
       data-testid="overlay-stack"
-      className={`fixed bottom-12 right-4 sm:right-6 md:absolute md:bottom-4 z-40 flex flex-col items-end gap-3 w-80 sm:w-96 max-w-[calc(100vw-2rem)] pointer-events-none ${
+      className={`fixed ${
+        bottomOffsetForBatchBar ? 'bottom-24 md:bottom-16 z-30' : 'bottom-12 md:bottom-4 z-40'
+      } right-4 sm:right-6 md:absolute flex flex-col items-end gap-3 w-80 sm:w-96 max-w-[calc(100vw-2rem)] pointer-events-none ${
         hasVisibleContent ? '' : 'sr-only'
       }`}
     >

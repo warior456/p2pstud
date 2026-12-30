@@ -266,28 +266,17 @@ describe('Accessible Names Across Views', () => {
       sync_state: 'cached',
     };
 
-    render(
-      <div>
-        <FileRow
-          file={file}
-          onClick={vi.fn()}
-          onPin={vi.fn()}
-          onUnpin={vi.fn()}
-          onDownload={vi.fn()}
-          onPreview={vi.fn()}
-          onToggleStar={vi.fn()}
-          onRate={vi.fn()}
-        />
-        <ZipImportModal
-          isOpen
-          file={{ name: 'slides.zip', size_bytes: 1024 }}
-          targetFolder=""
-          onUnpack={vi.fn()}
-          onUploadAsZip={vi.fn()}
-          onCancel={vi.fn()}
-        />
-        <SecurityDetailsModal isOpen file={file} onClose={vi.fn()} />
-      </div>
+    const { unmount } = render(
+      <FileRow
+        file={file}
+        onClick={vi.fn()}
+        onPin={vi.fn()}
+        onUnpin={vi.fn()}
+        onDownload={vi.fn()}
+        onPreview={vi.fn()}
+        onToggleStar={vi.fn()}
+        onRate={vi.fn()}
+      />
     );
 
     const moreBtn = screen.getByRole('button', { name: 'Actions for Lecture1.pdf' });
@@ -295,8 +284,22 @@ describe('Accessible Names Across Views', () => {
     expect(screen.getByRole('button', { name: 'Star Lecture1.pdf' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Rate Lecture1.pdf helpful (+1)' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Rate Lecture1.pdf low quality (-1)' })).toBeInTheDocument();
+    unmount();
 
+    const zipView = render(
+      <ZipImportModal
+        isOpen
+        file={{ name: 'slides.zip', size_bytes: 1024 }}
+        targetFolder=""
+        onUnpack={vi.fn()}
+        onUploadAsZip={vi.fn()}
+        onCancel={vi.fn()}
+      />
+    );
     expect(screen.getByRole('button', { name: 'Close ZIP import dialog' })).toBeInTheDocument();
+    zipView.unmount();
+
+    render(<SecurityDetailsModal isOpen file={file} onClose={vi.fn()} />);
     expect(screen.getByRole('button', { name: 'Close security details' })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: /Submit your own report/i }));

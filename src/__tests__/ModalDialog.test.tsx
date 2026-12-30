@@ -41,10 +41,8 @@ describe('ModalDialog and 5 Modal Overlays Accessibility', () => {
   });
 
   describe('Shared ModalDialog primitive', () => {
-    it('renders native <dialog> via showModal(), traps Tab focus, closes on Escape, and restores trigger focus', async () => {
+    it('renders Radix modal dialog, traps Tab focus, closes on Escape, and restores trigger focus', async () => {
       const user = userEvent.setup();
-      const showModalSpy = vi.spyOn(HTMLDialogElement.prototype, 'showModal');
-      const closeSpy = vi.spyOn(HTMLDialogElement.prototype, 'close');
 
       function Harness() {
         const [open, setOpen] = useState(false);
@@ -81,18 +79,14 @@ describe('ModalDialog and 5 Modal Overlays Accessibility', () => {
       await user.click(trigger);
 
       const dialog = screen.getByRole('dialog', { name: 'Sample Modal' });
-      expect(dialog.tagName).toBe('DIALOG');
-      expect(dialog).toHaveAttribute('open');
       expect(dialog).toHaveAttribute('aria-labelledby', 'harness-title');
       expect(dialog).toHaveAttribute('aria-describedby', 'harness-desc');
       expect(dialog).toHaveAttribute('aria-modal', 'true');
-      expect(showModalSpy).toHaveBeenCalled();
 
       const firstAction = screen.getByRole('button', { name: 'First Action' });
       const lastAction = screen.getByRole('button', { name: 'Last Action' });
 
-      // Tab through modal controls and verify wrap-around never reaches background controls
-      await user.tab();
+      // Radix FocusScope focuses first focusable action automatically and traps Tab
       expect(firstAction).toHaveFocus();
 
       await user.tab();
@@ -109,11 +103,7 @@ describe('ModalDialog and 5 Modal Overlays Accessibility', () => {
       // Escape dismisses modal and restores focus to trigger
       await user.keyboard('{Escape}');
       expect(screen.queryByRole('dialog', { name: 'Sample Modal' })).not.toBeInTheDocument();
-      expect(closeSpy).toHaveBeenCalled();
       expect(trigger).toHaveFocus();
-
-      showModalSpy.mockRestore();
-      closeSpy.mockRestore();
     });
 
     it('supports role="alertdialog", initialFocusRef, and dismissible={false}', async () => {
@@ -144,7 +134,7 @@ describe('ModalDialog and 5 Modal Overlays Accessibility', () => {
       render(<NonDismissibleHarness />);
 
       const dialog = screen.getByRole('alertdialog', { name: 'Critical Alert' });
-      expect(dialog.tagName).toBe('DIALOG');
+      expect(dialog).toHaveAttribute('aria-modal', 'true');
       expect(dialog).toHaveAccessibleDescription('Action required before continuing.');
       expect(screen.getByLabelText('Confirmation input')).toHaveFocus();
 
@@ -243,7 +233,7 @@ describe('ModalDialog and 5 Modal Overlays Accessibility', () => {
       await user.click(trigger);
 
       const dialog = await screen.findByRole('dialog', { name: 'Community Threat Warning' });
-      expect(dialog.tagName).toBe('DIALOG');
+      expect(dialog).toHaveAttribute('aria-modal', 'true');
 
       const closeIconBtn = screen.getByRole('button', { name: 'Close security details' });
       expect(closeIconBtn).toHaveAttribute('type', 'button');
@@ -284,7 +274,7 @@ describe('ModalDialog and 5 Modal Overlays Accessibility', () => {
       await user.click(trigger);
 
       const dialog = screen.getByRole('dialog', { name: 'Import ZIP Archive' });
-      expect(dialog.tagName).toBe('DIALOG');
+      expect(dialog).toHaveAttribute('aria-modal', 'true');
 
       const closeIconBtn = screen.getByRole('button', { name: 'Close ZIP import dialog' });
       expect(closeIconBtn).toHaveAttribute('type', 'button');
@@ -301,7 +291,7 @@ describe('ModalDialog and 5 Modal Overlays Accessibility', () => {
       render(<OnboardingWizard onComplete={vi.fn()} />);
 
       const dialog = screen.getByRole('dialog', { name: 'Welcome to P2P Campus Workspace' });
-      expect(dialog.tagName).toBe('DIALOG');
+      expect(dialog).toHaveAttribute('aria-modal', 'true');
       expect(screen.queryByRole('button', { name: 'Close onboarding wizard' })).not.toBeInTheDocument();
 
       await user.keyboard('{Escape}');
@@ -334,7 +324,7 @@ describe('ModalDialog and 5 Modal Overlays Accessibility', () => {
       await user.click(trigger);
 
       const dialog = screen.getByRole('dialog', { name: 'Welcome to P2P Campus Workspace' });
-      expect(dialog.tagName).toBe('DIALOG');
+      expect(dialog).toHaveAttribute('aria-modal', 'true');
 
       const closeBtn = screen.getByRole('button', { name: 'Close onboarding wizard' });
       expect(closeBtn).toHaveAttribute('type', 'button');
@@ -396,7 +386,7 @@ describe('ModalDialog and 5 Modal Overlays Accessibility', () => {
       await user.click(addFilterBtn);
 
       const dialog = screen.getByRole('dialog', { name: 'Add Custom Quick Filter' });
-      expect(dialog.tagName).toBe('DIALOG');
+      expect(dialog).toHaveAttribute('aria-modal', 'true');
 
       const labelInput = screen.getByLabelText('Filter Label');
       expect(labelInput).toHaveFocus();
@@ -424,7 +414,7 @@ describe('ModalDialog and 5 Modal Overlays Accessibility', () => {
       });
 
       const alertDialog = await screen.findByRole('alertdialog', { name: 'Sole Seed Shutdown Warning' });
-      expect(alertDialog.tagName).toBe('DIALOG');
+      expect(alertDialog).toHaveAttribute('aria-modal', 'true');
       expect(alertDialog).toHaveAccessibleDescription(
         /You are currently the ONLY active online seed for 1 course file\(s\)/i
       );
@@ -447,7 +437,7 @@ describe('ModalDialog and 5 Modal Overlays Accessibility', () => {
 
       // Onboarding opens as a dialog while Settings remains mounted underneath
       const dialog = screen.getByRole('dialog', { name: 'Welcome to P2P Campus Workspace' });
-      expect(dialog.tagName).toBe('DIALOG');
+      expect(dialog).toHaveAttribute('aria-modal', 'true');
       expect(screen.getByText('Application Settings')).toBeInTheDocument();
 
       // Escape dismisses onboarding and returns focus to Re-run Onboarding button
@@ -529,13 +519,13 @@ describe('ModalDialog and 5 Modal Overlays Accessibility', () => {
         await user.keyboard('{ArrowRight}{PageDown}+-0[[');
         expect(screen.getByText('Page 1 of 4')).toBeInTheDocument();
         expect(screen.getByText('120%')).toBeInTheDocument();
-        expect(screen.getByRole('complementary', { name: 'Document navigation' })).toBeInTheDocument();
 
         // Escape closes ONLY the quit modal and keeps PdfViewer open
         await user.keyboard('{Escape}');
         expect(screen.queryByRole('alertdialog', { name: 'Sole Seed Shutdown Warning' })).not.toBeInTheDocument();
         expect(screen.getByText('Page 1 of 4')).toBeInTheDocument();
         expect(screen.getByText('120%')).toBeInTheDocument();
+        expect(screen.getByRole('complementary', { name: 'Document navigation' })).toBeInTheDocument();
 
         // 2. Open mobile navigation drawer over PdfViewer
         const navToggle = screen.getByRole('button', { name: /Open workspace navigation/i });
@@ -549,7 +539,6 @@ describe('ModalDialog and 5 Modal Overlays Accessibility', () => {
         await user.keyboard('{ArrowRight}{PageDown}+-0[[');
         expect(screen.getByText('Page 1 of 4')).toBeInTheDocument();
         expect(screen.getByText('120%')).toBeInTheDocument();
-        expect(screen.getByRole('complementary', { name: 'Document navigation' })).toBeInTheDocument();
 
         // Escape closes ONLY the mobile navigation drawer and keeps PdfViewer open
         await user.keyboard('{Escape}');
@@ -557,8 +546,9 @@ describe('ModalDialog and 5 Modal Overlays Accessibility', () => {
           expect(navToggle).toHaveAttribute('aria-expanded', 'false');
           expect(navToggle).toHaveFocus();
         });
-        expect(drawer).not.toHaveAttribute('aria-modal');
+        expect(document.getElementById('workspace-navigation-drawer')).not.toHaveAttribute('aria-modal');
         expect(screen.getByText('Page 1 of 4')).toBeInTheDocument();
+        expect(screen.getByRole('complementary', { name: 'Document navigation' })).toBeInTheDocument();
 
         // 3. After closing overlays, PdfViewer shortcuts work normally again
         await user.keyboard('{ArrowRight}');

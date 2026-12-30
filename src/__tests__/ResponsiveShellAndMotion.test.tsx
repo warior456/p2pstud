@@ -60,13 +60,16 @@ describe('Responsive drawer shell, skip link, and global reduced motion', () => 
     expect(drawer).toBeInTheDocument();
     expect(drawer).toHaveClass('hidden', 'md:flex');
 
-    // Open drawer
+    // Open drawer (Radix modal Dialog)
     await user.click(menuButton);
     expect(menuButton).toHaveAttribute('aria-expanded', 'true');
-    expect(drawer).toHaveClass('fixed', 'flex');
+    const openDrawer = document.getElementById('workspace-navigation-drawer');
+    expect(openDrawer).toHaveClass('fixed', 'flex');
+    expect(openDrawer).toHaveAttribute('role', 'dialog');
+    expect(openDrawer).toHaveAttribute('aria-modal', 'true');
 
     // Focus moves into the drawer (close button)
-    const closeDrawerBtn = screen.getAllByRole('button', { name: /Close workspace navigation/i })[1];
+    const closeDrawerBtn = screen.getByRole('button', { name: /Close workspace navigation/i });
     expect(closeDrawerBtn).toHaveFocus();
 
     // Pressing Escape closes the drawer and restores focus to the menu toggle button

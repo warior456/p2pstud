@@ -2750,6 +2750,74 @@ pub(crate) async fn open_file_with_default_app_impl(
     Ok(target_str)
 }
 
+/// Strictly validate and open an `https://` URL in the OS default web browser.
+/// Rejects `javascript:`, `file:`, `data:`, `http:`, credentials, and control characters.
+pub(crate) fn validate_external_https_url(raw_url: &str) -> Result<String, String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 {
+        return Err("Invalid external URL length.".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("External URL contains disallowed whitespace or control characters.".to_string());
+    }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| "External link is not a valid URL.".to_string())?;
+    if parsed.scheme() != "https" {
+        return Err("Security restriction: Only https:// links can be opened externally.".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Security restriction: Embedded credentials in external URLs are not allowed.".to_string());
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "External URL must specify a host.".to_string())?;
+    if host.is_empty() {
+        return Err("External URL must specify a host.".to_string());
+    }
+    let canonical = parsed.as_str().to_string();
+    // Prevent Windows explorer.exe comma option-splitting if a URL contains a raw comma.
+    if canonical.contains(',') {
+        return Err("External URL contains an unsupported delimiter.".to_string());
+    }
+    Ok(canonical)
+}
+
+#[tauri::command]
+pub async fn open_external_url(url: String) -> Result<(), String> {
+    let canonical = validate_external_https_url(&url)?;
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        #[cfg(target_os = "windows")]
+        let mut opener = {
+            let explorer_exe = crate::storage::path_utils::resolve_windows_system_exe(&["explorer.exe"])
+                .map_err(|e| sanitize_ipc_error("Resolve Windows Explorer", e))?;
+            let mut cmd = std::process::Command::new(explorer_exe);
+            cmd.arg(&canonical);
+            cmd
+        };
+        #[cfg(target_os = "macos")]
+        let mut opener = {
+            let mut cmd = std::process::Command::new("open");
+            cmd.arg(&canonical);
+            cmd
+        };
+        #[cfg(target_os = "linux")]
+        let mut opener = {
+            let mut cmd = std::process::Command::new("xdg-open");
+            cmd.arg(&canonical);
+            cmd
+        };
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+        let mut opener = std::process::Command::new("true");
+
+        opener
+            .spawn()
+            .map_err(|e| sanitize_ipc_error("Open external URL", e))?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| sanitize_ipc_error("Open external URL task", e))?
+}
+
 
 /// Summary of files imported from a ZIP archive.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -6021,6 +6089,37 @@ mod tests {
         assert!(get_blob(&state.db, &hash).unwrap().is_none());
         assert!(!disk_file.exists());
         assert_eq!(count_tombstones_for_hash(&state, &hash), 1);
+    }
+
+    #[test]
+    fn validate_external_https_url_allows_only_safe_https_urls() {
+        let valid = validate_external_https_url("https://kuleuven.be/study?course=alg#week1")
+            .expect("valid https URL should pass");
+        assert_eq!(valid, "https://kuleuven.be/study?course=alg#week1");
+
+        for rejected in [
+            "",
+            "   ",
+            "http://example.com",
+            "javascript:alert(1)",
+            "file:///C:/Windows/System32/calc.exe",
+            "data:text/html,<script>alert(1)</script>",
+            "https://user:pass@example.com/path",
+            "https://user@example.com/path",
+            "https://example.com/a b",
+            "https://example.com/a\nb",
+            "https://example.com/a\x00b",
+            "https://example.com/a,b",
+            "not-a-url",
+        ] {
+            assert!(
+                validate_external_https_url(rejected).is_err(),
+                "expected URL to be rejected: {rejected:?}"
+            );
+        }
+
+        let oversized = format!("https://example.com/{}", "a".repeat(2050));
+        assert!(validate_external_https_url(&oversized).is_err());
     }
 }
 

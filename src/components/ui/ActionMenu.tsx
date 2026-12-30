@@ -1,4 +1,5 @@
-import React, { useEffect, useId, useRef, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
+import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 
 export interface ActionMenuItem {
   id: string;
@@ -10,7 +11,7 @@ export interface ActionMenuItem {
   disabled?: boolean;
   keepOpen?: boolean;
   restoreFocus?: boolean;
-  onSelect: (e: React.MouseEvent<HTMLButtonElement>) => void;
+  onSelect: (e: React.MouseEvent<HTMLElement> | Event) => void;
 }
 
 export interface ActionMenuSeparator {
@@ -25,7 +26,9 @@ function isSeparator(entry: ActionMenuEntry): entry is ActionMenuSeparator {
 }
 
 export interface ActionMenuProps {
-  items: ActionMenuEntry[];
+  items?: ActionMenuEntry[];
+  /** Optional lazy builder invoked only while the menu is open (avoids per-row menu allocation). */
+  getItems?: () => ActionMenuEntry[];
   triggerLabel: string;
   triggerTitle?: string;
   triggerIcon: React.ReactNode;
@@ -38,24 +41,23 @@ export interface ActionMenuProps {
 
 export const ActionMenu: React.FC<ActionMenuProps> = ({
   items,
+  getItems,
   triggerLabel,
   triggerTitle,
   triggerIcon,
   triggerClassName = 'p-1 rounded hover:bg-gray-200 text-fg-icon hover:text-gray-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-1',
   menuLabel,
-  menuClassName = 'absolute right-4 top-10 bg-white border border-gray-200 shadow-lg rounded-lg py-1 z-20 text-xs w-60 font-normal',
+  menuClassName = 'bg-white border border-gray-200 shadow-lg rounded-lg py-1 z-50 text-xs w-60 font-normal',
   open: controlledOpen,
   onOpenChange,
 }) => {
   const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
   const isControlled = controlledOpen !== undefined;
   const isOpen = isControlled ? controlledOpen : uncontrolledOpen;
-
-  const menuId = useId();
-  const containerRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
-  const menuRef = useRef<HTMLDivElement>(null);
-  const pendingFocusEdgeRef = useRef<'first' | 'last'>('first');
+  const openedByPointerDownRef = useRef(false);
+  const openedByKeyDownRef = useRef(false);
+  const skipNextRestoreFocusRef = useRef(false);
 
   const setOpen = (nextOpen: boolean) => {
     if (!isControlled) {
@@ -64,202 +66,127 @@ export const ActionMenu: React.FC<ActionMenuProps> = ({
     onOpenChange?.(nextOpen);
   };
 
-  const getEnabledMenuItems = (): HTMLButtonElement[] => {
-    if (!menuRef.current) return [];
-    return Array.from(
-      menuRef.current.querySelectorAll<HTMLButtonElement>(
-        'button[role="menuitem"]:not(:disabled)'
-      )
-    );
-  };
-
-  const focusMenuItemAt = (index: number) => {
-    const enabled = getEnabledMenuItems();
-    if (enabled.length === 0) return;
-    const wrappedIndex = ((index % enabled.length) + enabled.length) % enabled.length;
-    enabled[wrappedIndex]?.focus();
-  };
-
-  // Move focus into the menu when it opens
-  useEffect(() => {
-    if (!isOpen) return;
-    const enabled = getEnabledMenuItems();
-    if (enabled.length === 0) return;
-
-    if (pendingFocusEdgeRef.current === 'last') {
-      enabled[enabled.length - 1]?.focus();
-    } else {
-      enabled[0]?.focus();
-    }
-    pendingFocusEdgeRef.current = 'first';
-  }, [isOpen]);
-
-  // Dismiss on outside pointer click instead of onMouseLeave
-  useEffect(() => {
-    if (!isOpen) return;
-
-    const handlePointerDown = (event: MouseEvent) => {
-      const target = event.target as Node | null;
-      if (!target) return;
-      if (containerRef.current?.contains(target)) return;
-
-      setOpen(false);
-
-      const isTargetFocusable =
-        target instanceof HTMLElement &&
-        Boolean(
-          target.closest(
-            'button, a[href], input, select, textarea, [tabindex]:not([tabindex="-1"])'
-          )
-        );
-
-      if (!isTargetFocusable && triggerRef.current?.isConnected) {
-        event.preventDefault();
-        triggerRef.current.focus();
-      }
-    };
-
-    document.addEventListener('mousedown', handlePointerDown);
-    return () => {
-      document.removeEventListener('mousedown', handlePointerDown);
-    };
-  }, [isOpen]);
-
-  const handleTriggerClick = (e: React.MouseEvent<HTMLButtonElement>) => {
-    e.stopPropagation();
-    pendingFocusEdgeRef.current = 'first';
-    setOpen(!isOpen);
-  };
-
-  const handleTriggerKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>) => {
-    if (e.key === 'ArrowDown') {
-      e.preventDefault();
-      e.stopPropagation();
-      pendingFocusEdgeRef.current = 'first';
-      setOpen(true);
-    } else if (e.key === 'ArrowUp') {
-      e.preventDefault();
-      e.stopPropagation();
-      pendingFocusEdgeRef.current = 'last';
-      setOpen(true);
-    } else if (e.key === 'Escape' && isOpen) {
-      e.preventDefault();
-      e.stopPropagation();
-      setOpen(false);
-    }
-  };
-
-  const handleMenuKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    const enabled = getEnabledMenuItems();
-    const activeIndex = enabled.findIndex((el) => el === document.activeElement);
-
-    switch (e.key) {
-      case 'ArrowDown':
-        e.preventDefault();
-        e.stopPropagation();
-        focusMenuItemAt(activeIndex === -1 ? 0 : activeIndex + 1);
-        break;
-      case 'ArrowUp':
-        e.preventDefault();
-        e.stopPropagation();
-        focusMenuItemAt(activeIndex === -1 ? enabled.length - 1 : activeIndex - 1);
-        break;
-      case 'Home':
-        e.preventDefault();
-        e.stopPropagation();
-        focusMenuItemAt(0);
-        break;
-      case 'End':
-        e.preventDefault();
-        e.stopPropagation();
-        focusMenuItemAt(enabled.length - 1);
-        break;
-      case 'Escape':
-        e.preventDefault();
-        e.stopPropagation();
-        setOpen(false);
-        triggerRef.current?.focus();
-        break;
-      case 'Tab':
-        // Close menu without trapping focus (WCAG 2.1.2)
-        setOpen(false);
-        break;
-    }
-  };
+  // Lazy-evaluate menu entries ONLY when open (Wave 3.4 optimization).
+  const resolvedItems = useMemo<ActionMenuEntry[]>(() => {
+    if (!isOpen) return [];
+    if (getItems) return getItems();
+    return items ?? [];
+  }, [isOpen, getItems, items]);
 
   return (
-    <div ref={containerRef} className="inline-flex items-center">
-      <button
-        ref={triggerRef}
-        type="button"
-        aria-haspopup="menu"
-        aria-expanded={isOpen}
-        aria-controls={menuId}
-        aria-label={triggerLabel}
-        title={triggerTitle ?? triggerLabel}
-        onClick={handleTriggerClick}
-        onKeyDown={handleTriggerKeyDown}
-        className={triggerClassName}
-      >
-        {triggerIcon}
-      </button>
+    <DropdownMenu.Root
+      open={isOpen}
+      onOpenChange={setOpen}
+      modal={false}
+    >
+      <div className="inline-flex items-center">
+        <DropdownMenu.Trigger asChild>
+          <button
+            ref={triggerRef}
+            type="button"
+            aria-label={triggerLabel}
+            title={triggerTitle ?? triggerLabel}
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              if (e.button === 0 && !e.ctrlKey) {
+                openedByPointerDownRef.current = true;
+              }
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Enter' || e.key === ' ') {
+                e.stopPropagation();
+                openedByKeyDownRef.current = true;
+              } else if (e.key === 'Escape' && isOpen) {
+                e.stopPropagation();
+              }
+            }}
+            onClick={(e) => {
+              e.stopPropagation();
+              // Support synthetic fireEvent.click (which doesn't dispatch pointerdown) without
+              // double-toggling real pointer or keyboard interactions handled by Radix.
+              if (openedByPointerDownRef.current || openedByKeyDownRef.current) {
+                openedByPointerDownRef.current = false;
+                openedByKeyDownRef.current = false;
+                return;
+              }
+              setOpen(!isOpen);
+            }}
+            className={triggerClassName}
+          >
+            {triggerIcon}
+          </button>
+        </DropdownMenu.Trigger>
 
-      {isOpen && (
-        <div
-          ref={menuRef}
-          id={menuId}
-          role="menu"
-          aria-label={menuLabel ?? triggerLabel}
-          onKeyDown={handleMenuKeyDown}
-          onClick={(e) => e.stopPropagation()}
-          className={menuClassName}
-        >
-          {items.map((entry) => {
-            if (isSeparator(entry)) {
-              return (
-                <div
-                  key={entry.id}
-                  role="separator"
-                  className="border-t border-gray-100 my-1"
-                />
-              );
-            }
+        {isOpen && (
+          <DropdownMenu.Portal>
+            <DropdownMenu.Content
+              align="end"
+              sideOffset={4}
+              collisionPadding={8}
+              loop
+              aria-label={menuLabel ?? triggerLabel}
+              onClick={(e) => e.stopPropagation()}
+              onCloseAutoFocus={(event) => {
+                if (skipNextRestoreFocusRef.current) {
+                  skipNextRestoreFocusRef.current = false;
+                  event.preventDefault();
+                  return;
+                }
+                if (triggerRef.current?.isConnected) {
+                  event.preventDefault();
+                  triggerRef.current.focus();
+                }
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Tab') {
+                  // Close menu without trapping focus (WCAG 2.1.2)
+                  setOpen(false);
+                }
+              }}
+              className={menuClassName}
+            >
+              {resolvedItems.map((entry) => {
+                if (isSeparator(entry)) {
+                  return (
+                    <DropdownMenu.Separator
+                      key={entry.id}
+                      className="border-t border-gray-100 my-1"
+                    />
+                  );
+                }
 
-            return (
-              <button
-                key={entry.id}
-                type="button"
-                role="menuitem"
-                tabIndex={-1}
-                disabled={entry.disabled}
-                title={entry.title}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  if (entry.disabled) return;
-                  if (!entry.keepOpen) {
-                    setOpen(false);
-                  }
-                  entry.onSelect(e);
-                  if (
-                    !entry.keepOpen &&
-                    entry.restoreFocus !== false &&
-                    triggerRef.current?.isConnected
-                  ) {
-                    triggerRef.current.focus();
-                  }
-                }}
-                className={`w-full text-left px-3 py-1.5 flex items-center gap-2 focus-visible:outline-none focus-visible:bg-blue-50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500 disabled:opacity-50 disabled:cursor-not-allowed ${
-                  entry.className ?? 'hover:bg-gray-100 text-gray-700'
-                }`}
-              >
-                {entry.icon}
-                <span>{entry.label}</span>
-                {entry.badge}
-              </button>
-            );
-          })}
-        </div>
-      )}
-    </div>
+                return (
+                  <DropdownMenu.Item
+                    key={entry.id}
+                    disabled={entry.disabled}
+                    textValue={entry.label}
+                    title={entry.title}
+                    onSelect={(event) => {
+                      if (entry.disabled) {
+                        event.preventDefault();
+                        return;
+                      }
+                      if (entry.keepOpen) {
+                        event.preventDefault();
+                      } else if (entry.restoreFocus === false) {
+                        skipNextRestoreFocusRef.current = true;
+                      }
+                      entry.onSelect(event);
+                    }}
+                    className={`w-full text-left px-3 py-1.5 flex items-center gap-2 outline-none cursor-pointer data-[highlighted]:bg-blue-50 data-[highlighted]:ring-2 data-[highlighted]:ring-inset data-[highlighted]:ring-blue-500 data-[disabled]:opacity-50 data-[disabled]:cursor-not-allowed ${
+                      entry.className ?? 'hover:bg-gray-100 text-gray-700'
+                    }`}
+                  >
+                    {entry.icon}
+                    <span>{entry.label}</span>
+                    {entry.badge}
+                  </DropdownMenu.Item>
+                );
+              })}
+            </DropdownMenu.Content>
+          </DropdownMenu.Portal>
+        )}
+      </div>
+    </DropdownMenu.Root>
   );
 };

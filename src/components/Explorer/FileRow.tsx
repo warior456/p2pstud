@@ -34,6 +34,7 @@ import { IconButton, StatusBanner } from '../ui';
 import { ActionMenu, ActionMenuEntry } from '../ui/ActionMenu';
 import { InteractiveRow, InteractiveRowPrimaryButton } from '../ui/InteractiveRow';
 import { TargetCheckbox } from '../ui/TargetCheckbox';
+import { useDialog } from '../Modals/DialogProvider';
 
 interface FileRowProps {
   file: FileEntry;
@@ -114,6 +115,7 @@ export const FileRow: React.FC<FileRowProps> = React.memo(({
   const [copyError, setCopyError] = useState<string | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mountedRef = useRef(true);
+  const { confirm, prompt, notify, dialogHost } = useDialog();
 
   useEffect(() => {
     mountedRef.current = true;
@@ -173,8 +175,8 @@ export const FileRow: React.FC<FileRowProps> = React.memo(({
     onClick(file);
   }, [onClick, file]);
 
-  const copyHash = async (e: React.MouseEvent) => {
-    e.stopPropagation();
+  const copyHash = async (e?: React.MouseEvent | Event) => {
+    e?.stopPropagation?.();
     if (copyTimerRef.current !== null) {
       clearTimeout(copyTimerRef.current);
       copyTimerRef.current = null;
@@ -213,18 +215,26 @@ export const FileRow: React.FC<FileRowProps> = React.memo(({
     }
   };
 
-  const handleSafeAction = (action: () => void, isDangerousPrompt: string) => {
+  const handleSafeAction = async (action: () => void, isDangerousPrompt: string) => {
     if (file.is_quarantined) {
-      const proceed = window.confirm(
-        `SECURITY ALERT: "${file.name}" is currently QUARANTINED by community safety consensus.\n\nAre you sure you want to proceed?`
-      );
+      const proceed = await confirm({
+        title: 'Quarantined File Security Alert',
+        message: `SECURITY ALERT: "${file.name}" is currently QUARANTINED by community safety consensus.\n\nAre you sure you want to proceed?`,
+        confirmLabel: 'Proceed Anyway',
+        cancelLabel: 'Cancel',
+        variant: 'danger',
+      });
       if (!proceed) return;
     }
 
     if (isDangerousFile(file.name)) {
-      const proceed = window.confirm(
-        `SECURITY WARNING: "${file.name}" is an executable or script (${isDangerousPrompt}). Running untrusted software downloaded over P2P may harm your computer.\n\nDo you want to proceed?`
-      );
+      const proceed = await confirm({
+        title: 'Executable or Script Security Warning',
+        message: `SECURITY WARNING: "${file.name}" is an executable or script (${isDangerousPrompt}). Running untrusted software downloaded over P2P may harm your computer.\n\nDo you want to proceed?`,
+        confirmLabel: 'Proceed Anyway',
+        cancelLabel: 'Cancel',
+        variant: 'warning',
+      });
       if (!proceed) return;
     }
 
@@ -269,248 +279,278 @@ export const FileRow: React.FC<FileRowProps> = React.memo(({
     }
   };
 
-  const menuItems: ActionMenuEntry[] = [];
+  // Wave 3.4: Build menu items lazily only when ActionMenu is opened.
+  const getMenuItems = (): ActionMenuEntry[] => {
+    const menuItems: ActionMenuEntry[] = [];
 
-  if (file.is_dir) {
-    menuItems.push({
-      id: 'open-folder',
-      label: 'Open Folder',
-      icon: <Folder className="w-3.5 h-3.5 text-blue-500" />,
-      restoreFocus: false,
-      onSelect: handleActivate,
-    });
-    if (onExportFolderZip) {
+    if (file.is_dir) {
       menuItems.push({
-        id: 'export-folder-zip',
-        label: 'Export Folder as ZIP',
-        icon: <Archive className="w-3.5 h-3.5 text-amber-600" />,
-        title: 'Export this folder as a compressed ZIP archive',
-        onSelect: () => onExportFolderZip(file.name),
-      });
-    }
-    if (onDeleteFolder) {
-      menuItems.push({ id: 'sep-folder-delete', type: 'separator' });
-      menuItems.push({
-        id: 'delete-folder',
-        label: 'Delete Folder',
-        icon: <Trash className="w-3.5 h-3.5 text-red-600" />,
-        className: 'hover:bg-red-50 text-red-600 font-medium cursor-pointer',
+        id: 'open-folder',
+        label: 'Open Folder',
+        icon: <Folder className="w-3.5 h-3.5 text-blue-500" />,
         restoreFocus: false,
-        onSelect: () => onDeleteFolder(file.name),
+        onSelect: handleActivate,
       });
-    }
-  } else {
-    menuItems.push({
-      id: 'preview',
-      label: 'Preview',
-      icon: <Eye className="w-3.5 h-3.5" />,
-      restoreFocus: false,
-      onSelect: () => handleSafeAction(() => onPreview(file.hash), 'Preview'),
-    });
-    menuItems.push({
-      id: 'download',
-      label: 'Save to Downloads Folder',
-      icon: <Download className="w-3.5 h-3.5" />,
-      onSelect: () => handleSafeAction(() => onDownload(file.hash), 'Download'),
-    });
-    if (onSaveAs) {
-      menuItems.push({
-        id: 'save-as',
-        label: 'Save As...',
-        icon: <HardDriveDownload className="w-3.5 h-3.5 text-blue-600" />,
-        onSelect: () => handleSafeAction(() => onSaveAs(file.hash), 'Save As'),
-      });
-    }
-    if (onOpenExternal) {
-      menuItems.push({
-        id: 'open-external',
-        label: 'Open with System Viewer',
-        icon: <Eye className="w-3.5 h-3.5 text-indigo-600" />,
-        title: "Open this file in your operating system's default application",
-        onSelect: () => handleSafeAction(() => onOpenExternal(file.hash), 'Open'),
-      });
-    }
-    if (file.sync_state === 'pinned') {
-      menuItems.push({
-        id: 'unpin',
-        label: 'Unpin from Offline',
-        icon: <Pin className="w-3.5 h-3.5" />,
-        onSelect: () => onUnpin(file.hash),
-      });
-    } else {
-      menuItems.push({
-        id: 'pin',
-        label: 'Keep Offline (Pin)',
-        icon: <Pin className="w-3.5 h-3.5 text-green-600" />,
-        onSelect: () => onPin(file.hash),
-      });
-    }
-    if (onMove) {
-      menuItems.push({
-        id: 'move',
-        label: 'Move to Folder...',
-        icon: <FolderInput className="w-3.5 h-3.5 text-blue-600" />,
-        restoreFocus: false,
-        onSelect: () => onMove(file.hash),
-      });
-    }
-    if (file.sync_state !== 'cloud_only' && onEvictLocal) {
-      menuItems.push({
-        id: 'evict-local',
-        label: 'Free Local Disk Space',
-        icon: (
-          <HardDriveDownload
-            className={`w-3.5 h-3.5 ${isSoleSeed ? 'text-amber-500' : 'text-gray-500'}`}
-          />
-        ),
-        badge: isSoleSeed ? (
-          <span className="ml-auto text-[9px] font-semibold text-amber-700 bg-amber-50 px-1 py-0.5 rounded border border-amber-200">
-            Sole Seed
-          </span>
-        ) : undefined,
-        className: `hover:bg-gray-100 ${isSoleSeed ? 'text-gray-400' : 'text-gray-700'}`,
-        title: isSoleSeed
-          ? 'You are the only active seed! Eviction is blocked to prevent permanent file loss.'
-          : 'Remove local copy to free space; file stays in cloud catalog',
-        keepOpen: isSoleSeed,
-        onSelect: () => {
-          if (isSoleSeed) {
-            alert(
-              `Cannot remove "${file.name}" from local disk: You are currently the ONLY active seed in the swarm!\n\nIf you delete your copy, this file will be permanently lost for all students. Wait until at least one other peer caches it, or vote to delete the file if it is no longer needed.`
-            );
-            return;
-          }
-          onEvictLocal(file.hash);
-        },
-      });
-    }
-    menuItems.push({ id: 'sep-file-actions', type: 'separator' });
-  }
-
-  menuItems.push({
-    id: 'copy-hash',
-    label: 'Copy Hash (BLAKE3)',
-    icon: <Copy className="w-3.5 h-3.5" />,
-    onSelect: copyHash,
-  });
-
-  if (
-    !file.is_dir &&
-    onInspectSecurity &&
-    (file.is_quarantined || (file.quarantine_report_count || 0) > 0)
-  ) {
-    menuItems.push({
-      id: 'inspect-security',
-      label: 'View Threat Details',
-      icon: <ShieldExclamationPoint className="w-3.5 h-3.5 text-amber-600" />,
-      className: 'hover:bg-amber-50 text-amber-800 font-medium',
-      restoreFocus: false,
-      onSelect: () => onInspectSecurity(file),
-    });
-  }
-
-  if (!file.is_dir && onReportDangerous) {
-    menuItems.push({
-      id: 'report-dangerous',
-      label: 'Report Dangerous / Malicious',
-      icon: <ShieldExclamationPoint className="w-3.5 h-3.5 text-red-600" />,
-      className: 'hover:bg-red-50 text-red-600',
-      onSelect: () => {
-        const reason = window.prompt(
-          `Report "${file.name}" for security quarantine.\nProvide reason (e.g. malware, trojan, phishing, scam):`
-        );
-        if (reason && reason.trim()) {
-          onReportDangerous(file.hash, reason.trim());
-        }
-      },
-    });
-  }
-
-  if (!file.is_dir && onBlockFile) {
-    menuItems.push({
-      id: 'block-file',
-      label: 'Block & Purge Locally',
-      icon: <Ban className="w-3.5 h-3.5 text-rose-700" />,
-      className: 'hover:bg-rose-50 text-rose-700',
-      title: 'Permanently remove from local disk and block future sync',
-      restoreFocus: false,
-      onSelect: () => {
-        const confirm = window.confirm(
-          `Block and purge "${file.name}" locally?\n\nThis will permanently delete the file from your disk and ignore all swarm announcements for this content.`
-        );
-        if (confirm) {
-          onBlockFile(file.hash);
-        }
-      },
-    });
-  }
-
-  if (!file.is_dir) {
-    menuItems.push({ id: 'sep-file-governance', type: 'separator' });
-    if (isOwner) {
-      menuItems.push({
-        id: 'delete-my-file',
-        label: 'Delete My File',
-        icon: <Trash className="w-3.5 h-3.5 text-red-600" />,
-        className: 'hover:bg-red-50 text-red-600 font-medium',
-        restoreFocus: false,
-        onSelect: () => {
-          if (onDelete) onDelete(file.hash);
-        },
-      });
-    } else {
-      if (hasVotedKeep) {
+      if (onExportFolderZip) {
         menuItems.push({
-          id: 'unvote-keep',
-          label: `Retract Keep Vote (${keepVotes.length} 🛡️)`,
-          icon: <Shield className="w-3.5 h-3.5 text-emerald-600 fill-emerald-600" />,
-          className: 'hover:bg-emerald-50 text-emerald-800 font-medium',
-          title: 'Retract your vote to keep this file',
-          onSelect: () => {
-            if (onUnvoteKeep) onUnvoteKeep(file.hash);
-          },
+          id: 'export-folder-zip',
+          label: 'Export Folder as ZIP',
+          icon: <Archive className="w-3.5 h-3.5 text-amber-600" />,
+          title: 'Export this folder as a compressed ZIP archive',
+          onSelect: () => onExportFolderZip(file.name),
         });
-      } else {
+      }
+      if (onDeleteFolder) {
+        menuItems.push({ id: 'sep-folder-delete', type: 'separator' });
         menuItems.push({
-          id: 'vote-keep',
-          label: `Defend / Vote to Keep (${keepVotes.length} 🛡️)`,
-          icon: <Shield className="w-3.5 h-3.5 text-emerald-600" />,
-          className: 'hover:bg-emerald-50 text-emerald-800 font-medium',
-          title: 'Vote to KEEP/DEFEND this file against community deletion',
+          id: 'delete-folder',
+          label: 'Delete Folder',
+          icon: <Trash className="w-3.5 h-3.5 text-red-600" />,
+          className: 'hover:bg-red-50 text-red-600 font-medium cursor-pointer',
+          restoreFocus: false,
+          onSelect: () => onDeleteFolder(file.name),
+        });
+      }
+    } else {
+      menuItems.push({
+        id: 'preview',
+        label: 'Preview',
+        icon: <Eye className="w-3.5 h-3.5" />,
+        restoreFocus: false,
+        onSelect: () => {
+          void handleSafeAction(() => onPreview(file.hash), 'Preview');
+        },
+      });
+      menuItems.push({
+        id: 'download',
+        label: 'Save to Downloads Folder',
+        icon: <Download className="w-3.5 h-3.5" />,
+        onSelect: () => {
+          void handleSafeAction(() => onDownload(file.hash), 'Download');
+        },
+      });
+      if (onSaveAs) {
+        menuItems.push({
+          id: 'save-as',
+          label: 'Save As...',
+          icon: <HardDriveDownload className="w-3.5 h-3.5 text-blue-600" />,
           onSelect: () => {
-            if (onVoteKeep) onVoteKeep(file.hash);
+            void handleSafeAction(() => onSaveAs(file.hash), 'Save As');
           },
         });
       }
-
-      if (hasVotedDelete) {
+      if (onOpenExternal) {
         menuItems.push({
-          id: 'unvote-delete',
-          label: `Retract Delete Vote (${deleteVotes.length} 🗑️)`,
-          icon: <Vote className="w-3.5 h-3.5 text-amber-600" />,
-          className: 'hover:bg-amber-50 text-amber-800 font-medium',
-          title: 'Retract your vote to delete this file',
+          id: 'open-external',
+          label: 'Open with System Viewer',
+          icon: <Eye className="w-3.5 h-3.5 text-indigo-600" />,
+          title: "Open this file in your operating system's default application",
           onSelect: () => {
-            if (onUnvoteDelete) onUnvoteDelete(file.hash);
-          },
-        });
-      } else {
-        menuItems.push({
-          id: 'vote-delete',
-          label: `Vote to Delete (${deleteVotes.length} 🗑️)`,
-          icon: <Vote className="w-3.5 h-3.5 text-amber-600" />,
-          className: 'hover:bg-amber-50 text-amber-800 font-medium',
-          title:
-            'Vote to delete this file. Requires 3 community votes and >= 86% ratio to schedule deletion.',
-          onSelect: () => {
-            if (onVoteDelete) onVoteDelete(file.hash);
+            void handleSafeAction(() => onOpenExternal(file.hash), 'Open');
           },
         });
       }
+      if (file.sync_state === 'pinned') {
+        menuItems.push({
+          id: 'unpin',
+          label: 'Unpin from Offline',
+          icon: <Pin className="w-3.5 h-3.5" />,
+          onSelect: () => onUnpin(file.hash),
+        });
+      } else {
+        menuItems.push({
+          id: 'pin',
+          label: 'Keep Offline (Pin)',
+          icon: <Pin className="w-3.5 h-3.5 text-green-600" />,
+          onSelect: () => onPin(file.hash),
+        });
+      }
+      if (onMove) {
+        menuItems.push({
+          id: 'move',
+          label: 'Move to Folder...',
+          icon: <FolderInput className="w-3.5 h-3.5 text-blue-600" />,
+          restoreFocus: false,
+          onSelect: () => onMove(file.hash),
+        });
+      }
+      if (file.sync_state !== 'cloud_only' && onEvictLocal) {
+        menuItems.push({
+          id: 'evict-local',
+          label: 'Free Local Disk Space',
+          icon: (
+            <HardDriveDownload
+              className={`w-3.5 h-3.5 ${isSoleSeed ? 'text-amber-500' : 'text-gray-500'}`}
+            />
+          ),
+          badge: isSoleSeed ? (
+            <span className="ml-auto text-[9px] font-semibold text-amber-700 bg-amber-50 px-1 py-0.5 rounded border border-amber-200">
+              Sole Seed
+            </span>
+          ) : undefined,
+          className: `hover:bg-gray-100 ${isSoleSeed ? 'text-gray-400' : 'text-gray-700'}`,
+          title: isSoleSeed
+            ? 'You are the only active seed! Eviction is blocked to prevent permanent file loss.'
+            : 'Remove local copy to free space; file stays in cloud catalog',
+          keepOpen: isSoleSeed,
+          onSelect: () => {
+            if (isSoleSeed) {
+              const msg = `Cannot remove "${file.name}" from local disk: You are currently the ONLY active seed in the swarm! Wait until another peer caches it, or vote to delete the file.`;
+              if (onNotify) {
+                onNotify(msg, 'error');
+              } else {
+                notify(msg, { variant: 'warning' });
+                setCopyError(msg);
+              }
+              return;
+            }
+            onEvictLocal(file.hash);
+          },
+        });
+      }
+      menuItems.push({ id: 'sep-file-actions', type: 'separator' });
     }
-  }
+
+    menuItems.push({
+      id: 'copy-hash',
+      label: 'Copy Hash (BLAKE3)',
+      icon: <Copy className="w-3.5 h-3.5" />,
+      onSelect: copyHash,
+    });
+
+    if (
+      !file.is_dir &&
+      onInspectSecurity &&
+      (file.is_quarantined || (file.quarantine_report_count || 0) > 0)
+    ) {
+      menuItems.push({
+        id: 'inspect-security',
+        label: 'View Threat Details',
+        icon: <ShieldExclamationPoint className="w-3.5 h-3.5 text-amber-600" />,
+        className: 'hover:bg-amber-50 text-amber-800 font-medium',
+        restoreFocus: false,
+        onSelect: () => onInspectSecurity(file),
+      });
+    }
+
+    if (!file.is_dir && onReportDangerous) {
+      menuItems.push({
+        id: 'report-dangerous',
+        label: 'Report Dangerous / Malicious',
+        icon: <ShieldExclamationPoint className="w-3.5 h-3.5 text-red-600" />,
+        className: 'hover:bg-red-50 text-red-600',
+        restoreFocus: false,
+        onSelect: () => {
+          void prompt({
+            title: 'Report Dangerous File',
+            message: `Report "${file.name}" for security quarantine.\nProvide a reason (e.g. malware, trojan, phishing, scam):`,
+            label: 'Security report reason',
+            placeholder: 'e.g. malware, trojan, phishing...',
+            confirmLabel: 'Submit Report',
+            required: true,
+          }).then((reason) => {
+            if (reason && reason.trim()) {
+              onReportDangerous(file.hash, reason.trim());
+            }
+          });
+        },
+      });
+    }
+
+    if (!file.is_dir && onBlockFile) {
+      menuItems.push({
+        id: 'block-file',
+        label: 'Block & Purge Locally',
+        icon: <Ban className="w-3.5 h-3.5 text-rose-700" />,
+        className: 'hover:bg-rose-50 text-rose-700',
+        title: 'Permanently remove from local disk and block future sync',
+        restoreFocus: false,
+        onSelect: () => {
+          void confirm({
+            title: 'Block & Purge File Locally',
+            message: `Block and purge "${file.name}" locally?\n\nThis will permanently delete the file from your disk and ignore all swarm announcements for this content.`,
+            confirmLabel: 'Block & Purge',
+            cancelLabel: 'Cancel',
+            variant: 'danger',
+          }).then((accepted) => {
+            if (accepted) {
+              onBlockFile(file.hash);
+            }
+          });
+        },
+      });
+    }
+
+    if (!file.is_dir) {
+      menuItems.push({ id: 'sep-file-governance', type: 'separator' });
+      if (isOwner) {
+        menuItems.push({
+          id: 'delete-my-file',
+          label: 'Delete My File',
+          icon: <Trash className="w-3.5 h-3.5 text-red-600" />,
+          className: 'hover:bg-red-50 text-red-600 font-medium',
+          restoreFocus: false,
+          onSelect: () => {
+            if (onDelete) onDelete(file.hash);
+          },
+        });
+      } else {
+        if (hasVotedKeep) {
+          menuItems.push({
+            id: 'unvote-keep',
+            label: `Retract Keep Vote (${keepVotes.length} 🛡️)`,
+            icon: <Shield className="w-3.5 h-3.5 text-emerald-600 fill-emerald-600" />,
+            className: 'hover:bg-emerald-50 text-emerald-800 font-medium',
+            title: 'Retract your vote to keep this file',
+            onSelect: () => {
+              if (onUnvoteKeep) onUnvoteKeep(file.hash);
+            },
+          });
+        } else {
+          menuItems.push({
+            id: 'vote-keep',
+            label: `Defend / Vote to Keep (${keepVotes.length} 🛡️)`,
+            icon: <Shield className="w-3.5 h-3.5 text-emerald-600" />,
+            className: 'hover:bg-emerald-50 text-emerald-800 font-medium',
+            title: 'Vote to KEEP/DEFEND this file against community deletion',
+            onSelect: () => {
+              if (onVoteKeep) onVoteKeep(file.hash);
+            },
+          });
+        }
+
+        if (hasVotedDelete) {
+          menuItems.push({
+            id: 'unvote-delete',
+            label: `Retract Delete Vote (${deleteVotes.length} 🗑️)`,
+            icon: <Vote className="w-3.5 h-3.5 text-amber-600" />,
+            className: 'hover:bg-amber-50 text-amber-800 font-medium',
+            title: 'Retract your vote to delete this file',
+            onSelect: () => {
+              if (onUnvoteDelete) onUnvoteDelete(file.hash);
+            },
+          });
+        } else {
+          menuItems.push({
+            id: 'vote-delete',
+            label: `Vote to Delete (${deleteVotes.length} 🗑️)`,
+            icon: <Vote className="w-3.5 h-3.5 text-amber-600" />,
+            className: 'hover:bg-amber-50 text-amber-800 font-medium',
+            title:
+              'Vote to delete this file. Requires 3 community votes and >= 86% ratio to schedule deletion.',
+            onSelect: () => {
+              if (onVoteDelete) onVoteDelete(file.hash);
+            },
+          });
+        }
+      }
+    }
+
+    return menuItems;
+  };
 
   return (
+    <>
     <InteractiveRow
       onActivate={handleActivate}
       onOpenContextMenu={() => setMenuOpen(true)}
@@ -820,7 +860,7 @@ export const FileRow: React.FC<FileRowProps> = React.memo(({
         </div>
 
         <ActionMenu
-          items={menuItems}
+          getItems={getMenuItems}
           open={menuOpen}
           onOpenChange={setMenuOpen}
           triggerLabel={`Actions for ${file.name}`}
@@ -829,6 +869,8 @@ export const FileRow: React.FC<FileRowProps> = React.memo(({
         />
       </div>
     </InteractiveRow>
+    {dialogHost}
+    </>
   );
 });
 

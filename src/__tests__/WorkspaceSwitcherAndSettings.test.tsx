@@ -656,7 +656,6 @@ describe('Live Sidebar Workspace Switcher & Unified Workspaces Settings', () => 
 
   it('blocks Settings workspace switching and secret saving when hasActiveTransfer is true (F-04)', async () => {
     const user = userEvent.setup();
-    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
 
     const harness = createTauriIpcHarness({
       databases: SAMPLE_WORKSPACES,
@@ -700,24 +699,32 @@ describe('Live Sidebar Workspace Switcher & Unified Workspaces Settings', () => 
       expect(within(workspacesSection).getByText('Private Workspace #lab26')).toBeInTheDocument();
     });
 
-    // Clicking Switch Network is blocked with clear message
+    // Clicking Switch Network is blocked with clear inline guard banner
     const switchButtons = within(workspacesSection).getAllByRole('button', {
       name: /Switch Network/i,
     });
     await user.click(switchButtons[0]);
     expect(harness.getCalls('switch_network_database')).toHaveLength(0);
-    expect(alertSpy).toHaveBeenCalledWith(
-      expect.stringContaining('Cannot switch workspaces while an upload or import is in progress')
-    );
+    await waitFor(() => {
+      expect(
+        within(workspacesSection).getAllByText(
+          /Cannot switch workspaces while an upload or import is in progress/i
+        ).length
+      ).toBeGreaterThanOrEqual(1);
+    });
 
     // Submitting Save Network Secret is also blocked
     await user.click(
       within(workspacesSection).getByRole('button', { name: /Save Network Secret/i })
     );
     expect(harness.getCalls('set_network_secret')).toHaveLength(0);
-    expect(alertSpy).toHaveBeenLastCalledWith(
-      expect.stringContaining('Cannot switch workspaces or change network secret')
-    );
+    await waitFor(() => {
+      expect(
+        within(workspacesSection).getAllByText(
+          /Cannot switch workspaces or change network secret/i
+        ).length
+      ).toBeGreaterThanOrEqual(1);
+    });
   });
 
   it('does not enable background sync on the previous workspace when switching to a background-synced workspace', async () => {
@@ -1059,14 +1066,18 @@ describe('Live Sidebar Workspace Switcher & Unified Workspaces Settings', () => 
           el instanceof HTMLElement && Boolean(within(el).queryByRole('button', { name: /Delete/i }))
       )!;
     await user.click(within(labCard).getByRole('button', { name: /Delete/i }));
+    const errDlg = await screen.findByRole('alertdialog', { name: /Delete Workspace Database/i });
+    await user.click(within(errDlg).getByRole('button', { name: /^Delete Database$/i }));
 
     await waitFor(() => {
-      expect(alertSpy).toHaveBeenCalledWith(expect.stringMatching(/Failed to delete database/i));
+      expect(screen.getAllByText(/Failed to delete database/i).length).toBeGreaterThanOrEqual(1);
     });
     expect(syncEvents).toHaveLength(0);
 
     // Now delete succeeds: workspace-sync-updated fires and sidebar updates without refresh
     await user.click(within(labCard).getByRole('button', { name: /Delete/i }));
+    const okDlg = await screen.findByRole('alertdialog', { name: /Delete Workspace Database/i });
+    await user.click(within(okDlg).getByRole('button', { name: /^Delete Database$/i }));
 
     await waitFor(() => {
       expect(syncEvents).toHaveLength(1);
@@ -1151,7 +1162,7 @@ describe('Live Sidebar Workspace Switcher & Unified Workspaces Settings', () => 
     harness.failNext('transfer_network_files', 'Simulated transfer failure');
     await user.click(screen.getByRole('button', { name: /Execute Seedable File Transfer/i }));
     await waitFor(() => {
-      expect(alertSpy).toHaveBeenCalledWith(expect.stringMatching(/Transfer failed/i));
+      expect(screen.getAllByText(/Transfer failed/i).length).toBeGreaterThanOrEqual(1);
     });
     expect(syncEvents).toHaveLength(0);
 

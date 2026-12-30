@@ -36,6 +36,8 @@ export interface SettingsWorkbenchProps {
   onBackToFiles: () => void;
   onRerunOnboarding: () => void;
   targetSection?: SettingsSectionId;
+  /** Optional card element ID (e.g. 'swarm-relay') to scroll directly to after switching to targetSection. */
+  targetCardId?: string | null;
   targetSectionNonce?: number;
   hasActiveTransfer?: boolean;
 }
@@ -46,6 +48,7 @@ export const SettingsWorkbench: React.FC<SettingsWorkbenchProps> = ({
   onBackToFiles,
   onRerunOnboarding,
   targetSection = 'storage-cache',
+  targetCardId = null,
   targetSectionNonce = 0,
   hasActiveTransfer = false,
 }) => {
@@ -55,11 +58,13 @@ export const SettingsWorkbench: React.FC<SettingsWorkbenchProps> = ({
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const sectionRefs = useRef<Partial<Record<SettingsSectionId, HTMLElement | null>>>({});
   const pendingSectionRef = useRef<SettingsSectionId | null>(null);
+  const pendingCardIdRef = useRef<string | null>(null);
   const searchQueryRef = useRef<string>(searchQuery);
   searchQueryRef.current = searchQuery;
 
   const handleSearchQueryChange = useCallback((value: string) => {
     pendingSectionRef.current = null;
+    pendingCardIdRef.current = null;
     setSearchQuery(value);
   }, []);
 
@@ -107,10 +112,12 @@ export const SettingsWorkbench: React.FC<SettingsWorkbenchProps> = ({
     }
   }, [visibleSections, activeSection]);
 
-  const scrollToSection = useCallback((sectionId: SettingsSectionId) => {
+  const scrollToSection = useCallback((sectionId: SettingsSectionId, cardId?: string | null) => {
     pendingSectionRef.current = null;
+    pendingCardIdRef.current = null;
     setActiveSection(sectionId);
-    const el = sectionRefs.current[sectionId];
+    const cardEl = cardId ? document.getElementById(cardId) : null;
+    const el = cardEl ?? sectionRefs.current[sectionId];
     if (el && typeof el.scrollIntoView === 'function') {
       const reduceMotion =
         typeof window !== 'undefined' &&
@@ -120,32 +127,36 @@ export const SettingsWorkbench: React.FC<SettingsWorkbenchProps> = ({
     }
   }, []);
 
-  // Respond to external section jump requests (e.g. TelemetryBar or OfflineBanner)
+  // Respond to external section/card jump requests (e.g. TelemetryBar or OfflineBanner -> swarm-relay)
   useEffect(() => {
     if (targetSectionNonce > 0) {
       if (searchQueryRef.current === '' && sectionRefs.current[targetSection]) {
-        scrollToSection(targetSection);
+        scrollToSection(targetSection, targetCardId);
       } else {
         pendingSectionRef.current = targetSection;
+        pendingCardIdRef.current = targetCardId ?? null;
         if (searchQueryRef.current !== '') {
           setSearchQuery('');
         }
       }
-    } else if (targetSection !== 'storage-cache') {
+    } else if (targetSection !== 'storage-cache' || targetCardId) {
       if (searchQueryRef.current === '' && sectionRefs.current[targetSection]) {
-        scrollToSection(targetSection);
+        scrollToSection(targetSection, targetCardId);
       } else {
         pendingSectionRef.current = targetSection;
+        pendingCardIdRef.current = targetCardId ?? null;
       }
     }
-  }, [targetSection, targetSectionNonce, scrollToSection]);
+  }, [targetSection, targetCardId, targetSectionNonce, scrollToSection]);
 
-  // Flush any pending section jump once searchQuery clears and the target section mounts
+  // Flush any pending section/card jump once searchQuery clears and the target section mounts
   useEffect(() => {
     const pending = pendingSectionRef.current;
     if (pending && searchQuery === '' && sectionRefs.current[pending]) {
+      const cardId = pendingCardIdRef.current;
       pendingSectionRef.current = null;
-      scrollToSection(pending);
+      pendingCardIdRef.current = null;
+      scrollToSection(pending, cardId);
     }
   }, [visibleSections, searchQuery, scrollToSection]);
 

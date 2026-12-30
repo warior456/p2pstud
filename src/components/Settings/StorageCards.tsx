@@ -18,6 +18,7 @@ import { formatGigabytes } from '../../utils/formatters';
 import { FormField, RestartRequiredBanner, StatusBanner } from '../ui';
 import { useAutoSaveSetting } from '../../hooks/useAutoSaveSetting';
 import { SaveStatusPill, combineSaveStatuses } from './SaveStatusPill';
+import { useDialog } from '../Modals/DialogProvider';
 
 export interface StorageCardProps {
   stats: StorageStats | null;
@@ -28,6 +29,7 @@ export const CacheAllocationCard: React.FC<StorageCardProps> = ({ stats, onStats
   const [actionFeedback, setActionFeedback] = useState<{ msg: string; isError: boolean } | null>(null);
   const sliderGbRef = useRef<number>(5);
   const fullMirrorRef = useRef<boolean>(false);
+  const { confirm, dialogHost } = useDialog();
 
   const sliderSetting = useAutoSaveSetting<number>({
     initialValue: 5,
@@ -101,7 +103,15 @@ export const CacheAllocationCard: React.FC<StorageCardProps> = ({ stats, onStats
   }, [stats, fullMirrorSetting.isSaving, fullMirrorSetting.syncValue, sliderSetting.isSaving, sliderSetting.syncValue]);
 
   const handlePurgeCache = async () => {
-    if (confirm('Are you sure you want to purge unpinned cached blobs? Pinned files and cloud files will remain safe.')) {
+    const accepted = await confirm({
+      title: 'Purge Unpinned Cache',
+      message:
+        'Are you sure you want to purge unpinned cached blobs? Pinned files and cloud files will remain safe.',
+      confirmLabel: 'Purge Cache',
+      cancelLabel: 'Cancel',
+      variant: 'danger',
+    });
+    if (accepted) {
       setActionFeedback(null);
       try {
         const freed = await invoke<number>('purge_unpinned_cache');
@@ -271,6 +281,7 @@ export const CacheAllocationCard: React.FC<StorageCardProps> = ({ stats, onStats
           Purge Unpinned Cache
         </button>
       </div>
+      {dialogHost}
     </div>
   );
 };

@@ -168,7 +168,7 @@ describe('FileRow Component', () => {
   });
 
   it('shows sole seed protection and prevents local eviction when seeds <= 1', () => {
-    const alertMock = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    const onNotify = vi.fn();
     const onEvictLocal = vi.fn();
     const soleSeedFile: FileEntry = {
       name: 'Sole-Copy.pdf',
@@ -179,7 +179,14 @@ describe('FileRow Component', () => {
       seeds_count: 1, // Sole active seed!
     };
 
-    render(<FileRow file={soleSeedFile} {...dummyProps} onEvictLocal={onEvictLocal} />);
+    render(
+      <FileRow
+        file={soleSeedFile}
+        {...dummyProps}
+        onEvictLocal={onEvictLocal}
+        onNotify={onNotify}
+      />
+    );
 
     // Open context menu
     const menuBtn = screen.getByRole('button', { name: /Actions for Sole-Copy\.pdf/i });
@@ -190,13 +197,12 @@ describe('FileRow Component', () => {
 
     fireEvent.click(evictBtn);
 
-    // Eviction must be blocked and alert shown!
-    expect(alertMock).toHaveBeenCalledWith(
-      expect.stringContaining('You are currently the ONLY active seed in the swarm')
+    // Eviction must be blocked and non-blocking notification shown!
+    expect(onNotify).toHaveBeenCalledWith(
+      expect.stringContaining('You are currently the ONLY active seed in the swarm'),
+      'error'
     );
     expect(onEvictLocal).not.toHaveBeenCalled();
-
-    alertMock.mockRestore();
   });
 
   describe('Keyboard Accessibility', () => {
@@ -341,7 +347,6 @@ describe('FileRow Component', () => {
       const trigger = screen.getByRole('button', { name: /Actions for LinearAlgebra\.pdf/i });
       expect(trigger).toHaveAttribute('aria-haspopup', 'menu');
       expect(trigger).toHaveAttribute('aria-expanded', 'false');
-      expect(trigger).toHaveAttribute('aria-controls');
 
       // Open via ArrowDown on trigger -> focuses first menuitem
       trigger.focus();

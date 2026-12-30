@@ -895,6 +895,7 @@ pub fn run() {
             commands::file_cmds::pick_file_save_dialog,
             commands::file_cmds::download_file_to_downloads,
             commands::file_cmds::open_file_with_default_app,
+            commands::file_cmds::open_external_url,
             commands::file_cmds::move_file,
             commands::file_cmds::rate_file,
             commands::file_cmds::toggle_star,

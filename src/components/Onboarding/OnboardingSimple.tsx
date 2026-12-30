@@ -7,6 +7,7 @@ interface OnboardingSimpleProps {
   initialPassphrase?: string;
   onFinish: (settings: {
     passphrase: string;
+    workspaceName?: string;
     passphraseExplicitlyCleared?: boolean;
     cacheQuotaBytes: number;
     fullMirror: boolean;
@@ -21,6 +22,7 @@ export function OnboardingSimple({
 }: OnboardingSimpleProps) {
   const [step, setStep] = useState<'passphrase' | 'quota'>('passphrase');
   const [passphrase, setPassphrase] = useState(initialPassphrase);
+  const [workspaceName, setWorkspaceName] = useState<string>('');
   const [hasEditedPassphrase, setHasEditedPassphrase] = useState(false);
   const [quotaGb, setQuotaGb] = useState<number>(5);
   const [fullMirror, setFullMirror] = useState<boolean>(false);
@@ -31,8 +33,9 @@ export function OnboardingSimple({
     }
   }, [initialPassphrase, hasEditedPassphrase]);
 
-  const handlePassphraseComplete = (val: string) => {
+  const handlePassphraseComplete = (val: string, name?: string) => {
     setPassphrase(val);
+    setWorkspaceName(name ?? '');
     setStep('quota');
   };
 
@@ -40,6 +43,7 @@ export function OnboardingSimple({
     const quotaBytes = fullMirror ? 0 : quotaGb * 1024 * 1024 * 1024;
     onFinish({
       passphrase,
+      workspaceName: workspaceName.trim() || undefined,
       passphraseExplicitlyCleared: hasEditedPassphrase && passphrase.trim() === '',
       cacheQuotaBytes: quotaBytes,
       fullMirror,
@@ -50,6 +54,7 @@ export function OnboardingSimple({
     return (
       <CredentialsStep
         initialValue={passphrase}
+        initialWorkspaceName={workspaceName}
         onEdit={() => setHasEditedPassphrase(true)}
         onComplete={handlePassphraseComplete}
         onBack={onBackToModeSelect}

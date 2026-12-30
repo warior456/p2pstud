@@ -125,7 +125,6 @@ describe('App core workflows', () => {
     });
 
     it('cancels batch download when user rejects dangerous-extension confirmation prompt', async () => {
-      const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
       const { invokeMock } = setupTauriMock({ files: BASE_FILES });
 
       render(<App />);
@@ -135,8 +134,12 @@ describe('App core workflows', () => {
 
       fireEvent.click(screen.getByTitle('Download selected files'));
 
-      expect(confirmSpy).toHaveBeenCalledTimes(1);
-      expect(confirmSpy.mock.calls[0][0]).toContain('installer.exe');
+      const dialog = await screen.findByRole('alertdialog', {
+        name: /Security Warning: Executable or Macro Files/i,
+      });
+      expect(dialog).toHaveTextContent('installer.exe');
+      fireEvent.click(screen.getByRole('button', { name: /^Cancel$/i }));
+
       expect(invokeMock).not.toHaveBeenCalledWith(
         'download_file_to_downloads',
         expect.anything()
@@ -264,7 +267,7 @@ describe('App core workflows', () => {
         expect(checkbox.checked).toBe(true);
       });
       expect(
-        screen.getByText(/Highlighted 1 rare\/sole-seeded file\(s\) across your workspace\./i)
+        screen.getByText(/Showing Sole-Seed Files across all folders/i)
       ).toBeInTheDocument();
     });
   });

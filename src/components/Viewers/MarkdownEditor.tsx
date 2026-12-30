@@ -1,9 +1,10 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { marked } from 'marked';
 import DOMPurify from 'dompurify';
-import { Save, CircleCheck, LoaderCircle } from 'lucide-react';
+import { Save, CircleCheck, LoaderCircle, TriangleExclamationPoint, RefreshCw } from 'lucide-react';
+import { invoke } from '@tauri-apps/api/core';
 import { readFileBytes } from '../../utils/readFileBytes';
-import { FormField } from '../ui';
+import { FormField, StatusBanner } from '../ui';
 
 // SECURITY (AUDIT-49, TRACK-3): Cap Markdown preview size to prevent synchronous parsing DoS.
 export const MAX_MARKDOWN_PREVIEW_CHARS = 250_000;
@@ -13,6 +14,18 @@ const BLOCKED_LINK_SCHEMES = /^\s*(?:javascript|data|file|vbscript):/i;
 export function isDangerousLinkHref(href: string | null | undefined): boolean {
   if (!href) return false;
   return BLOCKED_LINK_SCHEMES.test(href) || !/^https?:/i.test(href.trim());
+}
+
+export function normalizeSafeHttpsUrl(href: string | null | undefined): string | null {
+  if (!href || isDangerousLinkHref(href)) return null;
+  try {
+    const parsed = new URL(href.trim());
+    if (parsed.protocol !== 'https:' || !parsed.hostname) return null;
+    if (parsed.username || parsed.password) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
 }
 
 export function sanitizeMarkdownHtml(markdown: string): string {
@@ -53,6 +66,9 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
   const [saving, setSaving] = useState<boolean>(false);
   const [saved, setSaved] = useState<boolean>(true);
   const [loading, setLoading] = useState<boolean>(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [linkNotice, setLinkNotice] = useState<string | null>(null);
 
   const onSaveRef = useRef(onSave);
   onSaveRef.current = onSave;
@@ -71,6 +87,7 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
   const loadFileByHash = useRef((targetHash: string) => {
     const requestId = ++loadRequestIdRef.current;
     setLoading(true);
+    setLoadError(null);
     readFileBytes(targetHash)
       .then((bytes) => {
         if (!isMountedRef.current || loadRequestIdRef.current !== requestId) return;
@@ -80,12 +97,18 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
           lastSavedContentRef.current = text;
           setContent(text);
           setSaved(true);
+          setSaveError(null);
         }
         setLoading(false);
       })
       .catch((err) => {
         if (!isMountedRef.current || loadRequestIdRef.current !== requestId) return;
         console.error('Failed to load markdown file:', err);
+        setLoadError(
+          `Could not load "${fileName || 'this note'}": ${
+            err instanceof Error ? err.message : String(err)
+          }`
+        );
         setLoading(false);
       });
   });
@@ -141,6 +164,7 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
     saveInFlightRef.current = true;
     if (isMountedRef.current) {
       setSaving(true);
+      setSaveError(null);
     }
 
     let failed = false;
@@ -162,12 +186,16 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
       console.error('Failed to save note:', err);
       if (isMountedRef.current) {
         setSaved(false);
+        setSaveError(
+          `Failed to save changes: ${err instanceof Error ? err.message : String(err)}`
+        );
       }
     } finally {
       saveInFlightRef.current = false;
       if (isMountedRef.current) {
         setSaving(false);
         if (!failed) {
+          setSaveError(null);
           setSaved(contentRef.current === lastSavedContentRef.current);
         }
         const deferredHash = deferredHashRef.current;
@@ -190,12 +218,27 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
     contentRef.current = text;
     setContent(text);
     setSaved(false);
+    setSaveError(null);
 
     if (timerRef.current) clearTimeout(timerRef.current);
     timerRef.current = setTimeout(() => {
       timerRef.current = null;
       void flushSave();
     }, 1000);
+  };
+
+  const handleRetryLoad = () => {
+    if (hash) {
+      loadFileByHash.current(hash);
+    }
+  };
+
+  const handleRetrySave = () => {
+    if (timerRef.current) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    void flushSave();
   };
 
   const isPlainText = Boolean(fileName?.toLowerCase().endsWith('.txt'));
@@ -210,19 +253,38 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
     }
   }, [content, isPlainText]);
 
-  // AUDIT-14, AUDIT-49 & TRACK-3: Intercept left-click, middle-click (auxclick), and context-menu
-  // on preview links so peer-shared markdown can never navigate the WebView off-origin or trigger
-  // dangerous URI schemes (javascript:, data:, file:, vbscript:).
+  // AUDIT-14, AUDIT-49, TRACK-3 & Wave 3.11:
+  // Always intercept clicks, auxclick, and contextmenu so the WebView NEVER navigates off-origin.
+  // On primary click, route strictly validated `https://` links to the OS browser via `open_external_url`,
+  // while stripping and blocking `javascript:`, `data:`, `file:`, `vbscript:`, and insecure `http:` links.
   const handlePreviewLinkEvent = (e: React.MouseEvent<HTMLDivElement>) => {
     const target = e.target as HTMLElement | null;
     const anchor = target?.closest('a');
-    if (anchor) {
-      e.preventDefault();
-      e.stopPropagation();
-      const href = anchor.getAttribute('href');
-      if (isDangerousLinkHref(href)) {
-        anchor.removeAttribute('href');
+    if (!anchor) return;
+
+    e.preventDefault();
+    e.stopPropagation();
+
+    const href = anchor.getAttribute('href');
+    const safeUrl = normalizeSafeHttpsUrl(href);
+
+    if (!safeUrl) {
+      anchor.removeAttribute('href');
+      if (e.type === 'click') {
+        setLinkNotice('Blocked unsafe or non-HTTPS link. Only https:// links can open externally.');
       }
+      return;
+    }
+
+    if (e.type === 'click') {
+      setLinkNotice(null);
+      void invoke('open_external_url', { url: safeUrl }).catch((err) => {
+        if (isMountedRef.current) {
+          setLinkNotice(
+            `Could not open external link: ${err instanceof Error ? err.message : String(err)}`
+          );
+        }
+      });
     }
   };
 
@@ -230,9 +292,11 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
     <div className="flex flex-col h-full bg-white">
       {/* Top Header */}
       <div className="flex items-center justify-between px-4 py-2 border-b border-gray-200 bg-gray-50">
-        <div className="flex items-center gap-2">
-          <h2 className="text-sm font-semibold text-gray-700">Markdown Editor</h2>
-          <div role="status" aria-live="polite" className="flex items-center">
+        <div className="flex items-center gap-2 min-w-0">
+          <h2 className="text-sm font-semibold text-gray-700 truncate">
+            {fileName ? `Markdown Editor — ${fileName}` : 'Markdown Editor'}
+          </h2>
+          <div role="status" aria-live="polite" className="flex items-center shrink-0">
             {loading ? (
               <span className="flex items-center text-xs text-gray-500 gap-1">
                 <LoaderCircle className="w-3.5 h-3.5 animate-spin" aria-hidden="true" /> Loading...
@@ -255,12 +319,74 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="px-3 py-1 text-xs bg-gray-200 hover:bg-gray-300 rounded font-medium"
+            className="px-3 py-1 text-xs bg-gray-200 hover:bg-gray-300 rounded font-medium cursor-pointer"
           >
             Close
           </button>
         )}
       </div>
+
+      {/* Explicit Load Error Banner with Retry (Wave 3.11) */}
+      {loadError && (
+        <StatusBanner
+          urgency="assertive"
+          className="px-4 py-2 bg-rose-50 border-b border-rose-200 text-rose-900 text-xs flex flex-wrap items-center justify-between gap-2"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <TriangleExclamationPoint className="w-4 h-4 text-rose-600 shrink-0" aria-hidden="true" />
+            <span className="break-words">{loadError}</span>
+          </div>
+          {hash && (
+            <button
+              type="button"
+              onClick={handleRetryLoad}
+              className="inline-flex items-center gap-1 px-2.5 py-1 bg-rose-100 hover:bg-rose-200 text-rose-900 border border-rose-300 rounded text-xs font-semibold cursor-pointer shrink-0"
+            >
+              <RefreshCw className="w-3 h-3" aria-hidden="true" />
+              Retry Load
+            </button>
+          )}
+        </StatusBanner>
+      )}
+
+      {/* Explicit Save Error Banner with Retry (Wave 3.11) */}
+      {saveError && (
+        <StatusBanner
+          urgency="assertive"
+          className="px-4 py-2 bg-amber-50 border-b border-amber-200 text-amber-950 text-xs flex flex-wrap items-center justify-between gap-2"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <TriangleExclamationPoint className="w-4 h-4 text-amber-600 shrink-0" aria-hidden="true" />
+            <span className="break-words">{saveError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={handleRetrySave}
+            disabled={saving}
+            className="inline-flex items-center gap-1 px-2.5 py-1 bg-amber-100 hover:bg-amber-200 disabled:opacity-50 text-amber-950 border border-amber-300 rounded text-xs font-semibold cursor-pointer shrink-0"
+          >
+            <RefreshCw className="w-3 h-3" aria-hidden="true" />
+            Retry Save
+          </button>
+        </StatusBanner>
+      )}
+
+      {/* Link safety notice */}
+      {linkNotice && (
+        <StatusBanner
+          urgency="polite"
+          className="px-4 py-1.5 bg-slate-100 border-b border-slate-200 text-slate-800 text-xs flex items-center justify-between gap-2"
+        >
+          <span>{linkNotice}</span>
+          <button
+            type="button"
+            onClick={() => setLinkNotice(null)}
+            className="text-xs text-slate-600 hover:text-slate-900 font-medium cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </StatusBanner>
+      )}
 
       {/* Split Pane */}
       <div className="flex-1 flex overflow-hidden">
@@ -306,4 +432,3 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
     </div>
   );
 };
-

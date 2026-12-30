@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, waitFor, act, fireEvent } from '@testing-library/react';
+import { render, screen, waitFor, act, fireEvent, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { createTauriIpcHarness, type TauriIpcHarness } from './helpers/tauriIpcHarness';
 import type { BackupArchiveInfo } from '../types';
@@ -128,7 +128,6 @@ describe('BackupSettings workflows', () => {
 
   it('handles restore confirmation cancellation and acceptance, clearing the path after restore', async () => {
     const user = userEvent.setup();
-    const confirmSpy = vi.spyOn(window, 'confirm');
 
     render(<BackupSettings />);
 
@@ -148,16 +147,17 @@ describe('BackupSettings workflows', () => {
     expect(restoreButton).toBeEnabled();
 
     // Cancel confirmation -> does not call restore_app_backup and preserves selected path
-    confirmSpy.mockReturnValueOnce(false);
     await user.click(restoreButton);
+    expect(await screen.findByRole('alertdialog', { name: /Confirm Backup Restore/i })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /^Cancel$/i }));
 
-    expect(confirmSpy).toHaveBeenCalledTimes(1);
     expect(harness.getCalls('restore_app_backup')).toHaveLength(0);
     expect(restoreInput.value).toBe('/backups/restore-1.zip');
 
     // Accept confirmation -> calls restore_app_backup, shows message, clears path & approval
-    confirmSpy.mockReturnValueOnce(true);
     await user.click(restoreButton);
+    const dialog = await screen.findByRole('alertdialog', { name: /Confirm Backup Restore/i });
+    await user.click(within(dialog).getByRole('button', { name: /^Restore Backup$/i }));
 
     await waitFor(() => {
       expect(
@@ -419,7 +419,6 @@ describe('BackupSettings workflows', () => {
 
   it('prompts for passphrase only when selected restore archive contains iroh_secret.key.enc and supports retry or catalog-only fallback', async () => {
     const user = userEvent.setup();
-    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
 
     harness.state.backupArchiveInfoByPath['/backups/restore-1.zip'] = {
       has_database: true,
@@ -458,20 +457,22 @@ describe('BackupSettings workflows', () => {
       'Failed to decrypt identity key: incorrect passphrase or corrupted backup.'
     );
     await user.click(restoreButton);
+    const dlg1 = await screen.findByRole('alertdialog', { name: /Confirm Backup Restore/i });
+    expect(dlg1).toHaveTextContent('catalog database and node identity key');
+    await user.click(within(dlg1).getByRole('button', { name: /^Restore Backup$/i }));
 
     await waitFor(() => {
       expect(
         screen.getByText(/Restore failed:.*incorrect passphrase/i)
       ).toBeInTheDocument();
     });
-    expect(confirmSpy).toHaveBeenCalledWith(
-      expect.stringContaining('catalog database and node identity key')
-    );
 
     // Retry with correct passphrase -> succeeds
     await user.clear(passphraseInput);
     await user.type(passphraseInput, 'correct-horse-battery');
     await user.click(restoreButton);
+    const dlg2 = await screen.findByRole('alertdialog', { name: /Confirm Backup Restore/i });
+    await user.click(within(dlg2).getByRole('button', { name: /^Restore Backup$/i }));
 
     await waitFor(() => {
       expect(
@@ -489,7 +490,6 @@ describe('BackupSettings workflows', () => {
 
   it('allows catalog-only restore fallback when an encrypted archive is selected', async () => {
     const user = userEvent.setup();
-    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
 
     harness.state.backupArchiveInfoByPath['/backups/restore-1.zip'] = {
       has_database: true,
@@ -512,13 +512,13 @@ describe('BackupSettings workflows', () => {
     expect(screen.queryByLabelText(/Backup Passphrase/i)).not.toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: /Restore Backup/i }));
+    const dlg = await screen.findByRole('alertdialog', { name: /Confirm Backup Restore/i });
+    expect(dlg).toHaveTextContent('Your current node identity key will be kept');
+    await user.click(within(dlg).getByRole('button', { name: /^Restore Backup$/i }));
 
     await waitFor(() => {
       expect(harness.getCalls('restore_app_backup')).toHaveLength(1);
     });
-    expect(confirmSpy).toHaveBeenCalledWith(
-      expect.stringContaining('Your current node identity key will be kept')
-    );
     expect(harness.getCalls('restore_app_backup')[0].args).toEqual({
       filePath: '/backups/restore-1.zip',
       skipIdentity: true,
@@ -527,7 +527,6 @@ describe('BackupSettings workflows', () => {
 
   it('renders catalog-only restore checkbox for legacy archives and passes skipIdentity: true', async () => {
     const user = userEvent.setup();
-    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
 
     harness.state.backupArchiveInfoByPath['/backups/restore-1.zip'] = {
       has_database: true,
@@ -550,13 +549,13 @@ describe('BackupSettings workflows', () => {
     expect(legacySkipCheckbox).toBeChecked();
 
     await user.click(screen.getByRole('button', { name: /Restore Backup/i }));
+    const dlg = await screen.findByRole('alertdialog', { name: /Confirm Backup Restore/i });
+    expect(dlg).toHaveTextContent('Your current node identity key will be kept');
+    await user.click(within(dlg).getByRole('button', { name: /^Restore Backup$/i }));
 
     await waitFor(() => {
       expect(harness.getCalls('restore_app_backup')).toHaveLength(1);
     });
-    expect(confirmSpy).toHaveBeenCalledWith(
-      expect.stringContaining('Your current node identity key will be kept')
-    );
     expect(harness.getCalls('restore_app_backup')[0].args).toEqual({
       filePath: '/backups/restore-1.zip',
       skipIdentity: true,
@@ -572,7 +571,6 @@ describe('BackupSettings workflows', () => {
 
   it('shows fallback error copy when restart_app fails after restore', async () => {
     const user = userEvent.setup();
-    vi.spyOn(window, 'confirm').mockReturnValue(true);
 
     render(<BackupSettings />);
 
@@ -581,6 +579,8 @@ describe('BackupSettings workflows', () => {
       expect(screen.getByRole('button', { name: /Restore Backup/i })).toBeEnabled();
     });
     await user.click(screen.getByRole('button', { name: /Restore Backup/i }));
+    const dlg = await screen.findByRole('alertdialog', { name: /Confirm Backup Restore/i });
+    await user.click(within(dlg).getByRole('button', { name: /^Restore Backup$/i }));
 
     await waitFor(() => {
       expect(screen.getByRole('button', { name: /Restart Now/i })).toBeInTheDocument();
@@ -693,8 +693,10 @@ describe('BackupSettings workflows', () => {
       expect(restoreButton).toBeEnabled();
     });
 
-    // Start restore -> Select File disables while restore_app_backup is in flight
+    // Start restore -> confirm dialog -> Select File disables while restore_app_backup is in flight
     await user.click(restoreButton);
+    const dlg = await screen.findByRole('alertdialog', { name: /Confirm Backup Restore/i });
+    await user.click(within(dlg).getByRole('button', { name: /^Restore Backup$/i }));
     await waitFor(() => {
       expect(selectFileButton).toBeDisabled();
       expect(screen.getByRole('button', { name: /Restoring\.\.\./i })).toBeDisabled();
@@ -879,6 +881,8 @@ describe('BackupSettings workflows', () => {
     );
 
     await user.click(restoreButton);
+    const dlg = await screen.findByRole('alertdialog', { name: /Confirm Backup Restore/i });
+    await user.click(within(dlg).getByRole('button', { name: /^Restore Backup$/i }));
 
     await waitFor(() => {
       expect(screen.getByText(/Restore failed:.*native file picker/i)).toBeInTheDocument();

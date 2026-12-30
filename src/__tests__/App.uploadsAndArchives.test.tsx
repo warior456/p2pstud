@@ -526,8 +526,7 @@ describe('App upload, drag-and-drop, and ZIP archive workflows', () => {
       });
     });
 
-    it('unpacks byte-based dropped ZIP via import_zip_bytes and alerts on unpack error', async () => {
-      const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    it('unpacks byte-based dropped ZIP via import_zip_bytes and notifies on unpack error', async () => {
       const { invokeMock } = setupTauriMock({
         handlers: {
           import_zip_bytes: () => Promise.reject(new Error('Corrupt archive')),
@@ -560,7 +559,7 @@ describe('App upload, drag-and-drop, and ZIP archive workflows', () => {
       expect(new TextDecoder().decode(toUint8Array(call![1]))).toBe('PK-bad');
 
       await waitFor(() => {
-        expect(alertSpy).toHaveBeenCalledWith(expect.stringContaining('ZIP import failed'));
+        expect(screen.getAllByText(/ZIP import failed/i).length).toBeGreaterThanOrEqual(1);
       });
     });
 
@@ -742,8 +741,7 @@ describe('App upload, drag-and-drop, and ZIP archive workflows', () => {
   });
 
   describe('handleExportFolderZip preflight, progress, and listener cleanup', () => {
-    it('alerts and aborts when preflight reports an empty folder', async () => {
-      const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    it('notifies and aborts when preflight reports an empty folder', async () => {
       const { invokeMock } = setupTauriMock({
         files: FOLDER_FILES,
         handlers: {
@@ -761,14 +759,15 @@ describe('App upload, drag-and-drop, and ZIP archive workflows', () => {
       fireEvent.click(screen.getByRole('menuitem', { name: 'Export Folder as ZIP' }));
 
       await waitFor(() => {
-        expect(alertSpy).toHaveBeenCalledWith('Folder "CS101" contains no files to export.');
+        expect(
+          screen.getByText('Folder "CS101" contains no files to export.')
+        ).toBeInTheDocument();
       });
       expect(invokeMock).not.toHaveBeenCalledWith('pick_folder_export_save_dialog', expect.anything());
       expect(invokeMock).not.toHaveBeenCalledWith('export_folder_zip', expect.anything());
     });
 
     it('aborts export when user rejects needs_download confirmation prompt', async () => {
-      const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
       const { invokeMock } = setupTauriMock({
         files: FOLDER_FILES,
         handlers: {
@@ -785,16 +784,15 @@ describe('App upload, drag-and-drop, and ZIP archive workflows', () => {
       fireEvent.click(menuBtn);
       fireEvent.click(screen.getByRole('menuitem', { name: 'Export Folder as ZIP' }));
 
-      await waitFor(() => {
-        expect(confirmSpy).toHaveBeenCalledTimes(1);
-      });
-      expect(confirmSpy.mock.calls[0][0]).toContain('2 file(s) must be downloaded from swarm peers');
+      const dlg = await screen.findByRole('alertdialog', { name: /Download & Export Folder as ZIP/i });
+      expect(dlg).toHaveTextContent('2 file(s) must be downloaded from swarm peers');
+      fireEvent.click(screen.getByRole('button', { name: /^Cancel$/i }));
+
       expect(invokeMock).not.toHaveBeenCalledWith('pick_folder_export_save_dialog', expect.anything());
       expect(invokeMock).not.toHaveBeenCalledWith('export_folder_zip', expect.anything());
     });
 
     it('updates toast on export-progress events and cleans up listener on success', async () => {
-      const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
       let resolveExport!: () => void;
       const exportPromise = new Promise<void>((resolve) => {
         resolveExport = resolve;
@@ -818,6 +816,9 @@ describe('App upload, drag-and-drop, and ZIP archive workflows', () => {
       fireEvent.click(menuBtn);
       fireEvent.click(screen.getByRole('menuitem', { name: 'Export Folder as ZIP' }));
 
+      await screen.findByRole('alertdialog', { name: /Download & Export Folder as ZIP/i });
+      fireEvent.click(screen.getByRole('button', { name: /^Download & Export$/i }));
+
       await waitFor(() => {
         expect(invokeMock).toHaveBeenCalledWith('export_folder_zip', {
           virtualPath: 'CS101',
@@ -825,7 +826,6 @@ describe('App upload, drag-and-drop, and ZIP archive workflows', () => {
         });
       });
 
-      expect(confirmSpy).toHaveBeenCalledTimes(1);
       expect(listeners.get('export-progress')?.size).toBe(1);
 
       await emitEvent('export-progress', { done: 2, total: 3 });
@@ -847,8 +847,7 @@ describe('App upload, drag-and-drop, and ZIP archive workflows', () => {
       expect(listeners.get('export-progress')?.size ?? 0).toBe(0);
     });
 
-    it('cleans up export-progress listener and alerts when export_folder_zip fails', async () => {
-      const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    it('cleans up export-progress listener and notifies when export_folder_zip fails', async () => {
       const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
       let rejectExport!: (err: Error) => void;
       const exportPromise = new Promise<void>((_, reject) => {
@@ -884,7 +883,7 @@ describe('App upload, drag-and-drop, and ZIP archive workflows', () => {
       rejectExport(new Error('Disk write error'));
 
       await waitFor(() => {
-        expect(alertSpy).toHaveBeenCalledWith(expect.stringContaining('Folder export failed'));
+        expect(screen.getByText(/Folder export failed/i)).toBeInTheDocument();
       });
       expect(errorSpy).toHaveBeenCalled();
       expect(listeners.get('export-progress')?.size ?? 0).toBe(0);

@@ -6,14 +6,21 @@ import { OnboardingSimple } from './OnboardingSimple';
 import { OnboardingAdvanced } from './OnboardingAdvanced';
 import { ModalDialog } from '../Modals/ModalDialog';
 import { StatusBanner } from '../ui';
+import { ACTIVE_TRANSFER_WORKSPACE_GUARD_MSG, joinOrSaveWorkspaceSecret } from '../../utils/workspaceController';
 
 interface OnboardingWizardProps {
   isOpen?: boolean;
+  hasActiveTransfer?: boolean;
   onComplete: () => void;
   onCancel?: () => void;
 }
 
-export function OnboardingWizard({ isOpen = true, onComplete, onCancel }: OnboardingWizardProps) {
+export function OnboardingWizard({
+  isOpen = true,
+  hasActiveTransfer = false,
+  onComplete,
+  onCancel,
+}: OnboardingWizardProps) {
   const [mode, setMode] = useState<'select' | 'simple' | 'advanced'>('select');
   const [saveError, setSaveError] = useState<string | null>(null);
   const [initialPassphrase, setInitialPassphrase] = useState<string>('');
@@ -43,6 +50,7 @@ export function OnboardingWizard({ isOpen = true, onComplete, onCancel }: Onboar
 
   const finishWizard = async (settings: {
     passphrase?: string;
+    workspaceName?: string;
     passphraseExplicitlyCleared?: boolean;
     cacheQuotaBytes?: number;
     fullMirror?: boolean;
@@ -61,8 +69,22 @@ export function OnboardingWizard({ isOpen = true, onComplete, onCancel }: Onboar
             ? ''
             : initialPassphrase;
 
+      const secretChanged = effectiveNetworkSecret !== initialPassphrase;
+      if (hasActiveTransfer && (secretChanged || Boolean(settings.workspaceName?.trim()))) {
+        setSaveError(ACTIVE_TRANSFER_WORKSPACE_GUARD_MSG);
+        return;
+      }
+
       if (effectiveNetworkSecret) {
-        await invoke('set_network_secret', { secret: effectiveNetworkSecret });
+        const res = await joinOrSaveWorkspaceSecret({
+          secret: effectiveNetworkSecret,
+          name: settings.workspaceName,
+          hasActiveTransfer,
+        });
+        if (!res.ok) {
+          setSaveError(`Could not save settings: ${res.error || 'Unknown error'}`);
+          return;
+        }
       }
 
       if (settings.fullMirror !== undefined) {
@@ -227,6 +249,7 @@ export function OnboardingWizard({ isOpen = true, onComplete, onCancel }: Onboar
             initialPassphrase={initialPassphrase}
             onFinish={(res) => finishWizard({
               passphrase: res.passphrase,
+              workspaceName: res.workspaceName,
               passphraseExplicitlyCleared: res.passphraseExplicitlyCleared,
               cacheQuotaBytes: res.cacheQuotaBytes,
               fullMirror: res.fullMirror,
@@ -240,6 +263,7 @@ export function OnboardingWizard({ isOpen = true, onComplete, onCancel }: Onboar
             initialPassphrase={initialPassphrase}
             onFinish={(res) => finishWizard({
               passphrase: res.passphrase,
+              workspaceName: res.workspaceName,
               passphraseExplicitlyCleared: res.passphraseExplicitlyCleared,
               cacheQuotaBytes: res.cacheQuotaBytes,
               fullMirror: res.fullMirror,

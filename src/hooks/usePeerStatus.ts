@@ -17,10 +17,16 @@ export function usePeerStatus(intervalMs = 3000, options: UsePeerStatusOptions =
   const nodeIdRef = useRef<string>('');
   const peersRef = useRef<PeerInfo[]>([]);
   const errorRef = useRef<string | null>(null);
+  const mountedRef = useRef<boolean>(true);
+  const nodeIdReqRef = useRef<number>(0);
+  const peersReqRef = useRef<number>(0);
+  const peersAppliedRef = useRef<number>(0);
 
   const fetchNodeId = useCallback(async () => {
+    const reqId = ++nodeIdReqRef.current;
     try {
       const id = await invoke<string>('get_node_id');
+      if (!mountedRef.current || reqId !== nodeIdReqRef.current) return;
       if (id && nodeIdRef.current !== id) {
         nodeIdRef.current = id;
         setNodeId(id);
@@ -31,8 +37,11 @@ export function usePeerStatus(intervalMs = 3000, options: UsePeerStatusOptions =
   }, []);
 
   const fetchPeers = useCallback(async () => {
+    const reqId = ++peersReqRef.current;
     try {
       const data = await invoke<PeerInfo[]>('list_peers');
+      if (!mountedRef.current || reqId < peersAppliedRef.current) return;
+      peersAppliedRef.current = reqId;
       if (!areArraysEqual(peersRef.current, data, areShallowEqual)) {
         peersRef.current = data;
         setPeers(data);
@@ -42,6 +51,8 @@ export function usePeerStatus(intervalMs = 3000, options: UsePeerStatusOptions =
         setError(null);
       }
     } catch (err: any) {
+      if (!mountedRef.current || reqId < peersAppliedRef.current) return;
+      peersAppliedRef.current = reqId;
       const msg = err?.toString() || 'Failed to list peers';
       if (errorRef.current !== msg) {
         errorRef.current = msg;
@@ -51,6 +62,7 @@ export function usePeerStatus(intervalMs = 3000, options: UsePeerStatusOptions =
   }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     let active = true;
     fetchNodeId();
     if (pollPeers) {
@@ -59,6 +71,7 @@ export function usePeerStatus(intervalMs = 3000, options: UsePeerStatusOptions =
 
     let unlistenReady: (() => void) | undefined;
     listen('iroh-node-ready', () => {
+      if (!active) return;
       fetchNodeId();
       if (pollPeers) {
         fetchPeers();
@@ -75,6 +88,9 @@ export function usePeerStatus(intervalMs = 3000, options: UsePeerStatusOptions =
 
     return () => {
       active = false;
+      mountedRef.current = false;
+      nodeIdReqRef.current += 1;
+      peersReqRef.current += 1;
       if (unlistenReady) unlistenReady();
     };
   }, [fetchNodeId, fetchPeers, pollPeers]);

@@ -36,6 +36,8 @@ export interface UploadItem {
   error?: string;
   /** Database filename of the workspace active when this upload was initiated. */
   workspaceDbFile?: string;
+  /** Original virtual folder prefix (e.g. "Lectures/") preserved across retries. */
+  targetFolderPrefix?: string;
   /** Retained in-memory File for direct retry via upload_file_bytes. */
   retryFile?: File;
   /** Retained raw bytes for direct retry via upload_file_bytes (e.g. single-file ZIP upload). */

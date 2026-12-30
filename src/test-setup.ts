@@ -1,5 +1,27 @@
 import '@testing-library/jest-dom/vitest';
 
+// Polyfills for Radix UI and @tanstack/react-virtual in jsdom
+if (typeof globalThis.ResizeObserver === 'undefined') {
+  globalThis.ResizeObserver = class ResizeObserver {
+    constructor(_callback: ResizeObserverCallback) {}
+    observe(_target: Element) {}
+    unobserve(_target: Element) {}
+    disconnect() {}
+  };
+}
+
+if (typeof HTMLElement !== 'undefined') {
+  if (typeof HTMLElement.prototype.hasPointerCapture !== 'function') {
+    HTMLElement.prototype.hasPointerCapture = () => false;
+  }
+  if (typeof HTMLElement.prototype.setPointerCapture !== 'function') {
+    HTMLElement.prototype.setPointerCapture = () => {};
+  }
+  if (typeof HTMLElement.prototype.releasePointerCapture !== 'function') {
+    HTMLElement.prototype.releasePointerCapture = () => {};
+  }
+}
+
 // Minimal HTMLDialogElement shim for jsdom 25, which does not implement
 // showModal()/close() top-layer behavior or Escape -> cancel event dispatch.
 if (typeof HTMLDialogElement !== 'undefined') {

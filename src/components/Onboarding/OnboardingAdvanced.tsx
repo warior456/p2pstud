@@ -7,6 +7,7 @@ interface OnboardingAdvancedProps {
   initialPassphrase?: string;
   onFinish: (settings: {
     passphrase: string;
+    workspaceName?: string;
     passphraseExplicitlyCleared?: boolean;
     cacheQuotaBytes: number;
     fullMirror: boolean;
@@ -26,6 +27,7 @@ export function OnboardingAdvanced({
 }: OnboardingAdvancedProps) {
   const [step, setStep] = useState<number>(1);
   const [passphrase, setPassphrase] = useState<string>(initialPassphrase);
+  const [workspaceName, setWorkspaceName] = useState<string>('');
   const [hasEditedPassphrase, setHasEditedPassphrase] = useState<boolean>(false);
   const [quotaGb, setQuotaGb] = useState<number>(5);
   const [fullMirror, setFullMirror] = useState<boolean>(false);
@@ -45,6 +47,7 @@ export function OnboardingAdvanced({
     const quotaBytes = fullMirror ? 0 : quotaGb * 1024 * 1024 * 1024;
     onFinish({
       passphrase,
+      workspaceName: workspaceName.trim() || undefined,
       passphraseExplicitlyCleared: hasEditedPassphrase && passphrase.trim() === '',
       cacheQuotaBytes: quotaBytes,
       fullMirror,
@@ -73,9 +76,11 @@ export function OnboardingAdvanced({
       {step === 1 && (
         <CredentialsStep
           initialValue={passphrase}
+          initialWorkspaceName={workspaceName}
           onEdit={() => setHasEditedPassphrase(true)}
-          onComplete={(val) => {
+          onComplete={(val, name) => {
             setPassphrase(val);
+            setWorkspaceName(name ?? '');
             setStep(2);
           }}
           onBack={onBackToModeSelect}

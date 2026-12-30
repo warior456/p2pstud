@@ -23,8 +23,11 @@ export function useConnectionStatus(intervalMs = 30000) {
   }));
   const stateRef = useRef<ConnectionState>(state);
   stateRef.current = state;
+  const mountedRef = useRef<boolean>(true);
+  const requestIdRef = useRef<number>(0);
 
   const updateState = useCallback((updater: (prev: ConnectionState) => ConnectionState) => {
+    if (!mountedRef.current) return;
     const next = updater(stateRef.current);
     if (areShallowEqual(stateRef.current, next)) {
       return;
@@ -34,6 +37,7 @@ export function useConnectionStatus(intervalMs = 30000) {
   }, []);
 
   const checkStatus = useCallback(async () => {
+    const reqId = ++requestIdRef.current;
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
       updateState((prev) => ({
         ...prev,
@@ -45,6 +49,7 @@ export function useConnectionStatus(intervalMs = 30000) {
 
     try {
       const connStatus = await invoke<ConnectionStatus>('get_connection_status');
+      if (!mountedRef.current || requestIdRef.current !== reqId) return;
       updateState((prev) => ({
         ...prev,
         peerCount: connStatus.peer_count,
@@ -54,9 +59,11 @@ export function useConnectionStatus(intervalMs = 30000) {
         disconnectReason: connStatus.is_online ? null : 'relay_unreachable',
       }));
     } catch {
+      if (!mountedRef.current || requestIdRef.current !== reqId) return;
       // Fallback to storage stats if connection status command fails
       try {
         const stats = await invoke<StorageStats>('get_storage_stats');
+        if (!mountedRef.current || requestIdRef.current !== reqId) return;
         updateState((prev) => {
           const nextIsOnline = stats.is_online !== undefined ? stats.is_online : prev.isOnline;
           const nextDisconnectReason =
@@ -77,12 +84,15 @@ export function useConnectionStatus(intervalMs = 30000) {
   }, [updateState]);
 
   useEffect(() => {
+    mountedRef.current = true;
     let active = true;
 
     const handleOnline = () => {
       checkStatus();
     };
     const handleOffline = () => {
+      // Invalidate any in-flight status poll so a stale response cannot overwrite offline state
+      requestIdRef.current += 1;
       updateState((prev) => ({
         ...prev,
         isOnline: false,
@@ -98,6 +108,9 @@ export function useConnectionStatus(intervalMs = 30000) {
     // Listen for real-time connection status events from Rust
     let unlisten: (() => void) | undefined;
     listen<{ online: boolean; peer_count: number }>('connection-status-changed', (event) => {
+      if (!active) return;
+      // Bump requestId so any earlier in-flight poll cannot overwrite this fresher push event
+      requestIdRef.current += 1;
       updateState((prev) => ({
         ...prev,
         isOnline: event.payload.online,
@@ -116,6 +129,8 @@ export function useConnectionStatus(intervalMs = 30000) {
 
     return () => {
       active = false;
+      mountedRef.current = false;
+      requestIdRef.current += 1;
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
       if (unlisten) unlisten();
