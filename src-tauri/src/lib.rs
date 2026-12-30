@@ -98,6 +98,10 @@ pub struct AppState {
     /// Prevents `WindowEvent::DragDrop::Drop` from approving dangling OS paths while the user
     /// is in Onboarding, Settings, a viewer, or a modal dialog.
     native_drop_enabled: std::sync::atomic::AtomicBool,
+    /// Cryptographically verified native `tauri-plugin-updater` payload staged in memory
+    /// for installation on restart/quit (Wave 4.3).
+    pub staged_update:
+        Arc<tokio::sync::Mutex<Option<commands::backup_cmds::StagedNativeUpdate>>>,
 }
 
 impl AppState {
@@ -121,7 +125,12 @@ impl AppState {
                 MAX_APPROVED_PATHS,
             )),
             native_drop_enabled: std::sync::atomic::AtomicBool::new(false),
+            staged_update: Arc::new(tokio::sync::Mutex::new(None)),
         }
+    }
+
+    pub async fn has_staged_update(&self) -> bool {
+        self.staged_update.lock().await.is_some()
     }
 
     pub fn set_native_drop_enabled(&self, enabled: bool) {
@@ -272,6 +281,7 @@ impl AppState {
                 MAX_APPROVED_PATHS,
             )),
             native_drop_enabled: std::sync::atomic::AtomicBool::new(false),
+            staged_update: Arc::new(tokio::sync::Mutex::new(None)),
         };
         (state, temp_dir)
     }
@@ -413,11 +423,12 @@ impl TrayQuitDecision {
 }
 
 /// Evaluate whether quitting from the system tray requires user confirmation due to
-/// sole-seeded files in any enabled sync workspace or a staged update installer on disk.
+/// sole-seeded files in any enabled sync workspace or a staged native update ready to apply.
 pub(crate) async fn evaluate_tray_quit_guard_impl(
     db: &Arc<Database>,
     our_node_id: &str,
     endpoint_opt: Option<&iroh::Endpoint>,
+    has_staged_native_update: bool,
 ) -> TrayQuitDecision {
     let workspaces = db.enabled_sync_workspaces();
     let mut has_sole_seeds = false;
@@ -436,24 +447,9 @@ pub(crate) async fn evaluate_tray_quit_guard_impl(
             has_sole_seeds = true;
         }
     }
-    let has_pending_update = db
-        .get_setting("update_pending")
-        .ok()
-        .flatten()
-        .as_deref()
-        == Some("true")
-        && db
-            .get_setting("update_installer_path")
-            .ok()
-            .flatten()
-            .map(|p| {
-                !p.trim().is_empty()
-                    && std::path::Path::new(p.trim_start_matches(r"\\?\")).is_file()
-            })
-            .unwrap_or(false);
     TrayQuitDecision {
         has_sole_seeds,
-        has_pending_update,
+        has_pending_update: has_staged_native_update,
     }
 }
 
@@ -555,6 +551,7 @@ pub fn run() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--minimized"]),
         ))
+        .plugin(tauri_plugin_updater::Builder::new().build())
         // SECURITY (AUDIT-14, AUDIT-47): Block WebView navigations to external origins so untrusted
         // peer content (e.g. markdown links) can never redirect the app window off-origin.
         // Release builds permit only `tauri:`, `about:blank`, and default-port `tauri.localhost`.
@@ -662,10 +659,15 @@ pub fn run() {
                                         guard.as_ref().map(|e| e.endpoint.clone()),
                                     )
                                 };
+                                let has_staged_native_update = {
+                                    let state = app_handle_clone.state::<AppState>();
+                                    state.has_staged_update().await
+                                };
                                 let decision = evaluate_tray_quit_guard_impl(
                                     &db,
                                     &our_node_id,
                                     endpoint_opt.as_ref(),
+                                    has_staged_native_update,
                                 )
                                 .await;
                                 if !decision.should_prompt() {
@@ -794,12 +796,18 @@ pub fn run() {
                     }
                 }
 
-                // Step 40 (R23.3): Non-intrusive delayed startup update check against GitHub releases
+                // Step 40 (R23.3): Non-intrusive delayed startup update check via tauri-plugin-updater
                 let app_for_updater = app_handle_for_workers.clone();
-                let db_for_updater = db_clone.clone();
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                    if let Ok(info) = commands::backup_cmds::check_and_stage_app_update(&db_for_updater, false).await {
+                    let state = app_for_updater.state::<AppState>();
+                    if let Ok(info) = commands::backup_cmds::check_and_stage_app_update(
+                        &app_for_updater,
+                        &state,
+                        false,
+                    )
+                    .await
+                    {
                         if info.update_available {
                             tracing::info!(remote = %info.version, current = %info.current_version, "Update available, notifying frontend");
                             let _ = app_for_updater.emit("update-available", info);
@@ -1258,7 +1266,7 @@ mod tests {
         let our_node_id = "node_local_sole_seed";
 
         // 1. Safe exit when no sole seeds and no pending update.
-        let decision = evaluate_tray_quit_guard_impl(&db, our_node_id, None).await;
+        let decision = evaluate_tray_quit_guard_impl(&db, our_node_id, None, false).await;
         assert_eq!(
             decision,
             TrayQuitDecision {
@@ -1295,7 +1303,7 @@ mod tests {
             )
             .expect("insert remote seed");
         }
-        let decision = evaluate_tray_quit_guard_impl(&db, our_node_id, None).await;
+        let decision = evaluate_tray_quit_guard_impl(&db, our_node_id, None, false).await;
         assert!(!decision.has_sole_seeds);
         assert!(!decision.should_prompt());
 
@@ -1314,7 +1322,7 @@ mod tests {
         .expect("upsert primary sole");
         crate::storage::blob_tracker::mark_blob_local(&db, &primary_sole_hash)
             .expect("mark primary sole local");
-        let decision = evaluate_tray_quit_guard_impl(&db, our_node_id, None).await;
+        let decision = evaluate_tray_quit_guard_impl(&db, our_node_id, None, false).await;
         assert!(decision.has_sole_seeds);
         assert!(!decision.has_pending_update);
         assert!(decision.should_prompt());
@@ -1353,78 +1361,37 @@ mod tests {
         db.switch_network("").expect("switch back to primary");
 
         // While secondary is NOT sync-enabled, tray quit only checks enabled workspaces -> safe exit.
-        let decision = evaluate_tray_quit_guard_impl(&db, our_node_id, None).await;
+        let decision = evaluate_tray_quit_guard_impl(&db, our_node_id, None, false).await;
         assert!(!decision.has_sole_seeds);
         assert!(!decision.should_prompt());
 
         // Enabling background sync on secondary workspace causes tray quit to prompt.
         db.set_workspace_sync_enabled("secondary-workspace", true)
             .expect("enable secondary sync");
-        let decision = evaluate_tray_quit_guard_impl(&db, our_node_id, None).await;
+        let decision = evaluate_tray_quit_guard_impl(&db, our_node_id, None, false).await;
         assert!(decision.has_sole_seeds);
         assert!(!decision.has_pending_update);
         assert!(decision.should_prompt());
     }
 
     #[tokio::test]
-    async fn evaluate_tray_quit_guard_validates_pending_update_installer_paths() {
+    async fn evaluate_tray_quit_guard_prompts_when_native_update_staged() {
         let dir = TempDir::new().expect("tempdir");
         let db = Arc::new(Database::open(&dir.path().join("p2pstud.db")).expect("open db"));
         let our_node_id = "node_local_updater";
 
-        // Pending flag set without installer path -> safe exit.
+        // No staged native update -> safe exit (even if stale DB settings exist).
         db.set_setting("update_pending", "true")
             .expect("set update_pending");
-        let decision = evaluate_tray_quit_guard_impl(&db, our_node_id, None).await;
+        let decision = evaluate_tray_quit_guard_impl(&db, our_node_id, None, false).await;
         assert!(!decision.has_pending_update);
         assert!(!decision.should_prompt());
 
-        // Blank / whitespace installer path -> safe exit.
-        db.set_setting("update_installer_path", "   ")
-            .expect("set blank installer path");
-        let decision = evaluate_tray_quit_guard_impl(&db, our_node_id, None).await;
-        assert!(!decision.has_pending_update);
-        assert!(!decision.should_prompt());
-
-        // Missing installer file on disk -> safe exit.
-        let missing_path = dir.path().join("does-not-exist-installer.bin");
-        db.set_setting(
-            "update_installer_path",
-            &missing_path.to_string_lossy(),
-        )
-        .expect("set missing installer path");
-        let decision = evaluate_tray_quit_guard_impl(&db, our_node_id, None).await;
-        assert!(!decision.has_pending_update);
-        assert!(!decision.should_prompt());
-
-        // Existing installer file -> prompt.
-        let installer_path = dir.path().join("p2pstud-update-installer.bin");
-        std::fs::write(&installer_path, b"fake installer payload").expect("write installer");
-        db.set_setting(
-            "update_installer_path",
-            &installer_path.to_string_lossy(),
-        )
-        .expect("set valid installer path");
-        let decision = evaluate_tray_quit_guard_impl(&db, our_node_id, None).await;
+        // Verified native update staged in AppState -> prompt.
+        let decision = evaluate_tray_quit_guard_impl(&db, our_node_id, None, true).await;
         assert!(!decision.has_sole_seeds);
         assert!(decision.has_pending_update);
         assert!(decision.should_prompt());
-
-        // Windows extended-length `\\?\`-prefixed path to existing installer file -> prompt.
-        let extended_path = format!(r"\\?\{}", installer_path.display());
-        db.set_setting("update_installer_path", &extended_path)
-            .expect("set extended installer path");
-        let decision = evaluate_tray_quit_guard_impl(&db, our_node_id, None).await;
-        assert!(!decision.has_sole_seeds);
-        assert!(decision.has_pending_update);
-        assert!(decision.should_prompt());
-
-        // Clearing update_pending with existing installer file -> safe exit.
-        db.set_setting("update_pending", "false")
-            .expect("clear update_pending");
-        let decision = evaluate_tray_quit_guard_impl(&db, our_node_id, None).await;
-        assert!(!decision.has_pending_update);
-        assert!(!decision.should_prompt());
     }
 
     #[tokio::test]

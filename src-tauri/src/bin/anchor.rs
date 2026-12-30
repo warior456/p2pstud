@@ -620,11 +620,11 @@ impl ProtocolHandler for AnchorBlobsProtocol {
 }
 
 /// Lightweight private-workspace authentication handler mounted on the private sync ALPN
-/// (`/p2pstud/sync/2`). Precomputes the Argon2id-derived auth key once at startup (F-01)
-/// so incoming streams never block Tokio worker threads.
+/// (`/p2pstud/sync/2`). Precomputes the Argon2id-derived auth key once at startup (F-01 / R2.17)
+/// so incoming streams never block Tokio worker threads, and zeroizes key material on drop.
 #[derive(Debug, Clone)]
 struct AnchorWorkspaceAuthHandler {
-    auth_key: [u8; 32],
+    auth_key: Arc<zeroize::Zeroizing<[u8; 32]>>,
     our_node_id: Arc<String>,
     auth_state: Arc<AnchorAuthState>,
     rate_limiter: Arc<AnchorRateLimiter>,
@@ -645,7 +645,9 @@ impl AnchorWorkspaceAuthHandler {
         auth_state: Arc<AnchorAuthState>,
         rate_limiter: Arc<AnchorRateLimiter>,
     ) -> Self {
-        let auth_key = derive_swarm_auth_key(&workspace_secret);
+        let auth_key = Arc::new(zeroize::Zeroizing::new(derive_swarm_auth_key(
+            &workspace_secret,
+        )));
         Self {
             auth_key,
             our_node_id: Arc::new(our_node_id),
@@ -772,7 +774,7 @@ impl ProtocolHandler for AnchorWorkspaceAuthHandler {
                                         match hex::decode(&nonce_hex) {
                                             Ok(nonce) if nonce.len() == 32 => {
                                                 if verify_swarm_auth_mac_with_key(
-                                                    &handler.auth_key,
+                                                    handler.auth_key.as_ref(),
                                                     "client",
                                                     &peer_str,
                                                     &handler.our_node_id,
@@ -781,7 +783,7 @@ impl ProtocolHandler for AnchorWorkspaceAuthHandler {
                                                 ) {
                                                     handler.auth_state.record_authenticated(remote_id);
                                                     let server_mac = compute_swarm_auth_mac_with_key(
-                                                        &handler.auth_key,
+                                                        handler.auth_key.as_ref(),
                                                         "server",
                                                         &peer_str,
                                                         &handler.our_node_id,

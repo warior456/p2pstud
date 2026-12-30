@@ -130,7 +130,7 @@ export function SoftwareUpdatesCard() {
     }
 
     try {
-      setUpdateActionMsg('Launching setup installer in the foreground...');
+      setUpdateActionMsg('Installing update and restarting...');
       await invoke('install_app_update');
     } catch (err) {
       const msg = `Install and restart failed: ${String(err)}`;
@@ -188,9 +188,11 @@ export function SoftwareUpdatesCard() {
         <div className="bg-indigo-50/80 border border-indigo-200 rounded-lg p-3.5 space-y-2">
           <div className="flex items-center justify-between">
             <div className="text-xs font-bold text-indigo-950">🚀 New Version Available: {updateInfo.version}</div>
-            <span className="text-[10px] font-mono bg-indigo-100 text-indigo-800 px-2 py-0.5 rounded">
-              {(updateInfo.download_size_bytes / (1024 * 1024)).toFixed(1)} MB
-            </span>
+            {updateInfo.download_size_bytes > 0 && (
+              <span className="text-[10px] font-mono bg-indigo-100 text-indigo-800 px-2 py-0.5 rounded">
+                {(updateInfo.download_size_bytes / (1024 * 1024)).toFixed(1)} MB
+              </span>
+            )}
           </div>
           <p className="text-xs text-indigo-900 leading-relaxed">{updateInfo.notes}</p>
           <div className="pt-1 flex gap-2">

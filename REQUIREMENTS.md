@@ -48,7 +48,7 @@
 | R2.14 | **Invite Links / QR Codes**: Bundle swarm passphrase + 1–2 online peer/anchor tickets for zero-config private study-group onboarding (paired with PEX) | Should | 📋 Planned |
 | R2.15 | **Optional Mainline DHT (BEP 44 / `pkarr`) Discovery**: Zero-server global fallback strictly for **Trusted networks only** (disabled on Campus stealth) | Could | 📋 Planned |
 | R2.16 | **Align `is_discovery_allowed` Policy (`network_profile.rs`)**: Either wire `is_discovery_allowed` into `IrohEngine::start` / `lan_discovery` or remove the dead DHT/mDNS stub so policy matches actual runtime behavior | Should | ✅ |
-| R2.17 | **Argon2id `derive_sync_alpn` (`sync.rs`)**: Replace single-round BLAKE3 ALPN derivation with the cached Argon2id master key from `rendezvous.rs` (coordinate as a protocol bump) | Should | 📋 Planned |
+| R2.17 | **Argon2id Private-Swarm Auth & Constant ALPN (`sync.rs`, `anchor.rs`)**: Constant `PRIVATE_SYNC_ALPN` (`/p2pstud/sync/2`) leaks zero passphrase bits in cleartext TLS ClientHello while `derive_swarm_auth_key` derives mutual-auth keys from the cached 64 MiB Argon2id master key across Desktop and Anchor (superseding single-round BLAKE3 ALPN) | Should | ✅ |
 
 ---
 

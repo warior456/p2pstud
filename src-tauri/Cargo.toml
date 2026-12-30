@@ -13,10 +13,6 @@ path = "src/main.rs"
 name = "anchor"
 path = "src/bin/anchor.rs"
 
-[[bin]]
-name = "sign-release"
-path = "src/bin/sign_release.rs"
-
 [lib]
 name = "p2pstud_lib"
 crate-type = ["rlib"]
@@ -28,6 +24,7 @@ tauri-build = { version = "2", features = [] }
 tauri          = { version = "2", features = ["tray-icon"] }
 tauri-plugin-single-instance = "2"
 tauri-plugin-autostart = "2"
+tauri-plugin-updater = "2"
 # tauri-plugin-dialog, tauri-plugin-shell, tauri-plugin-fs removed (AUDIT-20 least privilege)
 
 # ZIP archive import (dev mode)
@@ -57,7 +54,7 @@ chrono         = { version = "0.4", features = ["serde", "clock"] }
 url            = "2.5.9"
 semver         = "1.0"
 
-# HTTP client for GitHub releases updater
+# HTTP client for HTTPS swarm rendezvous
 reqwest        = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 
 # Error handling
@@ -71,12 +68,11 @@ tracing-subscriber  = { version = "0.3", features = ["env-filter"] }
 bytes          = "1"
 img-parts      = "0.4"
 rand           = "0.10"
-sha2           = "0.10"
 unicode-normalization = "0.1"
 tempfile       = "3"
 zeroize        = "1"
 
-# CLI (anchor & sign-release binaries)
+# CLI (anchor binary)
 clap = { version = "4", features = ["derive", "env"] }
 
 rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }

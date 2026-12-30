@@ -139,25 +139,34 @@ jobs:
       - name: Build Headless Anchor Binary
         run: cargo build --locked --release --bin anchor
 
-      - name: Build Release Signer Binary (Linux only)
-        if: runner.os == 'Linux'
-        run: cargo build --locked --release --bin sign-release
-
-      - name: Validate Embedded Signing Public Key Format
+      - name: Validate Tauri Updater Signing Configuration
         shell: bash
         env:
-          P2PSTUD_RELEASE_SIGNING_PUBKEY: ${{ vars.P2PSTUD_RELEASE_SIGNING_PUBKEY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PUBKEY: ${{ vars.TAURI_SIGNING_PUBKEY }}
         run: |
-          if [ -n "$P2PSTUD_RELEASE_SIGNING_PUBKEY" ] && [[ ! "$P2PSTUD_RELEASE_SIGNING_PUBKEY" =~ ^[0-9a-fA-F]{64}$ ]]; then
-            echo "::error::P2PSTUD_RELEASE_SIGNING_PUBKEY must be a 64-character hex Ed25519 public key."
+          if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ] && [ -z "$TAURI_SIGNING_PUBKEY" ]; then
+            echo "::error::TAURI_SIGNING_PUBKEY (repository variable) must be set whenever TAURI_SIGNING_PRIVATE_KEY (secret) is configured."
+            exit 1
+          fi
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ] && [ -n "$TAURI_SIGNING_PUBKEY" ]; then
+            echo "::error::TAURI_SIGNING_PRIVATE_KEY (repository secret) must be set whenever TAURI_SIGNING_PUBKEY (variable) is configured."
             exit 1
           fi
 
       - name: Build Tauri Desktop Client
         shell: bash
         env:
-          P2PSTUD_RELEASE_SIGNING_PUBKEY: ${{ vars.P2PSTUD_RELEASE_SIGNING_PUBKEY }}
-        run: npm run tauri -- build --config '{"build":{"beforeBuildCommand":""}}' -- --locked
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          TAURI_SIGNING_PUBKEY: ${{ vars.TAURI_SIGNING_PUBKEY }}
+        run: |
+          if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            npm run tauri -- build --config '{"build":{"beforeBuildCommand":""},"bundle":{"createUpdaterArtifacts":true}}' -- --locked
+          else
+            echo "::warning::TAURI_SIGNING_PRIVATE_KEY is not configured; building without updater artifacts (in-app auto-update disabled)."
+            npm run tauri -- build --config '{"build":{"beforeBuildCommand":""}}' -- --locked
+          fi
 
       - name: Export Standalone Intermediary Binaries
         shell: bash
@@ -197,18 +206,8 @@ jobs:
             src-tauri/target/release/bundle/
           if-no-files-found: error
 
-      - name: Upload Release Signer Binary (Linux only)
-        if: runner.os == 'Linux'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: sign-release-linux-x86_64
-          path: |
-            target/release/sign-release
-            src-tauri/target/release/sign-release
-          retention-days: 1
-
   # SECURITY (AUDIT-40, AUDIT-54): Dedicated single-writer release job eliminates matrix race
-  # conditions, generates SHA256SUMS.txt, and attaches SLSA build provenance attestations.
+  # conditions, generates Tauri updater latest.json + SHA256SUMS.txt, and attaches SLSA attestations.
   release:
     needs: build-tauri
     runs-on: ubuntu-22.04
@@ -227,12 +226,6 @@ jobs:
         with:
           pattern: p2pstud-*
           path: release-artifacts
-
-      - name: Download release signer binary
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: sign-release-linux-x86_64
-          path: release-signer
 
       - name: Determine Release Tag
         id: release_tag
@@ -288,10 +281,11 @@ jobs:
           done < <(find release-artifacts -type f \
             ! -path '*.AppDir/*' \
             ! -path '*.app/*' \
-            ! -name '*.sig' \
             \( \
-              -name 'p2pstud_*.deb' -o -name 'p2pstud_*.AppImage' -o -name 'p2pstud_*.msi' -o \
-              -name 'p2pstud_*-setup.exe' -o -name 'p2pstud_*.dmg' -o -name 'p2pstud_*.tar.gz' -o \
+              -name 'p2pstud_*.deb' -o -name 'p2pstud_*.AppImage' -o -name 'p2pstud_*.AppImage.sig' -o \
+              -name 'p2pstud_*.msi' -o -name 'p2pstud_*.msi.sig' -o \
+              -name 'p2pstud_*-setup.exe' -o -name 'p2pstud_*-setup.exe.sig' -o \
+              -name 'p2pstud_*.dmg' -o -name 'p2pstud*.tar.gz' -o -name 'p2pstud*.tar.gz.sig' -o \
               -name 'p2pstud-windows-x86_64.exe' -o -name 'p2pstud-linux-x86_64' -o -name 'p2pstud-macos-arm64' -o \
               -name 'anchor-windows-x86_64.exe' -o -name 'anchor-linux-x86_64' -o -name 'anchor-macos-arm64' \
             \) -print0)
@@ -300,40 +294,59 @@ jobs:
             exit 1
           fi
 
-      - name: Sign and verify release assets (Ed25519 + BLAKE3)
+      - name: Generate Tauri updater latest.json manifest
         if: steps.release_tag.outputs.should_release == 'true'
         shell: bash
         env:
-          P2PSTUD_RELEASE_SIGNING_KEY: ${{ secrets.P2PSTUD_RELEASE_SIGNING_KEY }}
-          P2PSTUD_RELEASE_SIGNING_PUBKEY: ${{ vars.P2PSTUD_RELEASE_SIGNING_PUBKEY }}
+          RELEASE_TAG: ${{ steps.release_tag.outputs.tag }}
+          TAURI_SIGNING_PUBKEY: ${{ vars.TAURI_SIGNING_PUBKEY }}
         run: |
           set -euo pipefail
-          if [ -n "$P2PSTUD_RELEASE_SIGNING_KEY" ] && [ -n "$P2PSTUD_RELEASE_SIGNING_PUBKEY" ]; then
-            mapfile -t SIGNERS < <(find release-signer -type f -name sign-release)
-            if [ "${#SIGNERS[@]}" -lt 1 ] || [ ! -f "${SIGNERS[0]}" ]; then
-              echo "::error::sign-release binary missing from release-signer artifact."
-              exit 1
-            fi
-            SIGNER="${SIGNERS[0]}"
-            chmod +x "$SIGNER"
-            shopt -s nullglob
-            ASSETS=()
-            for f in release-files/*; do
-              [[ "$f" == *.sig ]] && continue
-              ASSETS+=("$f")
-            done
-            if [ "${#ASSETS[@]}" -eq 0 ]; then
-              echo "::error::No release assets found to sign."
-              exit 1
-            fi
-            "$SIGNER" sign -- "${ASSETS[@]}"
-            "$SIGNER" verify -- "${ASSETS[@]}"
-          elif [ -n "$P2PSTUD_RELEASE_SIGNING_KEY" ] || [ -n "$P2PSTUD_RELEASE_SIGNING_PUBKEY" ]; then
-            echo "::error::Both P2PSTUD_RELEASE_SIGNING_KEY (secret) and P2PSTUD_RELEASE_SIGNING_PUBKEY (variable) must be set together."
-            exit 1
-          else
-            echo "::warning::Release signing keys not configured; skipping .sig generation (in-app auto-update will remain disabled in this build)."
-          fi
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const tag = process.env.RELEASE_TAG;
+            const version = tag.replace(/^v/, "");
+            const dir = "release-files";
+            const files = fs.readdirSync(dir);
+            const baseUrl = `https://github.com/warior456/p2pstud/releases/download/${tag}`;
+
+            const findSigned = (predicate) => {
+              const asset = files.find((f) => !f.endsWith(".sig") && predicate(f));
+              if (!asset) return null;
+              const sigFile = `${asset}.sig`;
+              if (!files.includes(sigFile)) return null;
+              const signature = fs.readFileSync(path.join(dir, sigFile), "utf8").trim();
+              if (!signature) return null;
+              return { signature, url: `${baseUrl}/${asset}` };
+            };
+
+            const platforms = {};
+            const win = findSigned((f) => f.startsWith("p2pstud_") && f.endsWith("-setup.exe"));
+            if (win) platforms["windows-x86_64"] = win;
+            const linux = findSigned((f) => f.startsWith("p2pstud_") && f.endsWith(".AppImage"));
+            if (linux) platforms["linux-x86_64"] = linux;
+            const mac = findSigned((f) => f.startsWith("p2pstud") && f.endsWith(".app.tar.gz"));
+            if (mac) platforms["darwin-aarch64"] = mac;
+
+            const platformCount = Object.keys(platforms).length;
+            if (process.env.TAURI_SIGNING_PUBKEY && platformCount === 0) {
+              console.error("::error::TAURI_SIGNING_PUBKEY is configured, but no signed Tauri updater artifacts (.sig) were produced.");
+              process.exit(1);
+            }
+            if (platformCount > 0) {
+              const manifest = {
+                version,
+                notes: `Release ${tag} of P2P Campus Workspace.`,
+                pub_date: new Date().toISOString(),
+                platforms,
+              };
+              fs.writeFileSync(path.join(dir, "latest.json"), JSON.stringify(manifest, null, 2) + "\n");
+              console.log(`Generated release-files/latest.json with ${platformCount} signed platform(s): ${Object.keys(platforms).join(", ")}`);
+            } else {
+              console.log("::warning::No signed Tauri updater artifacts found; skipping latest.json generation.");
+            }
+          '
 
       - name: Generate SHA256SUMS.txt
         if: steps.release_tag.outputs.should_release == 'true'

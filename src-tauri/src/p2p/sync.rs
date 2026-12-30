@@ -379,18 +379,22 @@ async fn apply_remote_tombstones(
 }
 
 /// Derive a dedicated 32-byte keyed-BLAKE3 authentication key from `network_secret`
-/// backed by the 64 MiB Argon2id swarm master key (F-01).
+/// backed by the 64 MiB Argon2id swarm master key (F-01 / R2.17).
 pub fn derive_swarm_auth_key(secret: &str) -> [u8; 32] {
-    let master = crate::p2p::rendezvous::derive_swarm_master_key(secret.trim());
-    blake3::derive_key("p2pstud-swarm-auth-v3", &master)
+    let master = zeroize::Zeroizing::new(crate::p2p::rendezvous::derive_swarm_master_key(
+        secret.trim(),
+    ));
+    blake3::derive_key("p2pstud-swarm-auth-v3", &*master)
 }
 
 /// Async-safe wrapper around `derive_swarm_auth_key` that offloads Argon2id to Tokio's
-/// blocking thread pool so async worker threads are never starved (F-01).
+/// blocking thread pool so async worker threads are never starved (F-01 / R2.17).
 /// Fails closed if the blocking KDF task fails rather than falling back to open-swarm keys.
 pub async fn derive_swarm_auth_key_async(secret: String) -> Result<[u8; 32]> {
-    let master = crate::p2p::rendezvous::derive_swarm_master_key_async(secret).await?;
-    Ok(blake3::derive_key("p2pstud-swarm-auth-v3", &master))
+    let master = zeroize::Zeroizing::new(
+        crate::p2p::rendezvous::derive_swarm_master_key_async(secret).await?,
+    );
+    Ok(blake3::derive_key("p2pstud-swarm-auth-v3", &*master))
 }
 
 /// Compute a keyed-BLAKE3 MAC using a precomputed Argon2id-derived `auth_key` (zero KDF cost per stream).

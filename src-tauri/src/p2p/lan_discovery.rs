@@ -421,7 +421,7 @@ pub fn start_lan_discovery(
 ///
 /// On private swarms (`!secret.trim().is_empty()`), this strictly requires:
 /// - A valid Ed25519 signature bound to `derive_rendezvous_topic(secret)` (rejects `"default"` and v1).
-/// - A valid `v2:` authenticated-encrypted ticket decryptable with `secret` (no plaintext fallback).
+/// - A valid `v3:` `XChaCha20Poly1305` authenticated-encrypted ticket decryptable with `secret` (no plaintext/legacy fallback).
 ///
 /// On the public open swarm (`secret.trim().is_empty()`), compatibility with legacy `"default"`-topic
 /// and v1 announcements is preserved.
@@ -610,7 +610,7 @@ mod tests {
             "Private swarm must reject plaintext tickets"
         );
 
-        // 2. Wrong-secret v2: ticket signed with the private topic must be rejected
+        // 2. Wrong-secret v3: ticket signed with the private topic must be rejected
         let wrong_secret_ticket = obfuscate_ticket(raw_ticket, "wrong-secret");
         let wrong_secret_ann = RendezvousAnnouncement::sign_for_channel(
             CHANNEL_LAN_V3,
@@ -622,10 +622,10 @@ mod tests {
         );
         assert!(
             validate_lan_announcement(&wrong_secret_ann, &our_id, now, secret).is_none(),
-            "Private swarm must reject wrong-secret v2 tickets"
+            "Private swarm must reject wrong-secret v3 tickets"
         );
 
-        // 3. Valid v2: ticket signed with static "default" topic must be rejected on private swarms
+        // 3. Valid v3: ticket signed with static "default" topic must be rejected on private swarms
         let valid_ticket = obfuscate_ticket(raw_ticket, secret);
         let default_topic_ann = RendezvousAnnouncement::sign_for_channel(
             CHANNEL_LAN_V3,
@@ -640,7 +640,7 @@ mod tests {
             "Private swarm must reject default-topic signatures"
         );
 
-        // 4. Valid v2: ticket signed with secret-derived topic on CHANNEL_LAN_V3 must be accepted
+        // 4. Valid v3: ticket signed with secret-derived topic on CHANNEL_LAN_V3 must be accepted
         let valid_ann = RendezvousAnnouncement::sign_for_channel(
             CHANNEL_LAN_V3,
             peer_id,
