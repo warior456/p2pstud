@@ -1,17 +1,11 @@
 export { FormField } from './FormField';
-export type { FormFieldProps, FormFieldControlProps } from './FormField';
 export { FieldsetGroup } from './FieldsetGroup';
-export type { FieldsetGroupProps } from './FieldsetGroup';
 export { IconButton } from './IconButton';
-export type { IconButtonProps } from './IconButton';
 export { TargetCheckbox } from './TargetCheckbox';
-export type { TargetCheckboxProps } from './TargetCheckbox';
 export { StatusBanner } from './StatusBanner';
-export type { StatusBannerProps, StatusBannerUrgency } from './StatusBanner';
 export { ProgressBar } from './ProgressBar';
-export type { ProgressBarProps } from './ProgressBar';
 export { Tabs } from './Tabs';
-export type { TabsProps, TabItem } from './Tabs';
+export type { TabItem } from './Tabs';
 export { PassphraseInput } from './PassphraseInput';
 export type { PassphraseInputProps } from './PassphraseInput';
 export { RestartRequiredBanner } from './RestartRequiredBanner';

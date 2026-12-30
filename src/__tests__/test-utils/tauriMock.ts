@@ -34,7 +34,7 @@ export interface MockBlobRecord {
   is_starred?: boolean;
 }
 
-export type InvokeHandler = (
+type InvokeHandler = (
   args?: any,
   options?: { headers?: HeadersInit }
 ) => unknown | Promise<unknown>;

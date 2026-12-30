@@ -5,7 +5,7 @@ export interface TabItem<T extends string = string> {
   label: string;
 }
 
-export interface TabsProps<T extends string = string> {
+interface TabsProps<T extends string = string> {
   /** Ordered list of tabs. */
   tabs: readonly TabItem<T>[];
   /** Currently active tab ID. */

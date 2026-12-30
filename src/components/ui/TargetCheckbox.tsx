@@ -1,6 +1,6 @@
 import React from 'react';
 
-export interface TargetCheckboxProps
+interface TargetCheckboxProps
   extends Omit<React.InputHTMLAttributes<HTMLInputElement>, 'type'> {
   /** Additional classes for the wrapping 24x24 CSS px <label> hit area. */
   wrapperClassName?: string;

@@ -1,6 +1,6 @@
 import React from 'react';
 
-export interface IconButtonProps
+interface IconButtonProps
   extends Omit<React.ButtonHTMLAttributes<HTMLButtonElement>, 'aria-label' | 'title'> {
   /** Required accessible name applied to aria-label (WCAG ARIA14 / SC 4.1.2). */
   label: string;

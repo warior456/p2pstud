@@ -1,7 +1,7 @@
 import React, { useMemo, useRef, useState } from 'react';
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 
-export interface ActionMenuItem {
+interface ActionMenuItem {
   id: string;
   label: string;
   icon?: React.ReactNode;
@@ -14,7 +14,7 @@ export interface ActionMenuItem {
   onSelect: (e: React.MouseEvent<HTMLElement> | Event) => void;
 }
 
-export interface ActionMenuSeparator {
+interface ActionMenuSeparator {
   id: string;
   type: 'separator';
 }

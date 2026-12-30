@@ -140,11 +140,6 @@ export interface SsidRule {
   added_at: number;
 }
 
-export interface QuarantineStatus {
-  is_quarantined: boolean;
-  report_count: number;
-}
-
 export interface QuarantineInfo {
   is_quarantined: boolean;
   report_count: number;

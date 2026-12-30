@@ -66,7 +66,7 @@ interface FileRowProps {
   onNotify?: (message: string, variant?: 'info' | 'success' | 'error') => void;
 }
 
-export const DANGEROUS_EXTENSIONS = [
+const DANGEROUS_EXTENSIONS = [
   '.exe', '.bat', '.cmd', '.msi', '.msp', '.mst', '.ps1', '.ps2', '.psm1', '.psd1',
   '.sh', '.bash', '.command', '.elf', '.bin', '.appimage', '.deb', '.rpm', '.pkg', '.dmg', '.app',
   '.dll', '.so', '.dylib', '.vbs', '.js', '.jse', '.vbe', '.wsf', '.wsh', '.scr', '.pif',
