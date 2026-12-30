@@ -4,7 +4,7 @@
 // Provides:
 //   - Full-mirror blob storage (eviction disabled)
 //   - Private-workspace peer authentication & per-peer connection rate limiting on iroh-blobs
-//   - Optional embedded iroh-net relay server on port 443 (TLS) with per-client rate limiting
+//   - Optional embedded iroh-net relay server (behind a TLS reverse proxy) with per-client rate limiting
 //
 // Run as:   anchor --data-dir /var/lib/p2pstud --workspace-id <ID>
 // No-relay: anchor --data-dir /var/lib/p2pstud --workspace-id <ID> --no-relay
@@ -70,7 +70,7 @@ struct Args {
     )]
     data_dir: PathBuf,
 
-    /// Port for the embedded iroh-net relay server (TLS).
+    /// Port for the embedded iroh-net relay server (behind a TLS reverse proxy).
     #[arg(long, default_value_t = 443)]
     relay_port: u16,
 
@@ -78,11 +78,6 @@ struct Args {
     /// Defaults to `127.0.0.1` (reverse proxy on same host); set `0.0.0.0` in Docker bridge setups.
     #[arg(long, default_value = "127.0.0.1")]
     relay_bind_addr: String,
-
-    /// Directory containing TLS cert (fullchain.pem) and key (privkey.pem).
-    #[allow(dead_code)]
-    #[arg(long, default_value = "/etc/letsencrypt/live/relay.yourcampus.org")]
-    cert_dir: PathBuf,
 
     /// Optional private workspace namespace ID/secret to mirror.
     /// When set, peers must authenticate on the derived private sync ALPN before fetching blobs.
@@ -95,12 +90,6 @@ struct Args {
     /// `iroh-blobs` egress (use Linux `tc` / `wondershaper` for hard VPS blob egress limits).
     #[arg(long, default_value_t = 153_600)]
     max_session_bps: u32,
-
-    /// [DEPRECATED / no-op] Previously reserved for aggregate blob egress throttling.
-    /// `iroh-blobs` does not expose aggregate byte throttling; enforce hard VPS egress caps
-    /// with Linux `tc` / `wondershaper`.
-    #[arg(long)]
-    max_aggregate_bps: Option<u32>,
 
     /// Disable the embedded relay server; run as a storage-only node.
     /// Use this when the relay is hosted separately, or inside Docker with
@@ -175,25 +164,11 @@ async fn main() -> Result<()> {
 
     tracing::info!(addr = ?endpoint.addr(), "Endpoint bound");
 
-    if args.cert_dir != std::path::Path::new("/etc/letsencrypt/live/relay.yourcampus.org") {
-        tracing::warn!(
-            cert_dir = %args.cert_dir.display(),
-            "`--cert-dir` is not loaded directly by the embedded relay; terminate TLS via reverse proxy (Caddy/nginx) or use `--no-relay`"
-        );
-    }
-
     // Attach hardened & guarded blobs protocol (Push disabled, HashSeq rejected, GetMany capped,
     // connection/rate bounds, and private-workspace auth handshake handler when configured).
     let rate_limiter = Arc::new(AnchorRateLimiter::default_limits());
     let (running_router, workspace_auth_enabled) =
         spawn_anchor_router(endpoint, &store, args.workspace_id.as_deref(), rate_limiter);
-
-    if let Some(deprecated_bps) = args.max_aggregate_bps {
-        tracing::warn!(
-            max_aggregate_bps = deprecated_bps,
-            "--max-aggregate-bps is deprecated and has no effect; enforce hard VPS blob egress limits via Linux tc/wondershaper"
-        );
-    }
 
     // Relay server (optional).
     let _relay_server = if !args.no_relay {
@@ -1073,109 +1048,9 @@ fn spawn_anchor_router(
     }
 }
 
-/// Token-bucket rate limiter state for egress throttling.
-/// Each peer session gets its own `SessionLimiter`; the aggregate is shared with its own refill clock
-/// to avoid N× aggregate over-refill (AUDIT-37).
-#[allow(dead_code)]
-struct SessionLimiter {
-    /// Bytes remaining in the current token bucket for this session.
-    session_tokens: f64,
-    /// Maximum tokens (= max_session_bps).
-    session_max: f64,
-    /// Shared aggregate bucket (tokens, last_refill) across all sessions.
-    aggregate_state: Arc<tokio::sync::Mutex<(f64, Instant)>>,
-    aggregate_max: f64,
-    last_refill: Instant,
-}
-
-#[allow(dead_code)]
-impl SessionLimiter {
-    fn new(
-        max_session_bps: u32,
-        max_aggregate_bps: u32,
-        shared_aggregate: Arc<tokio::sync::Mutex<(f64, Instant)>>,
-    ) -> Self {
-        SessionLimiter {
-            session_tokens: max_session_bps as f64,
-            session_max: max_session_bps as f64,
-            aggregate_state: shared_aggregate,
-            aggregate_max: max_aggregate_bps as f64,
-            last_refill: Instant::now(),
-        }
-    }
-
-    /// Wait until `bytes` tokens are available in both the session and aggregate
-    /// buckets, then consume them. Chunks requests larger than `session_max` so
-    /// large writes never spin forever (AUDIT-37).
-    async fn consume(&mut self, bytes: usize) {
-        let mut remaining = bytes as f64;
-        let max_chunk = self.session_max.min(self.aggregate_max).max(1.0);
-        while remaining > 0.0 {
-            let chunk = remaining.min(max_chunk);
-            loop {
-                let now = Instant::now();
-                let elapsed = now.duration_since(self.last_refill).as_secs_f64();
-                self.last_refill = now;
-
-                // Refill session bucket.
-                self.session_tokens =
-                    (self.session_tokens + elapsed * self.session_max).min(self.session_max);
-
-                // Refill aggregate bucket using its own shared clock (prevents N× over-refill).
-                let mut agg = self.aggregate_state.lock().await;
-                let agg_elapsed = now.duration_since(agg.1).as_secs_f64();
-                agg.1 = now;
-                agg.0 = (agg.0 + agg_elapsed * self.aggregate_max).min(self.aggregate_max);
-
-                if self.session_tokens >= chunk && agg.0 >= chunk {
-                    self.session_tokens -= chunk;
-                    agg.0 -= chunk;
-                    break;
-                }
-
-                drop(agg);
-                let wait_secs = (chunk / self.session_max).clamp(0.01, 0.25);
-                tokio::time::sleep(Duration::from_secs_f64(wait_secs)).await;
-            }
-            remaining -= chunk;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn test_session_limiter_throttles() {
-        let agg = Arc::new(tokio::sync::Mutex::new((200_000.0, Instant::now())));
-        let mut limiter = SessionLimiter::new(100_000, 200_000, agg);
-
-        // First consume succeeds immediately from full bucket
-        limiter.consume(50_000).await;
-        assert!(limiter.session_tokens < 60_000.0);
-
-        // Consuming another 50k empties the session bucket
-        limiter.consume(50_000).await;
-        assert!(limiter.session_tokens < 1_000.0);
-    }
-
-    #[tokio::test]
-    async fn test_aggregate_limiter_shared_pool() {
-        let shared_agg = Arc::new(tokio::sync::Mutex::new((100_000.0, Instant::now())));
-        let mut s1 = SessionLimiter::new(100_000, 100_000, shared_agg.clone());
-        let mut s2 = SessionLimiter::new(100_000, 100_000, shared_agg.clone());
-
-        // s1 consumes 60k
-        s1.consume(60_000).await;
-        let agg_val = shared_agg.lock().await.0;
-        assert!(agg_val <= 41_000.0);
-
-        // s2 consumes 40k
-        s2.consume(40_000).await;
-        let agg_val2 = shared_agg.lock().await.0;
-        assert!(agg_val2 <= 1_000.0);
-    }
 
     #[test]
     fn args_parse_relay_bind_addr_default_and_override() {
@@ -1268,52 +1143,6 @@ mod tests {
         ])
         .unwrap();
         assert!(start_relay_server(&bad_bind).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn concurrent_session_limiters_share_aggregate_refill_and_chunk_large_writes() {
-        // 1. Concurrent aggregate refill fairness: 4 sessions share an empty 100 KB/s aggregate
-        //    bucket and each consumes 10 KB (40 KB total). With a shared refill clock this must
-        //    take ~400 ms rather than ~100 ms (which would indicate 4x over-refill).
-        let start = Instant::now();
-        let shared_agg = Arc::new(tokio::sync::Mutex::new((0.0, start)));
-        let mut handles = Vec::new();
-        for _ in 0..4 {
-            let agg = Arc::clone(&shared_agg);
-            handles.push(tokio::spawn(async move {
-                let mut limiter = SessionLimiter::new(50_000, 100_000, agg);
-                limiter.consume(10_000).await;
-            }));
-        }
-
-        tokio::time::timeout(Duration::from_secs(5), async {
-            for handle in handles {
-                handle.await.unwrap();
-            }
-        })
-        .await
-        .expect("concurrent SessionLimiter tasks should complete without starvation");
-
-        let elapsed = start.elapsed();
-        assert!(
-            elapsed >= Duration::from_millis(300),
-            "expected shared aggregate refill to throttle 40 KB at 100 KB/s (~400ms), got {elapsed:?}"
-        );
-
-        // 2. Large-write chunking: requesting more than `session_max` (125 KB > 100 KB) must
-        //    chunk across refills instead of spinning forever.
-        let chunk_start = Instant::now();
-        let chunk_agg = Arc::new(tokio::sync::Mutex::new((200_000.0, chunk_start)));
-        let mut limiter = SessionLimiter::new(100_000, 200_000, chunk_agg);
-
-        tokio::time::timeout(Duration::from_secs(5), limiter.consume(125_000))
-            .await
-            .expect("large write exceeding session_max should chunk and complete");
-
-        assert!(
-            chunk_start.elapsed() >= Duration::from_millis(180),
-            "expected chunked refill delay for excess 25 KB at 100 KB/s"
-        );
     }
 
     #[test]
@@ -1438,14 +1267,19 @@ mod tests {
     }
 
     #[test]
-    fn args_parse_deprecated_max_aggregate_bps_optional() {
+    fn args_reject_removed_cert_dir_and_max_aggregate_bps_flags() {
         let default_args = Args::try_parse_from(["anchor"]).unwrap();
-        assert_eq!(default_args.max_aggregate_bps, None);
         assert_eq!(default_args.max_session_bps, 153_600);
 
-        let compat_args =
-            Args::try_parse_from(["anchor", "--max-aggregate-bps", "2097152"]).unwrap();
-        assert_eq!(compat_args.max_aggregate_bps, Some(2_097_152));
+        assert!(
+            Args::try_parse_from(["anchor", "--cert-dir", "/etc/letsencrypt/live/example.org"])
+                .is_err(),
+            "--cert-dir must no longer be accepted"
+        );
+        assert!(
+            Args::try_parse_from(["anchor", "--max-aggregate-bps", "2097152"]).is_err(),
+            "--max-aggregate-bps must no longer be accepted"
+        );
     }
 
     async fn bind_loopback_endpoint(

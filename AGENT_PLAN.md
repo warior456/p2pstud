@@ -38,7 +38,7 @@
 | **Low** | R2.15 | Optional Mainline DHT (BEP 44 / `pkarr`) discovery | 📋 Planned | **Trusted networks only** (strictly disabled on Campus stealth) for zero-server fallback when `ntfy` and anchors are unavailable. |
 | **Low** | UX Polish | Visual/copy redesigns (Onboarding dark-mode clash, FileRow density, student jargon cleanup) | ⏳ Deferred | Skipped for now; preview with low-token-cost ASCII wireframes & terminology glossary before editing React code. |
 | — | R14.4 | Phase 3 Institutional Auth (`docs/KULEUVEN_AUTH_SPEC.md`) | ⏳ Deferred | Do not implement until zero-domain / light-VPS constraints are lifted. |
-| — | R5.5–R5.7 | Anchor userspace rate limiter activation (`SessionLimiter`) | ⏳ Staged | Use Linux `tc` / `wondershaper` on VPS until `iroh-blobs` exposes per-stream hooks. |
+| — | R5.5–R5.7 | Anchor VPS egress rate limiting | ⏳ Deferred | Enforce hard VPS blob egress caps with Linux `tc` / `wondershaper` until `iroh-blobs` exposes per-stream hooks (embedded relay per-client receive rate limiting uses `--max-session-bps`; per-peer connection rate limiting uses `AnchorRateLimiter`). |
 
 ---
 

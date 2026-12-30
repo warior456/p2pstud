@@ -11,7 +11,8 @@ Group=p2pstud
 WorkingDirectory=/var/lib/p2pstud
 
 # Default to lightweight zero-domain storage anchor (no relay / certs needed).
-# To run an embedded TLS relay if you own a domain, add: --relay-port 443 --cert-dir /etc/letsencrypt/live/<domain>
+# To run an embedded relay behind a TLS reverse proxy (Caddy/nginx), replace --no-relay with:
+#   --relay-port 8443 --relay-bind-addr 127.0.0.1 --allow-insecure-http-relay
 ExecStart=/usr/local/bin/anchor --data-dir /var/lib/p2pstud --no-relay
 
 Restart=on-failure

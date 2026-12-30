@@ -95,11 +95,11 @@
 | R5.1 | Headless Rust binary (`anchor`) — no GUI, no Tauri | Must | ✅ |
 | R5.2 | Full mirror mode always enabled (no eviction) | Must | ✅ |
 | R5.3 | Runs embedded iroh-net relay on configurable port (default 443) | Must | ✅ |
-| R5.4 | TLS via Let's Encrypt certificates (path configurable) | Must | ✅ |
-| R5.5 | Per-session egress cap: 150 KB/s (staged in `SessionLimiter`; Linux `tc` traffic control recommended on VPS) | Must | ✅ |
-| R5.6 | Aggregate egress cap: 2 MB/s (staged in `SessionLimiter`; Linux `tc` traffic control recommended on VPS) | Must | ✅ |
-| R5.7 | Token-bucket rate limiter staged module in `anchor.rs` | Must | ✅ |
-| R5.8 | CLI args: --data-dir, --relay-port, --cert-dir, --max-session-bps, --max-aggregate-bps, --workspace-id | Must | ✅ |
+| R5.4 | TLS termination for embedded relay via reverse proxy (Caddy/nginx) with `--allow-insecure-http-relay` on localhost/bridge bind | Must | ✅ |
+| R5.5 | Embedded relay per-client receive cap: 150 KB/s (`--max-session-bps`); hard VPS blob egress caps enforced via Linux `tc` / `wondershaper` | Must | ✅ |
+| R5.6 | Aggregate VPS egress cap (e.g. 2 MB/s): enforced at OS level via Linux `tc` / `wondershaper` | Must | ✅ |
+| R5.7 | Per-peer incoming connection/stream rate limiter (`AnchorRateLimiter`) in `anchor.rs` | Must | ✅ |
+| R5.8 | CLI args: `--data-dir`, `--relay-port`, `--relay-bind-addr`, `--max-session-bps`, `--workspace-id`, `--no-relay`, `--allow-insecure-http-relay`, `--health-check` | Must | ✅ |
 | R5.9 | Workspace ID is optional namespace filter (defaults to shared campus swarm) | Should | ✅ |
 
 ---
