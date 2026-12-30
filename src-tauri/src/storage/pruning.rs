@@ -501,7 +501,7 @@ mod tests {
     #[tokio::test]
     async fn test_pruning_sweeps_orphaned_metadata_and_expires_receipts_versions_seeds_and_remote_folders() {
         use crate::storage::blob_tracker::{
-            create_virtual_folder, create_virtual_folder_with_limits, list_virtual_folders,
+            create_virtual_folder_with_limits, list_virtual_folders,
             EMPTY_REMOTE_FOLDER_TTL_SECS, PEER_VERSION_ACTIVE_WINDOW_SECS,
             SEEDING_RECEIPT_TTL_SECS, STALE_FILE_SEED_TTL_SECS,
         };
@@ -513,7 +513,7 @@ mod tests {
         let remote_peer = iroh::SecretKey::generate().public().to_string();
 
         upsert_blob(&db, &alive_hash, Some("KeepDir/doc.pdf"), 512, false, Some(&remote_peer)).unwrap();
-        create_virtual_folder(&db, "LocalEmpty").unwrap();
+        create_virtual_folder_with_limits(&db, "LocalEmpty", None, None, None).unwrap();
         create_virtual_folder_with_limits(&db, "RemoteStaleEmpty/Nested", Some(&remote_peer), None, None).unwrap();
         create_virtual_folder_with_limits(&db, "KeepDir", Some(&remote_peer), None, None).unwrap();
 

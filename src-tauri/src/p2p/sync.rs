@@ -4254,7 +4254,14 @@ mod tests {
 
         let hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         crate::storage::blob_tracker::upsert_blob(&db, hash, Some("Course/notes.pdf"), 1024, false, Some("owner_x")).unwrap();
-        crate::storage::blob_tracker::create_virtual_folder(&db, "Course").unwrap();
+        crate::storage::blob_tracker::create_virtual_folder_with_limits(
+            &db,
+            "Course",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
 
         // AUDIT-04: Single peer sending case/whitespace variants of its ID only gets 1 delete vote
         let sender = SecretKey::generate().public().to_string();
@@ -6286,7 +6293,14 @@ mod tests {
         );
 
         // Legacy folder with owner_node_id IS NULL cannot be deleted remotely
-        crate::storage::blob_tracker::create_virtual_folder(&db, "LegacyDir").unwrap();
+        crate::storage::blob_tracker::create_virtual_folder_with_limits(
+            &db,
+            "LegacyDir",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         handler
             .handle_message(
                 SyncMessage::FolderDeleted {
@@ -6431,8 +6445,14 @@ mod tests {
         let db2 = Arc::new(Database::open(&dir2.path().join("test2.db")).unwrap());
         let handler2 = CatalogSyncHandler::new(db2.clone(), None, "local_node".to_string());
         for i in 0..498 {
-            crate::storage::blob_tracker::create_virtual_folder(&db2, &format!("Local_{i:03}"))
-                .unwrap();
+            crate::storage::blob_tracker::create_virtual_folder_with_limits(
+                &db2,
+                &format!("Local_{i:03}"),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
         }
         handler2
             .handle_message(

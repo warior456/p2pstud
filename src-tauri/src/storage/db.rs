@@ -3119,7 +3119,7 @@ mod tests {
             "Unexpected SCAN on local_blobs: {plan_owner:?}"
         );
 
-        // 3. list_all_blobs_filtered: auto-expire quarantines (blob_tracker.rs:L1185-L1190)
+        // 3. list_all_blobs_filtered_for_node: auto-expire quarantines (blob_tracker.rs:L1185-L1190)
         let plan_quarantine = explain_query_plan(
             &conn,
             "UPDATE local_blobs

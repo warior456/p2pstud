@@ -2375,12 +2375,6 @@ fn is_safe_open_extension(path: &std::path::Path) -> bool {
     ALLOWED_OPEN_EXTENSIONS.contains(&lower.as_str())
 }
 
-/// Check if a target file has an executable, macro, or potentially hazardous script extension.
-#[allow(dead_code)]
-fn is_dangerous_file_extension(path: &std::path::Path) -> bool {
-    !is_safe_open_extension(path)
-}
-
 /// Check if file content contains executable/script/OLE2-macro binary headers
 /// masquerading under harmless document, image, or text extensions, or fails
 /// positive magic-byte verification for known structured formats (AUDIT-08).
@@ -4103,35 +4097,35 @@ mod tests {
     #[test]
     fn test_dangerous_file_extension_blocking() {
         // Block dangerous execution / script payloads
-        assert!(is_dangerous_file_extension(Path::new("malware.exe")));
-        assert!(is_dangerous_file_extension(Path::new("script.bat")));
-        assert!(is_dangerous_file_extension(Path::new("payload.cmd")));
-        assert!(is_dangerous_file_extension(Path::new("macro.vbs")));
-        assert!(is_dangerous_file_extension(Path::new("autorun.ps1")));
-        assert!(is_dangerous_file_extension(Path::new("installer.msi")));
-        assert!(is_dangerous_file_extension(Path::new("screensaver.scr")));
-        assert!(is_dangerous_file_extension(Path::new("app.hta")));
-        assert!(is_dangerous_file_extension(Path::new("app.jar")));
-        assert!(is_dangerous_file_extension(Path::new("shortcut.lnk")));
-        assert!(is_dangerous_file_extension(Path::new("disk.iso")));
-        assert!(is_dangerous_file_extension(Path::new("lib.dll")));
+        assert!(!is_safe_open_extension(Path::new("malware.exe")));
+        assert!(!is_safe_open_extension(Path::new("script.bat")));
+        assert!(!is_safe_open_extension(Path::new("payload.cmd")));
+        assert!(!is_safe_open_extension(Path::new("macro.vbs")));
+        assert!(!is_safe_open_extension(Path::new("autorun.ps1")));
+        assert!(!is_safe_open_extension(Path::new("installer.msi")));
+        assert!(!is_safe_open_extension(Path::new("screensaver.scr")));
+        assert!(!is_safe_open_extension(Path::new("app.hta")));
+        assert!(!is_safe_open_extension(Path::new("app.jar")));
+        assert!(!is_safe_open_extension(Path::new("shortcut.lnk")));
+        assert!(!is_safe_open_extension(Path::new("disk.iso")));
+        assert!(!is_safe_open_extension(Path::new("lib.dll")));
 
         // Allow benign documents and media
-        assert!(!is_dangerous_file_extension(Path::new("lecture_notes.pdf")));
-        assert!(!is_dangerous_file_extension(Path::new("readme.md")));
-        assert!(!is_dangerous_file_extension(Path::new("assignment.txt")));
-        assert!(!is_dangerous_file_extension(Path::new("diagram.png")));
-        assert!(!is_dangerous_file_extension(Path::new("photo.jpg")));
-        assert!(!is_dangerous_file_extension(Path::new("dataset.csv")));
+        assert!(is_safe_open_extension(Path::new("lecture_notes.pdf")));
+        assert!(is_safe_open_extension(Path::new("readme.md")));
+        assert!(is_safe_open_extension(Path::new("assignment.txt")));
+        assert!(is_safe_open_extension(Path::new("diagram.png")));
+        assert!(is_safe_open_extension(Path::new("photo.jpg")));
+        assert!(is_safe_open_extension(Path::new("dataset.csv")));
 
         // AUDIT-08: Strict allowlist blocks additional dangerous handlers & extensionless files
-        assert!(is_dangerous_file_extension(Path::new("shortcut.url")));
-        assert!(is_dangerous_file_extension(Path::new("help.chm")));
-        assert!(is_dangerous_file_extension(Path::new("legacy.doc")));
-        assert!(is_dangerous_file_extension(Path::new("launcher.desktop")));
-        assert!(is_dangerous_file_extension(Path::new("script.command")));
-        assert!(is_dangerous_file_extension(Path::new("extensionless")));
-        assert!(is_dangerous_file_extension(Path::new("archive.zip")));
+        assert!(!is_safe_open_extension(Path::new("shortcut.url")));
+        assert!(!is_safe_open_extension(Path::new("help.chm")));
+        assert!(!is_safe_open_extension(Path::new("legacy.doc")));
+        assert!(!is_safe_open_extension(Path::new("launcher.desktop")));
+        assert!(!is_safe_open_extension(Path::new("script.command")));
+        assert!(!is_safe_open_extension(Path::new("extensionless")));
+        assert!(!is_safe_open_extension(Path::new("archive.zip")));
     }
 
     #[test]

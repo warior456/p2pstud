@@ -174,7 +174,8 @@ impl DeletionTombstone {
 }
 
 /// Retrieve a deletion tombstone for a specific blob hash if present.
-pub fn get_tombstone(db: &Database, hash: &str) -> Result<Option<DeletionTombstone>> {
+#[cfg(test)]
+fn get_tombstone(db: &Database, hash: &str) -> Result<Option<DeletionTombstone>> {
     let hash = hash.to_ascii_lowercase();
     let conn = db.lock();
     let mut stmt = conn.prepare(
@@ -1300,22 +1301,6 @@ pub fn upsert_blob(
     owner_node_id: Option<&str>,
 ) -> Result<()> {
     upsert_blob_internal(db, hash, name, size_bytes, is_pinned, owner_node_id, true, None)
-}
-
-/// Insert or update a blob that exists only in the remote catalog.
-///
-/// Unlike [`upsert_blob`], this never marks the blob as locally present, so
-/// catalog-only files are not reported as cached, are not counted in local
-/// storage usage, and cannot be mistaken for a sole seed.
-pub fn upsert_catalog_blob(
-    db: &Database,
-    hash: &str,
-    name: Option<&str>,
-    size_bytes: u64,
-    is_pinned: bool,
-    owner_node_id: Option<&str>,
-) -> Result<()> {
-    upsert_blob_internal(db, hash, name, size_bytes, is_pinned, owner_node_id, false, None)
 }
 
 /// Insert or update a remote catalog blob with authenticated `sender_peer_id` enforcement (AUDIT-05).
@@ -2573,30 +2558,6 @@ pub fn oldest_unpinned_for_node(
     Ok(records)
 }
 
-/// Lightweight single-query authorization check for serving a blob over `iroh_blobs`.
-/// Returns `Ok(true)` only when the hash is present in the active network's `local_blobs`,
-/// is NOT actively quarantined, is NOT locally blocked in `blocked_blobs`, and is NOT
-/// tombstoned in `deleted_blobs`.
-pub fn is_blob_authorized_for_serving(db: &Database, hash: &str) -> Result<bool> {
-    let hash = hash.to_ascii_lowercase();
-    let now = now_unix();
-    let conn = db.lock();
-    let authorized: bool = conn
-        .prepare_cached(
-            "SELECT 1
-             FROM local_blobs b
-             WHERE b.hash = ?1
-               AND NOT (b.is_quarantined = 1 AND (b.quarantine_expires_at IS NULL OR b.quarantine_expires_at > ?2))
-               AND NOT EXISTS (SELECT 1 FROM blocked_blobs bl WHERE bl.hash = b.hash)
-               AND NOT EXISTS (SELECT 1 FROM deleted_blobs db WHERE db.hash = b.hash)
-             LIMIT 1",
-        )?
-        .query_row(params![hash, now], |_| Ok(true))
-        .optional()?
-        .unwrap_or(false);
-    Ok(authorized)
-}
-
 /// Batched authorization check for serving one or more blobs over `iroh_blobs` in a single
 /// SQLite mutex acquisition.
 ///
@@ -2703,11 +2664,6 @@ pub fn list_all_blobs_for_node(
     local_node_id: Option<&str>,
 ) -> Result<Vec<BlobRecord>> {
     list_all_blobs_filtered_for_node(db, false, local_node_id)
-}
-
-/// Return blobs in the database, with option to include quarantined items.
-pub fn list_all_blobs_filtered(db: &Database, include_quarantined: bool) -> Result<Vec<BlobRecord>> {
-    list_all_blobs_filtered_for_node(db, include_quarantined, None)
 }
 
 /// Auto-expire any quarantines that have exceeded their duration (7 days).
@@ -3384,11 +3340,6 @@ pub fn check_folder_empty(db: &Database, virtual_path: &str) -> Result<()> {
         anyhow::bail!("Cannot delete a folder that still contains files. Remove all files first.");
     }
     Ok(())
-}
-
-/// Create and persist a virtual folder, along with its parent segments.
-pub fn create_virtual_folder(db: &Database, virtual_path: &str) -> Result<()> {
-    create_virtual_folder_with_limits(db, virtual_path, None, None, None)
 }
 
 /// Atomically create and persist a virtual folder and any missing parent segments
@@ -4090,7 +4041,8 @@ pub fn prune_expired_seeding_receipts(db: &Database, now: i64) -> Result<usize> 
     Ok(deleted)
 }
 
-pub fn count_verified_receipts_for_seeder(
+#[cfg(test)]
+pub(crate) fn count_verified_receipts_for_seeder(
     db: &Database,
     seeder_node_id: &str,
     since_timestamp: i64,
@@ -4319,7 +4271,15 @@ mod tests {
         let (_dir, db) = make_db();
         let peer_id = iroh::SecretKey::generate().public().to_string();
         // A remote catalog row contains metadata only and no local bytes.
-        upsert_catalog_blob(&db, "remote_hash", Some("cloud.pdf"), 900, false, Some(&peer_id)).unwrap();
+        upsert_remote_catalog_blob(
+            &db,
+            "remote_hash",
+            Some("cloud.pdf"),
+            900,
+            Some(&peer_id),
+            Some(&peer_id),
+        )
+        .unwrap();
 
         assert_eq!(total_bytes(&db).unwrap(), 0, "catalog-only row must not count as cache usage");
         assert_eq!(total_unpinned_bytes(&db).unwrap(), 0);
@@ -4346,7 +4306,15 @@ mod tests {
         assert_eq!(total_bytes(&db).unwrap(), 100);
 
         // A later remote catalog sync for the same hash must not clear presence.
-        upsert_catalog_blob(&db, "local_hash", Some("notes.md"), 100, false, Some("me")).unwrap();
+        upsert_remote_catalog_blob(
+            &db,
+            "local_hash",
+            Some("notes.md"),
+            100,
+            Some("me"),
+            Some("me"),
+        )
+        .unwrap();
         assert_eq!(total_bytes(&db).unwrap(), 100);
         assert_eq!(get_sole_seed_files(&db, "me").unwrap().len(), 1);
     }
@@ -4503,8 +4471,8 @@ mod tests {
         let regular_blobs = list_all_blobs(&db).unwrap();
         assert!(regular_blobs.is_empty());
 
-        // But list_all_blobs_filtered(include_quarantined = true) shows it with report count
-        let all_blobs = list_all_blobs_filtered(&db, true).unwrap();
+        // But list_all_blobs_filtered_for_node(include_quarantined = true) shows it with report count
+        let all_blobs = list_all_blobs_filtered_for_node(&db, true, None).unwrap();
         assert_eq!(all_blobs.len(), 1);
         assert!(all_blobs[0].is_quarantined);
         assert_eq!(all_blobs[0].quarantine_report_count, 5);
@@ -4528,7 +4496,7 @@ mod tests {
         let (_dir, db) = make_db();
 
         // Create nested empty folder: "CS50/Lectures/Week1"
-        create_virtual_folder(&db, "CS50/Lectures/Week1").unwrap();
+        create_virtual_folder_with_limits(&db, "CS50/Lectures/Week1", None, None, None).unwrap();
         let folders = list_virtual_folders(&db).unwrap();
         // Should create CS50, CS50/Lectures, and CS50/Lectures/Week1
         assert!(folders.contains(&"CS50".to_string()));
@@ -4734,7 +4702,9 @@ mod tests {
         assert!(list_all_blobs(&db).unwrap().is_empty(), "local_blobs must remain empty");
         assert!(get_blob(&db, hash).unwrap().is_none());
         assert!(
-            !is_blob_authorized_for_serving(&db, hash).unwrap(),
+            filter_authorized_blobs_for_serving(&db, &[hash.to_string()])
+                .unwrap()
+                .is_empty(),
             "Tombstoned blob must not be authorized for serving"
         );
 
@@ -4757,7 +4727,9 @@ mod tests {
         assert!(list_all_blobs(&db).unwrap().is_empty(), "local_blobs must remain empty after batch sync");
         assert!(get_blob(&db, hash).unwrap().is_none());
         assert!(
-            !is_blob_authorized_for_serving(&db, hash).unwrap(),
+            filter_authorized_blobs_for_serving(&db, &[hash.to_string()])
+                .unwrap()
+                .is_empty(),
             "Tombstoned blob must not be authorized for serving after batch sync"
         );
     }
@@ -4990,8 +4962,8 @@ mod tests {
     #[test]
     fn audit_06_sql_like_wildcard_escaped_in_folder_ops() {
         let (_dir, db) = make_db();
-        create_virtual_folder(&db, "Math/Week1").unwrap();
-        create_virtual_folder(&db, "Physics/Lab1").unwrap();
+        create_virtual_folder_with_limits(&db, "Math/Week1", None, None, None).unwrap();
+        create_virtual_folder_with_limits(&db, "Physics/Lab1", None, None, None).unwrap();
 
         // Deleting folder named "%" must NOT wipe Math or Physics via SQL LIKE wildcard
         delete_virtual_folder_cascade(&db, "%").unwrap();
@@ -4999,9 +4971,9 @@ mod tests {
         assert!(folders.contains(&"Math/Week1".to_string()));
         assert!(folders.contains(&"Physics/Lab1".to_string()));
 
-        // Bidi/traversal rejected in create_virtual_folder
-        assert!(create_virtual_folder(&db, "../evil").is_err());
-        assert!(create_virtual_folder(&db, "dir_\u{202E}evil").is_err());
+        // Bidi/traversal rejected in create_virtual_folder_with_limits
+        assert!(create_virtual_folder_with_limits(&db, "../evil", None, None, None).is_err());
+        assert!(create_virtual_folder_with_limits(&db, "dir_\u{202E}evil", None, None, None).is_err());
     }
 
     #[test]
@@ -5585,13 +5557,13 @@ mod tests {
         let local_id = local_sk.public().to_string();
 
         // Empty catalog edge case
-        assert!(list_all_blobs_filtered(&db, true).unwrap().is_empty());
+        assert!(list_all_blobs_filtered_for_node(&db, true, None).unwrap().is_empty());
         assert!(oldest_unpinned(&db, 50).unwrap().is_empty());
 
         populate_synthetic_catalog(&db, 40, &local_id);
 
-        // Compare list_all_blobs_filtered(false)
-        let batch_unquar = list_all_blobs_filtered(&db, false).unwrap();
+        // Compare list_all_blobs_filtered_for_node(false, None)
+        let batch_unquar = list_all_blobs_filtered_for_node(&db, false, None).unwrap();
         let base_unquar = baseline_list_all_blobs_filtered_for_node(&db, false, None).unwrap();
         assert_records_equivalent(&batch_unquar, &base_unquar);
         assert!(batch_unquar.windows(2).all(|w| w[0].last_accessed_at >= w[1].last_accessed_at));
@@ -5603,7 +5575,7 @@ mod tests {
         assert_records_equivalent(&batch_all_node, &base_all_node);
 
         // Verify local_node_id exclusion actually reduced seed_count on blobs where local node seeded
-        let batch_all_no_node = list_all_blobs_filtered(&db, true).unwrap();
+        let batch_all_no_node = list_all_blobs_filtered_for_node(&db, true, None).unwrap();
         let mut saw_excluded_local_seed = false;
         for (with_node, without_node) in batch_all_node.iter().zip(batch_all_no_node.iter()) {
             if with_node.seed_count + 1 == without_node.seed_count {
@@ -5631,8 +5603,9 @@ mod tests {
         // N = 0 should short-circuit hydration queries
         {
             let (_dir, db) = make_db();
-            let (rows, stmts_list_0) =
-                with_sql_statement_count(&db, || list_all_blobs_filtered(&db, true).unwrap());
+            let (rows, stmts_list_0) = with_sql_statement_count(&db, || {
+                list_all_blobs_filtered_for_node(&db, true, None).unwrap()
+            });
             assert!(rows.is_empty());
             assert!(stmts_list_0 <= 2, "expected <= 2 statements for empty catalog, got {stmts_list_0}");
 
@@ -5665,15 +5638,15 @@ mod tests {
         // Statement counts must be strictly constant regardless of N
         assert_eq!(
             list_counts[0], list_counts[1],
-            "list_all_blobs_filtered statement count scaled between N=10 and N=100: {list_counts:?}"
+            "list_all_blobs_filtered_for_node statement count scaled between N=10 and N=100: {list_counts:?}"
         );
         assert_eq!(
             list_counts[1], list_counts[2],
-            "list_all_blobs_filtered statement count scaled between N=100 and N=500: {list_counts:?}"
+            "list_all_blobs_filtered_for_node statement count scaled between N=100 and N=500: {list_counts:?}"
         );
         assert!(
             list_counts[0] <= 10,
-            "expected O(1) <= 10 statements for list_all_blobs_filtered, got {}",
+            "expected O(1) <= 10 statements for list_all_blobs_filtered_for_node, got {}",
             list_counts[0]
         );
 
@@ -6268,7 +6241,7 @@ mod tests {
         assert!(!list_virtual_folders(&db).unwrap().contains(&"RootA/Sub2".to_string()));
 
         // 4. Legacy NULL-owner row: rejected remotely, allowed locally
-        create_virtual_folder(&db, "LegacyFolder").unwrap();
+        create_virtual_folder_with_limits(&db, "LegacyFolder", None, None, None).unwrap();
         assert!(delete_virtual_folder_for_owner(&db, "LegacyFolder", &peer_a).is_err());
         assert!(list_virtual_folders(&db).unwrap().contains(&"LegacyFolder".to_string()));
         delete_virtual_folder(&db, "LegacyFolder").unwrap();
@@ -6297,7 +6270,9 @@ mod tests {
         )
         .unwrap();
         assert!(get_blob(&db, blocked_lower).unwrap().is_none());
-        assert!(!is_blob_authorized_for_serving(&db, &blocked_upper).unwrap());
+        assert!(filter_authorized_blobs_for_serving(&db, std::slice::from_ref(&blocked_upper))
+            .unwrap()
+            .is_empty());
 
         // 2. Deletion tombstone matches uppercase lookup and blocks uppercase upsert
         let tomb_lower = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -6355,7 +6330,9 @@ mod tests {
         }
         assert!(is_quarantined(&db, &file_upper).unwrap());
         assert!(get_quarantine_info(&db, &file_upper).unwrap().is_quarantined);
-        assert!(!is_blob_authorized_for_serving(&db, &file_upper).unwrap());
+        assert!(filter_authorized_blobs_for_serving(&db, std::slice::from_ref(&file_upper))
+            .unwrap()
+            .is_empty());
 
         // Votes, seeds, ratings, stars, and seeding receipts normalize uppercase hashes
         assert_eq!(cast_delete_vote(&db, &file_upper, &attacker_id).unwrap(), 1);
@@ -6677,11 +6654,11 @@ mod tests {
 
         // 3. delete_virtual_folder_cascade:
         //    Deletes `math` and `math/child`, preserves `Math`, `Math/child`, and boundary siblings (`math0`, `math-2`, `math_2`).
-        create_virtual_folder(&db, "math/child").unwrap();
-        create_virtual_folder(&db, "Math/child").unwrap();
-        create_virtual_folder(&db, "math0/child").unwrap();
-        create_virtual_folder(&db, "math-2/child").unwrap();
-        create_virtual_folder(&db, "math_2/child").unwrap();
+        create_virtual_folder_with_limits(&db, "math/child", None, None, None).unwrap();
+        create_virtual_folder_with_limits(&db, "Math/child", None, None, None).unwrap();
+        create_virtual_folder_with_limits(&db, "math0/child", None, None, None).unwrap();
+        create_virtual_folder_with_limits(&db, "math-2/child", None, None, None).unwrap();
+        create_virtual_folder_with_limits(&db, "math_2/child", None, None, None).unwrap();
         delete_virtual_folder_cascade(&db, "math").unwrap();
         let folders = list_virtual_folders(&db).unwrap();
         assert!(!folders.contains(&"math".to_string()));
@@ -6697,7 +6674,7 @@ mod tests {
         //    Deletes and tombstones only files under `math/`, preserves `Math/file.pdf` (owned by foreign peer B)
         //    and does not fail on foreign files under `Math/`.
         let lower_hash = "f222222222222222222222222222222222222222222222222222222222222222";
-        create_virtual_folder(&db, "math/sub").unwrap();
+        create_virtual_folder_with_limits(&db, "math/sub", None, None, None).unwrap();
         upsert_blob(&db, lower_hash, Some("math/sub/notes.pdf"), 256, false, Some(&peer_a))
             .unwrap();
 

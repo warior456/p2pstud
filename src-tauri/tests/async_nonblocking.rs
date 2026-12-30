@@ -251,7 +251,7 @@ async fn run_eviction_pass_is_nonblocking_and_updates_disk_cache() {
         std::fs::write(&p, b"0123456789abcdef").unwrap();
     }
 
-    // Set a low quota so disk_bytes > high_mark triggers orphan cleanup inside run_eviction_pass
+    // Set a low quota so disk_bytes > high_mark triggers orphan cleanup inside run_eviction_pass_with_cache
     db.set_setting("cache_limit_bytes", "1000").unwrap();
     db.set_setting("full_mirror", "false").unwrap();
 
@@ -267,7 +267,7 @@ async fn run_eviction_pass_is_nonblocking_and_updates_disk_cache() {
     .await;
 
     println!(
-        "POST-FIX [5000-file run_eviction_pass]: elapsed={:.3}ms, ping_p95={:.3}ms, ping_max={:.3}ms, cached_bytes={}",
+        "POST-FIX [5000-file run_eviction_pass_with_cache]: elapsed={:.3}ms, ping_p95={:.3}ms, ping_max={:.3}ms, cached_bytes={}",
         elapsed.as_secs_f64() * 1000.0,
         ping_p95.as_secs_f64() * 1000.0,
         ping_max.as_secs_f64() * 1000.0,
@@ -275,7 +275,7 @@ async fn run_eviction_pass_is_nonblocking_and_updates_disk_cache() {
     );
     assert!(
         ping_p95 < Duration::from_millis(25),
-        "run_eviction_pass blocked single-threaded Tokio runtime: p95={:?}",
+        "run_eviction_pass_with_cache blocked single-threaded Tokio runtime: p95={:?}",
         ping_p95
     );
     // After eviction + orphan cleanup, cache must be freshly updated and clean

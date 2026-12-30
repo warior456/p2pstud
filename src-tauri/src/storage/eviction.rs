@@ -32,18 +32,6 @@ const EVICTION_EMERGENCY_WATERMARK: f64 = 0.95;
 /// from rare files.
 const ABUNDANT_SEED_THRESHOLD: usize = 3;
 
-/// Select and sort eviction candidates according to Step 35 rules:
-/// 1. Dwell time guard: Skip blobs written < 24h ago.
-/// 2. Sole-seed hard block: Skip blobs with 0 remote seeds.
-/// 3. Seed-count-first order: Sort by (remote_seeds DESC, last_accessed_at ASC).
-pub fn select_eviction_candidates(
-    db: &Database,
-    local_node_id: Option<&str>,
-    now: i64,
-) -> Result<Vec<BlobRecord>> {
-    select_eviction_candidates_ext(db, local_node_id, now, false)
-}
-
 /// Select and sort eviction candidates with optional dwell time guard relaxation for emergency eviction.
 pub fn select_eviction_candidates_ext(
     db: &Database,
@@ -112,13 +100,6 @@ fn quota_bytes(db: &Database) -> Result<Option<u64>> {
         .unwrap_or(5_368_709_120); // 5 GB default
 
     Ok(Some(bytes))
-}
-
-/// Run one eviction pass. Returns the number of blobs deleted.
-///
-/// This is `pub` so tests can call it directly.
-pub async fn run_eviction_pass(db: &Arc<Database>, engine: &IrohEngine) -> Result<usize> {
-    run_eviction_pass_with_cache(db, engine, None).await
 }
 
 /// Run one eviction pass and update the shared `DiskSizeCache` when provided.
@@ -494,8 +475,8 @@ mod tests {
             crate::storage::blob_tracker::record_peer_seed(&db, &hash, "peer1").unwrap();
         }
 
-        // With now = current timestamp, now - written_at < 86400 -> select_eviction_candidates skips ALL 3
-        let candidates = select_eviction_candidates(&db, Some("my_node"), now).unwrap();
+        // With now = current timestamp, now - written_at < 86400 -> select_eviction_candidates_ext skips ALL 3
+        let candidates = select_eviction_candidates_ext(&db, Some("my_node"), now, false).unwrap();
         assert!(candidates.is_empty(), "All blobs within 24h dwell time must be skipped");
     }
 
@@ -529,7 +510,7 @@ mod tests {
             crate::storage::blob_tracker::record_peer_seed(&db, "blob_abundant", &format!("peer_{p}")).unwrap();
         }
 
-        let candidates = select_eviction_candidates(&db, Some("my_node"), now).unwrap();
+        let candidates = select_eviction_candidates_ext(&db, Some("my_node"), now, false).unwrap();
         assert_eq!(candidates.len(), 2);
         // Abundant blob (5 seeds) MUST be evicted before rare blob (1 seed), even though accessed more recently
         assert_eq!(candidates[0].hash, "blob_abundant");
@@ -552,7 +533,7 @@ mod tests {
             ).unwrap();
         }
 
-        let candidates = select_eviction_candidates(&db, Some("my_node"), now).unwrap();
+        let candidates = select_eviction_candidates_ext(&db, Some("my_node"), now, false).unwrap();
         assert!(candidates.is_empty(), "Sole seed blob (0 remote seeds) must NEVER be evicted");
     }
 

@@ -7,8 +7,6 @@
 // Orientation tag) is stripped to prevent GPS/camera/serial metadata leakage; automatic pixel
 // rotation / orientation normalization is intentionally out of scope.
 
-use std::path::Path;
-
 use bytes::{Bytes, BytesMut};
 use img_parts::jpeg::{markers, Jpeg, JpegSegment};
 use img_parts::png::{Png, PngChunk};
@@ -58,14 +56,6 @@ pub fn strip_metadata_strict(data: &[u8]) -> Result<Vec<u8>, String> {
     } else {
         Ok(data.to_vec())
     }
-}
-
-/// Strip privacy-sensitive metadata (GPS, camera serial, author, software, timestamps)
-/// from JPEG, PNG, and WebP payloads while preserving pixel data and color profiles losslessly.
-/// Dispatches by magic bytes first (AUDIT-17, AUDIT-58, F-07) and fails closed (`Err`)
-/// on malformed, truncated, or CRC-corrupted image payloads so raw EXIF/GPS metadata can never leak.
-pub fn strip_metadata_if_image(_file_name_or_path: &Path, data: &[u8]) -> Result<Vec<u8>, String> {
-    strip_metadata_strict(data)
 }
 
 /// Return `true` if a JPEG marker segment should be preserved.
@@ -330,7 +320,7 @@ mod tests {
         // SOS + dummy scan + EOI - should be kept verbatim
         jpeg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x04, 0x01, 0x00, 0xAA, 0xBB, 0xFF, 0xD9]);
 
-        let stripped = strip_metadata_if_image(Path::new("lecture_board.jpg"), &jpeg).unwrap();
+        let stripped = strip_metadata_strict(&jpeg).unwrap();
         assert!(stripped.len() < jpeg.len());
         // Must still start with SOI and contain APP0 + SOS
         assert_eq!(&stripped[0..2], &[0xFF, 0xD8]);
@@ -432,7 +422,7 @@ mod tests {
         png.extend_from_slice(&make_png_chunk(b"IDAT", b"PIXELDATA"));
         png.extend_from_slice(&make_png_chunk(b"IEND", b""));
 
-        let stripped = strip_metadata_if_image(Path::new("diagram.png"), &png).unwrap();
+        let stripped = strip_metadata_strict(&png).unwrap();
         assert!(stripped.windows(4).any(|w| w == b"IHDR"));
         assert!(stripped.windows(4).any(|w| w == b"iCCP"));
         assert!(stripped.windows(8).any(|w| w == b"ICC_DATA"));
@@ -472,12 +462,10 @@ mod tests {
     #[test]
     fn test_malformed_image_fails_closed_and_non_image_returns_original() {
         let malformed = vec![0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0xFF]; // truncated length
-        // F-07 + AUDIT-17: both helpers must fail closed on malformed JPEG/PNG/WebP
-        assert!(strip_metadata_if_image(Path::new("broken.jpg"), &malformed).is_err());
+        // F-07 + AUDIT-17: fail closed on malformed JPEG/PNG/WebP
         assert!(strip_metadata_strict(&malformed).is_err());
 
         let pdf = b"%PDF-1.7\n";
-        assert_eq!(strip_metadata_if_image(Path::new("notes.pdf"), pdf).unwrap(), pdf);
         assert_eq!(strip_metadata_strict(pdf).unwrap(), pdf);
     }
 
